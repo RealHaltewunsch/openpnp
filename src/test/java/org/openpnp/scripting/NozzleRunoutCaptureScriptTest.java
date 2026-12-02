@@ -223,17 +223,34 @@ class NozzleRunoutCaptureScriptTest {
             assertEquals(0.06, calibration.getCalibratedOffset(nozzle, 0).getX(), 0.005);
 
             focusCamera.scaleNozzle = nozzle;
+            focusCamera.scaleNozzle2 = other;
             engine.put("scaleTestRange", "4,00;7,00");
-            var oldPixelScale = focusCamera.getUnitsPerPixelPrimary();
+            engine.put("scaleTestApply", true);
             machine.execute(() -> {
                 engine.eval("var measuredScale = " + source("Measure_Bottom_Camera_Scale.js"));
                 return null;
             });
             assertEquals(0.02, ((Number) engine.eval("measuredScale[0]")).doubleValue(), 0.0005);
             assertEquals(0.025, ((Number) engine.eval("measuredScale[1]")).doubleValue(), 0.0005);
-            assertEquals(5.25, focusCamera.lastScaleCaptureZ, 0.001);
-            assertEquals(oldPixelScale, focusCamera.getUnitsPerPixelPrimary());
+            double workingZ = ((Number) engine.eval("measuredScale[2]")).doubleValue();
+            assertEquals(5.5, workingZ, 0.001);
+            assertEquals(workingZ, focusCamera.lastScaleCaptureZ, 0.001);
+            assertEquals(workingZ, focusCamera.getDefaultZ().convertToUnits(LengthUnit.Millimeters).getValue(),
+                    0.001);
+            assertTrue(Files.readString(home.resolve("machine.xml")).contains("<default-z value=\"5.5\""));
+            var oldPixelScale = focusCamera.getUnitsPerPixelPrimary();
             assertTrue(other.isInSafeZZone(other.getLocation().getLengthZ()));
+
+            focusCamera.scaleFocusN2 = 7.5;
+            engine.put("scaleTestRange", "4;9");
+            Exception noOverlap = assertThrows(Exception.class, () -> machine.execute(() -> {
+                engine.eval(source("Measure_Bottom_Camera_Scale.js"));
+                return null;
+            }));
+            assertTrue(noOverlap.toString().contains("Keine gemeinsame Arbeitshöhe"), noOverlap.toString());
+            assertEquals(mm(workingZ), focusCamera.getDefaultZ());
+            assertEquals(oldPixelScale, focusCamera.getUnitsPerPixelPrimary());
+            focusCamera.scaleFocusN2 = 5.75;
 
             engine.put("scaleTestRange", "5,25;7");
             Exception boundary = assertThrows(Exception.class, () -> machine.execute(() -> {
@@ -267,6 +284,8 @@ class NozzleRunoutCaptureScriptTest {
         private ReferenceControllerAxis rotation;
         private boolean rejectRotation;
         private ReferenceNozzle scaleNozzle;
+        private ReferenceNozzle scaleNozzle2;
+        private double scaleFocusN2 = 5.75;
         private boolean reverseScaleX;
         private double lastScaleCaptureZ;
 
@@ -278,6 +297,9 @@ class NozzleRunoutCaptureScriptTest {
         public BufferedImage settleAndCapture(Camera.SettleOption option) {
             double axisZ = z.getLengthCoordinate().convertToUnits(LengthUnit.Millimeters).getValue();
             double distance = axisZ < 30 ? Math.abs(axisZ - 5.25) : Math.abs(60 - axisZ - 7.5);
+            if (scaleNozzle != null && axisZ >= 30) {
+                distance = Math.abs(60 - axisZ - scaleFocusN2);
+            }
             double edgeStrength = Math.max(5, 65 - 12 * distance);
             var image = new BufferedImage(192, 192, BufferedImage.TYPE_INT_RGB);
             double angle = rotation == null ? 0
@@ -289,8 +311,9 @@ class NozzleRunoutCaptureScriptTest {
             double cy = rotation == null ? 96 : 96 - 6 * Math.sin(Math.toRadians(angle));
             double boreRadius = 29;
             if (scaleNozzle != null) {
-                lastScaleCaptureZ = axisZ;
-                Location delta = scaleNozzle.getLocation().subtract(getLocation())
+                boolean left = axisZ < 30;
+                lastScaleCaptureZ = left ? axisZ : 60 - axisZ;
+                Location delta = (left ? scaleNozzle : scaleNozzle2).getLocation().subtract(getLocation())
                         .convertToUnits(LengthUnit.Millimeters);
                 cx = 96 + (reverseScaleX ? -50 : 50) * delta.getX();
                 cy = 96 - 40 * delta.getY();

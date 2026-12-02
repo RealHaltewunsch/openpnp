@@ -25,11 +25,13 @@ Vor dem Rundlauf muss die Bottom-Kamera ein Bild liefern, in dem eine X-Bewegung
 
 Eine Meldung mit Fokus-Z, Mittelpunkt und Durchmesser gehört zur Prüfung eines einzelnen Winkels. Nach einer erfolgreichen Rundlaufmessung schreibt OpenPnP `Bore runout calibration stored` mit der Anzahl der Messwinkel und der Kalibrierungsinformation ins Log. Der Kalibrierungsstatus im Dialog zeigt die gespeicherte Kompensation an.
 
-### Bottom-Kamera auf der Arbeitsebene vermessen
+### Gemeinsame Arbeitshöhe und Maßstab der Bottom-Kamera messen
 
-Wenn die klassischen Bildtransformationen und der 2D-Maßstab aktiv sind, übernimmt `Scripts → Vision → Measure_Bottom_Camera_Scale` die Messung. N045 auf N1 von Hand montieren, beide Düsen ohne Bauteil lassen und die Maschine homen. Den freigegebenen absoluten Z-Bereich in mm angeben, beispielsweise `5;7`. Vor dem Start den gesamten Weg zur Bottom-Kamera einschließlich der gekoppelten Z-Achsen und des XY-Bereichs von ±0,5 mm an allen möglichen Messhöhen bestätigen.
+Unter `Scripts → Vision → Measure_Bottom_Camera_Scale` messen, wenn die klassischen Bildtransformationen und der 2D-Maßstab aktiv sind. N045 auf N1 und N2 von Hand montieren, beide Düsen ohne Bauteil lassen und die Maschine homen. Den freigegebenen absoluten Z-Bereich in mm eingeben, beispielsweise `5;7`. Vor dem Start den gesamten Weg zur Bottom-Kamera einschließlich der gekoppelten Z-Achsen und des XY-Bereichs von ±0,5 mm an allen möglichen Messhöhen bestätigen.
 
-Das Skript sucht zuerst mit dem Bohrungsautofokus die schärfste Ebene in groben 1-mm- und feinen 0,25-mm-Schritten. Bei unklarem Fokus oder einem Maximum am Rand bricht es ab. Auf der gefundenen Höhe misst es die Bohrungsverschiebung bei ±0,5 mm in X und Y, prüft die Richtung und die Rückkehr zur Mitte und fährt auf Safe Z zurück. Die gemessenen X/Y-Werte werden erst nach **Ja** als 2D-Kameramaßstab übernommen und gespeichert. Der 2D-Maßstab gilt für diese Kamera und die gewählte Ebene. Eine geeignete Düse reicht für die Maßstabsmessung. N045 ist die Referenz des Skripts. Danach folgt der manuelle N045-Rundlauftest auf N1 und N2.
+Das Skript misst die Bohrungsschärfe nacheinander für beide Düsen in 0,25-mm-Schritten. Es wählt eine gemeinsame Ebene, an der der schwächere der beiden relativ zum eigenen Maximum bewerteten Schärfewerte am besten ist. Beide Werte müssen dort mindestens 95 % ihres jeweiligen Maximums erreichen. Bei einem schwachen Fokus, einem Maximum am Rand oder fehlender gemeinsamer Schärfezone bleibt die Konfiguration erhalten.
+
+An der gemeinsamen Höhe misst das Skript für beide Düsen die Bohrungsverschiebung bei ±0,5 mm in X und Y, prüft die Achsen und fährt auf Safe Z zurück. Die beiden Maßstabsmessungen müssen auf X und Y jeweils innerhalb von 5 % übereinstimmen. Nach **Ja** speichert OpenPnP ihre Mittelwerte unter **Units Per Pixel** und die gemeinsame Höhe unter **Default Working Plane**. Die beiden einzelnen Fokus-Z-Werte stehen im Log. Der Rundlauf wird weiter separat pro Düse und Tip kalibriert.
 
 ### Offline-Abnahme
 
