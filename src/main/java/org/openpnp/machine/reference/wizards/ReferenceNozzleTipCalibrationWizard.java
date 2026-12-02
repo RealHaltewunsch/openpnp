@@ -20,6 +20,7 @@
 package org.openpnp.machine.reference.wizards;
 
 import java.awt.Component;
+import java.awt.FlowLayout;
 import java.awt.event.ActionEvent;
 import java.awt.event.ActionListener;
 import java.awt.event.ItemEvent;
@@ -33,8 +34,10 @@ import javax.swing.JCheckBox;
 import javax.swing.JComboBox;
 import javax.swing.JDialog;
 import javax.swing.JLabel;
+import javax.swing.JOptionPane;
 import javax.swing.JPanel;
 import javax.swing.JTextField;
+import javax.swing.SwingUtilities;
 import javax.swing.Timer;
 import javax.swing.border.TitledBorder;
 
@@ -91,6 +94,10 @@ public class ReferenceNozzleTipCalibrationWizard extends AbstractConfigurationWi
     private JLabel lblCalibrationInfo;
     private JLabel calibrationStatus;
     private JCheckBox calibrationEnabledCheckbox;
+
+    private final JCheckBox boreCalibration = new JCheckBox(boreText("Enabled"));
+    private final JTextField boreFocusStart = new JTextField(7);
+    private final JTextField boreFocusEnd = new JTextField(7);
 
     private JPanel panelBackground;
 
@@ -323,6 +330,24 @@ public class ReferenceNozzleTipCalibrationWizard extends AbstractConfigurationWi
                 }
             }
         }
+
+        JPanel borePanel = new JPanel(new FlowLayout(FlowLayout.LEADING));
+        borePanel.setBorder(new TitledBorder(boreText("Title")));
+        borePanel.add(boreCalibration);
+        JLabel low = new JLabel(boreText("LowerZ"));
+        low.setLabelFor(boreFocusStart);
+        borePanel.add(low);
+        borePanel.add(boreFocusStart);
+        JLabel high = new JLabel(boreText("UpperZ"));
+        high.setLabelFor(boreFocusEnd);
+        borePanel.add(high);
+        borePanel.add(boreFocusEnd);
+        boreFocusStart.setToolTipText(boreText("RangeHint"));
+        boreFocusEnd.setToolTipText(boreText("RangeHint"));
+        JButton inspectBore = new JButton(boreText("Inspect"));
+        inspectBore.addActionListener(e -> inspectBore());
+        borePanel.add(inspectBore);
+        contentPanel.add(borePanel);
 
         panelBackground = new JPanel();
         panelBackground.setBorder(new TitledBorder(null, Translations.getString(
@@ -662,6 +687,19 @@ public class ReferenceNozzleTipCalibrationWizard extends AbstractConfigurationWi
                 });
     }
 
+    private static String boreText(String key) {
+        return Translations.getString("ReferenceNozzleTipCalibrationWizard.BorePanel." + key);
+    }
+
+    private void inspectBore() {
+        applyAction.actionPerformed(null);
+        UiUtils.submitUiMachineTask(() -> {
+            String result = nozzleTip.getCalibration().inspectBore(getUiCalibrationNozzle(nozzleTip));
+            SwingUtilities.invokeLater(() -> JOptionPane.showMessageDialog(this, result,
+                    boreText("Title"), JOptionPane.INFORMATION_MESSAGE));
+        });
+    }
+
     private void calibrate() {
         applyAction.actionPerformed(null);
         UiUtils.submitUiMachineTask(() -> {
@@ -685,6 +723,9 @@ public class ReferenceNozzleTipCalibrationWizard extends AbstractConfigurationWi
 
         addWrappedBinding(nozzleTip.getCalibration(), "enabled", calibrationEnabledCheckbox,
                 "selected");
+        addWrappedBinding(nozzleTip.getCalibration(), "boreCalibration", boreCalibration, "selected");
+        addWrappedBinding(nozzleTip.getCalibration(), "boreFocusStart", boreFocusStart, "text", lengthConverter);
+        addWrappedBinding(nozzleTip.getCalibration(), "boreFocusEnd", boreFocusEnd, "text", lengthConverter);
         addWrappedBinding(nozzleTip.getCalibration(), "failHoming", failHoming,
                 "selected");
         addWrappedBinding(nozzleTip.getCalibration(), "angleSubdivisions", angleIncrementsTf,

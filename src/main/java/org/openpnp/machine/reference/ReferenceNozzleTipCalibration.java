@@ -21,16 +21,21 @@ import org.opencv.core.Size;
 import org.opencv.imgcodecs.Imgcodecs;
 import org.opencv.imgproc.Imgproc;
 import org.openpnp.gui.MainFrame;
+import org.openpnp.machine.reference.axis.ReferenceControllerAxis;
 import org.openpnp.machine.reference.camera.ReferenceCamera;
 import org.openpnp.model.AbstractModelObject;
+import org.openpnp.model.AxesLocation;
 import org.openpnp.model.Configuration;
 import org.openpnp.model.Length;
 import org.openpnp.model.LengthUnit;
 import org.openpnp.model.Location;
 import org.openpnp.model.Point;
+import org.openpnp.spi.Axis;
 import org.openpnp.spi.Camera;
 import org.openpnp.spi.CameraBatchOperation;
 import org.openpnp.spi.HeadMountable;
+import org.openpnp.spi.Locatable.LocationOption;
+import org.openpnp.spi.MotionPlanner.CompletionType;
 import org.openpnp.spi.Nozzle;
 import org.openpnp.spi.NozzleTip;
 import org.openpnp.util.LogUtils;
@@ -40,6 +45,7 @@ import org.openpnp.util.OpenCvUtils;
 import org.openpnp.util.Utils2D;
 import org.openpnp.util.VisionUtils;
 import org.openpnp.vision.FluentCv;
+import org.openpnp.vision.NozzleBoreFocus;
 import org.openpnp.vision.pipeline.CvPipeline;
 import org.openpnp.vision.pipeline.CvStage.Result;
 import org.pmw.tinylog.Logger;
@@ -498,6 +504,13 @@ public class ReferenceNozzleTipCalibration extends AbstractModelObject {
     @Attribute(required = false)
     private boolean failHoming = true;
 
+    @Attribute(required = false)
+    private boolean boreCalibration;
+    @Element(required = false)
+    private Length boreFocusStart = new Length(0, LengthUnit.Millimeters);
+    @Element(required = false)
+    private Length boreFocusEnd = new Length(0, LengthUnit.Millimeters);
+
     private boolean calibrating;
 
     @Deprecated
@@ -692,6 +705,10 @@ public class ReferenceNozzleTipCalibration extends AbstractModelObject {
     }
 
     private void calibrateInBatch(ReferenceNozzle nozzle, boolean homing, boolean calibrateCamera) throws Exception {
+        if (boreCalibration && !calibrateCamera) {
+            runBoreInspection(nozzle, true, homing);
+            return;
+        }
         // Make sure to set start and end rotation to the limits.
         double [] rotationModeLimits = nozzle.getRotationModeLimits();
         angleStart = rotationModeLimits[0];
@@ -804,21 +821,7 @@ public class ReferenceNozzleTipCalibration extends AbstractModelObject {
             Configuration.get().getScripting().on("NozzleCalibration.Finished", params);
 
             if (!calibrateCamera) {
-                if (this.runoutCompensationAlgorithm == RunoutCompensationAlgorithm.Model) {
-                    this.setRunoutCompensation(nozzle, new ModelBasedRunoutCompensation(nozzleTipMeasuredLocations));
-                } else if (this.runoutCompensationAlgorithm == RunoutCompensationAlgorithm.ModelAffine) {
-                    this.setRunoutCompensation(nozzle, new ModelBasedRunoutCompensation(nozzleTipMeasuredLocations, nozzleTipExpectedLocations));
-                } else if (this.runoutCompensationAlgorithm == RunoutCompensationAlgorithm.ModelNoOffset) {
-                    this.setRunoutCompensation(nozzle, new ModelBasedRunoutNoOffsetCompensation(nozzleTipMeasuredLocations));
-                } else if (this.runoutCompensationAlgorithm == RunoutCompensationAlgorithm.ModelNoOffsetAffine) {
-                    this.setRunoutCompensation(nozzle, new ModelBasedRunoutNoOffsetCompensation(nozzleTipMeasuredLocations, nozzleTipExpectedLocations));
-                } else if (this.runoutCompensationAlgorithm == RunoutCompensationAlgorithm.ModelCameraOffset) {
-                    this.setRunoutCompensation(nozzle, new ModelBasedRunoutCameraOffsetCompensation(nozzleTipMeasuredLocations));
-                } else if (this.runoutCompensationAlgorithm == RunoutCompensationAlgorithm.ModelCameraOffsetAffine) {
-                    this.setRunoutCompensation(nozzle, new ModelBasedRunoutCameraOffsetCompensation(nozzleTipMeasuredLocations, nozzleTipExpectedLocations));
-                } else {
-                    this.setRunoutCompensation(nozzle, new TableBasedRunoutCompensation(nozzleTipMeasuredLocations));
-                }
+                setRunoutCompensation(nozzle, fitRunout(nozzleTipMeasuredLocations, nozzleTipExpectedLocations));
             }
             else {
                 if ((this.runoutCompensationAlgorithm == RunoutCompensationAlgorithm.ModelAffine) ||
@@ -876,6 +879,335 @@ public class ReferenceNozzleTipCalibration extends AbstractModelObject {
             // setting to false in the very end to prevent endless calibration repetitions if calibration was not successful (pipeline not well or similar) and the nozzle is commanded afterwards somewhere else (where the calibration is asked for again ...)
             calibrating = false;
         }
+    }
+
+    private RunoutCompensation fitRunout(List<Location> measured, List<Location> expected) {
+        switch (runoutCompensationAlgorithm) {
+            case Model: return new ModelBasedRunoutCompensation(measured);
+            case ModelAffine: return new ModelBasedRunoutCompensation(measured, expected);
+            case ModelNoOffset: return new ModelBasedRunoutNoOffsetCompensation(measured);
+            case ModelNoOffsetAffine: return new ModelBasedRunoutNoOffsetCompensation(measured, expected);
+            case ModelCameraOffset: return new ModelBasedRunoutCameraOffsetCompensation(measured);
+            case ModelCameraOffsetAffine: return new ModelBasedRunoutCameraOffsetCompensation(measured, expected);
+            default: return new TableBasedRunoutCompensation(measured);
+        }
+    }
+
+    /** Inspect the loaded tip at its best focus without changing its stored runout data. */
+    public String inspectBore(ReferenceNozzle nozzle) throws Exception {
+        CameraBatchOperation batch = Configuration.get().getMachine().getCameraBatchOperation();
+        if (batch != null) {
+            batch.startBatchOperation("nozzle");
+        }
+        try {
+            return runBoreInspection(nozzle, false, false);
+        }
+        finally {
+            if (batch != null) {
+                batch.endBatchOperation("nozzle");
+            }
+        }
+    }
+
+    private String runBoreInspection(ReferenceNozzle nozzle, boolean calibrate, boolean homing) throws Exception {
+        var machine = Configuration.get().getMachine();
+        var planner = machine.getMotionPlanner();
+        if (nozzle == null || nozzle.getCalibrationNozzleTip() == null
+                || nozzle.getCalibrationNozzleTip().getCalibration() != this) {
+            throw new Exception("Nozzle and nozzle-tip calibration do not match.");
+        }
+        checkBoreMotion(nozzle, homing);
+        double low = boreFocusStart.convertToUnits(LengthUnit.Millimeters).getValue();
+        double high = boreFocusEnd.convertToUnits(LengthUnit.Millimeters).getValue();
+        double range = high - low;
+        if (!(range >= 2 && range <= 10)) {
+            throw new Exception("Configure a physically verified absolute bore focus range, 2–10 mm wide.");
+        }
+        var cAxis = nozzle.getMappedAxes(machine).getAxis(Axis.Type.Rotation);
+        if (!(cAxis instanceof ReferenceControllerAxis)
+                || ((ReferenceControllerAxis) cAxis).isWrapAroundRotation()) {
+            throw new Exception("Bore inspection requires a mapped rotation axis without wrap-around.");
+        }
+        double[] limits = nozzle.getRotationModeLimits();
+        // Those limits use normal tool coordinates. The inspection excludes the current mode offset.
+        Double modeOffset = nozzle.getRotationModeOffset();
+        double mode = modeOffset != null && ((ReferenceControllerAxis) cAxis).isLimitRotation()
+                ? modeOffset : 0;
+        double start = limits[0] - mode;
+        double end = Math.min(limits[1] - mode, start + 360);
+        double focusAngle = Math.max(start, Math.min(end, 0));
+        int subdivisions = angleSubdivisions;
+        if (calibrate && (subdivisions < 3 || !(end > start))) {
+            throw new Exception("Bore calibration needs at least three angular subdivisions and a reachable rotation range.");
+        }
+        int sampleCount = !calibrate ? 1 : subdivisions + (end - start < 360 ? 1 : 0);
+        Camera camera = VisionUtils.getBottomVisionCamera();
+        Location base = camera.getLocation().convertToUnits(LengthUnit.Millimeters);
+        String tip = nozzle.getNozzleTip() == null ? "bare" : nozzle.getNozzleTip().getName();
+        Length safeZ = nozzle.getEffectiveSafeZ();
+        if (safeZ == null) {
+            throw new Exception("Configure Safe Z before bore inspection.");
+        }
+        AxesLocation safe = uncompensatedAxes(nozzle, base.deriveLengths(null, null, safeZ, focusAngle));
+        if (!planner.isValidLocation(nozzle, safe)) {
+            throw new Exception("Unreachable Safe Z approach for bore inspection.");
+        }
+        for (Nozzle other : nozzle.getHead().getNozzles()) {
+            AxesLocation axes = other.getMappedAxes(machine).put(safe);
+            Location pose = other.toHeadMountableLocation(other.toTransformed(axes), LocationOption.SuppressDynamicCompensation);
+            if (other.getEffectiveSafeZ() == null || !other.isInSafeZZone(pose.getLengthZ())) {
+                throw new Exception("Camera approach would leave " + other.getName() + " outside its Safe Z zone.");
+            }
+        }
+        // Validate every possible final measurement plane and the coarse/fine focus probes before motion.
+        var focusPoses = new ArrayList<AxesLocation>();
+        var planes = new ArrayList<List<AxesLocation>>();
+        int steps = (int) Math.ceil(range * 4);
+        for (int step = 0; step <= steps; step++) {
+            var angles = new ArrayList<AxesLocation>();
+            Location focus = base.derive(null, null, Math.min(high, low + step * 0.25), focusAngle);
+            AxesLocation focusAxes = uncompensatedAxes(nozzle, focus);
+            if (!planner.isValidLocation(nozzle, focusAxes)
+                    || !safe.byType(Axis.Type.X, Axis.Type.Y).matches(focusAxes.byType(Axis.Type.X, Axis.Type.Y))) {
+                throw new Exception("Bore focus pose is unreachable or changing Z moves XY.");
+            }
+            focusPoses.add(focusAxes);
+            AxesLocation fixed = focusAxes.byType(Axis.Type.X, Axis.Type.Y, Axis.Type.Z);
+            for (int i = 0; i < sampleCount; i++) {
+                double angle = calibrate ? start + (end - start) * i / subdivisions : focusAngle;
+                AxesLocation axes = uncompensatedAxes(nozzle, focus.derive(null, null, null, angle));
+                if (!planner.isValidLocation(nozzle, axes)
+                        || !fixed.matches(axes.byType(Axis.Type.X, Axis.Type.Y, Axis.Type.Z))) {
+                    throw new Exception("Bore inspection pose is unreachable or rotation changes XYZ.");
+                }
+                angles.add(axes);
+            }
+            planes.add(angles);
+        }
+
+        double speed = Math.min(0.15, machine.getSpeed());
+        double plannedSpeed = speed * nozzle.getHead().getMaxPartSpeed();
+        if (!(plannedSpeed > 0)) {
+            throw new Exception("Bore inspection requires a positive motion speed.");
+        }
+        Map<String, Object> params = new HashMap<>();
+        params.put("nozzle", nozzle);
+        params.put("camera", camera);
+        calibrating = true;
+        boolean approached = false;
+        Exception failure = null;
+        try {
+            if (calibrate) {
+                Configuration.get().getScripting().on("NozzleCalibration.Starting", params);
+            }
+            checkBoreMotion(nozzle, homing);
+            retractBore(nozzle, speed);
+            approached = true;
+            moveToBoreAxes(nozzle, safe, plannedSpeed, homing);
+            double[] scores = new double[steps + 1];
+            Arrays.fill(scores, Double.NaN);
+            int best = -1;
+            for (int i = 0; i <= steps; i += 4) {
+                scores[i] = focusPlane(nozzle, camera, tip, focusPoses.get(i), plannedSpeed, homing);
+                if (Double.isFinite(scores[i]) && (best < 0 || scores[i] > scores[best])) {
+                    best = i;
+                }
+            }
+            if (steps % 4 != 0) {
+                scores[steps] = focusPlane(nozzle, camera, tip, focusPoses.get(steps), plannedSpeed, homing);
+                if (Double.isFinite(scores[steps]) && (best < 0 || scores[steps] > scores[best])) {
+                    best = steps;
+                }
+            }
+            if (best < 0) {
+                throw new Exception("No measurable suction bore in the focus range.");
+            }
+            int coarse = best;
+            for (int i = Math.max(0, coarse - 4); i <= Math.min(steps, coarse + 4); i++) {
+                if (i % 4 != 0 && i != steps) {
+                    scores[i] = focusPlane(nozzle, camera, tip, focusPoses.get(i), plannedSpeed, homing);
+                    if (Double.isFinite(scores[i]) && scores[i] > scores[best]) {
+                        best = i;
+                    }
+                }
+            }
+            final double peak = scores[best];
+            double lowest = Arrays.stream(scores).filter(Double::isFinite).min().orElse(peak);
+            if (best == 0 || best == steps || scores[0] >= peak || scores[steps] >= peak
+                    || peak < 0.08 || peak - lowest < peak * 0.05) {
+                throw new Exception("Bore focus is weak, flat or at the boundary. Check the image and the verified focus interval.");
+            }
+            double z = low + best * 0.25;
+            Length zLength = new Length(z, LengthUnit.Millimeters);
+            Location scale = camera.getUnitsPerPixel(zLength);
+            if (!(scale.getX() > 0) || !(scale.getY() > 0)
+                    || !Double.isFinite(scale.getX()) || !Double.isFinite(scale.getY())) {
+                throw new Exception("Bottom-camera pixel scale is invalid at the selected focus height.");
+            }
+            var measured = new ArrayList<Location>();
+            var expected = new ArrayList<Location>();
+            if (calibrate) {
+                backgroundImages = new ArrayList<>();
+            }
+            double diameter = 0;
+            String result = null;
+            for (int i = 0; i < sampleCount; i++) {
+                AxesLocation axes = planes.get(best).get(i);
+                moveToBoreAxes(nozzle, axes, plannedSpeed, homing);
+                BufferedImage image = captureBore(camera);
+                checkBorePosition(nozzle, axes, homing);
+                NozzleBoreFocus.Measurement bore = NozzleBoreFocus.measure(image, tip);
+                if (bore == null || bore.sharpness < peak * 0.65
+                        || (i > 0 && Math.abs(bore.diameter - diameter) > diameter * 0.20)) {
+                    throw new Exception("Unclear suction bore at angular sample " + (i + 1) + ". Calibration discarded.");
+                }
+                if (i == 0) {
+                    diameter = bore.diameter;
+                    result = String.format(Locale.US, "%s / %s: Z %.2f mm, bore center (%.2f, %.2f) px, diameter %.2f px",
+                            nozzle.getName(), tip, z, bore.x, bore.y, bore.diameter);
+                }
+                double angle = calibrate ? start + (end - start) * i / subdivisions : focusAngle;
+                Location offset = new Location(scale.getUnits(), (bore.x - image.getWidth() / 2.0) * scale.getX(),
+                        (image.getHeight() / 2.0 - bore.y) * scale.getY(), 0, angle);
+                if (!(offset.getLinearDistanceTo(0., 0.) <= offsetThresholdLength.convertToUnits(scale.getUnits()).getValue())) {
+                    throw new Exception("Suction bore lies outside the allowed calibration offset.");
+                }
+                measured.add(offset);
+                expected.add(new Location(LengthUnit.Millimeters, 1, 0, 0, angle).rotateXy(angle));
+                if (calibrate) {
+                    addBackgroundImage(nozzle, image, new Point(bore.x, bore.y), scale.getLengthX());
+                }
+            }
+            retractBore(nozzle, speed);
+            approached = false;
+            if (calibrate) {
+                RunoutCompensation fitted = fitRunout(measured, expected);
+                if (!Double.isFinite(fitted.getOffset(start).getX()) || !Double.isFinite(fitted.getOffset(start).getY())) {
+                    throw new Exception("Bore runout fit did not produce finite offsets.");
+                }
+                Configuration.get().getScripting().on("NozzleCalibration.Finished", params);
+                if (getBackgroundCalibrationMethod() != BackgroundCalibrationMethod.None) {
+                    finishBackgroundCalibration(camera, nozzle);
+                }
+                setRunoutCompensation(nozzle, fitted);
+            }
+            Logger.info(result);
+            return result;
+        }
+        catch (Exception e) {
+            failure = e;
+            throw e;
+        }
+        finally {
+            try {
+                if (approached && machine.isEnabled() && (homing || machine.isHomed()) && !Thread.currentThread().isInterrupted()) {
+                    retractBore(nozzle, speed);
+                }
+            }
+            catch (Exception cleanup) {
+                if (failure == null) {
+                    throw cleanup;
+                }
+                failure.addSuppressed(cleanup);
+            }
+            finally {
+                if (calibrate) {
+                    backgroundImages = null;
+                }
+                calibrating = false;
+            }
+        }
+    }
+
+    private static void retractBore(ReferenceNozzle nozzle, double speed) throws Exception {
+        nozzle.getHead().moveToSafeZ(speed);
+        nozzle.waitForCompletion(CompletionType.WaitForStillstand);
+        for (Nozzle other : nozzle.getHead().getNozzles()) {
+            if (!other.isInSafeZZone(other.getLocation().getLengthZ())) {
+                throw new Exception("Nozzle " + other.getName() + " did not reach Safe Z.");
+            }
+        }
+    }
+
+    private static void checkBoreMotion(ReferenceNozzle nozzle, boolean homing) throws Exception {
+        var machine = Configuration.get().getMachine();
+        if (!machine.isEnabled() || !(homing || machine.isHomed()) || Thread.currentThread().isInterrupted()) {
+            throw new Exception("Bore inspection requires an enabled machine with a known home position.");
+        }
+        for (Nozzle other : nozzle.getHead().getNozzles()) {
+            if (other.getPart() != null) {
+                throw new Exception("Unload the part on " + other.getName() + " before bore inspection.");
+            }
+        }
+    }
+
+    private static AxesLocation uncompensatedAxes(ReferenceNozzle nozzle, Location location) throws Exception {
+        return nozzle.toRaw(nozzle.toHeadLocation(location, LocationOption.SuppressDynamicCompensation));
+    }
+
+    private static void moveToBoreAxes(ReferenceNozzle nozzle, AxesLocation target, double speed, boolean homing)
+            throws Exception {
+        checkBoreMotion(nozzle, homing);
+        var machine = Configuration.get().getMachine();
+        machine.getMotionPlanner().moveTo(nozzle, target, speed);
+        nozzle.waitForCompletion(CompletionType.WaitForStillstand);
+        checkBorePosition(nozzle, target, homing);
+    }
+
+    private static void checkBorePosition(ReferenceNozzle nozzle, AxesLocation target, boolean homing)
+            throws Exception {
+        checkBoreMotion(nozzle, homing);
+        if (!target.matches(nozzle.getMappedAxes(Configuration.get().getMachine()))) {
+            throw new Exception("Machine reported a different position during bore inspection.");
+        }
+    }
+
+    private static BufferedImage captureBore(Camera camera) throws Exception {
+        try {
+            camera.actuateLightBeforeCapture(null);
+            BufferedImage image = camera.settleAndCapture();
+            if (image == null) {
+                throw new Exception("Bottom camera returned no image.");
+            }
+            return image;
+        }
+        finally {
+            camera.actuateLightAfterCapture();
+        }
+    }
+
+    private double focusPlane(ReferenceNozzle nozzle, Camera camera, String tip, AxesLocation axes, double speed,
+            boolean homing) throws Exception {
+        moveToBoreAxes(nozzle, axes, speed, homing);
+        double first = NozzleBoreFocus.score(captureBore(camera), tip);
+        checkBorePosition(nozzle, axes, homing);
+        double second = NozzleBoreFocus.score(captureBore(camera), tip);
+        checkBorePosition(nozzle, axes, homing);
+        return (first + second) / 2;
+    }
+
+    public boolean isBoreCalibration() {
+        return boreCalibration;
+    }
+
+    public void setBoreCalibration(boolean boreCalibration) {
+        this.boreCalibration = boreCalibration;
+    }
+
+    public Length getBoreFocusStart() {
+        return boreFocusStart;
+    }
+
+    public void setBoreFocusStart(Length boreFocusStart) {
+        this.boreFocusStart = boreFocusStart;
+    }
+
+    public Length getBoreFocusEnd() {
+        return boreFocusEnd;
+    }
+
+    public void setBoreFocusEnd(Length boreFocusEnd) {
+        this.boreFocusEnd = boreFocusEnd;
     }
 
     public Location getCalibrationLocation(Camera camera, HeadMountable nozzle) {
@@ -1017,11 +1349,17 @@ public class ReferenceNozzleTipCalibration extends AbstractModelObject {
     private void addBackgroundImage(Camera camera, ReferenceNozzle nozzle, BufferedImage bufferedImage, Location location) {
         if (bufferedImage != null
                 && getBackgroundCalibrationMethod() != BackgroundCalibrationMethod.None) {
+            Point center = VisionUtils.getLocationPixels(camera, location.add(camera.getLocation()));
+            addBackgroundImage(nozzle, bufferedImage, center, camera.getUnitsPerPixel().getLengthX());
+        }
+    }
+
+    private void addBackgroundImage(ReferenceNozzle nozzle, BufferedImage bufferedImage, Point center, Length pixelSize) {
+        if (getBackgroundCalibrationMethod() != BackgroundCalibrationMethod.None) {
             Mat image = OpenCvUtils.toMat(bufferedImage);
             ReferenceNozzleTip nozzleTip = nozzle.getCalibrationNozzleTip();
             if (nozzleTip != null) {
                 // Blot out the nozzle tip center part.
-                Point center = VisionUtils.getLocationPixels(camera, location.add(camera.getLocation()));
                 org.opencv.core.Point center2 = new org.opencv.core.Point(center.x, center.y);
                 Length minPartDiameter = nozzleTip.getMinPartDiameter()
                 .subtract(nozzleTip.getMaxPickTolerance().multiply(2.0));
@@ -1029,7 +1367,7 @@ public class ReferenceNozzleTipCalibration extends AbstractModelObject {
                     minPartDiameter = getCalibrationTipDiameter();
                 }
                 int radius = (int)Math.ceil(minPartDiameter
-                        .divide(camera.getUnitsPerPixel().getLengthX())
+                        .divide(pixelSize)
                         *0.5);
                 Imgproc.circle(image, center2, 
                         radius, 
@@ -1038,7 +1376,7 @@ public class ReferenceNozzleTipCalibration extends AbstractModelObject {
             }
             // Blur.
             int kernelSize = ((int)getMinimumDetailSize()
-                    .divide(camera.getUnitsPerPixel().getLengthX()))|1;
+                    .divide(pixelSize))|1;
             Imgproc.GaussianBlur(image, image, new Size(kernelSize, kernelSize), 0);
             if (LogUtils.isDebugEnabled()) {
                 try {

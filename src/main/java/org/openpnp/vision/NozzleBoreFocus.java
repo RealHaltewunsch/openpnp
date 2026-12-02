@@ -12,26 +12,47 @@ public final class NozzleBoreFocus {
 
     /** Returns NaN if the bore or a sufficient number of dark-to-light transitions cannot be measured. */
     public static double score(BufferedImage image, String tipLabel) {
-        String tip = tipLabel.trim().toUpperCase(java.util.Locale.ROOT);
+        Measurement measurement = measure(image, tipLabel);
+        return measurement == null ? Double.NaN : measurement.sharpness;
+    }
+
+    /** Bore geometry in original camera pixels, with a contrast-normalized edge score. */
+    public static final class Measurement {
+        public final double x;
+        public final double y;
+        public final double diameter;
+        public final double sharpness;
+
+        private Measurement(Bore bore, double sharpness) {
+            x = bore.x;
+            y = bore.y;
+            diameter = bore.majorRadius + bore.minorRadius;
+            this.sharpness = sharpness;
+        }
+    }
+
+    /** Returns null when there is too little contrast or the geometry cannot be measured. */
+    public static Measurement measure(BufferedImage image, String tipLabel) {
+        String tip = tipLabel.trim().toUpperCase(java.util.Locale.ROOT).split("[\\s_-]+", 2)[0];
         // Broad search windows from the nozzle replay, in original pixels at the machine's capture resolution.
         int min = tip.equals("N045") ? 8 : tip.equals("N08") ? 20 : 42;
         int max = tip.equals("N045") ? 35 : tip.equals("N08") ? 67 : tip.equals("N24") ? 178 : 130;
         Bore bore = locateBore(image, min, max);
         if (bore == null) {
-            return Double.NaN;
+            return null;
         }
         double a = bore.majorRadius;
         double b = bore.minorRadius;
         double span = Math.min(10, Math.min(a, b) * 0.6);
         if (span < 3) {
-            return Double.NaN;
+            return null;
         }
         int radius = (int) Math.ceil(Math.max(a, b) + span + 2);
         int x0 = (int) Math.floor(bore.x) - radius;
         int y0 = (int) Math.floor(bore.y) - radius;
         int size = 2 * radius + 1;
         if (x0 < 0 || y0 < 0 || x0 + size > image.getWidth() || y0 + size > image.getHeight()) {
-            return Double.NaN;
+            return null;
         }
         int[] pixels = image.getRGB(x0, y0, size, size, null, 0, size);
         double cx = bore.x - x0;
@@ -65,10 +86,10 @@ public final class NozzleBoreFocus {
             scores[count++] = Math.min(1.5, narrow / wide);
         }
         if (count < 65) {
-            return Double.NaN;
+            return null;
         }
         Arrays.sort(scores, 0, count);
-        return (scores[(count - 1) / 2] + scores[count / 2]) / 2;
+        return new Measurement(bore, (scores[(count - 1) / 2] + scores[count / 2]) / 2);
     }
 
     private static Bore locateBore(BufferedImage image, int min, int max) {

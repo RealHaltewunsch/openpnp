@@ -160,6 +160,55 @@ class NozzleRunoutCaptureScriptTest {
             assertNotNull(ImageIO.read(output.resolve("0001.png").toFile()));
             assertTrue(nozzle.isInSafeZZone(nozzle.getLocation().getLengthZ()));
             assertTrue(other.isInSafeZZone(other.getLocation().getLengthZ()));
+
+            // Exercise the same Java entry points used by the calibration wizard and normal tip calibration.
+            var calibration = nozzle.getCalibrationNozzleTip().getCalibration();
+            var oldOffset = calibration.getCalibratedOffset(nozzle, 0);
+            calibration.setBoreCalibration(true);
+            calibration.setBoreFocusStart(mm(4));
+            calibration.setBoreFocusEnd(mm(7));
+            calibration.setAngleSubdivisions(12);
+            calibration.setRunoutCompensationAlgorithm(ReferenceNozzleTipCalibration.RunoutCompensationAlgorithm.Table);
+            calibration.setBackgroundCalibrationMethod(ReferenceNozzleTipCalibration.BackgroundCalibrationMethod.None);
+            calibration.setOffsetThresholdLength(mm(1));
+            focusCamera.rotation = c;
+            focusCamera.setUnitsPerPixel(new Location(LengthUnit.Millimeters, 0.01, 0.01, 0, 0));
+
+            String result = machine.execute(() -> calibration.inspectBore(nozzle));
+            assertTrue(result.contains("Z 5.25 mm"), result);
+            assertEquals(oldOffset, calibration.getCalibratedOffset(nozzle, 0));
+            assertTrue(other.isInSafeZZone(other.getLocation().getLengthZ()));
+
+            machine.execute(() -> {
+                calibration.calibrate(nozzle);
+                return null;
+            });
+            assertTrue(calibration.isCalibrated(nozzle));
+            var newOffset = calibration.getCalibratedOffset(nozzle, -20);
+            assertEquals(0.06 * Math.cos(Math.toRadians(-20)), newOffset.getX(), 0.005);
+            assertEquals(0.06 * Math.sin(Math.toRadians(-20)), newOffset.getY(), 0.005);
+            assertEquals(12.0, nozzle.getRotationModeOffset().doubleValue());
+
+            focusCamera.rejectRotation = true;
+            Exception rejected = assertThrows(Exception.class, () -> machine.execute(() -> {
+                calibration.calibrate(nozzle);
+                return null;
+            }));
+            assertTrue(rejected.toString().contains("Unclear suction bore"), rejected.toString());
+            assertEquals(newOffset, calibration.getCalibratedOffset(nozzle, -20));
+            assertTrue(nozzle.isInSafeZZone(nozzle.getLocation().getLengthZ()));
+            assertTrue(other.isInSafeZZone(other.getLocation().getLengthZ()));
+
+            focusCamera.rejectRotation = false;
+            calibration.setRunoutCompensationAlgorithm(
+                    ReferenceNozzleTipCalibration.RunoutCompensationAlgorithm.ModelCameraOffsetAffine);
+            calibration.setBackgroundCalibrationMethod(
+                    ReferenceNozzleTipCalibration.BackgroundCalibrationMethod.BrightnessAndKeyColor);
+            machine.execute(() -> {
+                calibration.calibrate(nozzle);
+                return null;
+            });
+            assertEquals(0.06, calibration.getCalibratedOffset(nozzle, 0).getX(), 0.005);
         }
         finally {
             machine.setEnabled(false);
@@ -169,6 +218,8 @@ class NozzleRunoutCaptureScriptTest {
 
     public static class FocusTestCamera extends SimulatedUpCamera {
         private final ReferenceControllerAxis z;
+        private ReferenceControllerAxis rotation;
+        private boolean rejectRotation;
 
         FocusTestCamera(ReferenceControllerAxis z) {
             this.z = z;
@@ -180,9 +231,16 @@ class NozzleRunoutCaptureScriptTest {
             double distance = axisZ < 30 ? Math.abs(axisZ - 5.25) : Math.abs(60 - axisZ - 7.5);
             double edgeStrength = Math.max(5, 65 - 12 * distance);
             var image = new BufferedImage(192, 192, BufferedImage.TYPE_INT_RGB);
+            double angle = rotation == null ? 0
+                    : rotation.getLengthCoordinate().convertToUnits(LengthUnit.Millimeters).getValue();
+            if (rejectRotation && Math.abs(angle) > 1) {
+                return image;
+            }
+            double cx = rotation == null ? 96 : 96 + 6 * Math.cos(Math.toRadians(angle));
+            double cy = rotation == null ? 96 : 96 - 6 * Math.sin(Math.toRadians(angle));
             for (int y = 0; y < image.getHeight(); y++) {
                 for (int x = 0; x < image.getWidth(); x++) {
-                    double radius = Math.hypot(x - 96, y - 96);
+                    double radius = Math.hypot(x - cx, y - cy);
                     int value = (int) Math.max(28, Math.min(228, 128 + (radius - 29) * edgeStrength));
                     // A sharper feature outside the bore must not govern focus.
                     if (x > 145) {

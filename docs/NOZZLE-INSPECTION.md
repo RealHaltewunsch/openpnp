@@ -10,6 +10,23 @@ Für einen späteren Einsatz in der bestehenden Düsenkalibrierung kann die Bohr
 
 Die Parameter `Min Bore Px` und `Max Bore Px` geben an, wo die Stufe die **erwartete** Bohrung sucht. Die Außengrenzen kommen bei `Outer` hinzu. Diese Bereiche sind Suchfenster. Welche Durchmesser, Abstände und Kombinationen akzeptiert werden, muss die Anwendung nach einem Vergleich mit unabhängigen Aufnahmen festlegen. Kalibrierung und Typprüfung sind zwei verschiedene Verwendungen desselben Bildbefunds. Für eine Typprüfung kann die Software-Tip-ID den erwarteten Tip angeben, die beobachtete Geometrie kommt aus der Kamera.
 
+## Bohrung prüfen und Rundlauf kalibrieren
+
+Die Seite **Kalibrierung** des montierten Tips enthält **Saugbohrung und Fokus**. Für eine nackte Düse den in der Maschine eingerichteten Stand-in wählen und die gewünschte Düse in der Maschinensteuerung auswählen. Die Tip-Auswahl gibt dem Detektor den erwarteten Durchmesserbereich. Sie ist keine bildbasierte Identitätsprüfung.
+
+1. Maschine homen, beide Düsen ohne Bauteil lassen und die Tip-Montage prüfen. Für den beaufsichtigten ersten Lauf die automatische Nachkalibrierung auf **Manuell** stellen.
+2. Untere und obere absolute Z-Grenze an der Bottom-Kamera eintragen. Das Intervall muss 2 bis 10 mm breit sein und für **beide** gekoppelten Düsen über den gesamten Weg geprüft sein. Bei N045 ist Z 5 bis 7 mm aus der vorhandenen Feinreihe ein Startpunkt für die eigene Maschine, sofern der Bereich für die aktuelle Montage frei ist. Der Autofokus prüft zunächst grob in 1-mm-Schritten und um das Maximum in 0,25-mm-Schritten. Er verwirft schwache oder flache Kurven und Maxima am Intervallrand.
+3. **Bohrung prüfen** starten. OpenPnP zeigt die gefundene Z-Höhe, den Bohrungsmittelpunkt und den Durchmesser an und fährt auf Safe Z zurück. Mittelpunkt und Durchmesser sind Pixelwerte im aufgenommenen Kamerabild. Diese Prüfung speichert keine Kompensation.
+4. **Bohrungsautofokus für Rundlauf verwenden** aktivieren und den regulären **Kalibrieren**-Knopf verwenden. OpenPnP hält XY und das automatisch gewählte Z während der Winkelmessung fest. Die gespeicherte Rundlaufkompensation und der Drehmodus-Offset werden bei der Zieltransformation unterdrückt. Das Ergebnis wird nach einer vollständigen Messreihe und der Rückfahrt auf Safe Z gespeichert. Eine unklare Winkelaufnahme bricht die Messung ab und die bisherige Kompensation bleibt gültig.
+
+Die Option wird pro Tip gesetzt. Der Bohrungsdetektor und die Fokusberechnung verwenden Java und benötigen kein Inkling. Die separate Kamerakalibrierung, die Kamerabildaufbereitung und die optionale Hintergrundkalibrierung verwenden ihre bisherigen OpenPnP-Pfade. Die Hintergrundkalibrierung nutzt dabei weiterhin OpenCV, wenn sie für den Tip eingeschaltet ist.
+
+### Offline-Abnahme
+
+Verglichen wurden 42 Kamerabilder bei Z 4, 6 und 8 mm mit beiden Düsen und den Profilen N045, N08, N14, N24, N40, N75 und nackter Düse. Java fand alle 42 Bohrungen. Gegenüber dem bisherigen OpenCV-Kantendetektor betrug die Abweichung des Mittelpunkts im Median 0,32 px und maximal 3,54 px. 37 Bilder lagen innerhalb von 1 px. Die größten Differenzen betrafen N75 und die nackte Düse auf N2. Die Vergleichsbilder zeigen keine vollständigen Drehungen und der bisherige Detektor ist eine Vergleichsmessung. In der separaten N045-Feinreihe mit 54 Bildern lag der höchste Median des Java-Schärfewerts auf beiden Düsen bei Z 6,00 mm. Auf N1 lagen Z 6,00 und 6,25 mm nahezu gleichauf.
+
+Der automatisierte Test verwendet einen simulierten Treiber mit gekoppelten Z-Achsen und einem definierten Rundlauf. Er prüft Autofokus, Winkelmessung, die unveränderte Kompensation bei einer reinen Prüfung sowie den Abbruch mit Rückkehr auf Safe Z bei einem unbrauchbaren Bild. Der erste beaufsichtigte Lauf an der Maschine beginnt mit N045. Er dient der Prüfung der tatsächlich erreichbaren Z-Höhe, der Bildqualität beim Drehen und der Wiederholbarkeit der Rundlaufwerte.
+
 ## Replay auf Windows
 
 Die ersten Auswertungen verwenden die vorhandenen Sitzungen mit 1920 × 1080 Pixeln aus `vision-data`. Die Replay-Anwendung nutzt genau denselben Java-Detektor wie die OpenPnP-Stufe. Sie wählt breite Suchfenster nach Bediener-Tip und Z-Höhe, prüft den Bildhash aus dem Katalog und liest die Fotos ohne Änderungen. Die Fenster stammen aus der visuellen Sichtung der Bilder und enthalten keine Referenzmessungen. Die Auswertung weist deshalb Streuung und Erkennungsquote für erwartete Konturen aus. Sie misst keine unabhängige Typklassifikationsrate.
