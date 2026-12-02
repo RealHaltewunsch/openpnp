@@ -104,6 +104,35 @@ def _preprocessing(raw, where):
     )
 
 
+def _encoder_spec(raw, base):
+    encoder_raw = raw.get("encoder")
+    if not isinstance(encoder_raw, dict):
+        raise ManifestError("Manifest is missing the 'encoder' object")
+    enc_path = encoder_raw.get("path")
+    if not isinstance(enc_path, str) or not enc_path:
+        raise ManifestError("Encoder is missing 'path'")
+    encoder = EncoderSpec(
+        name=encoder_raw.get("name", "encoder"),
+        version=encoder_raw.get("version", ""),
+        path=(base / enc_path).resolve(),
+        input=_tensor_spec("encoder.input", encoder_raw.get("input"), "encoder.input"),
+        output=_tensor_spec("encoder.output", encoder_raw.get("output"), "encoder.output"),
+        preprocessing=_preprocessing(encoder_raw.get("preprocessing"), "encoder.preprocessing"),
+    )
+    if not encoder.version:
+        raise ManifestError("Encoder is missing 'version'")
+    return encoder
+
+
+def load_encoder_manifest(path):
+    """Load a frozen encoder description without requiring a task head."""
+    path = Path(path)
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict) or raw.get("contract_version") not in SUPPORTED_CONTRACT_VERSIONS:
+        raise ManifestError("Unsupported encoder manifest contract version")
+    return _encoder_spec(raw, path.parent)
+
+
 def load_manifest(path):
     """Load and validate the manifest at ``path``.
 
@@ -129,22 +158,7 @@ def load_manifest(path):
 
     base = path.parent
 
-    encoder_raw = raw.get("encoder")
-    if not isinstance(encoder_raw, dict):
-        raise ManifestError("Manifest is missing the 'encoder' object")
-    enc_path = encoder_raw.get("path")
-    if not isinstance(enc_path, str) or not enc_path:
-        raise ManifestError("Encoder is missing 'path'")
-    encoder = EncoderSpec(
-        name=encoder_raw.get("name", "encoder"),
-        version=encoder_raw.get("version", ""),
-        path=(base / enc_path).resolve(),
-        input=_tensor_spec("encoder.input", encoder_raw.get("input"), "encoder.input"),
-        output=_tensor_spec("encoder.output", encoder_raw.get("output"), "encoder.output"),
-        preprocessing=_preprocessing(encoder_raw.get("preprocessing"), "encoder.preprocessing"),
-    )
-    if not encoder.version:
-        raise ManifestError("Encoder is missing 'version'")
+    encoder = _encoder_spec(raw, base)
 
     heads = {}
     heads_raw = raw.get("heads")

@@ -1,0 +1,104 @@
+package org.openpnp.scripting;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+import java.io.InputStreamReader;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+
+import org.junit.jupiter.api.Test;
+import org.openjdk.nashorn.api.scripting.NashornScriptEngineFactory;
+import org.openpnp.machine.reference.camera.SimulatedUpCamera;
+import org.openpnp.model.Configuration;
+import org.openpnp.spi.Machine;
+import org.openpnp.util.VisionUtils;
+
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
+
+class EmptyNozzleCaptureScriptTest {
+    @Test
+    void zStackPerXyPositionUsingOpenPnpTestMachine() throws Exception {
+        for (String script : new String[] {"Collect_Empty_Nozzles.js", "Collect_Manual_Tips.js"}) {
+            try (var stream = getClass().getResourceAsStream("/scripts/Vision/" + script)) {
+                String source = new String(stream.readAllBytes(), StandardCharsets.UTF_8);
+                assertFalse(source.contains("loadNozzleTip("));
+                assertFalse(source.contains("unloadNozzleTip("));
+                assertFalse(source.contains("getCompatibleNozzleTips("));
+            }
+        }
+        Path home = Files.createTempDirectory("empty-nozzle-smoke-");
+        Configuration.initialize(home.toFile());
+        Configuration.get().load();
+        Machine machine = Configuration.get().getMachine(); // Built-in NullDriver, never user hardware.
+        var head = machine.getDefaultHead();
+        var first = (org.openpnp.machine.reference.ReferenceNozzle) head.getDefaultNozzle();
+        var second = new org.openpnp.machine.reference.ReferenceNozzle();
+        second.setName("N2");
+        second.setAxisX(first.getAxisX());
+        second.setAxisY(first.getAxisY());
+        second.setAxisZ(first.getAxisZ());
+        second.setAxisRotation(first.getAxisRotation());
+        head.addNozzle(second);
+        ((SimulatedUpCamera) VisionUtils.getBottomVisionCamera()).setSettleTimeMs(0);
+        ((org.openpnp.machine.reference.driver.NullDriver) ((org.openpnp.machine.reference.ReferenceMachine) machine).getDefaultDriver()).setFeedRateMmPerMinute(0);
+        for (var axis : machine.getAxes()) {
+            if (axis instanceof org.openpnp.machine.reference.axis.ReferenceControllerAxis) {
+                var controller = (org.openpnp.machine.reference.axis.ReferenceControllerAxis) axis;
+                controller.setFeedratePerSecond(new org.openpnp.model.Length(1000000, org.openpnp.model.LengthUnit.Millimeters));
+                controller.setAccelerationPerSecond2(new org.openpnp.model.Length(2000000, org.openpnp.model.LengthUnit.Millimeters));
+                controller.setJerkPerSecond3(new org.openpnp.model.Length(0, org.openpnp.model.LengthUnit.Millimeters));
+            }
+        }
+        try {
+            machine.setEnabled(true);
+            machine.home();
+            double originalSpeed = machine.getSpeed();
+            machine.execute(() -> {
+                var nozzle = machine.getDefaultHead().getDefaultNozzle();
+                org.openpnp.util.MovableUtils.moveToLocationAtSafeZ(nozzle,
+                        VisionUtils.getBottomVisionCamera().getLocation(nozzle));
+                var engine = new NashornScriptEngineFactory().getScriptEngine();
+                engine.put("config", Configuration.get());
+                engine.put("machine", machine);
+                engine.put("gui", null);
+                engine.put("captureTestMode", true);
+                try (var reader = new InputStreamReader(getClass().getResourceAsStream(
+                        "/scripts/Vision/Collect_Manual_Tips.js"), StandardCharsets.UTF_8)) {
+                    engine.eval(reader);
+                }
+                return null;
+            });
+            assertEquals(originalSpeed, machine.getSpeed());
+            Path output;
+            try (var sessions = Files.list(home.resolve("vision-data"))) {
+                output = sessions.findFirst().orElseThrow();
+            }
+            JsonObject session = new JsonParser().parse(Files.readString(output.resolve("session.json"))).getAsJsonObject();
+            assertEquals("completed", session.get("status").getAsString());
+            assertEquals(180, session.get("frames_written").getAsInt());
+            var frames = Files.readAllLines(output.resolve("frames.jsonl"));
+            assertEquals(180, frames.size());
+            for (int i = 0; i < frames.size(); i++) {
+                JsonObject frame = new JsonParser().parse(frames.get(i)).getAsJsonObject();
+                assertEquals(i < 90 ? "N1" : "N2", frame.get("nozzle_name").getAsString());
+                assertEquals("test-tip", frame.get("tip_label").getAsString());
+                assertEquals(i % 10 + 1, frame.get("requested_z_mm").getAsInt());
+                assertEquals(i % 10 + 1, frame.get("z_mm").getAsDouble(), 0.001);
+                if (i % 10 != 0) {
+                    JsonObject previous = new JsonParser().parse(frames.get(i - 1)).getAsJsonObject();
+                    assertEquals(previous.getAsJsonObject("commanded_mm_deg").get("x"),
+                            frame.getAsJsonObject("commanded_mm_deg").get("x"));
+                    assertEquals(previous.getAsJsonObject("commanded_mm_deg").get("y"),
+                            frame.getAsJsonObject("commanded_mm_deg").get("y"));
+                }
+            }
+            assertNotNull(javax.imageio.ImageIO.read(output.resolve("000001.png").toFile()));
+        }
+        finally {
+            machine.setEnabled(false);
+            machine.close();
+        }
+    }
+}
