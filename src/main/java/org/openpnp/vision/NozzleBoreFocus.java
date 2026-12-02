@@ -3,9 +3,6 @@ package org.openpnp.vision;
 import java.awt.image.BufferedImage;
 import java.util.Arrays;
 
-import org.opencv.core.Point;
-import org.openpnp.util.OpenCvUtils;
-
 /** Contrast-normalized sharpness of the detected suction bore in a bottom-camera image. */
 public final class NozzleBoreFocus {
     private static final int RAYS = 96;
@@ -19,36 +16,27 @@ public final class NozzleBoreFocus {
         // Broad search windows from the nozzle replay, in original pixels at the machine's capture resolution.
         int min = tip.equals("N045") ? 8 : tip.equals("N08") ? 20 : 42;
         int max = tip.equals("N045") ? 35 : tip.equals("N08") ? 67 : tip.equals("N24") ? 178 : 130;
-        var mat = OpenCvUtils.toMat(image);
-        NozzleGeometry.Edge bore;
-        try {
-            var center = new Point(image.getWidth() / 2.0, image.getHeight() / 2.0);
-            bore = NozzleGeometry.measure(mat, center, 60, min, max, 0, 0).bore;
-        }
-        finally {
-            mat.release();
-        }
+        Bore bore = locateBore(image, min, max);
         if (bore == null) {
             return Double.NaN;
         }
-        var ellipse = bore.ellipse;
-        double a = ellipse.size.width / 2;
-        double b = ellipse.size.height / 2;
+        double a = bore.majorRadius;
+        double b = bore.minorRadius;
         double span = Math.min(10, Math.min(a, b) * 0.6);
         if (span < 3) {
             return Double.NaN;
         }
         int radius = (int) Math.ceil(Math.max(a, b) + span + 2);
-        int x0 = (int) Math.floor(ellipse.center.x) - radius;
-        int y0 = (int) Math.floor(ellipse.center.y) - radius;
+        int x0 = (int) Math.floor(bore.x) - radius;
+        int y0 = (int) Math.floor(bore.y) - radius;
         int size = 2 * radius + 1;
         if (x0 < 0 || y0 < 0 || x0 + size > image.getWidth() || y0 + size > image.getHeight()) {
             return Double.NaN;
         }
         int[] pixels = image.getRGB(x0, y0, size, size, null, 0, size);
-        double cx = ellipse.center.x - x0;
-        double cy = ellipse.center.y - y0;
-        double theta = Math.toRadians(ellipse.angle);
+        double cx = bore.x - x0;
+        double cy = bore.y - y0;
+        double theta = bore.angle;
         double cos = Math.cos(theta);
         double sin = Math.sin(theta);
         double[] scores = new double[RAYS];
@@ -81,6 +69,131 @@ public final class NozzleBoreFocus {
         }
         Arrays.sort(scores, 0, count);
         return (scores[(count - 1) / 2] + scores[count / 2]) / 2;
+    }
+
+    private static Bore locateBore(BufferedImage image, int min, int max) {
+        final int search = 60;
+        int half = search + max / 2 + 3;
+        int left = Math.max(0, image.getWidth() / 2 - half);
+        int top = Math.max(0, image.getHeight() / 2 - half);
+        int width = Math.min(image.getWidth(), image.getWidth() / 2 + half + 1) - left;
+        int height = Math.min(image.getHeight(), image.getHeight() / 2 + half + 1) - top;
+        double nominalX = image.getWidth() / 2.0 - left;
+        double nominalY = image.getHeight() / 2.0 - top;
+        int[] pixels = image.getRGB(left, top, width, height, null, 0, width);
+        int[] queue = new int[pixels.length];
+        Bore best = null;
+        double bestScore = Double.NEGATIVE_INFINITY;
+        for (int threshold = 85; threshold <= 205; threshold += 15) {
+            boolean[] dark = new boolean[pixels.length];
+            for (int i = 0; i < pixels.length; i++) {
+                dark[i] = green(pixels[i]) <= threshold;
+            }
+            for (int seed = 0; seed < dark.length; seed++) {
+                if (!dark[seed]) {
+                    continue;
+                }
+                int count = enqueue(seed, dark, queue, 0);
+                double sx = 0, sy = 0, xx = 0, yy = 0, xy = 0;
+                boolean clipped = false;
+                for (int i = 0; i < count; i++) {
+                    int position = queue[i];
+                    int x = position % width;
+                    int y = position / width;
+                    sx += x;
+                    sy += y;
+                    xx += x * x;
+                    yy += y * y;
+                    xy += x * y;
+                    if (x == 0 || y == 0 || x == width - 1 || y == height - 1) {
+                        clipped = true;
+                    }
+                    if (x > 0) {
+                        count = enqueue(position - 1, dark, queue, count);
+                    }
+                    if (x + 1 < width) {
+                        count = enqueue(position + 1, dark, queue, count);
+                    }
+                    if (y > 0) {
+                        count = enqueue(position - width, dark, queue, count);
+                    }
+                    if (y + 1 < height) {
+                        count = enqueue(position + width, dark, queue, count);
+                    }
+                }
+                if (clipped || count < Math.PI * min * min / 8 || count > Math.PI * max * max / 3) {
+                    continue;
+                }
+                double cx = sx / count;
+                double cy = sy / count;
+                double distance = Math.hypot(cx - nominalX, cy - nominalY);
+                if (distance > search) {
+                    continue;
+                }
+                double vx = xx / count - cx * cx;
+                double vy = yy / count - cy * cy;
+                double cross = xy / count - cx * cy;
+                double spread = Math.hypot(vx - vy, 2 * cross);
+                // A filled ellipse has second moments equal to one quarter of the squared radii.
+                double major = Math.sqrt(2 * (vx + vy + spread));
+                double minor = Math.sqrt(2 * (vx + vy - spread));
+                double diameter = major + minor;
+                if (diameter < min || diameter > max || minor < major * 0.78
+                        || Math.abs(count - Math.PI * major * minor) > count * 0.22) {
+                    continue;
+                }
+                double angle = 0.5 * Math.atan2(2 * cross, vx - vy);
+                double cos = Math.cos(angle), sin = Math.sin(angle);
+                double strength = 0;
+                int supported = 0;
+                double step = Math.max(2, Math.min(5, minor * 0.36));
+                for (int ray = 0; ray < 32; ray++) {
+                    double phi = ray * 2 * Math.PI / 32;
+                    double u = Math.cos(phi), v = Math.sin(phi);
+                    double dx = cos * u - sin * v, dy = sin * u + cos * v;
+                    double x = cx + cos * major * u - sin * minor * v;
+                    double y = cy + sin * major * u + cos * minor * v;
+                    if (x < step || y < step || x >= width - step - 1 || y >= height - step - 1) {
+                        continue;
+                    }
+                    double delta = contrast(pixels, width, x, y, dx, dy, 0, step);
+                    if (delta > 4) {
+                        supported++;
+                    }
+                    strength += Math.max(0, Math.min(42, delta));
+                }
+                double score = strength / 32 - distance * 0.25 - diameter * 0.17;
+                if (supported >= 23 && score > bestScore) {
+                    best = new Bore(cx + left, cy + top, major, minor, angle);
+                    bestScore = score;
+                }
+            }
+        }
+        return best;
+    }
+
+    private static int enqueue(int position, boolean[] dark, int[] queue, int count) {
+        if (dark[position]) {
+            dark[position] = false;
+            queue[count++] = position;
+        }
+        return count;
+    }
+
+    private static final class Bore {
+        final double x;
+        final double y;
+        final double majorRadius;
+        final double minorRadius;
+        final double angle;
+
+        Bore(double x, double y, double majorRadius, double minorRadius, double angle) {
+            this.x = x;
+            this.y = y;
+            this.majorRadius = majorRadius;
+            this.minorRadius = minorRadius;
+            this.angle = angle;
+        }
     }
 
     private static double contrast(int[] pixels, int width, double x, double y, double dx, double dy,

@@ -161,11 +161,11 @@
             return Java.type('org.openpnp.vision.NozzleBoreFocus');
         }
         catch (error) {
-            var jar = new File(config.getConfigurationDirectory(), 'vision-tools/nozzle-bore-focus.jar');
+            var jar = new File(config.getConfigurationDirectory(), 'vision-tools/nozzle-bore-focus-java.jar');
             requireThat(jar.isFile(), 'Nozzle bore autofocus is missing: ' + jar);
             var urls = Java.to([jar.toURI().toURL()], 'java.net.URL[]');
             var loader = new (Java.type('java.net.URLClassLoader'))(urls,
-                Java.type('org.openpnp.util.OpenCvUtils').class.getClassLoader());
+                Java.type('org.openpnp.model.Configuration').class.getClassLoader());
             return loader.loadClass('org.openpnp.vision.NozzleBoreFocus').static;
         }
     }

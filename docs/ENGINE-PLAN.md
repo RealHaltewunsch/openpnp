@@ -45,3 +45,13 @@ synthetischen Modelle dienen ausschließlich Integrationstests. Training und
 Abnahme auf echten IC-Unterseiten, Windows-/D700-Prüfung und Latenzvergleiche
 mit trainierten Modellen sind weiterhin offen und gehören zur nachfolgenden
 Modell-/Hardwarevalidierung.
+
+
+## OpenCV im laufenden Programm ablösen
+
+Jeder Schritt ersetzt einen echten OpenPnP-Aufruf einschließlich Fehlerverhalten und überprüftem Ergebnis. Für die Abnahme zuerst gespeicherte Bilder gegen die bisherige Methode vergleichen, dann den Ablauf an der Maschine erproben. Ein Dienst oder ONNX-Export allein schließt keine Migration ab.
+
+1. **Düsenfokus und Rundlauf.** Die Rundlaufaufnahme verwendet eine Java-Fokusmessung an der Saugbohrung ohne OpenCV. Der N045-Replay ist geprüft. Die anderen Tip-Bauformen und der reale Lauf müssen folgen. Die Konturmessung und der eingebaute Autofokus sowie die serienmäßige Düsenkalibrierung benötigen noch eigene Umbauten. Erst dann ersetzt der neue Weg die regulären Menü- und Kalibrierungsaufrufe. Ein Fokus-Checkpoint ist erst sinnvoll, wenn geprüfte Z-Reihen reproduzierbare Fehler der direkten Messung zeigen.
+2. **Bottom Vision im Bestückungsjob.** Den ONNX-Pfad mit echten Daten für Anwesenheit und Pose trainieren und mit unabhängigen Picks vergleichen. Die bereits auswählbare Engine benutzt an der Grenze noch OpenCV-Geometrietypen. Diese durch eigene Positionsdaten ersetzen und Kamerabildeingang, Mehrfachaufnahmen, Größenprüfung und Offsetberechnung im echten Job prüfen.
+3. **Homing, Platinenfiduziale und Feeder.** Jeden regulären Startpunkt einzeln anschließen und an realen Positiv- und Fehlbildern prüfen. Homing und Fiduziale brauchen Mittelpunkt und Sichtbarkeit. Feeder brauchen die jeweils verwendete Loch-, Taschen- oder Bauteilposition und eine Möglichkeit, unsichere Erkennungen abzulehnen.
+4. **Kamerapfad und Alt-Pipelines.** Kameraorientierung, Entzerrung, Kalibrierung, Stillstandserkennung und weitere Bildoperationen inventarisieren und aus den aktiven Pfaden herauslösen. Danach Alt-Konfigurationen und Pipeline-Editor gezielt migrieren oder ablösen. Abschlussprüfung ist ein Paket, das ohne OpenCV-Bibliothek startet und dessen umgestellte Aufrufe von Kamerabild bis Maschinenergebnis geprüft sind.
