@@ -16,8 +16,7 @@
     var camera = Java.type('org.openpnp.util.VisionUtils').getBottomVisionCamera();
     var head = machine.getDefaultHead();
     var planner = machine.getMotionPlanner();
-    var suggestedZ = 6, step = 0.5;
-    var z;
+    var xyStep = 0.5, fineStep = 0.25;
     var title = 'Bottom-Kamera: Maßstab prüfen';
     var nozzle = null;
     var tools = head.getNozzles().iterator();
@@ -61,8 +60,8 @@
         }
     }
 
-    function measure(target, speed) {
-        move(target, speed);
+    function capture(target) {
+        ready();
         var image;
         try {
             camera.actuateLightBeforeCapture(null);
@@ -70,16 +69,50 @@
         }
         finally { camera.actuateLightAfterCapture(); }
         ready();
-        var actual = nozzle.getMappedAxes(machine);
-        requireThat(target.matches(actual), 'Achsposition hat sich während der Aufnahme geändert.');
+        requireThat(target.matches(nozzle.getMappedAxes(machine)), 'Achsposition hat sich während der Aufnahme geändert.');
         requireThat(image !== null, 'Die Bottom-Kamera lieferte kein Bild.');
+        return image;
+    }
+
+    function measure(target, speed, z) {
+        move(target, speed);
+        var image = capture(target);
         var bore = Focus.measure(image, 'N045');
         requireThat(bore !== null, 'N045-Bohrung bei Z ' + z + ' mm nicht eindeutig erkannt.');
+        var actual = nozzle.getMappedAxes(machine);
         return { x: bore.x, y: bore.y, width: image.getWidth(), height: image.getHeight(),
             position: nozzle.toHeadMountableLocation(nozzle.toTransformed(actual), Suppress).convertToUnits(MM) };
     }
 
-    function run() {
+    // The runout autofocus uses the same bore score, coarse/fine spacing and peak checks.
+    function findFocus(planes, speed) {
+        var last = planes.length - 1;
+        var scores = [], best = -1, lowest = Infinity, valid = 0;
+        function probe(i) {
+            var target = planes[i].targets[0];
+            move(target, speed);
+            var score = (Focus.score(capture(target), 'N045') + Focus.score(capture(target), 'N045')) / 2;
+            scores[i] = score;
+            if (!isFinite(score)) return;
+            valid++;
+            lowest = Math.min(lowest, score);
+            if (best < 0 || score > scores[best]) best = i;
+        }
+        var coarseStride = 4;
+        for (var i = 0; i <= last; i += coarseStride) probe(i);
+        if (last % coarseStride !== 0) probe(last);
+        requireThat(best >= 0, 'Im sicheren Z-Bereich ist keine Saugbohrung messbar.');
+        var coarse = best;
+        for (var j = Math.max(0, coarse - coarseStride); j <= Math.min(last, coarse + coarseStride); j++) {
+            if (scores[j] === undefined) probe(j);
+        }
+        requireThat(valid >= 3 && scores[best] >= 0.08 && scores[best] - lowest >= scores[best] * 0.05
+            && best !== 0 && best !== last,
+            'Kein eindeutiger Fokus innerhalb des Z-Bereichs. Bei schwacher Kurve oder Maximum am Rand wird kein Maßstab gemessen.');
+        return planes[best];
+    }
+
+    function run(low, high) {
         ready();
         requireThat(camera instanceof ReferenceCamera
             && !camera.getAdvancedCalibration().isOverridingOldTransformsAndDistortionCorrectionSettings()
@@ -89,7 +122,7 @@
             && initial.getAxis(Axis.Z) !== null && initial.getAxis(Axis.Rotation) !== null,
             'N1 benötigt zugeordnete X-, Y-, Z- und C-Achsen.');
         var rotation = nozzle.toHeadMountableLocation(nozzle.toTransformed(initial), Suppress).getRotation();
-        var base = camera.getLocation().convertToUnits(MM).derive(null, null, z, rotation);
+        var base = camera.getLocation().convertToUnits(MM).derive(null, null, low, rotation);
         var safeZ = nozzle.getEffectiveSafeZ();
         requireThat(safeZ !== null, 'N1 benötigt eine konfigurierte Safe-Z-Position.');
         var safe = raw(base.deriveLengths(null, null, safeZ, null));
@@ -105,25 +138,36 @@
             requireThat(n.getEffectiveSafeZ() !== null && n.isInSafeZZone(position.getLengthZ()),
                 'Kameraanfahrt liegt für ' + n.getName() + ' außerhalb von Safe Z.');
         }
-        var offsets = [[0, 0], [-step, 0], [step, 0], [0, -step], [0, step], [0, 0]];
-        var targets = offsets.map(function (offset) {
-            var target = raw(base.derive(base.getX() + offset[0], base.getY() + offset[1], null, null));
-            requireThat(center.byType(Axis.Z, Axis.Rotation).matches(target.byType(Axis.Z, Axis.Rotation)),
-                'Die XY-Messfahrt würde Z oder C ändern.');
-            return target;
-        });
-        targets.concat([safe]).forEach(function (target) {
-            requireThat(planner.isValidLocation(nozzle, target), 'Messposition ist nicht erreichbar.');
-        });
+        var offsets = [[0, 0], [-xyStep, 0], [xyStep, 0], [0, -xyStep], [0, xyStep], [0, 0]];
+        var planes = [];
+        var count = Math.ceil((high - low) / fineStep);
+        requireThat(planner.isValidLocation(nozzle, safe), 'Safe-Z-Anfahrt ist nicht erreichbar.');
+        for (var i = 0; i <= count; i++) {
+            var height = i === count ? high : low + i * fineStep;
+            var plane = base.derive(null, null, height, null);
+            var centerAxes = raw(plane);
+            requireThat(centerAxes.byType(Axis.X, Axis.Y, Axis.Rotation)
+                .matches(safe.byType(Axis.X, Axis.Y, Axis.Rotation)), 'Die Z-Fokussuche würde XY oder C ändern.');
+            var targets = offsets.map(function (offset) {
+                var target = raw(plane.derive(plane.getX() + offset[0], plane.getY() + offset[1], null, null));
+                requireThat(centerAxes.byType(Axis.Z, Axis.Rotation).matches(target.byType(Axis.Z, Axis.Rotation)),
+                    'Die XY-Messfahrt würde Z oder C ändern.');
+                requireThat(planner.isValidLocation(nozzle, target), 'Messposition ist nicht erreichbar.');
+                return target;
+            });
+            planes.push({ z: height, targets: targets });
+        }
         var speed = Math.min(0.15, machine.getSpeed());
         var plannedSpeed = speed * head.getMaxPartSpeed();
         requireThat(plannedSpeed > 0, 'Die Maschine braucht eine positive Fahrgeschwindigkeit.');
 
-        var readings;
+        var readings, z;
         retract(speed);
         try {
             move(safe, plannedSpeed);
-            readings = targets.map(function (target) { return measure(target, plannedSpeed); });
+            var focus = findFocus(planes, plannedSpeed);
+            z = focus.z;
+            readings = focus.targets.map(function (target) { return measure(target, plannedSpeed, z); });
         }
         finally {
             if (machine.isEnabled() && machine.isHomed() && !Thread.currentThread().isInterrupted()) retract(speed);
@@ -164,25 +208,30 @@
 
     requireThat(!machine.isBusy() || machine.isTask(Thread.currentThread()), 'Die Maschine ist beschäftigt.');
     ready();
-    var input = String(suggestedZ);
+    var input = '5;7';
     if (gui === null) {
-        if (typeof scaleTestZ !== 'undefined') input = String(scaleTestZ);
+        if (typeof scaleTestRange !== 'undefined') input = String(scaleTestRange);
     }
     else onUi(function () {
-        input = Dialog.showInputDialog(gui, 'Absolute Messhöhe in mm. Für N045 ist 6 mm der bisher gemessene Fokus.', input);
+        input = Dialog.showInputDialog(gui, 'Sicheren absoluten Z-Bereich in mm eingeben, z. B. 5;7.', input);
     });
     if (input === null) return;
-    var enteredZ = String(input).trim().replace(',', '.');
-    z = Number(enteredZ);
-    requireThat(/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$/.test(enteredZ) && isFinite(z),
-        'Absolute Messhöhe als Zahl in mm eingeben.');
-    if (gui === null) return run();
+    var limits = String(input).split(';');
+    function parseZ(value) {
+        var number = String(value).trim().replace(',', '.');
+        return /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$/.test(number) ? Number(number) : NaN;
+    }
+    var low = parseZ(limits[0]), high = parseZ(limits[1]);
+    requireThat(limits.length === 2 && isFinite(low) && isFinite(high) && high - low >= 0.5 && high - low <= 10,
+        'Absoluten Z-Bereich als Untergrenze;Obergrenze in mm eingeben. Abstand 0,5 bis 10 mm.');
+    if (gui === null) return run(low, high);
 
     var accepted;
     onUi(function () {
         accepted = Dialog.showConfirmDialog(gui, 'N045 ist von Hand auf N1 montiert. Beide Düsen sind ohne Bauteil.\n'
-            + 'N1 fährt über Safe Z zur Bottom-Kamera und misst bei absolut Z ' + z + ' mm mit ±0,5 mm XY.\n'
-            + 'Ist der gesamte Weg für beide gekoppelten Düsen frei?', title, Dialog.YES_NO_OPTION) === Dialog.YES_OPTION;
+            + 'N1 sucht den Fokus bei festem XY/C zwischen Z ' + low + ' und ' + high + ' mm.\n'
+            + 'Auf der gefundenen Höhe fährt N1 ±0,5 mm in X und Y. Ist der gesamte Weg für beide Düsen frei?',
+            title, Dialog.YES_NO_OPTION) === Dialog.YES_OPTION;
     });
-    if (accepted) UiUtils['submitUiMachineTask(Thrunnable)'](run);
+    if (accepted) UiUtils['submitUiMachineTask(Thrunnable)'](function () { run(low, high); });
 }());

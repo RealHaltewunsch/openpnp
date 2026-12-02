@@ -223,7 +223,7 @@ class NozzleRunoutCaptureScriptTest {
             assertEquals(0.06, calibration.getCalibratedOffset(nozzle, 0).getX(), 0.005);
 
             focusCamera.scaleNozzle = nozzle;
-            engine.put("scaleTestZ", "5,75");
+            engine.put("scaleTestRange", "4,00;7,00");
             var oldPixelScale = focusCamera.getUnitsPerPixelPrimary();
             machine.execute(() -> {
                 engine.eval("var measuredScale = " + source("Measure_Bottom_Camera_Scale.js"));
@@ -231,10 +231,21 @@ class NozzleRunoutCaptureScriptTest {
             });
             assertEquals(0.02, ((Number) engine.eval("measuredScale[0]")).doubleValue(), 0.0005);
             assertEquals(0.025, ((Number) engine.eval("measuredScale[1]")).doubleValue(), 0.0005);
-            assertEquals(5.75, focusCamera.lastScaleCaptureZ, 0.001);
+            assertEquals(5.25, focusCamera.lastScaleCaptureZ, 0.001);
             assertEquals(oldPixelScale, focusCamera.getUnitsPerPixelPrimary());
             assertTrue(other.isInSafeZZone(other.getLocation().getLengthZ()));
 
+            engine.put("scaleTestRange", "5,25;7");
+            Exception boundary = assertThrows(Exception.class, () -> machine.execute(() -> {
+                engine.eval(source("Measure_Bottom_Camera_Scale.js"));
+                return null;
+            }));
+            assertTrue(boundary.toString().contains("Kein eindeutiger Fokus"), boundary.toString());
+            assertEquals(oldPixelScale, focusCamera.getUnitsPerPixelPrimary());
+            assertTrue(nozzle.isInSafeZZone(nozzle.getLocation().getLengthZ()));
+            assertTrue(other.isInSafeZZone(other.getLocation().getLengthZ()));
+
+            engine.put("scaleTestRange", "4;7");
             focusCamera.reverseScaleX = true;
             Exception mirrored = assertThrows(Exception.class, () -> machine.execute(() -> {
                 engine.eval(source("Measure_Bottom_Camera_Scale.js"));
