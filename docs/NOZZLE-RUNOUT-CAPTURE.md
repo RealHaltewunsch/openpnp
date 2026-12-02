@@ -1,0 +1,22 @@
+# Fotos für die Rundlaufmessung
+
+`Collect_Nozzle_Runout.js` erfasst eine ausgewählte leere Düse oder einen manuell montierten Tip über der Bottom-Kamera. Es hält XY und die gewählte absolute Prüf-Z-Höhe über die Aufnahme hinweg konstant. Die zwei Durchgänge umfassen je 13 Positionen im 30°-Raster einschließlich beider Endpunkte. Der erste fährt 360° vorwärts, der zweite denselben Bereich zurück. Das letzte Bild wird am exakten Startwinkel aufgenommen. Der Wendepunkt ist in beiden Durchgängen enthalten.
+
+## Beaufsichtigter Start
+
+1. Kopiere [Collect_Nozzle_Runout.js](../src/main/resources/scripts/Vision/Collect_Nozzle_Runout.js) unter Windows in `%USERPROFILE%\.openpnp2\scripts\Vision\`. Starte es in OpenPnP über **Scripts → Vision → Collect_Nozzle_Runout**.
+2. Aktiviere und home die Maschine wie gewohnt, überprüfe beide Düsen physisch auf Bauteile und wähle die zu messende Düse. Montiere den Tip von Hand. Für die nackte Werkzeugaufnahme verwende das Label `bare`.
+3. Gib das manuelle Tip-Label und eine vor Ort geprüfte **absolute Werkzeughöhe in mm** ein, etwa `N24;8` oder `bare;9`. Das Skript hat keine voreingestellte Prüfhöhe. Prüfe vor der Bestätigung den freien Anfahrweg, die gesamte C-Drehung einschließlich Kabeln und den Z-Hub der gegenläufig gekoppelten anderen Düse. Die im Dialog genannten C-Endpunkte gelten für beide Richtungen.
+4. Überwache den Lauf. Bei einem Fehler endet er am letzten erreichten Zustand. Prüfe die Maschine vor weiteren Bewegungen. Halte zum sofortigen Stoppen die reguläre Maschinenabschaltung bereit.
+
+Die Achsgrenzen werden für alle Fotopositionen und die Position über der Kamera auf Safe Z vorab geprüft. Das Skript verlangt eine abgebildete C-Steuerungsachse ohne Wrap-Around. Wenn die konfigurierten Winkelgrenzen weniger als 360° erlauben, bricht es vor der Bewegung ab. Die Anfahrt nutzt die Safe-Z-Funktion des gesamten Kopfes. Vor der XY-Anfahrt müssen beide Düsen in ihren Safe-Z-Bereichen liegen. Nach der Serie hebt das Skript am Startwinkel wieder auf Safe Z an. Die mechanische Freigängigkeit gegenüber Kamera, Werkzeugen und Kabeln muss vor Ort geprüft werden.
+
+## Kompensation und Auswertung
+
+Normale `ReferenceNozzle.moveTo`-Aufrufe rechnen vorhandene Rundlaufkompensation in XY und einen aktiven Rotation-Mode-Offset in C ein. OpenPnP blendet bei der eingebauten Neukalibrierung den Werkzeug-Kameraoffset aus und setzt dabei Kalibrierdaten zurück. Das Aufnahmeskript verwendet ebenfalls die gemeinsame Kameramitte. Für jede Prüfposition erzeugt es die Achskoordinaten über `SuppressDynamicCompensation` und übergibt sie direkt an den OpenPnP-Bewegungsplaner. So bleiben die statischen Maschinentransformationen wirksam. Die Kalibrierung, der C-Offset und die Werkzeugwechsel-Konfiguration bleiben gespeichert.
+
+Unter `%USERPROFILE%\.openpnp2\vision-data\runout-<ID>\` liegen die verlustfreien PNGs in der vollständigen Auflösung des gelieferten Kamerabilds, `session.json` und `frames.jsonl`. Die Kamera kann bereits ihre üblichen Bildtransformationen anwenden. `commanded_mm_deg` und `reported_mm_deg` verwenden dieselbe Koordinatenbasis ohne dynamische Düsenkompensation. `reported_openpnp_tool_mm_deg` zeigt zusätzlich die normale kompensierte Werkzeugposition. Gewünschte und gemeldete Achskoordinaten stehen je Bild separat zur Verfügung. Die gemeldeten Positionen stammen aus OpenPnP und sind keine unabhängigen Messungen der mechanischen Lage.
+
+Prüfe zuerst den Sitzungsstatus `completed`, 26 PNGs und gleiche X/Y/Z-Achswerte innerhalb des Sweeps. Der letzte Datensatz muss `returned_to_start=true` und dieselben gemeldeten Achskoordinaten wie der erste haben. Öffne anschließend die PNGs mit `ImageRead` und `DetectNozzleEdge` wie in der [Düsenprüfung](NOZZLE-INSPECTION.md) beschrieben. Verwende für die gewählte Höhe und Kontur dasselbe Suchfenster für alle Winkel. Vergleiche die gemessene Kreismitte bei gleichen Winkeln zwischen Hin- und Rückfahrt und die Mitte des letzten Bilds mit der des ersten. Daraus lassen sich richtungsabhängige Abweichungen und Rückkehrfehler von der winkelabhängigen Bewegung der Kontur unterscheiden. Millimeterwerte benötigen eine geprüfte Skalierung an der Messebene.
+
+Der Offline-Test verwendet die OpenPnP-Testmaschine mit NullDriver und simulierter Kamera. Er prüft die Ablehnung eines eingeschränkten C-Bereichs, die Aufnahmen trotz vorhandener Testkompensation, die Rückkehr zum Startwinkel und die Rückfahrt auf Safe Z bei gegenläufig gekoppelten Düsen. Die erste physische Fahrt steht noch aus.
