@@ -34,3 +34,16 @@ Der Offline-Test verwendet die OpenPnP-Testmaschine mit NullDriver und simuliert
 2. Starte unter **Scripts → Vision** das Skript **Collect_Focus_Series** und gib die Tip-Bezeichnung ein. Das Skript hält XY und C je Düse fest und speichert auf jeder Höhe Z 1–10 mm drei Bilder. Eine Reihe umfasst 60 PNGs. Der Ordner `%USERPROFILE%\.openpnp2\vision-data\focus-<Tip>-<ID>\` wird am Ende angezeigt. Für nackte Werkzeugaufnahmen lautet das Label `bare`.
 3. Starte **Review_Focus_Series** und wähle den Aufnahmeordner. Vergleiche die vergrößerte Bildmitte bei den verschiedenen Z-Höhen. Wähle je Düse ein Bild mit möglichst klarer Saugbohrung oder **Unsicher**. Die Auswahl wird separat in `focus-reference.json` gespeichert. Sie kann später wiederholt werden.
 4. Wiederhole die Aufnahme für die verfügbaren Tips. Eine weitere Reihe nach erneutem Montieren oder bei anderer üblicher Beleuchtung ist für die Prüfung besonders wertvoll. Lass die Ordner mit allen Originalbildern und Metadaten zusammen.
+
+
+### Feinauflösung und Inkling-Vergleich
+
+Für eine Feinreihe in `Collect_Focus_Series` den Tip und die Grenzen eingeben. `N045;5;7` nimmt von Z 5 bis 7 mm einschließlich beider Grenzen in 0,25-mm-Schritten auf. Das sind 54 PNGs. Alle Zielhöhen bleiben im bereits verwendeten Bereich von 1 bis 10 mm.
+
+Auf dem Mac kann `inkling_focus.py` einen lokal verfügbaren Aufnahmeordner mit laufendem oMLX auswerten. Das Skript zeigt dem Modell vergrößerte Bildausschnitte in gemischter Reihenfolge mit Buchstaben und ohne Höhenangaben. Es speichert die Vorschläge und Unsicherheit pro Düse und Wiederholung getrennt von der manuellen Referenz.
+
+```sh
+python3 vision-service/scripts/nozzle/inkling_focus.py /pfad/zur/focus-N045-Sitzung --out dist/inkling-n045
+```
+
+Der erste Blindvergleich nutzte zwei der drei Wiederholungen pro Düse aus der N045-Grobreihe. Inkling setzte Z 6 mm in allen vier Vergleichen auf Platz eins und markierte einen davon als unsicher. Die manuelle Bewertung wählte ebenfalls auf beiden Düsen Z 6 mm. Ob Inkling Viertelmillimeter zuverlässig unterscheiden kann, muss die Feinreihe zeigen.

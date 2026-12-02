@@ -38,20 +38,41 @@
     }
     requireThat(!machine.isBusy() || machine.isTask(java.lang.Thread.currentThread()), 'Maschine ist beschaeftigt.');
     ready();
-    var tipLabel = null, accepted = false;
-    if (gui === null && typeof captureTestMode !== 'undefined') { accepted = true; tipLabel = 'N045'; }
+    var input = null;
+    if (gui === null && typeof captureTestMode !== 'undefined') {
+        input = typeof focusCaptureTestInput === 'undefined' ? 'N045' : focusCaptureTestInput;
+    }
     else ui(function () {
-        var label = Dialog.showInputDialog(gui,
-            'Gleiche Tip-Bauform auf N1 und N2 von Hand montieren. Kennung eingeben, z.B. N24.\n'
-            + 'Fuer zwei nackte Werkzeugaufnahmen: bare. Beide Duesen ohne Bauteil.\n'
-            + 'Beide Duesen sind Z-gekoppelt. Nur starten, wenn der gesamte Bereich Z 1–10 mm frei ist.\n'
-            + 'Je Duese 3 Bilder pro Z-Hoehe bei festem XY und C. Nach OK beginnt die Fahrt.', '');
-        if (label !== null && String(label).trim().length > 0) {
-            tipLabel = String(label).trim();
-            accepted = true;
-        }
+        input = Dialog.showInputDialog(gui,
+            'Gleichen Tip auf N1 und N2 von Hand montieren. Beide Duesen ohne Bauteil.\n'
+            + 'Grob: N045 (Z 1–10 mm). Fein: N045;5;7 (von 5 bis 7 mm in 0,25-mm-Schritten).\n'
+            + 'Fuer zwei nackte Werkzeugaufnahmen: bare. Z-Achsen sind gekoppelt.\n'
+            + 'Je Duese 3 Bilder pro Z-Hoehe bei festem XY und C.', '');
     });
-    if (!accepted) return;
+    if (input === null || String(input).trim() === '') return;
+    var fields = String(input).split(';');
+    var tipLabel = fields[0].trim();
+    requireThat(tipLabel !== '' && (fields.length === 1 || fields.length === 3),
+        'Tip oder Tip;Start-Z;End-Z eingeben.');
+    if (fields.length === 3) {
+        var low = Number(fields[1].trim().replace(',', '.'));
+        var high = Number(fields[2].trim().replace(',', '.'));
+        requireThat(low >= 1 && high <= 10 && high > low && high - low <= 3.75
+            && low * 4 === Math.floor(low * 4) && high * 4 === Math.floor(high * 4),
+            'Feinbereich innerhalb 1–10 mm, auf dem 0,25-mm-Raster und hoechstens 3,75 mm breit waehlen.');
+        Z = [];
+        for (var height = low; height <= high; height += 0.25) Z.push(height);
+    }
+    if (gui !== null) {
+        var accepted = false;
+        ui(function () {
+            accepted = Dialog.showConfirmDialog(gui, tipLabel + ' auf beiden Duesen, jeweils ohne Bauteil.\n'
+                + 'Z ' + Z[0] + ' bis ' + Z[Z.length - 1] + ' mm. Bereich beider gekoppelten Duesen frei?\n'
+                + 'Jetzt ' + (2 * REPEATS * Z.length) + ' Bilder aufnehmen?', SCRIPT, Dialog.YES_NO_OPTION)
+                === Dialog.YES_OPTION;
+        });
+        if (!accepted) return;
+    }
     var bare = tipLabel.toLowerCase() === 'bare';
     function run() {
         ready();
