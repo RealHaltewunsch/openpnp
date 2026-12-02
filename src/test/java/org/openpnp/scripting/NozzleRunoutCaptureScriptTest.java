@@ -72,8 +72,23 @@ class NozzleRunoutCaptureScriptTest {
             c.setLimitRotation(true);
             c.setSoftLimitLowEnabled(true);
             c.setSoftLimitHighEnabled(true);
-            c.setSoftLimitLow(mm(-90));
-            c.setSoftLimitHigh(mm(90));
+            c.setSoftLimitLow(mm(-200));
+            c.setSoftLimitHigh(mm(200));
+            var otherC = new ReferenceControllerAxis();
+            otherC.setName("C2");
+            otherC.setType(Axis.Type.Rotation);
+            otherC.setDriver(machine.getDefaultDriver());
+            otherC.setLetter("B");
+            otherC.setFeedratePerSecond(mm(1000000));
+            otherC.setAccelerationPerSecond2(mm(2000000));
+            otherC.setJerkPerSecond3(mm(0));
+            otherC.setLimitRotation(true);
+            otherC.setSoftLimitLowEnabled(true);
+            otherC.setSoftLimitHighEnabled(true);
+            otherC.setSoftLimitLow(mm(-90));
+            otherC.setSoftLimitHigh(mm(90));
+            machine.addAxis(otherC);
+            other.setAxisRotation(otherC);
             var engine = new NashornScriptEngineFactory().getScriptEngine();
             engine.put("config", Configuration.get());
             engine.put("machine", machine);
@@ -87,8 +102,8 @@ class NozzleRunoutCaptureScriptTest {
             assertTrue(before.matches(nozzle.getMappedAxes(machine)));
             assertFalse(Files.exists(home.resolve("vision-data")));
 
-            c.setSoftLimitLow(mm(-200));
-            c.setSoftLimitHigh(mm(200));
+            otherC.setSoftLimitLow(mm(-200));
+            otherC.setSoftLimitHigh(mm(200));
             installTestCompensation(nozzle);
             nozzle.setRotationModeOffset(12.0);
             machine.execute(() -> {
@@ -102,27 +117,36 @@ class NozzleRunoutCaptureScriptTest {
             }
             JsonObject session = json(Files.readString(output.resolve("session.json")));
             assertEquals("completed", session.get("status").getAsString());
-            assertEquals(26, session.get("frames_written").getAsInt());
+            assertEquals(52, session.get("frames_written").getAsInt());
+            var summaries = session.getAsJsonArray("nozzles");
+            assertEquals(2, summaries.size());
+            assertEquals(26, summaries.get(0).getAsJsonObject().get("frames_written").getAsInt());
+            assertEquals(26, summaries.get(1).getAsJsonObject().get("frames_written").getAsInt());
             List<String> frames = Files.readAllLines(output.resolve("frames.jsonl"));
-            assertEquals(26, frames.size());
-            JsonObject first = json(frames.get(0));
-            JsonObject origin = first.getAsJsonObject("reported_mm_deg");
-            double firstX = origin.get("x").getAsDouble();
-            double firstY = origin.get("y").getAsDouble();
-            for (int i = 0; i < frames.size(); i++) {
-                JsonObject frame = json(frames.get(i));
-                JsonObject pose = frame.getAsJsonObject("reported_mm_deg");
-                assertEquals(i < 13 ? -180 + 30 * i : 180 - 30 * (i - 13), pose.get("rotation").getAsDouble(), 0.001);
-                assertEquals(firstX, pose.get("x").getAsDouble(), 0.001);
-                assertEquals(firstY, pose.get("y").getAsDouble(), 0.001);
-                assertEquals(8, pose.get("z").getAsDouble(), 0.001);
-                assertEquals("N24", frame.get("tip_label").getAsString());
-                assertEquals(i < 13 ? 1 : 2, frame.get("repetition").getAsInt());
+            assertEquals(52, frames.size());
+            for (int group = 0; group < 2; group++) {
+                JsonObject first = json(frames.get(group * 26));
+                JsonObject origin = first.getAsJsonObject("reported_mm_deg");
+                double firstX = origin.get("x").getAsDouble();
+                double firstY = origin.get("y").getAsDouble();
+                for (int i = 0; i < 26; i++) {
+                    JsonObject frame = json(frames.get(group * 26 + i));
+                    JsonObject pose = frame.getAsJsonObject("reported_mm_deg");
+                    assertEquals(i < 13 ? -180 + 30 * i : 180 - 30 * (i - 13), pose.get("rotation").getAsDouble(), 0.001);
+                    assertEquals(firstX, pose.get("x").getAsDouble(), 0.001);
+                    assertEquals(firstY, pose.get("y").getAsDouble(), 0.001);
+                    assertEquals(8, pose.get("z").getAsDouble(), 0.001);
+                    assertEquals(group == 0 ? "N1" : "N2", frame.get("nozzle_name").getAsString());
+                    assertEquals("N24", frame.get("tip_label").getAsString());
+                    assertEquals(i < 13 ? 1 : 2, frame.get("repetition").getAsInt());
+                }
+                if (group == 0) {
+                    assertNotEquals(firstX, first.getAsJsonObject("reported_openpnp_tool_mm_deg").get("x").getAsDouble());
+                }
+                JsonObject last = json(frames.get(group * 26 + 25));
+                assertTrue(last.get("returned_to_start").getAsBoolean());
+                assertEquals(first.get("reported_axes"), last.get("reported_axes"));
             }
-            assertNotEquals(firstX, first.getAsJsonObject("reported_openpnp_tool_mm_deg").get("x").getAsDouble());
-            JsonObject last = json(frames.get(25));
-            assertTrue(last.get("returned_to_start").getAsBoolean());
-            assertEquals(first.get("reported_axes"), last.get("reported_axes"));
             assertNotNull(ImageIO.read(output.resolve("0001.png").toFile()));
             assertTrue(nozzle.isInSafeZZone(nozzle.getLocation().getLengthZ()));
             assertTrue(other.isInSafeZZone(other.getLocation().getLengthZ()));

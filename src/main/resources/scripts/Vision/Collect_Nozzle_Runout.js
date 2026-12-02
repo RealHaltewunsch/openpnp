@@ -25,9 +25,20 @@
 
     var offline = gui === null && typeof runoutTestInput !== 'undefined';
     requireThat(gui !== null || offline, 'Run this script from the OpenPnP Scripts menu.');
-    var nozzle = offline ? machine.getDefaultHead().getDefaultNozzle() : gui.getMachineControls().getSelectedNozzle();
-    requireThat(nozzle !== null, 'Select the nozzle to inspect.');
-    var head = nozzle.getHead();
+    var head = machine.getDefaultHead();
+    var nozzles = ['N1', 'N2'].map(function (name) {
+        var found = null;
+        var tools = head.getNozzles().iterator();
+        while (tools.hasNext()) {
+            var tool = tools.next();
+            if (String(tool.getName()) === name) {
+                requireThat(found === null, 'Nozzle name is ambiguous: ' + name);
+                found = tool;
+            }
+        }
+        requireThat(found !== null, 'Nozzle not found on the default head: ' + name);
+        return found;
+    });
     var camera = Java.type('org.openpnp.util.VisionUtils').getBottomVisionCamera();
     var planner = machine.getMotionPlanner();
 
@@ -46,8 +57,8 @@
 
     var input = offline ? String(runoutTestInput) : null;
     if (!offline) onUi(function () {
-        input = Dialog.showInputDialog(gui, 'Selected nozzle: ' + nozzle.getName() + '\n'
-            + 'Enter the physically verified tip label (bare if absent), then the absolute tool Z in mm.\n'
+        input = Dialog.showInputDialog(gui, 'Runout capture: N1, then N2.\n'
+            + 'Enter the tip label shared by both nozzles (bare if both have no tip), then the absolute tool Z in mm.\n'
             + 'Format: N24;8 or bare;9. No default Z. Decimal comma or point is accepted.');
     });
     if (input === null) return;
@@ -62,12 +73,12 @@
         var p = location.convertToUnits(MM);
         return { x: p.getX(), y: p.getY(), z: p.getZ(), rotation: p.getRotation() };
     }
-    function fromRaw(raw, suppress) {
+    function fromRaw(nozzle, raw, suppress) {
         var transformed = nozzle.toTransformed(raw);
         return suppress ? nozzle.toHeadMountableLocation(transformed, Suppress)
             : nozzle.toHeadMountableLocation(transformed);
     }
-    function toRaw(location) { return nozzle.toRaw(nozzle.toHeadLocation(location, Suppress)); }
+    function toRaw(nozzle, location) { return nozzle.toRaw(nozzle.toHeadLocation(location, Suppress)); }
     function axisValues(raw) {
         var values = {};
         var axes = raw.getAxes().iterator();
@@ -77,10 +88,10 @@
         }
         return values;
     }
-    function validate(raw, description) {
+    function validate(nozzle, raw, description) {
         requireThat(planner.isValidLocation(nozzle, raw), 'Unreachable position: ' + description);
     }
-    function move(raw, speed) {
+    function move(nozzle, raw, speed) {
         ready();
         planner.moveTo(nozzle, raw, speed);
         nozzle.waitForCompletion(Still);
@@ -90,10 +101,7 @@
         return actual;
     }
 
-    function run() {
-        ready();
-        var speed = Math.min(0.15, machine.getSpeed()) * head.getMaxPartSpeed();
-        requireThat(speed > 0, 'Machine speed must be positive.');
+    function planSweep(nozzle) {
         var initial = nozzle.getMappedAxes(machine);
         var cAxis = initial.getAxis(Axis.Rotation);
         requireThat(cAxis instanceof ReferenceAxis && !cAxis.isWrapAroundRotation(),
@@ -106,8 +114,8 @@
         if (cAxis.isLimitRotation()) {
             var rawLo = cAxis.isSoftLimitLowEnabled() ? cAxis.getSoftLimitLow().convertToUnits(AxesLocation.getUnits()).getValue() : -180;
             var rawHi = cAxis.isSoftLimitHighEnabled() ? cAxis.getSoftLimitHigh().convertToUnits(AxesLocation.getUnits()).getValue() : 180;
-            var angleLo = fromRaw(initial.put(new AxesLocation(cAxis, rawLo)), true).getRotation();
-            var angleHi = fromRaw(initial.put(new AxesLocation(cAxis, rawHi)), true).getRotation();
+            var angleLo = fromRaw(nozzle, initial.put(new AxesLocation(cAxis, rawLo)), true).getRotation();
+            var angleHi = fromRaw(nozzle, initial.put(new AxesLocation(cAxis, rawHi)), true).getRotation();
             lo = Math.min(angleLo, angleHi);
             hi = Math.max(angleLo, angleHi);
         }
@@ -116,13 +124,13 @@
         var start = (lo + hi) / 2 - 180;
         // Match nozzle calibration: use the common camera center, without a tool-specific camera offset.
         var base = camera.getLocation().convertToUnits(MM).derive(null, null, z, start);
-        var firstRaw = toRaw(base);
+        var firstRaw = toRaw(nozzle, base);
         var translation = firstRaw.byType(Axis.X, Axis.Y, Axis.Z);
         var samples = [];
         for (var index = 0; index <= 12; index++) {
             var location = base.derive(null, null, null, start + 30 * index);
-            var raw = toRaw(location);
-            validate(raw, location);
+            var raw = toRaw(nozzle, location);
+            validate(nozzle, raw, location);
             requireThat(translation.matches(raw.byType(Axis.X, Axis.Y, Axis.Z)),
                 'C changes the mapped X/Y/Z coordinates. A fixed-position sweep is unavailable.');
             samples.push({ location: location, raw: raw });
@@ -130,8 +138,8 @@
         var safeZ = nozzle.getEffectiveSafeZ();
         requireThat(safeZ !== null, 'Selected nozzle has no configured Safe Z.');
         var safeLocation = base.derive(null, null, safeZ.convertToUnits(MM).getValue(), null);
-        var safeRaw = toRaw(safeLocation);
-        validate(safeRaw, 'camera approach and final retraction');
+        var safeRaw = toRaw(nozzle, safeLocation);
+        validate(nozzle, safeRaw, 'camera approach and final retraction');
         var safeTools = head.getNozzles().iterator();
         while (safeTools.hasNext()) {
             var tool = safeTools.next();
@@ -141,10 +149,23 @@
                 'Camera approach does not put ' + tool.getName() + ' in its Safe Z zone.');
         }
 
-        var label = 'Confirm physical tip: ' + tipLabel + ' on ' + nozzle.getName() + '.\n'
+        return { nozzle: nozzle, base: base, start: start, samples: samples, safeRaw: safeRaw,
+            rotationAxis: cAxis };
+    }
+
+    function run() {
+        ready();
+        var speed = Math.min(0.15, machine.getSpeed()) * head.getMaxPartSpeed();
+        requireThat(speed > 0, 'Machine speed must be positive.');
+        var sweeps = nozzles.map(planSweep);
+        requireThat(!sweeps[0].rotationAxis.equals(sweeps[1].rotationAxis),
+            'N1 and N2 must have separate mapped C axes.');
+        var label = 'Confirm physical tip: ' + tipLabel + ' on both N1 and N2.\n'
             + 'Both nozzles must be free of parts. Check both tools and cables throughout the linked Z travel,\n'
             + 'the approach to the bottom camera, and the full forward and reverse C sweep.\n'
-            + 'Fixed Z = ' + z + ' mm, C = ' + start + ' to ' + (start + 360) + ' degrees. Start 26 captures?';
+            + 'Fixed Z = ' + z + ' mm. ' + sweeps.map(function (sweep) {
+                return sweep.nozzle.getName() + ': C = ' + sweep.start + ' to ' + (sweep.start + 360) + ' degrees';
+            }).join('; ') + '. Start 52 captures?';
         if (!offline) {
             var accepted = false;
             onUi(function () {
@@ -172,66 +193,75 @@
             parameters.camera_settle_ms = camera.getSettleTimeMs();
             parameters.camera_settle_timeout_ms = camera.getSettleTimeoutMs();
         }
-        var session = { schema: 1, session_id: id, status: 'running', frames_written: 0,
+        var session = { schema: 2, session_id: id, status: 'running', frames_written: 0,
             started_at_utc: String(Instant.now()), camera_id: cameraId, camera_name: String(camera.getName()),
-            nozzle_id: String(nozzle.getId()), nozzle_name: String(nozzle.getName()), tip_label: tipLabel,
-            state: tipLabel.toLowerCase() === 'bare' ? 'bare_nozzle' : 'empty_tip',
-            label_source: 'operator', fixed_pose_mm_deg: pose(base), start_deg: start,
-            end_deg: start + 360, part_present: false, capture_parameters: parameters };
+            tip_label: tipLabel, state: tipLabel.toLowerCase() === 'bare' ? 'bare_nozzle' : 'empty_tip',
+            label_source: 'operator', fixed_z_mm: z, part_present: false, capture_parameters: parameters,
+            nozzles: sweeps.map(function (sweep) {
+                return { nozzle_id: String(sweep.nozzle.getId()), nozzle_name: String(sweep.nozzle.getName()),
+                    fixed_pose_mm_deg: pose(sweep.base), start_deg: sweep.start, end_deg: sweep.start + 360,
+                    frames_written: 0 };
+            }) };
         var writer = Files.newBufferedWriter(new File(folder, 'frames.jsonl').toPath(), UTF8);
         function saveSession() {
             Files.writeString(new File(folder, 'session.json').toPath(), JSON.stringify(session, null, 2), UTF8);
         }
         try {
             saveSession();
-            ready();
-            head.moveToSafeZ(Math.min(0.15, machine.getSpeed()));
-            nozzle.waitForCompletion(Still);
-            var currentTools = head.getNozzles().iterator();
-            while (currentTools.hasNext()) {
-                var currentTool = currentTools.next();
-                requireThat(currentTool.isInSafeZZone(currentTool.getLocation().getLengthZ()),
-                    'Head did not reach Safe Z for ' + currentTool.getName());
-            }
-            move(safeRaw, speed);
-            for (var repetition = 1; repetition <= 2; repetition++) {
-                for (var step = 0; step < samples.length; step++) {
-                    var sample = samples[repetition === 1 ? step : samples.length - 1 - step];
-                    var actual = move(sample.raw, speed);
-                    var image;
-                    try {
-                        camera.actuateLightBeforeCapture(null);
-                        image = camera.settleAndCapture(Settle);
-                    }
-                    finally { camera.actuateLightAfterCapture(); }
-                    ready();
-                    requireThat(image !== null, 'Bottom camera returned no image.');
-                    actual = nozzle.getMappedAxes(machine);
-                    requireThat(sample.raw.matches(actual), 'Axis position changed during capture.');
-                    var size = [image.getWidth(), image.getHeight()];
-                    if (!session.size_px) session.size_px = size;
-                    requireThat(size[0] === session.size_px[0] && size[1] === session.size_px[1],
-                        'Bottom camera resolution changed during capture.');
-                    var name = ('0000' + (session.frames_written + 1)).slice(-4) + '.png';
-                    requireThat(ImageIO.write(image, 'png', new File(folder, name)), 'Cannot write ' + name);
-                    writer.write(JSON.stringify({
-                        session_id: id, image: name, time_utc: String(Instant.now()), camera_id: cameraId,
-                        nozzle_id: session.nozzle_id, nozzle_name: session.nozzle_name, tip_label: tipLabel,
-                        state: session.state, part_present: false, repetition: repetition,
-                        direction: repetition === 1 ? 'forward' : 'reverse', index_in_repetition: step,
-                        returned_to_start: repetition === 2 && step === samples.length - 1,
-                        size_px: size,
-                        commanded_mm_deg: pose(sample.location), reported_mm_deg: pose(fromRaw(actual, true)),
-                        reported_openpnp_tool_mm_deg: pose(fromRaw(actual, false)),
-                        commanded_axes: axisValues(sample.raw), reported_axes: axisValues(actual),
-                        capture_parameters: parameters
-                    }));
-                    writer.newLine();
-                    writer.flush();
-                    session.frames_written++;
+            sweeps.forEach(function (sweep, index) {
+                var nozzle = sweep.nozzle;
+                var summary = session.nozzles[index];
+                ready();
+                head.moveToSafeZ(Math.min(0.15, machine.getSpeed()));
+                nozzle.waitForCompletion(Still);
+                var currentTools = head.getNozzles().iterator();
+                while (currentTools.hasNext()) {
+                    var currentTool = currentTools.next();
+                    requireThat(currentTool.isInSafeZZone(currentTool.getLocation().getLengthZ()),
+                        'Head did not reach Safe Z for ' + currentTool.getName());
                 }
-            }
-            move(safeRaw, speed);
+                move(nozzle, sweep.safeRaw, speed);
+                for (var repetition = 1; repetition <= 2; repetition++) {
+                    for (var step = 0; step < sweep.samples.length; step++) {
+                        var sample = sweep.samples[repetition === 1 ? step : sweep.samples.length - 1 - step];
+                        var actual = move(nozzle, sample.raw, speed);
+                        var image;
+                        try {
+                            camera.actuateLightBeforeCapture(null);
+                            image = camera.settleAndCapture(Settle);
+                        }
+                        finally { camera.actuateLightAfterCapture(); }
+                        ready();
+                        requireThat(image !== null, 'Bottom camera returned no image.');
+                        actual = nozzle.getMappedAxes(machine);
+                        requireThat(sample.raw.matches(actual), 'Axis position changed during capture.');
+                        var size = [image.getWidth(), image.getHeight()];
+                        if (!session.size_px) session.size_px = size;
+                        requireThat(size[0] === session.size_px[0] && size[1] === session.size_px[1],
+                            'Bottom camera resolution changed during capture.');
+                        var name = ('0000' + (session.frames_written + 1)).slice(-4) + '.png';
+                        requireThat(ImageIO.write(image, 'png', new File(folder, name)), 'Cannot write ' + name);
+                        writer.write(JSON.stringify({
+                            session_id: id, image: name, time_utc: String(Instant.now()), camera_id: cameraId,
+                            nozzle_id: summary.nozzle_id, nozzle_name: summary.nozzle_name, tip_label: tipLabel,
+                            state: session.state, part_present: false, repetition: repetition,
+                            direction: repetition === 1 ? 'forward' : 'reverse', index_in_repetition: step,
+                            returned_to_start: repetition === 2 && step === sweep.samples.length - 1,
+                            size_px: size,
+                            commanded_mm_deg: pose(sample.location), reported_mm_deg: pose(fromRaw(nozzle, actual, true)),
+                            reported_openpnp_tool_mm_deg: pose(fromRaw(nozzle, actual, false)),
+                            commanded_axes: axisValues(sample.raw), reported_axes: axisValues(actual),
+                            capture_parameters: parameters
+                        }));
+                        writer.newLine();
+                        writer.flush();
+                        session.frames_written++;
+                        summary.frames_written++;
+                    }
+                }
+                move(nozzle, sweep.safeRaw, speed);
+                saveSession();
+            });
             session.status = 'completed';
         }
         catch (error) {
@@ -243,7 +273,7 @@
             session.finished_at_utc = String(Instant.now());
             try { saveSession(); } finally { writer.close(); }
         }
-        if (!offline) onUi(function () { Dialog.showMessageDialog(gui, '26 PNGs saved in:\n' + folder); });
+        if (!offline) onUi(function () { Dialog.showMessageDialog(gui, '52 PNGs saved in:\n' + folder); });
     }
 
     if (offline) run();
