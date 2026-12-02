@@ -19,7 +19,9 @@ Die Seite **Kalibrierung** des montierten Tips enthält **Saugbohrung und Fokus*
 3. **Bohrung prüfen** starten. OpenPnP zeigt die gefundene Z-Höhe, den Bohrungsmittelpunkt und den Durchmesser an und fährt auf Safe Z zurück. Mittelpunkt und Durchmesser sind Pixelwerte im aufgenommenen Kamerabild. Diese Prüfung speichert keine Kompensation.
 4. **Bohrungsautofokus für Rundlauf verwenden** aktivieren und den regulären **Kalibrieren**-Knopf verwenden. OpenPnP hält XY und das automatisch gewählte Z während der Winkelmessung fest. Die gespeicherte Rundlaufkompensation und der Drehmodus-Offset werden bei der Zieltransformation unterdrückt. Das Ergebnis wird nach einer vollständigen Messreihe und der Rückfahrt auf Safe Z gespeichert. Eine unklare Winkelaufnahme bricht die Messung ab und die bisherige Kompensation bleibt gültig.
 
-Die Option wird pro Tip gesetzt. Der Bohrungsdetektor und die Fokusberechnung verwenden Java und benötigen kein Inkling. Die separate Kamerakalibrierung, die Kamerabildaufbereitung und die optionale Hintergrundkalibrierung verwenden ihre bisherigen OpenPnP-Pfade. Die Hintergrundkalibrierung nutzt dabei weiterhin OpenCV, wenn sie für den Tip eingeschaltet ist.
+Die Option wird pro Tip gesetzt. Bohrungsmessung, Autofokus, Rundlauf und die optionale Kalibrierung von Helligkeit und Schlüsselfarbe verwenden Java. Die Hintergrundkalibrierung maskiert den Tip, glättet das Bild und wertet die HSV-Kanäle aus. Das Speicherformat der Schwellenwerte bleibt gleich. Die Kamerabildaufbereitung und die separate Kamerakalibrierung nutzen weiterhin die bisherigen OpenPnP-Pfade. ONNX ist für die Bauteilerkennung in Bottom Vision vorgesehen.
+
+Eine Meldung mit Fokus-Z, Mittelpunkt und Durchmesser gehört zur Prüfung eines einzelnen Winkels. Nach einer erfolgreichen Rundlaufmessung schreibt OpenPnP `Bore runout calibration stored` mit der Anzahl der Messwinkel und der Kalibrierungsinformation ins Log. Der Kalibrierungsstatus im Dialog zeigt die gespeicherte Kompensation an.
 
 ### Offline-Abnahme
 

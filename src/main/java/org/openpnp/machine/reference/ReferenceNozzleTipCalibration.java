@@ -13,13 +13,11 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 
+import javax.imageio.ImageIO;
+
 import org.apache.commons.io.IOUtils;
 import org.opencv.core.KeyPoint;
-import org.opencv.core.Mat;
 import org.opencv.core.RotatedRect;
-import org.opencv.core.Size;
-import org.opencv.imgcodecs.Imgcodecs;
-import org.opencv.imgproc.Imgproc;
 import org.openpnp.gui.MainFrame;
 import org.openpnp.machine.reference.axis.ReferenceControllerAxis;
 import org.openpnp.machine.reference.camera.ReferenceCamera;
@@ -44,7 +42,7 @@ import org.openpnp.util.NanosecondTime;
 import org.openpnp.util.OpenCvUtils;
 import org.openpnp.util.Utils2D;
 import org.openpnp.util.VisionUtils;
-import org.openpnp.vision.FluentCv;
+import org.openpnp.vision.NozzleBackgroundImage;
 import org.openpnp.vision.NozzleBoreFocus;
 import org.openpnp.vision.pipeline.CvPipeline;
 import org.openpnp.vision.pipeline.CvStage.Result;
@@ -664,7 +662,6 @@ public class ReferenceNozzleTipCalibration extends AbstractModelObject {
 
     private int backgroundImageCols;
 
-    private int backgroundImageChannels;
 
     public ReferenceNozzleTipCalibration.RunoutCompensationAlgorithm getRunoutCompensationAlgorithm() {
         return this.runoutCompensationAlgorithm;
@@ -1087,11 +1084,15 @@ public class ReferenceNozzleTipCalibration extends AbstractModelObject {
                 }
                 Configuration.get().getScripting().on("NozzleCalibration.Finished", params);
                 if (getBackgroundCalibrationMethod() != BackgroundCalibrationMethod.None) {
-                    finishBackgroundCalibration(camera, nozzle);
+                    finishBackgroundCalibration(nozzle, scale.getLengthX());
                 }
                 setRunoutCompensation(nozzle, fitted);
+                Logger.info("Bore runout calibration stored ({} angular samples). {}. {}", sampleCount, result,
+                        getCalibrationInformation(nozzle));
             }
-            Logger.info(result);
+            else {
+                Logger.info("Bore inspection: {}", result);
+            }
             return result;
         }
         catch (Exception e) {
@@ -1354,62 +1355,56 @@ public class ReferenceNozzleTipCalibration extends AbstractModelObject {
         }
     }
 
-    private void addBackgroundImage(ReferenceNozzle nozzle, BufferedImage bufferedImage, Point center, Length pixelSize) {
-        if (getBackgroundCalibrationMethod() != BackgroundCalibrationMethod.None) {
-            Mat image = OpenCvUtils.toMat(bufferedImage);
-            ReferenceNozzleTip nozzleTip = nozzle.getCalibrationNozzleTip();
-            if (nozzleTip != null) {
-                // Blot out the nozzle tip center part.
-                org.opencv.core.Point center2 = new org.opencv.core.Point(center.x, center.y);
-                Length minPartDiameter = nozzleTip.getMinPartDiameter()
-                .subtract(nozzleTip.getMaxPickTolerance().multiply(2.0));
-                if (minPartDiameter.compareTo(getCalibrationTipDiameter()) < 0) {
-                    minPartDiameter = getCalibrationTipDiameter();
-                }
-                int radius = (int)Math.ceil(minPartDiameter
-                        .divide(pixelSize)
-                        *0.5);
-                Imgproc.circle(image, center2, 
-                        radius, 
-                        FluentCv.colorToScalar(new Color(0, 0, 0)),
-                        Imgproc.FILLED, 8, 0);
-            }
-            // Blur.
-            int kernelSize = ((int)getMinimumDetailSize()
-                    .divide(pixelSize))|1;
-            Imgproc.GaussianBlur(image, image, new Size(kernelSize, kernelSize), 0);
-            if (LogUtils.isDebugEnabled()) {
-                try {
-                    File file = Configuration.get().createResourceFile(getClass(), "background-calibrate", ".png");
-                    Imgcodecs.imwrite(file.getAbsolutePath(), image);
-                }
-                catch (IOException e) {
-                    Logger.debug(e);
-                }
-            }
-            Imgproc.cvtColor(image, image, FluentCv.ColorCode.Bgr2HsvFull.getCode());
-            backgroundImageRows = image.rows();
-            backgroundImageCols = image.cols();
-            backgroundImageChannels = image.channels();
-            byte data[] = new byte[backgroundImageRows*backgroundImageCols*backgroundImageChannels];
-            image.get(0, 0, data);
-            image.release();
-            backgroundImages.add(data);
+    private void addBackgroundImage(ReferenceNozzle nozzle, BufferedImage image, Point center, Length pixelSize) {
+        if (getBackgroundCalibrationMethod() == BackgroundCalibrationMethod.None) {
+            return;
         }
+        if (!backgroundImages.isEmpty()
+                && (image.getWidth() != backgroundImageCols || image.getHeight() != backgroundImageRows)) {
+            throw new IllegalArgumentException("Camera image size changed during nozzle background calibration.");
+        }
+        int radius = -1;
+        ReferenceNozzleTip nozzleTip = nozzle.getCalibrationNozzleTip();
+        if (nozzleTip != null) {
+            Length minPartDiameter = nozzleTip.getMinPartDiameter()
+                    .subtract(nozzleTip.getMaxPickTolerance().multiply(2.0));
+            if (minPartDiameter.compareTo(getCalibrationTipDiameter()) < 0) {
+                minPartDiameter = getCalibrationTipDiameter();
+            }
+            radius = (int) Math.ceil(minPartDiameter.divide(pixelSize) * 0.5);
+        }
+        int kernelSize = ((int) getMinimumDetailSize().divide(pixelSize)) | 1;
+        BufferedImage prepared = NozzleBackgroundImage.maskAndBlur(image,
+                (int) Math.round(center.x), (int) Math.round(center.y), radius, kernelSize);
+        if (LogUtils.isDebugEnabled()) {
+            try {
+                File file = Configuration.get().createResourceFile(getClass(), "background-calibrate", ".png");
+                ImageIO.write(prepared, "png", file);
+            }
+            catch (IOException e) {
+                Logger.debug(e);
+            }
+        }
+        backgroundImageRows = image.getHeight();
+        backgroundImageCols = image.getWidth();
+        backgroundImages.add(NozzleBackgroundImage.toFullHsv(prepared));
     }
 
     protected synchronized void finishBackgroundCalibration(Camera camera, ReferenceNozzle nozzle) throws Exception {
+        finishBackgroundCalibration(nozzle, camera == null ? null : camera.getUnitsPerPixel().getLengthX());
+    }
+
+    private synchronized void finishBackgroundCalibration(ReferenceNozzle nozzle, Length pixelSize) throws Exception {
         try{
             backgroundCalibrationImages = new ArrayList<BufferedImage>();
             ReferenceNozzleTip nozzleTip = nozzle.getCalibrationNozzleTip();
-            if (nozzleTip != null 
-                    && backgroundImages.size() >= 3) {
+            if (nozzleTip != null && pixelSize != null && backgroundImages.size() >= 3) {
                 double t0 = NanosecondTime.getRuntimeSeconds();
                 double maskDiameterPixels = nozzleTip.getMaxPartDiameter()
                 .add(nozzleTip.getMaxPickTolerance().multiply(2.0))
-                        .divide(camera.getUnitsPerPixel().getLengthX())*0.5;
+                        .divide(pixelSize)*0.5;
                 int maskSq = (int)Math.pow(maskDiameterPixels, 2);
-                int rows = backgroundImageRows, cols = backgroundImageCols, ch = backgroundImageChannels;
+                int rows = backgroundImageRows, cols = backgroundImageCols, ch = 3;
                 if (getBackgroundCalibrationMethod() == BackgroundCalibrationMethod.BrightnessAndKeyColor) {
                     int histogramHueValue[] = new int[256*256];
                     int histogramMonochrome[] = new int[256];
