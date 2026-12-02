@@ -20,6 +20,7 @@ import org.jdesktop.beansbinding.AutoBinding.UpdateStrategy;
 import org.openpnp.Translations;
 import org.openpnp.gui.components.ComponentDecorators;
 import org.openpnp.gui.support.AbstractConfigurationWizard;
+import org.openpnp.gui.support.BottomCameraCalibrationDialog;
 import org.openpnp.gui.support.CameraItem;
 import org.openpnp.gui.support.LengthConverter;
 import org.openpnp.gui.support.MutableLocationProxy;
@@ -54,6 +55,12 @@ public class ReferenceNozzleCameraOffsetWizard extends AbstractConfigurationWiza
         this.nozzleMarkLocation = new MutableLocationProxy();
         nozzleMarkLocation.setLocation(new Location(nozzle.getHeadOffsets().getUnits()));
         this.nozzleOffsetLocation = new MutableLocationProxy();
+
+        JPanel bottomPanel = new JPanel(new java.awt.FlowLayout(java.awt.FlowLayout.LEADING));
+        JButton bottomOffset = new JButton(BottomCameraCalibrationDialog.text("NozzleOffset"));
+        bottomOffset.addActionListener(e -> BottomCameraCalibrationDialog.nozzleOffset(this, nozzle));
+        bottomPanel.add(bottomOffset);
+        contentPanel.add(bottomPanel);
 
         JPanel instructionPanel = new JPanel();
         instructionPanel.setBorder(new TitledBorder(null, Translations.getString(

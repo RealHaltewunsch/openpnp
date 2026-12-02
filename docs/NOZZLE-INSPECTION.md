@@ -27,11 +27,17 @@ Eine Meldung mit Fokus-Z, Mittelpunkt und Durchmesser gehört zur Prüfung eines
 
 ### Gemeinsame Arbeitshöhe und Maßstab der Bottom-Kamera messen
 
-Unter `Scripts → Vision → Measure_Bottom_Camera_Scale` messen, wenn die klassischen Bildtransformationen und der 2D-Maßstab aktiv sind. N045 auf N1 und N2 von Hand montieren, beide Düsen ohne Bauteil lassen und die Maschine homen. Den freigegebenen absoluten Z-Bereich in mm eingeben, beispielsweise `5;7`. Vor dem Start den gesamten Weg zur Bottom-Kamera einschließlich der gekoppelten Z-Achsen und des XY-Bereichs von ±0,5 mm an allen möglichen Messhöhen bestätigen.
+In **Machine Setup → Cameras → Bottom → General Configuration → Units Per Pixel** auf **Arbeitshöhe und Maßstab der Bottom-Kamera messen** klicken. Die Funktion verwendet klassische Bildtransformationen und den 2D-Maßstab. Der Menüeintrag unter **Scripts → Vision** ist eine Verknüpfung zu diesem Dialog. N045 auf N1 und N2 von Hand montieren, beide Düsen ohne Bauteil lassen und die Maschine homen. Den freigegebenen absoluten Z-Bereich in mm eingeben, beispielsweise `5;7`. Vor dem Start den gesamten Weg zur Bottom-Kamera einschließlich der gekoppelten Z-Achsen und des XY-Bereichs von ±0,5 mm an allen möglichen Messhöhen bestätigen.
 
-Das Skript misst die Bohrungsschärfe nacheinander für beide Düsen in 0,25-mm-Schritten. Es wählt eine gemeinsame Ebene, an der der schwächere der beiden relativ zum eigenen Maximum bewerteten Schärfewerte am besten ist. Beide Werte müssen dort mindestens 95 % ihres jeweiligen Maximums erreichen. Bei einem schwachen Fokus, einem Maximum am Rand oder fehlender gemeinsamer Schärfezone bleibt die Konfiguration erhalten.
+OpenPnP misst die Bohrungsschärfe nacheinander für beide Düsen in 0,25-mm-Schritten. Es wählt eine gemeinsame Ebene, an der der schwächere der beiden relativ zum eigenen Maximum bewerteten Schärfewerte am besten ist. Beide Werte müssen dort mindestens 95 % ihres jeweiligen Maximums erreichen. Bei einem schwachen Fokus, einem Maximum am Rand oder fehlender gemeinsamer Schärfezone bleibt die Konfiguration erhalten.
 
-An der gemeinsamen Höhe misst das Skript für beide Düsen die Bohrungsverschiebung bei ±0,5 mm in X und Y, prüft die Achsen und fährt auf Safe Z zurück. Die beiden Maßstabsmessungen müssen auf X und Y jeweils innerhalb von 5 % übereinstimmen. Nach **Ja** speichert OpenPnP ihre Mittelwerte unter **Units Per Pixel** und die gemeinsame Höhe unter **Default Working Plane**. Die beiden einzelnen Fokus-Z-Werte stehen im Log. Der Rundlauf wird weiter separat pro Düse und Tip kalibriert.
+An der gemeinsamen Höhe misst OpenPnP für beide Düsen die Bohrungsverschiebung bei ±0,5 mm in X und Y, prüft die Achsen und fährt auf Safe Z zurück. Die beiden Maßstabsmessungen müssen auf X und Y jeweils innerhalb von 5 % übereinstimmen. Nach **Ja** speichert OpenPnP ihre Mittelwerte unter **Units Per Pixel** und die gemeinsame Höhe unter **Default Working Plane**. Die beiden einzelnen Fokus-Z-Werte stehen im Log. Der Rundlauf wird weiter separat pro Düse und Tip kalibriert.
+
+### Düsen über der Bottom-Kamera zentrieren
+
+Nach der Messung von Arbeitshöhe und Maßstab **Machine Setup → Heads → Nozzles → N1 → Offset Wizard → XY-Versatz zur Bottom-Kamera messen** öffnen. Einen leeren N045 auf dieser Düse von Hand montieren. Die Bottom-Kamera anfahren und die Drehung über den gesamten Weg für beide gekoppelten Düsen freigeben. OpenPnP berechnet den XY-Versatz aus sechs gleichmäßig verteilten Winkeln auf der gespeicherten Arbeitshöhe und zieht die Düsen anschließend auf Safe Z zurück. Das Ergebnis bestätigen und für N2 wiederholen.
+
+Die Korrektur wird je Düse und Kamera gespeichert. Das Anfahren der Kameramitte und die Bauteilerkennung verwenden sie. Kopf-Offsets und das Drehen mit Rundlaufkompensation behalten ihre eigene Kalibrierung. Bei einem älteren Rundlaufmodell, das den statischen Versatz bereits in die Düsenbewegung einrechnet, verwendet OpenPnP diese vorhandene Korrektur und vermeidet eine Doppelkorrektur.
 
 ### Offline-Abnahme
 

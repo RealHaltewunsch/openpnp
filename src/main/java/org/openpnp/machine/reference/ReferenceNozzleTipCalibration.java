@@ -1257,6 +1257,12 @@ public class ReferenceNozzleTipCalibration extends AbstractModelObject {
 
     }
 
+    // Table and full-offset models already correct the stationary XY error in nozzle motion.
+    boolean compensatesStationaryOffsetInMotion(ReferenceNozzle nozzle) {
+        RunoutCompensation compensation = isEnabled() ? getRunoutCompensation(nozzle) : null;
+        return compensation != null && !(compensation instanceof ModelBasedRunoutNoOffsetCompensation);
+    }
+
     /*
      * The axis offset determined in runout calibration can be applied as a tool specific camera offset.
      */

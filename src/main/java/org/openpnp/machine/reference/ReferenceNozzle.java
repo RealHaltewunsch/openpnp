@@ -51,6 +51,7 @@ import org.openpnp.util.UiUtils;
 import org.pmw.tinylog.Logger;
 import org.simpleframework.xml.Attribute;
 import org.simpleframework.xml.Element;
+import org.simpleframework.xml.ElementMap;
 import org.simpleframework.xml.core.Persist;
 
 public class ReferenceNozzle extends AbstractNozzle implements HeadMountable {
@@ -72,6 +73,9 @@ public class ReferenceNozzle extends AbstractNozzle implements HeadMountable {
 
     @Element
     private Location headOffsets = new Location(LengthUnit.Millimeters);
+
+    @ElementMap(required = false)
+    private Map<String, Location> bottomCameraOffsets = new HashMap<>();
 
     @Attribute(required = false)
     private int pickDwellMilliseconds;
@@ -462,14 +466,31 @@ public class ReferenceNozzle extends AbstractNozzle implements HeadMountable {
         }
     }
 
+    public Location getBottomCameraOffset(Camera camera) {
+        return bottomCameraOffsets.get(camera.getId());
+    }
+
+    public void setBottomCameraOffset(Camera camera, Location offset) {
+        if (offset == null) {
+            bottomCameraOffsets.remove(camera.getId());
+        }
+        else {
+            bottomCameraOffsets.put(camera.getId(), offset.derive(null, null, 0.0, 0.0));
+        }
+    }
+
     @Override
     public Location getCameraToolCalibratedOffset(Camera camera) {
-        // Apply the axis offset from runout calibration here. 
         ReferenceNozzleTip calibrationNozzleTip = getCalibrationNozzleTip();
-        if (calibrationNozzleTip != null && calibrationNozzleTip.getCalibration().isCalibrated(this)) {
-            return calibrationNozzleTip.getCalibration().getCalibratedCameraOffset(this, camera);
+        var calibration = calibrationNozzleTip == null ? null : calibrationNozzleTip.getCalibration();
+        Location nozzleOffset = getBottomCameraOffset(camera);
+        if (nozzleOffset != null && camera.getLooking() == Looking.Up
+                && (calibration == null || !calibration.compensatesStationaryOffsetInMotion(this))) {
+            return nozzleOffset;
         }
-
+        if (calibration != null && calibration.isCalibrated(this)) {
+            return calibration.getCalibratedCameraOffset(this, camera);
+        }
         return new Location(camera.getUnitsPerPixel().getUnits());
     }
 

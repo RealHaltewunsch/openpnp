@@ -19,6 +19,7 @@ import org.openpnp.machine.reference.ReferenceNozzle;
 import org.openpnp.machine.reference.ReferenceNozzleTipCalibration;
 import org.openpnp.machine.reference.axis.ReferenceControllerAxis;
 import org.openpnp.machine.reference.axis.ReferenceMappedAxis;
+import org.openpnp.machine.reference.camera.BottomCameraCalibration;
 import org.openpnp.machine.reference.camera.SimulatedUpCamera;
 import org.openpnp.machine.reference.driver.NullDriver;
 import org.openpnp.model.Configuration;
@@ -27,6 +28,7 @@ import org.openpnp.model.LengthUnit;
 import org.openpnp.model.Location;
 import org.openpnp.spi.Axis;
 import org.openpnp.spi.Camera;
+import org.openpnp.spi.Locatable.LocationOption;
 import org.openpnp.util.VisionUtils;
 
 import com.google.gson.JsonObject;
@@ -224,54 +226,60 @@ class NozzleRunoutCaptureScriptTest {
 
             focusCamera.scaleNozzle = nozzle;
             focusCamera.scaleNozzle2 = other;
-            engine.put("scaleTestRange", "4,00;7,00");
-            engine.put("scaleTestApply", true);
+            var bottom = new BottomCameraCalibration(focusCamera);
+            var measured = machine.execute(() -> bottom.measureWorkingPlane(4, 7));
+            assertEquals(0.02, measured.x, 0.0005);
+            assertEquals(0.025, measured.y, 0.0005);
+            assertEquals(5.5, measured.z, 0.001);
+            assertEquals(measured.z, focusCamera.lastScaleCaptureZ, 0.001);
             machine.execute(() -> {
-                engine.eval("var measuredScale = " + source("Measure_Bottom_Camera_Scale.js"));
+                bottom.saveWorkingPlane(measured);
                 return null;
             });
-            assertEquals(0.02, ((Number) engine.eval("measuredScale[0]")).doubleValue(), 0.0005);
-            assertEquals(0.025, ((Number) engine.eval("measuredScale[1]")).doubleValue(), 0.0005);
-            double workingZ = ((Number) engine.eval("measuredScale[2]")).doubleValue();
-            assertEquals(5.5, workingZ, 0.001);
-            assertEquals(workingZ, focusCamera.lastScaleCaptureZ, 0.001);
-            assertEquals(workingZ, focusCamera.getDefaultZ().convertToUnits(LengthUnit.Millimeters).getValue(),
-                    0.001);
+            assertEquals(mm(measured.z), focusCamera.getDefaultZ());
             assertTrue(Files.readString(home.resolve("machine.xml")).contains("<default-z value=\"5.5\""));
             var oldPixelScale = focusCamera.getUnitsPerPixelPrimary();
             assertTrue(other.isInSafeZZone(other.getLocation().getLengthZ()));
 
             focusCamera.scaleFocusN2 = 7.5;
-            engine.put("scaleTestRange", "4;9");
-            Exception noOverlap = assertThrows(Exception.class, () -> machine.execute(() -> {
-                engine.eval(source("Measure_Bottom_Camera_Scale.js"));
-                return null;
-            }));
-            assertTrue(noOverlap.toString().contains("Keine gemeinsame Arbeitshöhe"), noOverlap.toString());
-            assertEquals(mm(workingZ), focusCamera.getDefaultZ());
+            Exception noOverlap = assertThrows(Exception.class,
+                    () -> machine.execute(() -> bottom.measureWorkingPlane(4, 9)));
+            assertTrue(noOverlap.toString().contains("No common working plane"), noOverlap.toString());
+            assertEquals(mm(measured.z), focusCamera.getDefaultZ());
             assertEquals(oldPixelScale, focusCamera.getUnitsPerPixelPrimary());
             focusCamera.scaleFocusN2 = 5.75;
 
-            engine.put("scaleTestRange", "5,25;7");
-            Exception boundary = assertThrows(Exception.class, () -> machine.execute(() -> {
-                engine.eval(source("Measure_Bottom_Camera_Scale.js"));
-                return null;
-            }));
-            assertTrue(boundary.toString().contains("Kein eindeutiger Fokus"), boundary.toString());
+            Exception boundary = assertThrows(Exception.class,
+                    () -> machine.execute(() -> bottom.measureWorkingPlane(5.25, 7)));
+            assertTrue(boundary.toString().contains("no clear focus"), boundary.toString());
+            focusCamera.reverseScaleX = true;
+            Exception mirrored = assertThrows(Exception.class,
+                    () -> machine.execute(() -> bottom.measureWorkingPlane(4, 7)));
+            assertTrue(mirrored.toString().contains("Camera axes must show +X"), mirrored.toString());
             assertEquals(oldPixelScale, focusCamera.getUnitsPerPixelPrimary());
             assertTrue(nozzle.isInSafeZZone(nozzle.getLocation().getLengthZ()));
             assertTrue(other.isInSafeZZone(other.getLocation().getLengthZ()));
 
-            engine.put("scaleTestRange", "4;7");
-            focusCamera.reverseScaleX = true;
-            Exception mirrored = assertThrows(Exception.class, () -> machine.execute(() -> {
-                engine.eval(source("Measure_Bottom_Camera_Scale.js"));
+            focusCamera.reverseScaleX = false;
+            focusCamera.centerTest = true;
+            Location leftOffset = machine.execute(() -> bottom.measureNozzleOffset(nozzle));
+            Location rightOffset = machine.execute(() -> bottom.measureNozzleOffset(other));
+            assertEquals(0.16, leftOffset.getX(), 0.01);
+            assertEquals(0.10, leftOffset.getY(), 0.01);
+            assertEquals(-0.12, rightOffset.getX(), 0.01);
+            assertEquals(0.175, rightOffset.getY(), 0.01);
+            var oldHeadOffsets = nozzle.getHeadOffsets();
+            machine.execute(() -> {
+                bottom.saveNozzleOffset(nozzle, leftOffset);
+                bottom.saveNozzleOffset(other, rightOffset);
                 return null;
-            }));
-            assertTrue(mirrored.toString().contains("Bildachsen stimmen nicht"), mirrored.toString());
-            assertEquals(oldPixelScale, focusCamera.getUnitsPerPixelPrimary());
-            assertTrue(nozzle.isInSafeZZone(nozzle.getLocation().getLengthZ()));
-            assertTrue(other.isInSafeZZone(other.getLocation().getLengthZ()));
+            });
+            assertEquals(oldHeadOffsets, nozzle.getHeadOffsets());
+            assertEquals(leftOffset, focusCamera.getLocation().subtract(focusCamera.getLocation(nozzle)));
+            assertEquals(rightOffset, focusCamera.getLocation().subtract(focusCamera.getLocation(other)));
+            assertEquals(0, nozzle.getCameraToolCalibratedOffset(machine.getDefaultHead().getDefaultCamera()).getX());
+            assertTrue(Files.readString(home.resolve("machine.xml")).contains("<bottom-camera-offsets"));
+
         }
         finally {
             machine.setEnabled(false);
@@ -287,6 +295,7 @@ class NozzleRunoutCaptureScriptTest {
         private ReferenceNozzle scaleNozzle2;
         private double scaleFocusN2 = 5.75;
         private boolean reverseScaleX;
+        private boolean centerTest;
         private double lastScaleCaptureZ;
 
         FocusTestCamera(ReferenceControllerAxis z) {
@@ -313,10 +322,26 @@ class NozzleRunoutCaptureScriptTest {
             if (scaleNozzle != null) {
                 boolean left = axisZ < 30;
                 lastScaleCaptureZ = left ? axisZ : 60 - axisZ;
-                Location delta = (left ? scaleNozzle : scaleNozzle2).getLocation().subtract(getLocation())
-                        .convertToUnits(LengthUnit.Millimeters);
+                ReferenceNozzle active = left ? scaleNozzle : scaleNozzle2;
+                Location pose = active.getLocation();
+                if (centerTest) {
+                    try {
+                        var raw = active.getMappedAxes(Configuration.get().getMachine());
+                        pose = active.toHeadMountableLocation(active.toTransformed(raw),
+                                LocationOption.SuppressDynamicCompensation);
+                    }
+                    catch (Exception e) {
+                        throw new IllegalStateException(e);
+                    }
+                }
+                Location delta = pose.subtract(getLocation()).convertToUnits(LengthUnit.Millimeters);
                 cx = 96 + (reverseScaleX ? -50 : 50) * delta.getX();
                 cy = 96 - 40 * delta.getY();
+                if (centerTest) {
+                    double radians = Math.toRadians(pose.getRotation());
+                    cx += (left ? 8 : -6) + 3 * Math.cos(radians);
+                    cy -= (left ? 4 : 7) + 3 * Math.sin(radians);
+                }
                 boreRadius = 10;
             }
             for (int y = 0; y < image.getHeight(); y++) {
@@ -331,12 +356,6 @@ class NozzleRunoutCaptureScriptTest {
                 }
             }
             return image;
-        }
-    }
-
-    private String source(String name) throws Exception {
-        try (var stream = getClass().getResourceAsStream("/scripts/Vision/" + name)) {
-            return new String(stream.readAllBytes(), StandardCharsets.UTF_8);
         }
     }
 

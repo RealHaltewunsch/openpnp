@@ -45,6 +45,7 @@ import org.openpnp.gui.components.CameraView;
 import org.openpnp.gui.components.ComponentDecorators;
 import org.openpnp.gui.support.AbstractConfigurationWizard;
 import org.openpnp.gui.support.ActuatorsComboBoxModel;
+import org.openpnp.gui.support.BottomCameraCalibrationDialog;
 import org.openpnp.gui.support.DoubleConverter;
 import org.openpnp.gui.support.Helpers;
 import org.openpnp.gui.support.Icons;
@@ -90,6 +91,7 @@ public class CameraConfigurationWizard extends AbstractConfigurationWizard {
             "CameraConfigurationWizard.upLookingCalibrationInstructions"); //$NON-NLS-1$
 
     protected Location measurementLocation;
+    private final JButton measureBottomPlane = new JButton(BottomCameraCalibrationDialog.text("WorkingPlane"));
 
     public CameraConfigurationWizard(AbstractBroadcastingCamera camera) {
         AbstractMachine machine = (AbstractMachine) Configuration.get()
@@ -303,6 +305,8 @@ public class CameraConfigurationWizard extends AbstractConfigurationWizard {
                 FormSpecs.DEFAULT_ROWSPEC,
                 FormSpecs.RELATED_GAP_ROWSPEC,
                 FormSpecs.DEFAULT_ROWSPEC,
+                FormSpecs.RELATED_GAP_ROWSPEC,
+                FormSpecs.DEFAULT_ROWSPEC,
                 FormSpecs.UNRELATED_GAP_ROWSPEC,
                 RowSpec.decode("default:grow"),
                 FormSpecs.RELATED_GAP_ROWSPEC,}));
@@ -427,13 +431,21 @@ public class CameraConfigurationWizard extends AbstractConfigurationWizard {
         btnCaptureToolZ = new JButton(captureToolZAction);
         panelUpp.add(btnCaptureToolZ, "12, 12");
 
+        measureBottomPlane.addActionListener(e -> {
+            applyAction.actionPerformed(null);
+            BottomCameraCalibrationDialog.workingPlane(this, (ReferenceCamera) camera);
+        });
+        measureBottomPlane.setVisible(camera instanceof ReferenceCamera && camera.getHead() == null
+                && camera.getLooking() == Camera.Looking.Up);
+        panelUpp.add(measureBottomPlane, "2, 14, 13, 1, left, default");
+
         panelCal = new JPanel();
         panelCal.setName("Units Per Pixel Calibration Tool");
         panelCal.setBorder(new TitledBorder(UIManager.getBorder("TitledBorder.border"),
                 Translations.getString(
                         "CameraConfigurationWizard.CalibrateInstructionsPanel.Border.title"), //$NON-NLS-1$
                 TitledBorder.LEADING, TitledBorder.TOP, null));
-        panelUpp.add(panelCal, "2, 14, 13, 1, fill, fill");
+        panelUpp.add(panelCal, "2, 16, 13, 1, fill, fill");
         panelCal.setLayout(new FormLayout(new ColumnSpec[] {
                 FormSpecs.RELATED_GAP_COLSPEC,
                 FormSpecs.DEFAULT_COLSPEC,
@@ -477,8 +489,11 @@ public class CameraConfigurationWizard extends AbstractConfigurationWizard {
     private void adaptDialog() {
         boolean enable3D = enableUnitsPerPixel3D.isSelected();
         boolean lookingDown = (lookingCb.getSelectedItem() == Camera.Looking.Down);
-        lblDefaultWorkingPlane.setVisible(enable3D && lookingDown);
-        textFieldDefaultZ.setVisible(enable3D && lookingDown);
+        boolean fixedBottom = !lookingDown && camera instanceof ReferenceCamera && camera.getHead() == null;
+        lblDefaultWorkingPlane.setVisible((enable3D && lookingDown) || fixedBottom);
+        textFieldDefaultZ.setVisible((enable3D && lookingDown) || fixedBottom);
+        measureBottomPlane.setVisible(fixedBottom);
+        measureBottomPlane.setEnabled(enableUnitsPerPixel3D.isEnabled() && !enable3D);
         btnCaptureToolZ.setVisible(enable3D && lookingDown);
         lblUppInstructions.setText(enable3D ? 
                 (lookingDown ? downLookingCalibrationInstructions
@@ -517,6 +532,7 @@ public class CameraConfigurationWizard extends AbstractConfigurationWizard {
         }
         advancedCalWarning.setVisible(overriddenClassicTransforms);
         advancedCalWarning.setEnabled(overriddenClassicTransforms);
+        measureBottomPlane.setEnabled(!overriddenClassicTransforms && !enableUnitsPerPixel3D.isSelected());
     }
 
     @Override
