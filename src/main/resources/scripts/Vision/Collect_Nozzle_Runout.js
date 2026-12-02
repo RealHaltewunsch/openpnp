@@ -58,16 +58,13 @@
     var input = offline ? String(runoutTestInput) : null;
     if (!offline) onUi(function () {
         input = Dialog.showInputDialog(gui, 'Runout capture: N1, then N2.\n'
-            + 'Enter the tip label shared by both nozzles (bare if both have no tip), then the absolute tool Z in mm.\n'
-            + 'Format: N24;8 or bare;9. No default Z. Decimal comma or point is accepted.');
+            + 'Enter the tip label shared by both nozzles (e.g. N24 or bare).\n'
+            + 'Focus is measured separately for each nozzle within Z = 1 to 10 mm.');
     });
     if (input === null) return;
-    var fields = String(input).split(';');
-    requireThat(fields.length === 2 && fields[0].trim() !== '' && fields[1].trim() !== '',
-        'Enter a tip label and a fixed Z, separated by a semicolon.');
-    var tipLabel = fields[0].trim();
-    var z = Number(fields[1].trim().replace(',', '.'));
-    requireThat(isFinite(z), 'Invalid inspection Z in mm.');
+    var tipLabel = String(input).trim();
+    requireThat(tipLabel !== '', 'Enter the tip label.');
+    var minZ = 1, maxZ = 10, fineStep = 0.25;
 
     function pose(location) {
         var p = location.convertToUnits(MM);
@@ -123,17 +120,23 @@
             'Configured C range is shorter than 360 degrees. No motion started.');
         var start = (lo + hi) / 2 - 180;
         // Match nozzle calibration: use the common camera center, without a tool-specific camera offset.
-        var base = camera.getLocation().convertToUnits(MM).derive(null, null, z, start);
-        var firstRaw = toRaw(nozzle, base);
-        var translation = firstRaw.byType(Axis.X, Axis.Y, Axis.Z);
-        var samples = [];
-        for (var index = 0; index <= 12; index++) {
-            var location = base.derive(null, null, null, start + 30 * index);
-            var raw = toRaw(nozzle, location);
-            validate(nozzle, raw, location);
-            requireThat(translation.matches(raw.byType(Axis.X, Axis.Y, Axis.Z)),
-                'C changes the mapped X/Y/Z coordinates. A fixed-position sweep is unavailable.');
-            samples.push({ location: location, raw: raw });
+        var base = camera.getLocation().convertToUnits(MM).derive(null, null, minZ, start);
+        var planes = {};
+        // Validate every possible final sweep as well as the focus probes before either nozzle moves.
+        for (var z = minZ; z <= maxZ; z += fineStep) {
+            var samples = [];
+            var translation = null;
+            for (var index = 0; index <= 12; index++) {
+                var location = base.derive(null, null, z, start + 30 * index);
+                var raw = toRaw(nozzle, location);
+                validate(nozzle, raw, location);
+                var xyz = raw.byType(Axis.X, Axis.Y, Axis.Z);
+                if (translation === null) translation = xyz;
+                requireThat(translation.matches(xyz),
+                    'C changes the mapped X/Y/Z coordinates. A fixed-position sweep is unavailable.');
+                samples.push({ location: location, raw: raw });
+            }
+            planes[z] = samples;
         }
         var safeZ = nozzle.getEffectiveSafeZ();
         requireThat(safeZ !== null, 'Selected nozzle has no configured Safe Z.');
@@ -149,8 +152,77 @@
                 'Camera approach does not put ' + tool.getName() + ' in its Safe Z zone.');
         }
 
-        return { nozzle: nozzle, base: base, start: start, samples: samples, safeRaw: safeRaw,
+        return { nozzle: nozzle, start: start, planes: planes, safeRaw: safeRaw,
             rotationAxis: cAxis };
+    }
+
+    // Like OpenPnP autofocus, rank strong local edges near the image center.
+    // Use the green channel and a fixed crop so changing Z does not change the sampled area.
+    function focusScore(image) {
+        var diameter = Math.floor(Math.min(image.getWidth(), image.getHeight()) * 0.44);
+        requireThat(diameter >= 16, 'Camera image is too small for autofocus.');
+        var side = diameter + 1;
+        var pixels = image.getRGB(Math.floor((image.getWidth() - side) / 2),
+            Math.floor((image.getHeight() - side) / 2), side, side, null, 0, side);
+        var histogram = [];
+        for (var bin = 0; bin <= 361; bin++) histogram.push(0);
+        var radius = diameter / 2;
+        for (var y = 0; y < diameter; y++) {
+            for (var x = 0; x < diameter; x++) {
+                if ((x - radius) * (x - radius) + (y - radius) * (y - radius) > radius * radius) continue;
+                var i = y * side + x;
+                var green = (pixels[i] >>> 8) & 255;
+                var dx = green - ((pixels[i + 1] >>> 8) & 255);
+                var dy = green - ((pixels[i + side] >>> 8) & 255);
+                histogram[Math.round(Math.sqrt(dx * dx + dy * dy))]++;
+            }
+        }
+        var rank = Math.max(12, Math.floor(Math.pow(diameter, 1.3) / 10));
+        for (var edge = histogram.length - 1; edge >= 0; edge--) {
+            rank -= histogram[edge];
+            if (rank <= 0) return edge;
+        }
+        return 0;
+    }
+
+    function capture() {
+        var image;
+        try {
+            camera.actuateLightBeforeCapture(null);
+            image = camera.settleAndCapture(Settle);
+        }
+        finally { camera.actuateLightAfterCapture(); }
+        ready();
+        requireThat(image !== null, 'Bottom camera returned no image.');
+        return image;
+    }
+
+    function findFocus(sweep, summary, speed) {
+        var nozzle = sweep.nozzle;
+        var scores = summary.focus_scores;
+        var best = null, lowest = Infinity;
+        function probe(z) {
+            var target = sweep.planes[z][0].raw;
+            move(nozzle, target, speed);
+            var first = focusScore(capture());
+            var second = focusScore(capture());
+            requireThat(target.matches(nozzle.getMappedAxes(machine)), 'Axis position changed during autofocus.');
+            var sample = { z_mm: z, score: (first + second) / 2, frame_scores: [first, second] };
+            scores.push(sample);
+            lowest = Math.min(lowest, sample.score);
+            if (best === null || sample.score > best.score) best = sample;
+        }
+        for (var z = minZ; z <= maxZ; z++) probe(z);
+        requireThat(best.score >= 8 && best.score - lowest >= best.score * 0.05,
+            'No distinct focus peak for ' + nozzle.getName() + '. Check the camera image and lighting.');
+        var coarseZ = best.z_mm;
+        for (var fineZ = Math.max(minZ, coarseZ - 1); fineZ <= Math.min(maxZ, coarseZ + 1); fineZ += fineStep) {
+            if (fineZ % 1 !== 0) probe(fineZ);
+        }
+        requireThat(!scores.some(function (sample) {
+            return (sample.z_mm === minZ || sample.z_mm === maxZ) && sample.score >= best.score;
+        }), 'Best focus for ' + nozzle.getName() + ' is at the search boundary. Verify the safe Z range before retrying.');
+        return best.z_mm;
     }
 
     function run() {
@@ -163,7 +235,7 @@
         var label = 'Confirm physical tip: ' + tipLabel + ' on both N1 and N2.\n'
             + 'Both nozzles must be free of parts. Check both tools and cables throughout the linked Z travel,\n'
             + 'the approach to the bottom camera, and the full forward and reverse C sweep.\n'
-            + 'Fixed Z = ' + z + ' mm. ' + sweeps.map(function (sweep) {
+            + 'Autofocus scans absolute Z = 1 to 10 mm per nozzle. Confirm the full range is clear.\n' + sweeps.map(function (sweep) {
                 return sweep.nozzle.getName() + ': C = ' + sweep.start + ' to ' + (sweep.start + 360) + ' degrees';
             }).join('; ') + '. Start 52 captures?';
         if (!offline) {
@@ -182,7 +254,9 @@
         var parameters = { settle_option: 'Settle', light: 'configured camera default',
             motion_speed: speed, capture: 'full OpenPnP camera image, lossless PNG',
             dynamic_nozzle_compensation: 'suppressed', static_machine_transforms: 'applied',
-            axis_linear_units: String(AxesLocation.getUnits()), step_deg: 30, repeats: 2 };
+            axis_linear_units: String(AxesLocation.getUnits()), step_deg: 30, repeats: 2,
+            autofocus: { metric: 'central green-channel edge-strength quantile', min_z_mm: minZ,
+                max_z_mm: maxZ, coarse_step_mm: 1, fine_step_mm: fineStep, frames_per_plane: 2 } };
         if (camera instanceof ReferenceCamera) {
             parameters.camera_rotation_deg = camera.getRotation();
             parameters.camera_flip_x = camera.isFlipX();
@@ -193,13 +267,13 @@
             parameters.camera_settle_ms = camera.getSettleTimeMs();
             parameters.camera_settle_timeout_ms = camera.getSettleTimeoutMs();
         }
-        var session = { schema: 2, session_id: id, status: 'running', frames_written: 0,
+        var session = { schema: 3, session_id: id, status: 'running', frames_written: 0,
             started_at_utc: String(Instant.now()), camera_id: cameraId, camera_name: String(camera.getName()),
             tip_label: tipLabel, state: tipLabel.toLowerCase() === 'bare' ? 'bare_nozzle' : 'empty_tip',
-            label_source: 'operator', fixed_z_mm: z, part_present: false, capture_parameters: parameters,
+            label_source: 'operator', part_present: false, capture_parameters: parameters,
             nozzles: sweeps.map(function (sweep) {
                 return { nozzle_id: String(sweep.nozzle.getId()), nozzle_name: String(sweep.nozzle.getName()),
-                    fixed_pose_mm_deg: pose(sweep.base), start_deg: sweep.start, end_deg: sweep.start + 360,
+                    focus_scores: [], start_deg: sweep.start, end_deg: sweep.start + 360,
                     frames_written: 0 };
             }) };
         var writer = Files.newBufferedWriter(new File(folder, 'frames.jsonl').toPath(), UTF8);
@@ -221,19 +295,17 @@
                         'Head did not reach Safe Z for ' + currentTool.getName());
                 }
                 move(nozzle, sweep.safeRaw, speed);
+                var focusZ = findFocus(sweep, summary, speed);
+                var samples = sweep.planes[focusZ];
+                summary.focus_z_mm = focusZ;
+                summary.fixed_pose_mm_deg = pose(samples[0].location);
+                saveSession();
                 for (var repetition = 1; repetition <= 2; repetition++) {
-                    for (var step = 0; step < sweep.samples.length; step++) {
-                        var sample = sweep.samples[repetition === 1 ? step : sweep.samples.length - 1 - step];
-                        var actual = move(nozzle, sample.raw, speed);
-                        var image;
-                        try {
-                            camera.actuateLightBeforeCapture(null);
-                            image = camera.settleAndCapture(Settle);
-                        }
-                        finally { camera.actuateLightAfterCapture(); }
-                        ready();
-                        requireThat(image !== null, 'Bottom camera returned no image.');
-                        actual = nozzle.getMappedAxes(machine);
+                    for (var step = 0; step < samples.length; step++) {
+                        var sample = samples[repetition === 1 ? step : samples.length - 1 - step];
+                        move(nozzle, sample.raw, speed);
+                        var image = capture();
+                        var actual = nozzle.getMappedAxes(machine);
                         requireThat(sample.raw.matches(actual), 'Axis position changed during capture.');
                         var size = [image.getWidth(), image.getHeight()];
                         if (!session.size_px) session.size_px = size;
@@ -246,8 +318,8 @@
                             nozzle_id: summary.nozzle_id, nozzle_name: summary.nozzle_name, tip_label: tipLabel,
                             state: session.state, part_present: false, repetition: repetition,
                             direction: repetition === 1 ? 'forward' : 'reverse', index_in_repetition: step,
-                            returned_to_start: repetition === 2 && step === sweep.samples.length - 1,
-                            size_px: size,
+                            returned_to_start: repetition === 2 && step === samples.length - 1,
+                            size_px: size, focus_z_mm: focusZ,
                             commanded_mm_deg: pose(sample.location), reported_mm_deg: pose(fromRaw(nozzle, actual, true)),
                             reported_openpnp_tool_mm_deg: pose(fromRaw(nozzle, actual, false)),
                             commanded_axes: axisValues(sample.raw), reported_axes: axisValues(actual),
@@ -273,7 +345,9 @@
             session.finished_at_utc = String(Instant.now());
             try { saveSession(); } finally { writer.close(); }
         }
-        if (!offline) onUi(function () { Dialog.showMessageDialog(gui, '52 PNGs saved in:\n' + folder); });
+        if (!offline) onUi(function () { Dialog.showMessageDialog(gui, '52 PNGs saved in:\n' + folder + '\n' + session.nozzles.map(function (nozzle) {
+            return nozzle.nozzle_name + ': focus Z = ' + nozzle.focus_z_mm + ' mm';
+        }).join('\n')); });
     }
 
     if (offline) run();

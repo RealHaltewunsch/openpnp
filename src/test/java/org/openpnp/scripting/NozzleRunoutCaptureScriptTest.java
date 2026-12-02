@@ -2,6 +2,7 @@ package org.openpnp.scripting;
 
 import static org.junit.jupiter.api.Assertions.*;
 
+import java.awt.image.BufferedImage;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -25,6 +26,7 @@ import org.openpnp.model.Length;
 import org.openpnp.model.LengthUnit;
 import org.openpnp.model.Location;
 import org.openpnp.spi.Axis;
+import org.openpnp.spi.Camera;
 import org.openpnp.util.VisionUtils;
 
 import com.google.gson.JsonObject;
@@ -38,7 +40,7 @@ class NozzleRunoutCaptureScriptTest {
         Configuration.get().load();
         var machine = (ReferenceMachine) Configuration.get().getMachine();
         var nozzle = (ReferenceNozzle) machine.getDefaultHead().getDefaultNozzle();
-        ((SimulatedUpCamera) VisionUtils.getBottomVisionCamera()).setSettleTimeMs(0);
+
         ((NullDriver) machine.getDefaultDriver()).setFeedRateMmPerMinute(0);
         for (var axis : machine.getAxes()) {
             if (axis instanceof ReferenceControllerAxis) {
@@ -52,6 +54,10 @@ class NozzleRunoutCaptureScriptTest {
             machine.setEnabled(true);
             machine.home();
             var z = (ReferenceControllerAxis) nozzle.getMappedAxes(machine).getAxis(Axis.Type.Z);
+            var focusCamera = new FocusTestCamera(z);
+            focusCamera.setLooking(Camera.Looking.Up);
+            machine.removeCamera(VisionUtils.getBottomVisionCamera());
+            machine.addCamera(focusCamera);
             z.setSafeZoneLowEnabled(true);
             z.setSafeZoneHighEnabled(true);
             z.setSafeZoneLow(mm(28));
@@ -93,7 +99,7 @@ class NozzleRunoutCaptureScriptTest {
             engine.put("config", Configuration.get());
             engine.put("machine", machine);
             engine.put("gui", null);
-            engine.put("runoutTestInput", "N24;8,0");
+            engine.put("runoutTestInput", "N24");
             var before = nozzle.getMappedAxes(machine);
             assertThrows(ScriptException.class, () -> machine.execute(() -> {
                 eval(engine);
@@ -125,6 +131,10 @@ class NozzleRunoutCaptureScriptTest {
             List<String> frames = Files.readAllLines(output.resolve("frames.jsonl"));
             assertEquals(52, frames.size());
             for (int group = 0; group < 2; group++) {
+                double expectedFocus = group == 0 ? 5.25 : 7.5;
+                JsonObject summary = summaries.get(group).getAsJsonObject();
+                assertEquals(expectedFocus, summary.get("focus_z_mm").getAsDouble(), 0.001);
+                assertEquals(16, summary.getAsJsonArray("focus_scores").size());
                 JsonObject first = json(frames.get(group * 26));
                 JsonObject origin = first.getAsJsonObject("reported_mm_deg");
                 double firstX = origin.get("x").getAsDouble();
@@ -135,7 +145,7 @@ class NozzleRunoutCaptureScriptTest {
                     assertEquals(i < 13 ? -180 + 30 * i : 180 - 30 * (i - 13), pose.get("rotation").getAsDouble(), 0.001);
                     assertEquals(firstX, pose.get("x").getAsDouble(), 0.001);
                     assertEquals(firstY, pose.get("y").getAsDouble(), 0.001);
-                    assertEquals(8, pose.get("z").getAsDouble(), 0.001);
+                    assertEquals(expectedFocus, pose.get("z").getAsDouble(), 0.001);
                     assertEquals(group == 0 ? "N1" : "N2", frame.get("nozzle_name").getAsString());
                     assertEquals("N24", frame.get("tip_label").getAsString());
                     assertEquals(i < 13 ? 1 : 2, frame.get("repetition").getAsInt());
@@ -154,6 +164,29 @@ class NozzleRunoutCaptureScriptTest {
         finally {
             machine.setEnabled(false);
             machine.close();
+        }
+    }
+
+    public static class FocusTestCamera extends SimulatedUpCamera {
+        private final ReferenceControllerAxis z;
+
+        FocusTestCamera(ReferenceControllerAxis z) {
+            this.z = z;
+        }
+
+        @Override
+        public BufferedImage settleAndCapture(Camera.SettleOption option) {
+            double axisZ = z.getLengthCoordinate().convertToUnits(LengthUnit.Millimeters).getValue();
+            double distance = axisZ < 30 ? Math.abs(axisZ - 5.25) : Math.abs(60 - axisZ - 7.5);
+            double edgeStrength = Math.max(12, 140 - 60 * distance);
+            var image = new BufferedImage(128, 128, BufferedImage.TYPE_INT_RGB);
+            for (int x = 0; x < image.getWidth(); x++) {
+                int value = (int) Math.max(0, Math.min(255, 128 + (x - 64) * edgeStrength));
+                for (int y = 0; y < image.getHeight(); y++) {
+                    image.setRGB(x, y, value * 0x010101);
+                }
+            }
+            return image;
         }
     }
 

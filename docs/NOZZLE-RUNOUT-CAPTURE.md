@@ -1,15 +1,21 @@
 # Fotos für die Rundlaufmessung
 
-`Collect_Nozzle_Runout.js` erfasst N1 und N2 nacheinander über der Bottom-Kamera. Während der Aufnahme jeder Düse bleiben XY und die gewählte absolute Prüf-Z-Höhe konstant. Montiere auf beiden Düsen dieselbe Tip-Bauform von Hand oder lass beide Werkzeugaufnahmen nackt. Pro Düse gibt es zwei Durchgänge mit je 13 Positionen im 30°-Raster einschließlich beider Endpunkte. Der erste fährt 360° vorwärts, der zweite denselben Bereich zurück. Das letzte Bild jeder Düse wird am exakten Startwinkel aufgenommen. Ein gemeinsamer Lauf enthält 52 Bilder. Der Wendepunkt ist in beiden Durchgängen enthalten.
+`Collect_Nozzle_Runout.js` erfasst N1 und N2 nacheinander über der Bottom-Kamera. Während der Aufnahme jeder Düse bleiben XY und die automatisch gefundene Prüf-Z-Höhe konstant. Montiere auf beiden Düsen dieselbe Tip-Bauform von Hand oder lass beide Werkzeugaufnahmen nackt. Pro Düse gibt es zwei Durchgänge mit je 13 Positionen im 30°-Raster einschließlich beider Endpunkte. Der erste fährt 360° vorwärts, der zweite denselben Bereich zurück. Das letzte Bild jeder Düse wird am exakten Startwinkel aufgenommen. Ein gemeinsamer Lauf enthält 52 Bilder. Der Wendepunkt ist in beiden Durchgängen enthalten.
 
 ## Beaufsichtigter Start
 
 1. Starte in OpenPnP **Scripts → Vision → Collect_Nozzle_Runout**. Für eine manuelle Installation kopiere [Collect_Nozzle_Runout.js](../src/main/resources/scripts/Vision/Collect_Nozzle_Runout.js) in `%USERPROFILE%\.openpnp2\scripts\Vision\`.
 2. Aktiviere und home die Maschine wie gewohnt, überprüfe beide Düsen physisch auf Bauteile. Für die nackte Werkzeugaufnahme verwende das Label `bare`.
-3. Gib das gemeinsame Tip-Label und eine für beide Düsen vor Ort geprüfte **absolute Werkzeughöhe in mm** einmal ein, etwa `N24;8` oder `bare;9`. Das Skript hat keine voreingestellte Prüfhöhe. Prüfe vor der Bestätigung den freien Anfahrweg, die gesamte C-Drehung einschließlich Kabeln und den Z-Hub der gegenläufig gekoppelten anderen Düse. Die im Dialog genannten C-Endpunkte gelten für beide Richtungen.
+3. Gib nur das gemeinsame Tip-Label ein, etwa `N24` oder `bare`. Prüfe vor der Bestätigung den freien Anfahrweg, den gesamten Suchbereich von **Z 1 bis 10 mm** für beide gegenläufig gekoppelten Düsen sowie die C-Drehung einschließlich Kabeln. Die im Dialog genannten C-Endpunkte gelten für beide Richtungen.
 4. Überwache den Lauf. Bei einem Fehler endet er am letzten erreichten Zustand. Prüfe die Maschine vor weiteren Bewegungen. Halte zum sofortigen Stoppen die reguläre Maschinenabschaltung bereit.
 
 Vor der ersten Bewegung prüft das Skript für beide Düsen alle Fotopositionen und die Position über der Kamera auf Safe Z. Das Skript verlangt eine abgebildete C-Steuerungsachse ohne Wrap-Around. Wenn die konfigurierten Winkelgrenzen weniger als 360° erlauben, bricht es vor der Bewegung ab. Die Anfahrt nutzt die Safe-Z-Funktion des gesamten Kopfes. Vor der XY-Anfahrt müssen beide Düsen in ihren Safe-Z-Bereichen liegen. Nach jeder Serie hebt das Skript am Startwinkel wieder auf Safe Z an. Die mechanische Freigängigkeit gegenüber Kamera, Werkzeugen und Kabeln muss vor Ort geprüft werden.
+
+## Autofokus
+
+Am Startwinkel jeder Düse bewertet das Skript die Kantenstärke im mittleren Bildbereich der Bottom-Kamera. Es prüft zunächst Z 1–10 mm in 1-mm-Schritten, danach die Umgebung des besten Messpunkts in 0,25-mm-Schritten. Pro Höhe mittelt es die Schärfewertung aus zwei Aufnahmen. Das Skript wählt den besten gemessenen Punkt für die gesamte Winkelserie dieser Düse und ändert Z während der Rundlaufmessung nicht. Ein schwacher oder flacher Schärfeverlauf sowie ein Maximum am Rand des Suchbereichs führen zum Abbruch. Die automatische Bewertung nutzt starke Kanten im Bildausschnitt. Reflexe können beeinflussen, welche Kante die Bewertung bestimmt.
+
+`session.json` enthält pro Düse die geprüften Höhen, ihre Schärfewerte und die gewählte Höhe `focus_z_mm`. Die 52 gespeicherten PNGs gehören zur Rundlaufmessung. Die Fokusproben werden als Messwerte protokolliert.
 
 ## Kompensation und Auswertung
 
@@ -19,4 +25,4 @@ Unter `%USERPROFILE%\.openpnp2\vision-data\runout-<ID>\` liegen die verlustfreie
 
 Prüfe zuerst den Sitzungsstatus `completed` und 52 PNGs im gemeinsamen Ordner. `session.json` enthält den Winkelbereich und Bildzähler je Düse. Gruppiere `frames.jsonl` nach `nozzle_id` und prüfe pro Gruppe 26 Bilder sowie konstante X/Y/Z-Achswerte. Der letzte Datensatz jeder Gruppe muss `returned_to_start=true` und dieselben gemeldeten Achskoordinaten wie der erste haben. Öffne anschließend die PNGs mit `ImageRead` und `DetectNozzleEdge` wie in der [Düsenprüfung](NOZZLE-INSPECTION.md) beschrieben. Verwende für die gewählte Höhe und Kontur dasselbe Suchfenster für alle Winkel. Vergleiche die gemessene Kreismitte bei gleichen Winkeln zwischen Hin- und Rückfahrt und die Mitte des letzten Bilds mit der des ersten. Daraus lassen sich richtungsabhängige Abweichungen und Rückkehrfehler von der winkelabhängigen Bewegung der Kontur unterscheiden. Millimeterwerte benötigen eine geprüfte Skalierung an der Messebene.
 
-Der Offline-Test verwendet die OpenPnP-Testmaschine mit NullDriver und simulierter Kamera. Er prüft die Ablehnung eines eingeschränkten C-Bereichs, die Aufnahmen trotz vorhandener Testkompensation, die Rückkehr zum Startwinkel und die Rückfahrt auf Safe Z bei gegenläufig gekoppelten Düsen. Die erste physische Fahrt steht noch aus.
+Der Offline-Test verwendet die OpenPnP-Testmaschine mit NullDriver und simulierter Kamera. Er prüft die Ablehnung eines eingeschränkten C-Bereichs, zwei unterschiedliche Fokuslagen zwischen den groben Rasterpunkten, die Aufnahmen trotz vorhandener Testkompensation, die Rückkehr zum Startwinkel und die Rückfahrt auf Safe Z bei gegenläufig gekoppelten Düsen. Die erste physische Fahrt steht noch aus.
