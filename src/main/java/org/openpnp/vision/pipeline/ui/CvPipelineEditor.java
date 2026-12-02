@@ -34,6 +34,7 @@ import org.openpnp.vision.pipeline.stages.DetectEdgesLaplacian;
 import org.openpnp.vision.pipeline.stages.DetectEdgesRobertsCross;
 import org.openpnp.vision.pipeline.stages.DetectFixedCirclesHough;
 import org.openpnp.vision.pipeline.stages.DetectLinesHough;
+import org.openpnp.vision.pipeline.stages.DetectNozzleEdge;
 import org.openpnp.vision.pipeline.stages.DetectRectangleHough;
 import org.openpnp.vision.pipeline.stages.DetectRectlinearSymmetry;
 import org.openpnp.vision.pipeline.stages.DilateModel;
@@ -116,6 +117,7 @@ public class CvPipelineEditor extends JPanel {
         registerStageClass(CreateModelTemplateImage.class);
         registerStageClass(CreateShapeTemplateImage.class);
         registerStageClass(DetectCirclesHough.class);
+        registerStageClass(DetectNozzleEdge.class);
         registerStageClass(DetectLinesHough.class);
         registerStageClass(DetectRectangleHough.class);
         registerStageClass(DetectEdgesCanny.class);
