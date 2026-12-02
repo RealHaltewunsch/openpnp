@@ -11,11 +11,13 @@
     var Suppress = Java.type('org.openpnp.spi.Locatable$LocationOption').SuppressDynamicCompensation;
     var Still = Java.type('org.openpnp.spi.MotionPlanner$CompletionType').WaitForStillstand;
     var Focus = Java.type('org.openpnp.vision.NozzleBoreFocus');
+    var Logger = Java.type('org.pmw.tinylog.Logger');
     var ReferenceCamera = Java.type('org.openpnp.machine.reference.camera.ReferenceCamera');
     var camera = Java.type('org.openpnp.util.VisionUtils').getBottomVisionCamera();
     var head = machine.getDefaultHead();
     var planner = machine.getMotionPlanner();
-    var z = 6, step = 0.5;
+    var suggestedZ = 6, step = 0.5;
+    var z;
     var title = 'Bottom-Kamera: Maßstab prüfen';
     var nozzle = null;
     var tools = head.getNozzles().iterator();
@@ -72,7 +74,7 @@
         requireThat(target.matches(actual), 'Achsposition hat sich während der Aufnahme geändert.');
         requireThat(image !== null, 'Die Bottom-Kamera lieferte kein Bild.');
         var bore = Focus.measure(image, 'N045');
-        requireThat(bore !== null, 'N045-Bohrung bei Z 6 mm nicht eindeutig erkannt.');
+        requireThat(bore !== null, 'N045-Bohrung bei Z ' + z + ' mm nicht eindeutig erkannt.');
         return { x: bore.x, y: bore.y, width: image.getWidth(), height: image.getHeight(),
             position: nozzle.toHeadMountableLocation(nozzle.toTransformed(actual), Suppress).convertToUnits(MM) };
     }
@@ -141,7 +143,7 @@
         if (gui !== null) {
             var apply;
             onUi(function () {
-                apply = Dialog.showConfirmDialog(gui, 'Z 6 mm. Bildachsen geprüft.\nX: ' + x.toFixed(6)
+                apply = Dialog.showConfirmDialog(gui, 'Z ' + z + ' mm. Bildachsen geprüft.\nX: ' + x.toFixed(6)
                     + ' mm/px\nY: ' + y.toFixed(6) + ' mm/px\n\nAls 2D-Kameramaßstab übernehmen und Konfiguration speichern?',
                     title, Dialog.YES_NO_OPTION) === Dialog.YES_OPTION;
             });
@@ -154,18 +156,32 @@
                     camera.setUnitsPerPixelPrimary(old);
                     throw error;
                 }
+                Logger.info('Bottom-Kamera vermessen bei Z ' + z + ' mm: X ' + x + ' mm/px, Y ' + y + ' mm/px.');
             }
         }
         return [x, y];
     }
 
-    if (gui === null) return run();
     requireThat(!machine.isBusy() || machine.isTask(Thread.currentThread()), 'Die Maschine ist beschäftigt.');
     ready();
+    var input = String(suggestedZ);
+    if (gui === null) {
+        if (typeof scaleTestZ !== 'undefined') input = String(scaleTestZ);
+    }
+    else onUi(function () {
+        input = Dialog.showInputDialog(gui, 'Absolute Messhöhe in mm. Für N045 ist 6 mm der bisher gemessene Fokus.', input);
+    });
+    if (input === null) return;
+    var enteredZ = String(input).trim().replace(',', '.');
+    z = Number(enteredZ);
+    requireThat(/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$/.test(enteredZ) && isFinite(z),
+        'Absolute Messhöhe als Zahl in mm eingeben.');
+    if (gui === null) return run();
+
     var accepted;
     onUi(function () {
         accepted = Dialog.showConfirmDialog(gui, 'N045 ist von Hand auf N1 montiert. Beide Düsen sind ohne Bauteil.\n'
-            + 'N1 fährt über Safe Z zur Bottom-Kamera und misst bei absolut Z 6 mm mit ±0,5 mm XY.\n'
+            + 'N1 fährt über Safe Z zur Bottom-Kamera und misst bei absolut Z ' + z + ' mm mit ±0,5 mm XY.\n'
             + 'Ist der gesamte Weg für beide gekoppelten Düsen frei?', title, Dialog.YES_NO_OPTION) === Dialog.YES_OPTION;
     });
     if (accepted) UiUtils['submitUiMachineTask(Thrunnable)'](run);

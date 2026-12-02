@@ -25,11 +25,11 @@ Vor dem Rundlauf muss die Bottom-Kamera ein Bild liefern, in dem eine X-Bewegung
 
 Eine Meldung mit Fokus-Z, Mittelpunkt und Durchmesser gehört zur Prüfung eines einzelnen Winkels. Nach einer erfolgreichen Rundlaufmessung schreibt OpenPnP `Bore runout calibration stored` mit der Anzahl der Messwinkel und der Kalibrierungsinformation ins Log. Der Kalibrierungsstatus im Dialog zeigt die gespeicherte Kompensation an.
 
-### Bottom-Kamera bei Z 6 mm vermessen
+### Bottom-Kamera auf der Arbeitsebene vermessen
 
-Wenn die klassischen Bildtransformationen und der 2D-Maßstab aktiv sind, übernimmt `Scripts → Vision → Measure_Bottom_Camera_Scale` die Messung. N045 auf N1 von Hand montieren, beide Düsen ohne Bauteil lassen und die Maschine homen. Vor dem Start den gesamten Weg zur Bottom-Kamera einschließlich der gekoppelten Z-Achsen und des XY-Bereichs von ±0,5 mm bei absolut Z 6 mm bestätigen.
+Wenn die klassischen Bildtransformationen und der 2D-Maßstab aktiv sind, übernimmt `Scripts → Vision → Measure_Bottom_Camera_Scale` die Messung. N045 auf N1 von Hand montieren, beide Düsen ohne Bauteil lassen und die Maschine homen. Die absolute Messhöhe eingeben und den gesamten Weg zur Bottom-Kamera einschließlich der gekoppelten Z-Achsen und des XY-Bereichs von ±0,5 mm auf dieser Höhe bestätigen. Für den N045-Pilot schlägt das Skript die gemessene Fokushöhe von 6 mm vor.
 
-Das Skript misst die Bohrungsverschiebung bei ±0,5 mm in X und Y, prüft die Richtung und die Rückkehr zur Mitte und fährt auf Safe Z zurück. Die gemessenen X/Y-Werte werden erst nach **Ja** als 2D-Kameramaßstab übernommen und gespeichert. Danach folgt der manuelle N045-Rundlauftest auf N1 und N2.
+Das Skript misst die Bohrungsverschiebung bei ±0,5 mm in X und Y, prüft die Richtung und die Rückkehr zur Mitte und fährt auf Safe Z zurück. Die gemessenen X/Y-Werte werden erst nach **Ja** als 2D-Kameramaßstab übernommen und gespeichert. Der 2D-Maßstab gilt für diese Kamera und die gewählte Ebene. Eine geeignete Düse reicht für die Maßstabsmessung. N045 ist die Referenz des Skripts. Danach folgt der manuelle N045-Rundlauftest auf N1 und N2.
 
 ### Offline-Abnahme
 

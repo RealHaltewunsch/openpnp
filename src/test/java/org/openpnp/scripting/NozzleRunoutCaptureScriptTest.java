@@ -223,6 +223,7 @@ class NozzleRunoutCaptureScriptTest {
             assertEquals(0.06, calibration.getCalibratedOffset(nozzle, 0).getX(), 0.005);
 
             focusCamera.scaleNozzle = nozzle;
+            engine.put("scaleTestZ", "5,75");
             var oldPixelScale = focusCamera.getUnitsPerPixelPrimary();
             machine.execute(() -> {
                 engine.eval("var measuredScale = " + source("Measure_Bottom_Camera_Scale.js"));
@@ -230,6 +231,7 @@ class NozzleRunoutCaptureScriptTest {
             });
             assertEquals(0.02, ((Number) engine.eval("measuredScale[0]")).doubleValue(), 0.0005);
             assertEquals(0.025, ((Number) engine.eval("measuredScale[1]")).doubleValue(), 0.0005);
+            assertEquals(5.75, focusCamera.lastScaleCaptureZ, 0.001);
             assertEquals(oldPixelScale, focusCamera.getUnitsPerPixelPrimary());
             assertTrue(other.isInSafeZZone(other.getLocation().getLengthZ()));
 
@@ -255,6 +257,7 @@ class NozzleRunoutCaptureScriptTest {
         private boolean rejectRotation;
         private ReferenceNozzle scaleNozzle;
         private boolean reverseScaleX;
+        private double lastScaleCaptureZ;
 
         FocusTestCamera(ReferenceControllerAxis z) {
             this.z = z;
@@ -275,6 +278,7 @@ class NozzleRunoutCaptureScriptTest {
             double cy = rotation == null ? 96 : 96 - 6 * Math.sin(Math.toRadians(angle));
             double boreRadius = 29;
             if (scaleNozzle != null) {
+                lastScaleCaptureZ = axisZ;
                 Location delta = scaleNozzle.getLocation().subtract(getLocation())
                         .convertToUnits(LengthUnit.Millimeters);
                 cx = 96 + (reverseScaleX ? -50 : 50) * delta.getX();
