@@ -939,6 +939,14 @@ public class ReferenceNozzleTipCalibration extends AbstractModelObject {
         }
         int sampleCount = !calibrate ? 1 : subdivisions + (end - start < 360 ? 1 : 0);
         Camera camera = VisionUtils.getBottomVisionCamera();
+        if (calibrate && camera instanceof ReferenceCamera) {
+            var advanced = ((ReferenceCamera) camera).getAdvancedCalibration();
+            if (advanced.isOverridingOldTransformsAndDistortionCorrectionSettings()
+                    && (!advanced.isEnabled() || !advanced.isValid())) {
+                throw new Exception("Bottom-camera advanced correction overrides the image transforms but is disabled "
+                        + "or invalid. Verify the bottom-camera orientation and pixel scale before calibrating runout.");
+            }
+        }
         Location base = camera.getLocation().convertToUnits(LengthUnit.Millimeters);
         String tip = nozzle.getNozzleTip() == null ? "bare" : nozzle.getNozzleTip().getName();
         Length safeZ = nozzle.getEffectiveSafeZ();
@@ -1036,9 +1044,9 @@ public class ReferenceNozzleTipCalibration extends AbstractModelObject {
             }
             double z = low + best * 0.25;
             Length zLength = new Length(z, LengthUnit.Millimeters);
-            Location scale = camera.getUnitsPerPixel(zLength);
-            if (!(scale.getX() > 0) || !(scale.getY() > 0)
-                    || !Double.isFinite(scale.getX()) || !Double.isFinite(scale.getY())) {
+            Location scale = calibrate ? camera.getUnitsPerPixel(zLength) : null;
+            if (calibrate && (!(scale.getX() > 0) || !(scale.getY() > 0)
+                    || !Double.isFinite(scale.getX()) || !Double.isFinite(scale.getY()))) {
                 throw new Exception("Bottom-camera pixel scale is invalid at the selected focus height.");
             }
             var measured = new ArrayList<Location>();
@@ -1063,15 +1071,15 @@ public class ReferenceNozzleTipCalibration extends AbstractModelObject {
                     result = String.format(Locale.US, "%s / %s: Z %.2f mm, bore center (%.2f, %.2f) px, diameter %.2f px",
                             nozzle.getName(), tip, z, bore.x, bore.y, bore.diameter);
                 }
-                double angle = calibrate ? start + (end - start) * i / subdivisions : focusAngle;
-                Location offset = new Location(scale.getUnits(), (bore.x - image.getWidth() / 2.0) * scale.getX(),
-                        (image.getHeight() / 2.0 - bore.y) * scale.getY(), 0, angle);
-                if (!(offset.getLinearDistanceTo(0., 0.) <= offsetThresholdLength.convertToUnits(scale.getUnits()).getValue())) {
-                    throw new Exception("Suction bore lies outside the allowed calibration offset.");
-                }
-                measured.add(offset);
-                expected.add(new Location(LengthUnit.Millimeters, 1, 0, 0, angle).rotateXy(angle));
                 if (calibrate) {
+                    double angle = start + (end - start) * i / subdivisions;
+                    Location offset = new Location(scale.getUnits(), (bore.x - image.getWidth() / 2.0) * scale.getX(),
+                            (image.getHeight() / 2.0 - bore.y) * scale.getY(), 0, angle);
+                    if (!(offset.getLinearDistanceTo(0., 0.) <= offsetThresholdLength.convertToUnits(scale.getUnits()).getValue())) {
+                        throw new Exception("Suction bore lies outside the allowed calibration offset.");
+                    }
+                    measured.add(offset);
+                    expected.add(new Location(LengthUnit.Millimeters, 1, 0, 0, angle).rotateXy(angle));
                     addBackgroundImage(nozzle, image, new Point(bore.x, bore.y), scale.getLengthX());
                 }
             }

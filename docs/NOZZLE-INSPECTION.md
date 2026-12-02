@@ -21,6 +21,8 @@ Die Seite **Kalibrierung** des montierten Tips enthält **Saugbohrung und Fokus*
 
 Die Option wird pro Tip gesetzt. Bohrungsmessung, Autofokus, Rundlauf und die optionale Kalibrierung von Helligkeit und Schlüsselfarbe verwenden Java. Die Hintergrundkalibrierung maskiert den Tip, glättet das Bild und wertet die HSV-Kanäle aus. Das Speicherformat der Schwellenwerte bleibt gleich. Die Kamerabildaufbereitung und die separate Kamerakalibrierung nutzen weiterhin die bisherigen OpenPnP-Pfade. ONNX ist für die Bauteilerkennung in Bottom Vision vorgesehen.
 
+Vor dem Rundlauf muss die Bottom-Kamera ein Bild liefern, in dem eine X-Bewegung der Maschine horizontal und eine Y-Bewegung vertikal abgebildet wird. Die Skalierung muss zur gewählten Fokus-Z-Höhe passen. Wenn die fortgeschrittene Kalibrierung die alten Bildtransformationen überschreibt und dabei deaktiviert oder ungültig ist, bricht OpenPnP die Rundlaufmessung vor der ersten Bewegung ab. Die Prüfung in Pixeln bleibt verfügbar.
+
 Eine Meldung mit Fokus-Z, Mittelpunkt und Durchmesser gehört zur Prüfung eines einzelnen Winkels. Nach einer erfolgreichen Rundlaufmessung schreibt OpenPnP `Bore runout calibration stored` mit der Anzahl der Messwinkel und der Kalibrierungsinformation ins Log. Der Kalibrierungsstatus im Dialog zeigt die gespeicherte Kompensation an.
 
 ### Offline-Abnahme

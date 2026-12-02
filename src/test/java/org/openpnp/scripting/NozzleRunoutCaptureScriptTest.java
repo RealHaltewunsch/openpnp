@@ -174,11 +174,23 @@ class NozzleRunoutCaptureScriptTest {
             focusCamera.rotation = c;
             focusCamera.setUnitsPerPixel(new Location(LengthUnit.Millimeters, 0.01, 0.01, 0, 0));
 
+            var advanced = focusCamera.getAdvancedCalibration();
+            advanced.setOverridingOldTransformsAndDistortionCorrectionSettings(true);
+            advanced.setValid(true);
+            advanced.setEnabled(false);
+            var positionBeforeCalibration = nozzle.getMappedAxes(machine);
+            var cameraError = assertThrows(Exception.class, () -> machine.execute(() -> {
+                calibration.calibrate(nozzle);
+                return null;
+            }));
+            assertTrue(cameraError.toString().contains("Bottom-camera advanced correction"), cameraError.toString());
+            assertTrue(positionBeforeCalibration.matches(nozzle.getMappedAxes(machine)));
             String result = machine.execute(() -> calibration.inspectBore(nozzle));
             assertTrue(result.contains("Z 5.25 mm"), result);
             assertEquals(oldOffset, calibration.getCalibratedOffset(nozzle, 0));
             assertTrue(other.isInSafeZZone(other.getLocation().getLengthZ()));
 
+            advanced.setOverridingOldTransformsAndDistortionCorrectionSettings(false);
             machine.execute(() -> {
                 calibration.calibrate(nozzle);
                 return null;
