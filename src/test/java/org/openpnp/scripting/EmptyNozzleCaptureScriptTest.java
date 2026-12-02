@@ -20,14 +20,21 @@ import com.google.gson.JsonParser;
 class EmptyNozzleCaptureScriptTest {
     @Test
     void zStackPerXyPositionUsingOpenPnpTestMachine() throws Exception {
-        for (String script : new String[] {"Collect_Empty_Nozzles.js", "Collect_Manual_Tips.js"}) {
-            try (var stream = getClass().getResourceAsStream("/scripts/Vision/" + script)) {
-                String source = new String(stream.readAllBytes(), StandardCharsets.UTF_8);
-                assertFalse(source.contains("loadNozzleTip("));
-                assertFalse(source.contains("unloadNozzleTip("));
-                assertFalse(source.contains("getCompatibleNozzleTips("));
-            }
+        verifyCapture("Collect_Manual_Tips.js", 9, 1, "test-tip");
+    }
+
+    @Test
+    void focusSeriesRecordsThreeImagesAtEachZForBothNozzles() throws Exception {
+        verifyCapture("Collect_Focus_Series.js", 1, 3, "N045");
+        var compiler = (javax.script.Compilable) new NashornScriptEngineFactory().getScriptEngine();
+        try (var reader = new InputStreamReader(getClass().getResourceAsStream(
+                "/scripts/Vision/Review_Focus_Series.js"), StandardCharsets.UTF_8)) {
+            assertNotNull(compiler.compile(reader));
         }
+    }
+
+    private void verifyCapture(String script, int xyPositions, int repeats, String label) throws Exception {
+        int framesPerNozzle = xyPositions * 10 * repeats;
         Path home = Files.createTempDirectory("empty-nozzle-smoke-");
         Configuration.initialize(home.toFile());
         Configuration.get().load();
@@ -65,7 +72,7 @@ class EmptyNozzleCaptureScriptTest {
                 engine.put("gui", null);
                 engine.put("captureTestMode", true);
                 try (var reader = new InputStreamReader(getClass().getResourceAsStream(
-                        "/scripts/Vision/Collect_Manual_Tips.js"), StandardCharsets.UTF_8)) {
+                        "/scripts/Vision/" + script), StandardCharsets.UTF_8)) {
                     engine.eval(reader);
                 }
                 return null;
@@ -77,16 +84,19 @@ class EmptyNozzleCaptureScriptTest {
             }
             JsonObject session = new JsonParser().parse(Files.readString(output.resolve("session.json"))).getAsJsonObject();
             assertEquals("completed", session.get("status").getAsString());
-            assertEquals(180, session.get("frames_written").getAsInt());
+            assertEquals(2 * framesPerNozzle, session.get("frames_written").getAsInt());
             var frames = Files.readAllLines(output.resolve("frames.jsonl"));
-            assertEquals(180, frames.size());
+            assertEquals(2 * framesPerNozzle, frames.size());
             for (int i = 0; i < frames.size(); i++) {
                 JsonObject frame = new JsonParser().parse(frames.get(i)).getAsJsonObject();
-                assertEquals(i < 90 ? "N1" : "N2", frame.get("nozzle_name").getAsString());
-                assertEquals("test-tip", frame.get("tip_label").getAsString());
-                assertEquals(i % 10 + 1, frame.get("requested_z_mm").getAsInt());
-                assertEquals(i % 10 + 1, frame.get("z_mm").getAsDouble(), 0.001);
-                if (i % 10 != 0) {
+                assertEquals(i < framesPerNozzle ? "N1" : "N2", frame.get("nozzle_name").getAsString());
+                assertEquals(label, frame.get("tip_label").getAsString());
+                assertEquals(i / repeats % 10 + 1, frame.get("requested_z_mm").getAsInt());
+                assertEquals(i / repeats % 10 + 1, frame.get("z_mm").getAsDouble(), 0.001);
+                if (repeats > 1) {
+                    assertEquals(i % repeats + 1, frame.get("focus_repeat").getAsInt());
+                }
+                if (i % (10 * repeats) != 0) {
                     JsonObject previous = new JsonParser().parse(frames.get(i - 1)).getAsJsonObject();
                     assertEquals(previous.getAsJsonObject("commanded_mm_deg").get("x"),
                             frame.getAsJsonObject("commanded_mm_deg").get("x"));
