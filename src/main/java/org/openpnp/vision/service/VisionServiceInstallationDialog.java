@@ -8,6 +8,7 @@ import java.awt.GridLayout;
 import java.io.BufferedReader;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 
@@ -41,8 +42,9 @@ public class VisionServiceInstallationDialog extends JDialog {
     private final JPanel fields = new JPanel(new GridLayout(0, 1, 4, 4));
 
     public VisionServiceInstallationDialog(Component parent, VisionServiceController controller) {
-        super(SwingUtilities.getWindowAncestor(parent), text("VisionService.Install"), Dialog.ModalityType.APPLICATION_MODAL);
+        super(SwingUtilities.getWindowAncestor(parent), text(controller.usesBundledService() ? "VisionService.Configure" : "VisionService.Install"), Dialog.ModalityType.APPLICATION_MODAL);
         this.controller = controller;
+        boolean bundled = controller.usesBundledService();
         serviceDir = new JTextField(controller.getServiceDir().toString(), 40);
         modelsDir = new JTextField(controller.getModelsDir().toString(), 40);
         python = new JTextField(controller.getPython(), 40);
@@ -51,11 +53,15 @@ public class VisionServiceInstallationDialog extends JDialog {
         content.setBorder(BorderFactory.createEmptyBorder(12, 12, 12, 12));
         setContentPane(content);
         JPanel top = new JPanel(new BorderLayout(8, 8));
-        top.add(new JLabel(text("VisionService.InstallExplanation")), BorderLayout.NORTH);
-        addPathField("VisionService.ServiceDirectory", serviceDir);
+        top.add(new JLabel(text(bundled ? "VisionService.BundledExplanation" : "VisionService.InstallExplanation")), BorderLayout.NORTH);
+        if (!bundled) {
+            addPathField("VisionService.ServiceDirectory", serviceDir);
+        }
         addPathField("VisionService.ModelsDirectory", modelsDir);
-        fields.add(new JLabel(text("VisionService.Python")));
-        fields.add(python);
+        if (!bundled) {
+            fields.add(new JLabel(text("VisionService.Python")));
+            fields.add(python);
+        }
         fields.add(new JLabel(text("VisionService.Port")));
         fields.add(port);
         top.add(fields, BorderLayout.CENTER);
@@ -63,7 +69,9 @@ public class VisionServiceInstallationDialog extends JDialog {
         log.setEditable(false);
         content.add(new JScrollPane(log), BorderLayout.CENTER);
         JPanel buttons = new JPanel(new FlowLayout(FlowLayout.RIGHT));
-        buttons.add(install);
+        if (!bundled) {
+            buttons.add(install);
+        }
         buttons.add(start);
         close.addActionListener(e -> dispose());
         buttons.add(close);
@@ -101,8 +109,13 @@ public class VisionServiceInstallationDialog extends JDialog {
 
     private void runTask(boolean installing) {
         try {
-            controller.configure(Path.of(serviceDir.getText()), Path.of(modelsDir.getText()),
-                    (Integer) port.getValue(), python.getText());
+            Path service = Path.of(serviceDir.getText());
+            Path models = Path.of(modelsDir.getText());
+            if (!Files.isRegularFile(service.resolve("vision_service/__main__.py"))
+                    || (!installing && !Files.isRegularFile(models.resolve("manifest.json")))) {
+                throw new IllegalArgumentException(text("VisionService.MissingFiles"));
+            }
+            controller.configure(service, models, (Integer) port.getValue(), python.getText());
         }
         catch (Exception e) {
             VisionServiceController.showError(this, e);

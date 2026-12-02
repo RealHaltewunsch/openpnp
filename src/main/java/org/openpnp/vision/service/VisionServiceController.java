@@ -2,6 +2,7 @@ package org.openpnp.vision.service;
 
 import java.awt.Component;
 import java.io.IOException;
+import java.net.URISyntaxException;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.ProxySelector;
@@ -24,6 +25,7 @@ import javax.swing.SwingWorker;
 import javax.swing.Timer;
 
 import org.openpnp.Translations;
+import org.openpnp.model.Configuration;
 
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
@@ -32,16 +34,39 @@ import com.google.gson.JsonParser;
 public final class VisionServiceController {
     private static final VisionServiceController INSTANCE = new VisionServiceController();
     private final Preferences preferences;
+    private final Path bundledService;
     private volatile Process process;
     private volatile boolean ready;
 
     private VisionServiceController() {
-        this(Preferences.userRoot().node("org.openpnp.vision.service"));
+        this(Preferences.userRoot().node("org.openpnp.vision.service"), findBundledService());
         Runtime.getRuntime().addShutdownHook(new Thread(this::stop, "vision-service-shutdown"));
     }
 
     VisionServiceController(Preferences preferences) {
+        this(preferences, null);
+    }
+
+    VisionServiceController(Preferences preferences, Path bundledService) {
         this.preferences = preferences;
+        this.bundledService = bundledService;
+    }
+
+    private static Path findBundledService() {
+        try {
+            Path location = Path.of(VisionServiceController.class.getProtectionDomain().getCodeSource().getLocation().toURI());
+            if (Files.isRegularFile(location)) {
+                Path service = location.resolveSibling("vision-service");
+                if (Files.isRegularFile(service.resolve("python/python.exe"))
+                        && Files.isRegularFile(service.resolve("vision_service/__main__.py"))) {
+                    return service;
+                }
+            }
+        }
+        catch (URISyntaxException | IllegalArgumentException e) {
+            // A source checkout can still use its external service directory.
+        }
+        return null;
     }
 
     public static VisionServiceController getInstance() {
@@ -61,12 +86,36 @@ public final class VisionServiceController {
         return ready && current != null && current.isAlive();
     }
 
+    private Path configuredService() {
+        String value = preferences.get("serviceDir", null);
+        return value == null ? null : Path.of(value);
+    }
+
     public Path getServiceDir() {
-        return Path.of(preferences.get("serviceDir", Path.of(System.getProperty("user.dir"), "vision-service").toString()));
+        Path configured = configuredService();
+        if (configured != null && (bundledService == null || Files.isDirectory(configured.resolve("vision_service")))) {
+            return configured;
+        }
+        return bundledService == null ? Path.of(System.getProperty("user.dir"), "vision-service") : bundledService;
     }
 
     public Path getModelsDir() {
-        return Path.of(preferences.get("modelsDir", getServiceDir().resolve("models/synthetic").toString()));
+        Path defaultModels = getServiceDir().resolve("models/synthetic");
+        String value = preferences.get("modelsDir", null);
+        if (value == null) {
+            return defaultModels;
+        }
+        Path models = Path.of(value);
+        Path configured = configuredService();
+        if (usesBundledService() && configured != null && !configured.equals(bundledService)
+                && models.equals(configured.resolve("models/synthetic")) && !Files.isDirectory(models)) {
+            return defaultModels;
+        }
+        return models;
+    }
+
+    boolean usesBundledService() {
+        return bundledService != null && bundledService.equals(getServiceDir());
     }
 
     public int getPort() {
@@ -74,7 +123,8 @@ public final class VisionServiceController {
     }
 
     public String getPython() {
-        return preferences.get("python", isWindows() ? "python" : "python3");
+        return usesBundledService() ? bundledService.resolve("python/python.exe").toString()
+                : preferences.get("python", isWindows() ? "python" : "python3");
     }
 
     public synchronized void configure(Path serviceDir, Path modelsDir, int port, String python) {
@@ -84,10 +134,23 @@ public final class VisionServiceController {
         if (port < 1 || port > 65535 || python.trim().isEmpty()) {
             throw new IllegalArgumentException(Translations.getString("VisionService.InvalidConfiguration"));
         }
-        preferences.put("serviceDir", serviceDir.toAbsolutePath().normalize().toString());
-        preferences.put("modelsDir", modelsDir.toAbsolutePath().normalize().toString());
+        Path service = serviceDir.toAbsolutePath().normalize();
+        Path models = modelsDir.toAbsolutePath().normalize();
+        if (service.equals(bundledService)) {
+            preferences.remove("serviceDir");
+            preferences.remove("python");
+        }
+        else {
+            preferences.put("serviceDir", service.toString());
+            preferences.put("python", python.trim());
+        }
+        if (models.equals(service.resolve("models/synthetic"))) {
+            preferences.remove("modelsDir");
+        }
+        else {
+            preferences.put("modelsDir", models.toString());
+        }
         preferences.putInt("port", port);
-        preferences.put("python", python.trim());
     }
 
     private static boolean isWindows() {
@@ -100,7 +163,7 @@ public final class VisionServiceController {
 
     public String servicePython() {
         Path python = environmentPython();
-        return Files.isRegularFile(python) ? python.toString() : getPython();
+        return !usesBundledService() && Files.isRegularFile(python) ? python.toString() : getPython();
     }
 
     public synchronized void start() throws Exception {
@@ -116,8 +179,10 @@ public final class VisionServiceController {
         try (ServerSocket probe = new ServerSocket()) {
             probe.bind(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), getPort()));
         }
-        Path log = getServiceDir().resolve("vision-service.log");
-        process = new ProcessBuilder(servicePython(), "-m", "vision_service", "--models-dir",
+        Path logDirectory = usesBundledService()
+                ? Configuration.get().getConfigurationDirectory().toPath() : getServiceDir();
+        Path log = logDirectory.resolve("vision-service.log");
+        process = new ProcessBuilder(servicePython(), "-B", "-m", "vision_service", "--models-dir",
                 getModelsDir().toString(), "--port", Integer.toString(getPort()), "--host", "127.0.0.1")
                 .directory(getServiceDir().toFile()).redirectErrorStream(true)
                 .redirectOutput(ProcessBuilder.Redirect.appendTo(log.toFile())).start();
@@ -186,7 +251,7 @@ public final class VisionServiceController {
     public void addMenuItems(JMenu menu, Component parent) {
         JCheckBoxMenuItem enabled = new JCheckBoxMenuItem(Translations.getString("VisionService.Title"), isEnabled());
         menu.add(enabled);
-        JMenuItem install = new JMenuItem(Translations.getString("VisionService.Install"));
+        JMenuItem install = new JMenuItem(Translations.getString(usesBundledService() ? "VisionService.Configure" : "VisionService.Install"));
         menu.add(install);
         install.addActionListener(e -> new VisionServiceInstallationDialog(parent, this).setVisible(true));
         Runnable toggle = () -> {

@@ -48,6 +48,28 @@ class VisionServiceControllerTest {
     }
 
     @Test
+    void packagedInstallUsesBundledPythonDespiteStaleInstallerDefaults() throws Exception {
+        Path installed = Files.createTempDirectory("vision service in Program Files-");
+        Path bundled = installed.resolve("app/vision-service");
+        Files.createDirectories(bundled.resolve("vision_service"));
+        Path legacy = installed.resolve("vision-service");
+        preferences.put("serviceDir", legacy.toString());
+        preferences.put("modelsDir", legacy.resolve("models/synthetic").toString());
+        preferences.put("python", "python");
+
+        VisionServiceController packaged = new VisionServiceController(preferences, bundled);
+        assertEquals(bundled, packaged.getServiceDir());
+        assertEquals(bundled.resolve("models/synthetic"), packaged.getModelsDir());
+        assertEquals(bundled.resolve("python/python.exe").toString(), packaged.servicePython());
+
+        Path customModels = Files.createTempDirectory("custom vision models-");
+        packaged.configure(bundled, customModels, 8010, packaged.getPython());
+        assertNull(preferences.get("serviceDir", null));
+        assertNull(preferences.get("python", null));
+        assertEquals(customModels, packaged.getModelsDir());
+    }
+
+    @Test
     void readinessRequiresCorrectContractAndAvailableBottomVision() {
         String health = "{\"service\":\"openpnp-vision\",\"contract_version\":1,"
                 + "\"encoder_version\":\"test\",\"heads\":{\"bottom-vision\":{\"status\":\"ok\"},"

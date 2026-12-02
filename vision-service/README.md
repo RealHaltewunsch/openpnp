@@ -142,6 +142,14 @@ status `ok` / `missing_weights` / `incompatible` / `load_error`.
 
 ## OpenPnP integration
 
+The Windows installer includes Python, the service, its runtime dependencies
+and synthetic test weights. Enable **Machine → Vision Service** to start it.
+Use **Machine → Configure Vision Service...** to select trained weights or
+change the port. The bundled service writes its log to the OpenPnP
+configuration directory so it can run from a read-only installation.
+
+For a source checkout or a package without the bundled runtime:
+
 1. Open **Machine → Install Vision Service Dependencies...**. Select the service
    directory (containing `vision_service`), a Python executable, and a model package
    directory (containing `manifest.json` and its encoder/head weights). The defaults

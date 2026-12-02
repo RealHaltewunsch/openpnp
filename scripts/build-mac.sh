@@ -23,7 +23,7 @@ mkdir -p staging
 cp target/openpnp-gui-0.0.1-alpha-SNAPSHOT.jar staging/
 cp -r target/lib staging/lib
 
-VERSION="$(cat VERSION.txt).0"
+VERSION="$(cat VERSION.txt)"
 echo "=== jpackage (app-version: $VERSION) ==="
 jpackage --type app-image --name OpenPnP --app-version "$VERSION" \
   --description "OpenPnP - Open Source SMT Pick and Place" \
