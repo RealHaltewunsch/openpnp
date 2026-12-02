@@ -221,6 +221,27 @@ class NozzleRunoutCaptureScriptTest {
                 return null;
             });
             assertEquals(0.06, calibration.getCalibratedOffset(nozzle, 0).getX(), 0.005);
+
+            focusCamera.scaleNozzle = nozzle;
+            var oldPixelScale = focusCamera.getUnitsPerPixelPrimary();
+            machine.execute(() -> {
+                engine.eval("var measuredScale = " + source("Measure_Bottom_Camera_Scale.js"));
+                return null;
+            });
+            assertEquals(0.02, ((Number) engine.eval("measuredScale[0]")).doubleValue(), 0.0005);
+            assertEquals(0.025, ((Number) engine.eval("measuredScale[1]")).doubleValue(), 0.0005);
+            assertEquals(oldPixelScale, focusCamera.getUnitsPerPixelPrimary());
+            assertTrue(other.isInSafeZZone(other.getLocation().getLengthZ()));
+
+            focusCamera.reverseScaleX = true;
+            Exception mirrored = assertThrows(Exception.class, () -> machine.execute(() -> {
+                engine.eval(source("Measure_Bottom_Camera_Scale.js"));
+                return null;
+            }));
+            assertTrue(mirrored.toString().contains("Bildachsen stimmen nicht"), mirrored.toString());
+            assertEquals(oldPixelScale, focusCamera.getUnitsPerPixelPrimary());
+            assertTrue(nozzle.isInSafeZZone(nozzle.getLocation().getLengthZ()));
+            assertTrue(other.isInSafeZZone(other.getLocation().getLengthZ()));
         }
         finally {
             machine.setEnabled(false);
@@ -232,6 +253,8 @@ class NozzleRunoutCaptureScriptTest {
         private final ReferenceControllerAxis z;
         private ReferenceControllerAxis rotation;
         private boolean rejectRotation;
+        private ReferenceNozzle scaleNozzle;
+        private boolean reverseScaleX;
 
         FocusTestCamera(ReferenceControllerAxis z) {
             this.z = z;
@@ -250,10 +273,18 @@ class NozzleRunoutCaptureScriptTest {
             }
             double cx = rotation == null ? 96 : 96 + 6 * Math.cos(Math.toRadians(angle));
             double cy = rotation == null ? 96 : 96 - 6 * Math.sin(Math.toRadians(angle));
+            double boreRadius = 29;
+            if (scaleNozzle != null) {
+                Location delta = scaleNozzle.getLocation().subtract(getLocation())
+                        .convertToUnits(LengthUnit.Millimeters);
+                cx = 96 + (reverseScaleX ? -50 : 50) * delta.getX();
+                cy = 96 - 40 * delta.getY();
+                boreRadius = 10;
+            }
             for (int y = 0; y < image.getHeight(); y++) {
                 for (int x = 0; x < image.getWidth(); x++) {
                     double radius = Math.hypot(x - cx, y - cy);
-                    int value = (int) Math.max(28, Math.min(228, 128 + (radius - 29) * edgeStrength));
+                    int value = (int) Math.max(28, Math.min(228, 128 + (radius - boreRadius) * edgeStrength));
                     // A sharper feature outside the bore must not govern focus.
                     if (x > 145) {
                         value = 5;
@@ -262,6 +293,12 @@ class NozzleRunoutCaptureScriptTest {
                 }
             }
             return image;
+        }
+    }
+
+    private String source(String name) throws Exception {
+        try (var stream = getClass().getResourceAsStream("/scripts/Vision/" + name)) {
+            return new String(stream.readAllBytes(), StandardCharsets.UTF_8);
         }
     }
 

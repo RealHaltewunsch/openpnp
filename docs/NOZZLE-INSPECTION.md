@@ -25,6 +25,12 @@ Vor dem Rundlauf muss die Bottom-Kamera ein Bild liefern, in dem eine X-Bewegung
 
 Eine Meldung mit Fokus-Z, Mittelpunkt und Durchmesser gehört zur Prüfung eines einzelnen Winkels. Nach einer erfolgreichen Rundlaufmessung schreibt OpenPnP `Bore runout calibration stored` mit der Anzahl der Messwinkel und der Kalibrierungsinformation ins Log. Der Kalibrierungsstatus im Dialog zeigt die gespeicherte Kompensation an.
 
+### Bottom-Kamera bei Z 6 mm vermessen
+
+Wenn die klassischen Bildtransformationen und der 2D-Maßstab aktiv sind, übernimmt `Scripts → Vision → Measure_Bottom_Camera_Scale` die Messung. N045 auf N1 von Hand montieren, beide Düsen ohne Bauteil lassen und die Maschine homen. Vor dem Start den gesamten Weg zur Bottom-Kamera einschließlich der gekoppelten Z-Achsen und des XY-Bereichs von ±0,5 mm bei absolut Z 6 mm bestätigen.
+
+Das Skript misst die Bohrungsverschiebung bei ±0,5 mm in X und Y, prüft die Richtung und die Rückkehr zur Mitte und fährt auf Safe Z zurück. Die gemessenen X/Y-Werte werden erst nach **Ja** als 2D-Kameramaßstab übernommen und gespeichert. Danach folgt der manuelle N045-Rundlauftest auf N1 und N2.
+
 ### Offline-Abnahme
 
 Verglichen wurden 42 Kamerabilder bei Z 4, 6 und 8 mm mit beiden Düsen und den Profilen N045, N08, N14, N24, N40, N75 und nackter Düse. Java fand alle 42 Bohrungen. Gegenüber dem bisherigen OpenCV-Kantendetektor betrug die Abweichung des Mittelpunkts im Median 0,32 px und maximal 3,54 px. 37 Bilder lagen innerhalb von 1 px. Die größten Differenzen betrafen N75 und die nackte Düse auf N2. Die Vergleichsbilder zeigen keine vollständigen Drehungen und der bisherige Detektor ist eine Vergleichsmessung. In der separaten N045-Feinreihe mit 54 Bildern lag der höchste Median des Java-Schärfewerts auf beiden Düsen bei Z 6,00 mm. Auf N1 lagen Z 6,00 und 6,25 mm nahezu gleichauf.
