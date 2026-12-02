@@ -156,33 +156,18 @@
             rotationAxis: cAxis };
     }
 
-    // Like OpenPnP autofocus, rank strong local edges near the image center.
-    // Use the green channel and a fixed crop so changing Z does not change the sampled area.
-    function focusScore(image) {
-        var diameter = Math.floor(Math.min(image.getWidth(), image.getHeight()) * 0.44);
-        requireThat(diameter >= 16, 'Camera image is too small for autofocus.');
-        var side = diameter + 1;
-        var pixels = image.getRGB(Math.floor((image.getWidth() - side) / 2),
-            Math.floor((image.getHeight() - side) / 2), side, side, null, 0, side);
-        var histogram = [];
-        for (var bin = 0; bin <= 361; bin++) histogram.push(0);
-        var radius = diameter / 2;
-        for (var y = 0; y < diameter; y++) {
-            for (var x = 0; x < diameter; x++) {
-                if ((x - radius) * (x - radius) + (y - radius) * (y - radius) > radius * radius) continue;
-                var i = y * side + x;
-                var green = (pixels[i] >>> 8) & 255;
-                var dx = green - ((pixels[i + 1] >>> 8) & 255);
-                var dy = green - ((pixels[i + side] >>> 8) & 255);
-                histogram[Math.round(Math.sqrt(dx * dx + dy * dy))]++;
-            }
+    function loadBoreFocus() {
+        try {
+            return Java.type('org.openpnp.vision.NozzleBoreFocus');
         }
-        var rank = Math.max(12, Math.floor(Math.pow(diameter, 1.3) / 10));
-        for (var edge = histogram.length - 1; edge >= 0; edge--) {
-            rank -= histogram[edge];
-            if (rank <= 0) return edge;
+        catch (error) {
+            var jar = new File(config.getConfigurationDirectory(), 'vision-tools/nozzle-bore-focus.jar');
+            requireThat(jar.isFile(), 'Nozzle bore autofocus is missing: ' + jar);
+            var urls = Java.to([jar.toURI().toURL()], 'java.net.URL[]');
+            var loader = new (Java.type('java.net.URLClassLoader'))(urls,
+                Java.type('org.openpnp.util.OpenCvUtils').class.getClassLoader());
+            return loader.loadClass('org.openpnp.vision.NozzleBoreFocus').static;
         }
-        return 0;
     }
 
     function capture() {
@@ -197,23 +182,25 @@
         return image;
     }
 
-    function findFocus(sweep, summary, speed) {
+    function findFocus(sweep, summary, speed, boreFocus) {
         var nozzle = sweep.nozzle;
         var scores = summary.focus_scores;
-        var best = null, lowest = Infinity;
+        var best = null, lowest = Infinity, valid = 0;
         function probe(z) {
             var target = sweep.planes[z][0].raw;
             move(nozzle, target, speed);
-            var first = focusScore(capture());
-            var second = focusScore(capture());
+            var first = boreFocus.score(capture(), tipLabel);
+            var second = boreFocus.score(capture(), tipLabel);
             requireThat(target.matches(nozzle.getMappedAxes(machine)), 'Axis position changed during autofocus.');
             var sample = { z_mm: z, score: (first + second) / 2, frame_scores: [first, second] };
             scores.push(sample);
+            if (!isFinite(sample.score)) return;
+            valid++;
             lowest = Math.min(lowest, sample.score);
             if (best === null || sample.score > best.score) best = sample;
         }
         for (var z = minZ; z <= maxZ; z++) probe(z);
-        requireThat(best.score >= 8 && best.score - lowest >= best.score * 0.05,
+        requireThat(valid >= 3 && best.score >= 0.08 && best.score - lowest >= best.score * 0.05,
             'No distinct focus peak for ' + nozzle.getName() + '. Check the camera image and lighting.');
         var coarseZ = best.z_mm;
         for (var fineZ = Math.max(minZ, coarseZ - 1); fineZ <= Math.min(maxZ, coarseZ + 1); fineZ += fineStep) {
@@ -229,6 +216,7 @@
         ready();
         var speed = Math.min(0.15, machine.getSpeed()) * head.getMaxPartSpeed();
         requireThat(speed > 0, 'Machine speed must be positive.');
+        var boreFocus = loadBoreFocus();
         var sweeps = nozzles.map(planSweep);
         requireThat(!sweeps[0].rotationAxis.equals(sweeps[1].rotationAxis),
             'N1 and N2 must have separate mapped C axes.');
@@ -255,7 +243,7 @@
             motion_speed: speed, capture: 'full OpenPnP camera image, lossless PNG',
             dynamic_nozzle_compensation: 'suppressed', static_machine_transforms: 'applied',
             axis_linear_units: String(AxesLocation.getUnits()), step_deg: 30, repeats: 2,
-            autofocus: { metric: 'central green-channel edge-strength quantile', min_z_mm: minZ,
+            autofocus: { metric: 'contrast-normalized suction-bore edge', min_z_mm: minZ,
                 max_z_mm: maxZ, coarse_step_mm: 1, fine_step_mm: fineStep, frames_per_plane: 2 } };
         if (camera instanceof ReferenceCamera) {
             parameters.camera_rotation_deg = camera.getRotation();
@@ -295,7 +283,7 @@
                         'Head did not reach Safe Z for ' + currentTool.getName());
                 }
                 move(nozzle, sweep.safeRaw, speed);
-                var focusZ = findFocus(sweep, summary, speed);
+                var focusZ = findFocus(sweep, summary, speed, boreFocus);
                 var samples = sweep.planes[focusZ];
                 summary.focus_z_mm = focusZ;
                 summary.fixed_pose_mm_deg = pose(samples[0].location);

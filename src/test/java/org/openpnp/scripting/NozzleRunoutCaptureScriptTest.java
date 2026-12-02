@@ -178,11 +178,16 @@ class NozzleRunoutCaptureScriptTest {
         public BufferedImage settleAndCapture(Camera.SettleOption option) {
             double axisZ = z.getLengthCoordinate().convertToUnits(LengthUnit.Millimeters).getValue();
             double distance = axisZ < 30 ? Math.abs(axisZ - 5.25) : Math.abs(60 - axisZ - 7.5);
-            double edgeStrength = Math.max(12, 140 - 60 * distance);
-            var image = new BufferedImage(128, 128, BufferedImage.TYPE_INT_RGB);
-            for (int x = 0; x < image.getWidth(); x++) {
-                int value = (int) Math.max(0, Math.min(255, 128 + (x - 64) * edgeStrength));
-                for (int y = 0; y < image.getHeight(); y++) {
+            double edgeStrength = Math.max(5, 65 - 12 * distance);
+            var image = new BufferedImage(192, 192, BufferedImage.TYPE_INT_RGB);
+            for (int y = 0; y < image.getHeight(); y++) {
+                for (int x = 0; x < image.getWidth(); x++) {
+                    double radius = Math.hypot(x - 96, y - 96);
+                    int value = (int) Math.max(28, Math.min(228, 128 + (radius - 29) * edgeStrength));
+                    // A sharper feature outside the bore must not govern focus.
+                    if (x > 145) {
+                        value = 5;
+                    }
                     image.setRGB(x, y, value * 0x010101);
                 }
             }
