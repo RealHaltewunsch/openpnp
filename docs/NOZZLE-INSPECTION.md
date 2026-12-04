@@ -12,9 +12,11 @@ Die Parameter `Min Bore Px` und `Max Bore Px` geben an, wo die Stufe die **erwar
 
 ## Visuelles Homing
 
-OpenPnP verwendet standardmäßig das trainierte Modell `fiducial-qwen-large`, wenn visuelles Homing für den Kopf eingerichtet ist. Das Modell wertet einen Ausschnitt von 256 × 256 Originalpixeln um die erwartete Marke aus. Die normale Fiduzialsuche für Platinen verbleibt im bestehenden Pfad. Lehnt das Modell die Marke ab, speichert OpenPnP das Original unter `homing-diagnostics` im Konfigurationsordner und versucht die konfigurierte klassische Fiduzialerkennung. Beide Wege verwerfen Treffer außerhalb des konfigurierten Suchradius. Erst ein gültiger Treffer darf den Maschinenursprung korrigieren.
+Ab 2.6.5 prüft OpenPnP beim eingerichteten visuellen Homing die Datum-Marke FID1 mit `datum-feedback-20261204-144342`. Das Java-Modul schneidet 1024 × 1024 Originalpixel um die erwartete Position aus, verkleinert sie auf 448 × 448 und akzeptiert einen Treffer nur im 88-Pixel-Suchfenster. Zusätzlich gilt der konfigurierte Maschinen-Suchradius. Die Eckkanäle werden in der Offline-Geometrieprüfung ausgewertet. Für die Homing-Korrektur ist allein die erkannte FID1 maßgeblich.
 
-Die Gewichte stammen aus der Fiduzial-Vergleichsreihe im Projekt Lumen Vision und sind unter `org/openpnp/vision/alternative/homing-fiducial.onnx` im Programm enthalten. SHA-256 `3a8fc99ce608c600fa1a9b54255635d9a4711a0ac8825ea34aa927b49178ac65`. Für Maschinen mit anderen Homing-Marken kann die Java-Startoption `-Dopenpnp.vision.onnxHoming=false` die bisherige visuelle Erkennung auswählen. Die Abschaltung des visuellen Homings in den Kopfeinstellungen gilt weiterhin.
+Für den beaufsichtigten Test die vorhandene Homing-Konfiguration verwenden und den normalen Homing-Befehl starten. Im OpenPnP-Log bestätigt `ONNX visual homing: datum-feedback-20261204-144342 accepted FID1` den Modellpfad. Bei einer Ablehnung bricht das visuelle Homing standardmäßig ab und schreibt das Bild unter `homing-diagnostics`. Der konfigurierte klassische Rückfall ist über `-Dopenpnp.vision.onnxHomingFallback=true` ausdrücklich aktivierbar. Maschinen mit anderen Homing-Marken können mit `-Dopenpnp.vision.onnxHoming=false` die klassische visuelle Erkennung wählen.
+
+Das Modell ist unter `org/openpnp/vision/alternative/datum-homing.onnx` im Programm enthalten. SHA-256 `e18b690f289f75ec8b4ca39727a83551ee24437e5deb0a81aa37b377f80ff67e`.
 
 ### Trainingsbilder für wechselndes Homing-Ringlicht
 

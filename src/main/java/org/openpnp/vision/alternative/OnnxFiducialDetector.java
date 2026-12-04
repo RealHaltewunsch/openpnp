@@ -1,80 +1,47 @@
 package org.openpnp.vision.alternative;
 
 import java.awt.image.BufferedImage;
-import java.nio.FloatBuffer;
 import java.io.IOException;
+import java.nio.FloatBuffer;
+import java.util.Map;
 
 import ai.onnxruntime.OnnxTensor;
 import ai.onnxruntime.OrtEnvironment;
 import ai.onnxruntime.OrtException;
 import ai.onnxruntime.OrtSession;
 
-/** Input and output coordinates follow the offline fiducial benchmark. */
+/** Runs the Datum PCB feedback model using the same FID1 window as the offline replay. */
 final class OnnxFiducialDetector implements AutoCloseable {
-    static final int SIZE = 256;
-    private static final int AREA = SIZE * SIZE;
-    private static final int STRIDE = 2;
-    static final int HEATMAP_SIZE = SIZE / STRIDE;
-
-    static final class Crop {
-        final int left;
-        final int top;
-        final int frameWidth;
-        final int frameHeight;
-        final int x;
-        final int y;
-        final int width;
-        final int height;
-        final int[] rgb;
-
-        Crop(BufferedImage frame, double expectedX, double expectedY) {
-            left = (int) Math.rint(expectedX) - SIZE / 2;
-            top = (int) Math.rint(expectedY) - SIZE / 2;
-            frameWidth = frame.getWidth();
-            frameHeight = frame.getHeight();
-            x = Math.max(0, left);
-            y = Math.max(0, top);
-            width = Math.min(frameWidth, left + SIZE) - x;
-            height = Math.min(frameHeight, top + SIZE) - y;
-            rgb = width > 0 && height > 0 ? frame.getRGB(x, y, width, height, null, 0, width) : new int[0];
-        }
-
-        float[] tensor() {
-            float[] values = new float[3 * AREA];
-            for (int row = 0; row < height; row++) {
-                int target = (y - top + row) * SIZE + x - left;
-                for (int col = 0; col < width; col++) {
-                    int color = rgb[row * width + col];
-                    int index = target + col;
-                    values[index] = ((color >>> 16) & 255) / 255f;
-                    values[AREA + index] = ((color >>> 8) & 255) / 255f;
-                    values[2 * AREA + index] = (color & 255) / 255f;
-                }
-            }
-            return values;
-        }
-
-
-    }
+    static final String MODEL = "datum-feedback-20261204-144342";
+    static final int CROP_SIZE = 1024;
+    static final int INPUT_SIZE = 448;
+    private static final int AREA = INPUT_SIZE * INPUT_SIZE;
+    static final int HEATMAP_SIZE = INPUT_SIZE / 2;
+    private static final double SCALE = (double) CROP_SIZE / INPUT_SIZE;
+    private static final double RADIUS = 88;
+    private static final Resample[] FILTERS = filters();
 
     static final class Prediction {
-        final int x;
-        final int y;
-        final float visibility;
+        final double x;
+        final double y;
         final float peak;
         final boolean accepted;
-        final long tensorPrepNs;
-        final long inferenceNs;
 
-        Prediction(Crop crop, int x, int y, float visibility, float peak, long tensorPrepNs, long inferenceNs) {
-            this.x = crop.left + STRIDE * x;
-            this.y = crop.top + STRIDE * y;
-            this.visibility = visibility;
+        Prediction(double x, double y, float peak, boolean accepted) {
+            this.x = x;
+            this.y = y;
             this.peak = peak;
-            this.tensorPrepNs = tensorPrepNs;
-            this.inferenceNs = inferenceNs;
-            accepted = visibility >= 0 && peak >= 0
-                    && this.x >= 0 && this.x < crop.frameWidth && this.y >= 0 && this.y < crop.frameHeight;
+            this.accepted = accepted;
+        }
+    }
+
+    private static final class Resample {
+        final int first;
+        final double[] weights;
+
+        Resample(int first, double[] weights) {
+            this.first = first;
+            this.weights = weights;
         }
     }
 
@@ -83,10 +50,10 @@ final class OnnxFiducialDetector implements AutoCloseable {
 
     OnnxFiducialDetector() throws OrtException, IOException {
         environment = OrtEnvironment.getEnvironment();
-        try (var weights = getClass().getResourceAsStream("homing-fiducial.onnx");
-                OrtSession.SessionOptions options = new OrtSession.SessionOptions()) {
+        try (var weights = getClass().getResourceAsStream("datum-homing.onnx");
+                var options = new OrtSession.SessionOptions()) {
             if (weights == null) {
-                throw new IOException("Bundled visual homing model is missing.");
+                throw new IOException("Bundled Datum PCB homing model is missing.");
             }
             options.setIntraOpNumThreads(2);
             options.setInterOpNumThreads(1);
@@ -94,45 +61,130 @@ final class OnnxFiducialDetector implements AutoCloseable {
         }
     }
 
-    Prediction analyze(Crop crop) throws OrtException {
-        long tensorStart = System.nanoTime();
-        try (OnnxTensor input = OnnxTensor.createTensor(environment, FloatBuffer.wrap(crop.tensor()),
-                new long[] {1, 3, SIZE, SIZE})) {
-            long inferenceStart = System.nanoTime();
-            try (OrtSession.Result result = session.run(java.util.Map.of("image", input))) {
-                long inferenceNs = System.nanoTime() - inferenceStart;
-                return readPrediction(crop, result, inferenceStart - tensorStart, inferenceNs);
+    Prediction analyze(BufferedImage image, double expectedX, double expectedY) throws OrtException {
+        int left = (int) Math.rint(expectedX) - CROP_SIZE / 2;
+        int top = (int) Math.rint(expectedY) - CROP_SIZE / 2;
+        try (var input = OnnxTensor.createTensor(environment, FloatBuffer.wrap(tensor(image, left, top)),
+                new long[] {1, 3, INPUT_SIZE, INPUT_SIZE});
+                var result = session.run(Map.of("image", input))) {
+            var logits = (float[][][][]) result.get("landmark_logits").orElseThrow().getValue();
+            if (logits.length != 1 || logits[0].length != 5) {
+                throw new IllegalStateException("Unexpected Datum PCB model output.");
             }
+            return decode(logits[0][0], left, top, image.getWidth(), image.getHeight());
         }
     }
 
-    private Prediction readPrediction(Crop crop, OrtSession.Result result, long tensorPrepNs, long inferenceNs)
-            throws OrtException {
-        float[][] heatmap = ((float[][][][]) result.get("center_logits").orElseThrow().getValue())[0][0];
-        float visibility = ((float[]) result.get("visibility_logit").orElseThrow().getValue())[0];
-        if (heatmap.length != HEATMAP_SIZE || !Float.isFinite(visibility)) {
-            throw new IllegalStateException("Invalid fiducial model output");
+    static Prediction decode(float[][] field, int left, int top, int width, int height) {
+        if (field.length != HEATMAP_SIZE) {
+            throw new IllegalStateException("Unexpected FID1 heatmap height.");
         }
         float peak = Float.NEGATIVE_INFINITY;
         int bestX = 0;
         int bestY = 0;
         for (int y = 0; y < HEATMAP_SIZE; y++) {
-            if (heatmap[y].length != HEATMAP_SIZE) {
-                throw new IllegalStateException("Invalid fiducial heatmap width");
+            if (field[y].length != HEATMAP_SIZE) {
+                throw new IllegalStateException("Unexpected FID1 heatmap width.");
             }
             for (int x = 0; x < HEATMAP_SIZE; x++) {
-                float value = heatmap[y][x];
+                float value = field[y][x];
                 if (!Float.isFinite(value)) {
-                    throw new IllegalStateException("Nonfinite fiducial heatmap value");
+                    throw new IllegalStateException("Nonfinite FID1 heatmap value.");
                 }
-                if (value > peak) {
+                if (inWindow(x, y) && value > peak) {
                     peak = value;
                     bestX = x;
                     bestY = y;
                 }
             }
         }
-        return new Prediction(crop, bestX, bestY, visibility, peak, tensorPrepNs, inferenceNs);
+        double x = left + (2 * (bestX + refinement(field, bestX, bestY, 1, 0)) + .5) * SCALE - .5;
+        double y = top + (2 * (bestY + refinement(field, bestX, bestY, 0, 1)) + .5) * SCALE - .5;
+        return new Prediction(x, y, peak, peak >= 0 && x >= 0 && x < width && y >= 0 && y < height);
+    }
+
+    private static boolean inWindow(int x, int y) {
+        double dx = (x + .5 - HEATMAP_SIZE / 2.0) * 2 * SCALE;
+        double dy = (y + .5 - HEATMAP_SIZE / 2.0) * 2 * SCALE;
+        return dx * dx + dy * dy <= RADIUS * RADIUS;
+    }
+
+    private static double refinement(float[][] field, int x, int y, int dx, int dy) {
+        if (!inWindow(x - dx, y - dy) || !inWindow(x + dx, y + dy)) {
+            return 0;
+        }
+        double before = field[y - dy][x - dx];
+        double after = field[y + dy][x + dx];
+        double curvature = before + after - 2 * (double) field[y][x];
+        return curvature < 0 ? Math.max(-.5, Math.min(.5, .5 * (before - after) / curvature)) : 0;
+    }
+
+    /** Black-padded RGB crop and separable Lanczos-3, as in the training preprocessing. */
+    private static float[] tensor(BufferedImage image, int left, int top) {
+        int[] pixels = new int[CROP_SIZE * CROP_SIZE];
+        int x = Math.max(left, 0);
+        int y = Math.max(top, 0);
+        int width = Math.min(image.getWidth(), left + CROP_SIZE) - x;
+        int height = Math.min(image.getHeight(), top + CROP_SIZE) - y;
+        if (width > 0 && height > 0) {
+            image.getRGB(x, y, width, height, pixels, (y - top) * CROP_SIZE + x - left, CROP_SIZE);
+        }
+        float[] tensor = new float[3 * AREA];
+        int[] horizontal = new int[CROP_SIZE * INPUT_SIZE];
+        for (int channel = 0; channel < 3; channel++) {
+            int shift = 16 - 8 * channel;
+            for (int row = 0; row < CROP_SIZE; row++) {
+                for (int col = 0; col < INPUT_SIZE; col++) {
+                    Resample filter = FILTERS[col];
+                    int start = row * CROP_SIZE + filter.first;
+                    double value = 0;
+                    for (int tap = 0; tap < filter.weights.length; tap++) {
+                        value += ((pixels[start + tap] >> shift) & 255) * filter.weights[tap];
+                    }
+                    horizontal[row * INPUT_SIZE + col] = roundChannel(value);
+                }
+            }
+            for (int row = 0; row < INPUT_SIZE; row++) {
+                Resample filter = FILTERS[row];
+                for (int col = 0; col < INPUT_SIZE; col++) {
+                    double value = 0;
+                    for (int tap = 0; tap < filter.weights.length; tap++) {
+                        value += horizontal[(filter.first + tap) * INPUT_SIZE + col] * filter.weights[tap];
+                    }
+                    tensor[channel * AREA + row * INPUT_SIZE + col] = roundChannel(value) / 255f;
+                }
+            }
+        }
+        return tensor;
+    }
+
+    private static int roundChannel(double value) {
+        return (int) Math.max(0, Math.min(255, Math.round(value)));
+    }
+
+    private static Resample[] filters() {
+        Resample[] filters = new Resample[INPUT_SIZE];
+        for (int index = 0; index < INPUT_SIZE; index++) {
+            double center = (index + .5) * SCALE;
+            int first = Math.max(0, (int) (center - 3 * SCALE + .5));
+            int end = Math.min(CROP_SIZE, (int) (center + 3 * SCALE + .5));
+            double[] weights = new double[end - first];
+            double sum = 0;
+            for (int tap = 0; tap < weights.length; tap++) {
+                double position = (first + tap + .5 - center) / SCALE;
+                weights[tap] = Math.abs(position) < 3 ? sinc(position) * sinc(position / 3) : 0;
+                sum += weights[tap];
+            }
+            for (int tap = 0; tap < weights.length; tap++) {
+                weights[tap] /= sum;
+            }
+            filters[index] = new Resample(first, weights);
+        }
+        return filters;
+    }
+
+    private static double sinc(double x) {
+        return x == 0 ? 1 : Math.sin(Math.PI * x) / (Math.PI * x);
     }
 
     @Override

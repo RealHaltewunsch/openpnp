@@ -467,6 +467,9 @@ public class ReferenceFiducialLocator extends AbstractPartSettingsHolder impleme
             return getFiducialLocation(location, part, detector, true);
         }
         catch (OnnxHomingFiducial.RejectedFiducialException rejected) {
+            if (!Boolean.getBoolean("openpnp.vision.onnxHomingFallback")) {
+                throw rejected;
+            }
             Logger.warn("{} Trying the configured visual homing pipeline within the fiducial search radius.",
                     rejected.getMessage());
             try {

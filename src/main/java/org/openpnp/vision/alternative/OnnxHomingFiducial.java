@@ -58,12 +58,11 @@ public final class OnnxHomingFiducial implements AutoCloseable {
         if (!(expected.x >= 0 && expected.y >= 0 && expected.x < frame.getWidth() && expected.y < frame.getHeight())) {
             throw new IOException("Expected homing fiducial is outside the camera image.");
         }
-        var crop = new OnnxFiducialDetector.Crop(frame, expected.x, expected.y);
-        var prediction = detector.analyze(crop);
+        var prediction = detector.analyze(frame, expected.x, expected.y);
         if (!prediction.accepted) {
             String detail = String.format(java.util.Locale.US,
-                    "ONNX visual homing rejected the fiducial (visibility %.2f, peak %.2f, frame %dx%d, expected %.1f/%.1f px).",
-                    prediction.visibility, prediction.peak, frame.getWidth(), frame.getHeight(), expected.x, expected.y);
+                    "ONNX visual homing %s rejected FID1 (peak %.2f, frame %dx%d, expected %.1f/%.1f px).",
+                    OnnxFiducialDetector.MODEL, prediction.peak, frame.getWidth(), frame.getHeight(), expected.x, expected.y);
             saveRejection(frame, detail);
             throw new RejectedFiducialException(detail);
         }
@@ -72,8 +71,8 @@ public final class OnnxHomingFiducial implements AutoCloseable {
         if (!Double.isFinite(found.getX()) || !Double.isFinite(found.getY())) {
             throw new IOException("Invalid calibrated position for the homing fiducial.");
         }
-        Logger.info("ONNX visual homing: trained fiducial-qwen-large at ({}, {}) pixels",
-                prediction.x, prediction.y);
+        Logger.info("ONNX visual homing: {} accepted FID1 at ({}, {}) pixels, peak {}",
+                OnnxFiducialDetector.MODEL, prediction.x, prediction.y, prediction.peak);
         return found;
     }
 
