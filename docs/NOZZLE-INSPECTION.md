@@ -12,7 +12,7 @@ Die Parameter `Min Bore Px` und `Max Bore Px` geben an, wo die Stufe die **erwar
 
 ## Visuelles Homing
 
-OpenPnP verwendet standardmäßig das trainierte Modell `fiducial-qwen-large`, wenn visuelles Homing für den Kopf eingerichtet ist. Das Modell wertet einen Ausschnitt von 256 × 256 Originalpixeln um die erwartete Marke aus. Die normale Fiduzialsuche für Platinen verbleibt im bestehenden Pfad. Bei einem abgelehnten Treffer oder einer Position außerhalb des konfigurierten Fiduzial-Suchradius bricht OpenPnP ab, bevor der Maschinenursprung korrigiert wird.
+OpenPnP verwendet standardmäßig das trainierte Modell `fiducial-qwen-large`, wenn visuelles Homing für den Kopf eingerichtet ist. Das Modell wertet einen Ausschnitt von 256 × 256 Originalpixeln um die erwartete Marke aus. Die normale Fiduzialsuche für Platinen verbleibt im bestehenden Pfad. Lehnt das Modell die Marke ab, speichert OpenPnP das Original unter `homing-diagnostics` im Konfigurationsordner und versucht die konfigurierte klassische Fiduzialerkennung. Beide Wege verwerfen Treffer außerhalb des konfigurierten Suchradius. Erst ein gültiger Treffer darf den Maschinenursprung korrigieren.
 
 Die Gewichte stammen aus der Fiduzial-Vergleichsreihe im Projekt Lumen Vision und sind unter `org/openpnp/vision/alternative/homing-fiducial.onnx` im Programm enthalten. SHA-256 `3a8fc99ce608c600fa1a9b54255635d9a4711a0ac8825ea34aa927b49178ac65`. Für Maschinen mit anderen Homing-Marken kann die Java-Startoption `-Dopenpnp.vision.onnxHoming=false` die bisherige visuelle Erkennung auswählen. Die Abschaltung des visuellen Homings in den Kopfeinstellungen gilt weiterhin.
 
