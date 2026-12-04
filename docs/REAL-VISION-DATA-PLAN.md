@@ -12,6 +12,13 @@ Links/rechts werden **nicht** als zu unterscheidende Klassen trainiert. Sie sind
 
 Die synthetischen Modelle bleiben als Software-Testfixtures erhalten. Die leeren Fotos liefern Negativbeispiele. Für das Training von Anwesenheit und Pose brauchen wir zusätzlich geprüfte Aufnahmen mit tatsächlich gehaltenen Bauteilen.
 
+## SOIC-8-Pilot direkt an der Bottom-Kamera
+
+1. Im Maschinenpanel die Düse auswählen. Den tatsächlich verwendeten Tip montieren und die Düse mit der normalen Maschinensteuerung in eine geprüfte Bildposition über der Bottom-Kamera bringen. Das Bild und den freien Bereich für beide gekoppelten Z-Achsen kontrollieren.
+2. **Scripts → Vision → Capture_SOIC8_Pilot** öffnen. Eine Serien-ID wie `pilot-01` und den tatsächlich montierten Tip eingeben. Für einen leeren Tip bleibt die Exemplar-ID frei. Für ein von Hand bestätigtes, gehaltenes SOIC-8 die physische Exemplar-ID eingeben, etwa `SOIC8-001`. Dieselbe physische Baugruppe behält ihre ID über mehrere Picks.
+3. Pro Start entsteht genau ein unverändertes PNG mit Metadaten unter `%USERPROFILE%\.openpnp2\vision-data\soic8-<Serien-ID>\`. Die Serien-ID für zusammengehörende Leer- und Bauteilbilder im gleichen Kamera-Setup wiederverwenden. Auflösung, Bildtransformation und bei der Capture-Kamera die eingestellte Belichtung und Verstärkung werden abgeglichen. Die Beleuchtung zwischen den Zuständen gleich lassen.
+4. Für unterschiedliche Posen und unabhängige Picks die Maschine zwischen den Aufnahmen selbst bedienen. Das Skript zeichnet die gemeldete XYZC-Pose auf und schaltet das konfigurierte Kameralicht für die Aufnahme. Pumpe, Toolchanger und Achsen werden über die normale Maschinenbedienung gesteuert. Die Bilder visuell prüfen. Die Pose des Bauteils wird anschließend im Bottom-Bild beschriftet.
+
 ## 2. Bauteile mit Top und Bottom erfassen
 
 Die Komponentenliste kommt vom Bediener. Für jede Familie erfassen wir Abmessungen, Höhe, geeignete Tips, Symmetrie und mehrere physische Exemplare.

@@ -30,6 +30,19 @@ public class ScriptFileWatcher {
         this.scripting = scripting;
 
         copyExampleScripts();
+        copyBundledScript(scripting.getScriptsDirectory(), "Vision/Capture_SOIC8_Pilot.js");
+    }
+
+    private void copyBundledScript(File directory, String name) {
+        File file = new File(directory, name);
+        if (!file.exists()) {
+            try {
+                FileUtils.copyURLToFile(ClassLoader.getSystemResource("scripts/" + name), file);
+            }
+            catch (Exception e) {
+                e.printStackTrace();
+            }
+        }
     }
 
     private void copyExampleScripts() {

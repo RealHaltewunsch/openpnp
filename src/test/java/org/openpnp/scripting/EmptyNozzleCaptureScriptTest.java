@@ -33,6 +33,72 @@ class EmptyNozzleCaptureScriptTest {
         }
     }
 
+    @Test
+    void soicPilotCapturesManualEmptyAndHeldStatesInOneCameraSetup() throws Exception {
+        Path home = Files.createTempDirectory("soic8-pilot-smoke-");
+        Configuration.initialize(home.toFile());
+        Configuration.get().load();
+        var machine = Configuration.get().getMachine();
+        var nozzle = machine.getDefaultHead().getDefaultNozzle();
+        var camera = (SimulatedUpCamera) VisionUtils.getBottomVisionCamera();
+        camera.setSettleTimeMs(0);
+        var engine = new NashornScriptEngineFactory().getScriptEngine();
+        engine.put("config", Configuration.get());
+        engine.put("machine", machine);
+        engine.put("gui", null);
+        engine.put("pilotSeries", "smoke-01");
+        engine.put("pilotTip", "N045");
+        String script;
+        try (var source = getClass().getResourceAsStream("/scripts/Vision/Capture_SOIC8_Pilot.js")) {
+            script = new String(source.readAllBytes(), StandardCharsets.UTF_8);
+        }
+        try {
+            machine.setEnabled(true);
+            machine.home();
+            var before = nozzle.getMappedAxes(machine);
+            for (String specimen : new String[] {null, "SOIC8-001"}) {
+                engine.put("pilotSpecimen", specimen);
+                machine.execute(() -> {
+                    engine.eval(script);
+                    return null;
+                });
+            }
+            assertTrue(before.matches(nozzle.getMappedAxes(machine)));
+            Path series = home.resolve("vision-data/soic8-smoke-01");
+            try (var folders = Files.list(series)) {
+                var picks = folders.filter(Files::isDirectory).sorted().toArray(Path[]::new);
+                assertEquals(2, picks.length);
+                for (int i = 0; i < picks.length; i++) {
+                    JsonObject session = new JsonParser().parse(Files.readString(picks[i].resolve("session.json")))
+                            .getAsJsonObject();
+                    JsonObject frame = new JsonParser().parse(Files.readString(picks[i].resolve("frames.jsonl")))
+                            .getAsJsonObject();
+                    assertEquals("soic8-smoke-01", session.get("session_id").getAsString());
+                    assertEquals(session.get("pick_id"), frame.get("pick_id"));
+                    assertEquals(i > 0, frame.get("part_present").getAsBoolean());
+                    assertEquals(i > 0 ? "held_part" : "empty_tip", frame.get("state").getAsString());
+                    assertTrue(frame.get("requires_visual_review").getAsBoolean());
+                    assertTrue(frame.get("pose_annotation").isJsonNull());
+                    if (i > 0) {
+                        assertEquals("SOIC8-001", frame.get("specimen_id").getAsString());
+                        assertEquals("SOIC-8", frame.get("part_family").getAsString());
+                    }
+                    assertNotNull(javax.imageio.ImageIO.read(picks[i].resolve("000001.png").toFile()));
+                }
+            }
+            camera.setFlipX(!camera.isFlipX());
+            var mismatch = assertThrows(Exception.class, () -> machine.execute(() -> {
+                engine.eval(script);
+                return null;
+            }));
+            assertTrue(mismatch.toString().contains("Kamera-Setup weicht"), mismatch.toString());
+        }
+        finally {
+            machine.setEnabled(false);
+            machine.close();
+        }
+    }
+
     private void verifyCapture(String script, int xyPositions, int repeats, String label, String focusInput,
             double firstZ, double zStep, int planes) throws Exception {
         int framesPerNozzle = xyPositions * planes * repeats;

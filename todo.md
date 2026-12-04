@@ -12,7 +12,7 @@
 
 ## 1. Jetzt starten – SOIC-8-Aufnahme vorbereiten
 
-- [ ] **Kleinen Bottom-Kamera-Aufnahmeablauf bauen und offline testen.** Ein beaufsichtigter Pilot beginnt mit einem von Hand bestätigten SOIC-8-Pick und einer Aufnahme in geprüfter Stellung. Original-PNG, Aufnahmesitzung, Exemplar-ID, XYZC, Düse, Tip und Kameraeinstellungen speichern. Derselbe Ablauf soll eindeutig leere Aufnahmen mitnehmen. Die Pose lässt sich bei klar sichtbarer Kontur direkt im Bottom-Bild prüfen. [Aufnahmeablauf](docs/REAL-VISION-DATA-PLAN.md)
+- [x] **Kleinen Bottom-Kamera-Aufnahmeablauf bauen und offline testen.** Ein beaufsichtigter Pilot beginnt mit einem von Hand bestätigten SOIC-8-Pick und einer Aufnahme in geprüfter Stellung. Original-PNG, Aufnahmesitzung, Exemplar-ID, XYZC, Düse, Tip und Kameraeinstellungen speichern. Derselbe Ablauf soll eindeutig leere Aufnahmen mitnehmen. Die Pose lässt sich bei klar sichtbarer Kontur direkt im Bottom-Bild prüfen. [Aufnahmeablauf](docs/REAL-VISION-DATA-PLAN.md)
 - [ ] **Windows-Testbuild vorbereiten**, der die neuen nativen Funktionen für Arbeitshöhe und Düsenversatz enthält. Der bisherige 2.6.2-Installer entstand vor diesen Änderungen. Mit der Aufnahmevorbereitung parallel beginnen.
 
 ## 2. Nächster Maschinenblock – Kalibrierung und Pilotaufnahmen

@@ -8,3 +8,5 @@
 *.png           binary
 *.pxm           binary
 *.wav           binary
+
+*.onnx binary

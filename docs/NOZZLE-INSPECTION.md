@@ -10,6 +10,12 @@ Für einen späteren Einsatz in der bestehenden Düsenkalibrierung kann die Bohr
 
 Die Parameter `Min Bore Px` und `Max Bore Px` geben an, wo die Stufe die **erwartete** Bohrung sucht. Die Außengrenzen kommen bei `Outer` hinzu. Diese Bereiche sind Suchfenster. Welche Durchmesser, Abstände und Kombinationen akzeptiert werden, muss die Anwendung nach einem Vergleich mit unabhängigen Aufnahmen festlegen. Kalibrierung und Typprüfung sind zwei verschiedene Verwendungen desselben Bildbefunds. Für eine Typprüfung kann die Software-Tip-ID den erwarteten Tip angeben, die beobachtete Geometrie kommt aus der Kamera.
 
+## Visuelles Homing
+
+OpenPnP verwendet standardmäßig das trainierte Modell `fiducial-qwen-large`, wenn visuelles Homing für den Kopf eingerichtet ist. Das Modell wertet einen Ausschnitt von 256 × 256 Originalpixeln um die erwartete Marke aus. Die normale Fiduzialsuche für Platinen verbleibt im bestehenden Pfad. Bei einem abgelehnten Treffer oder einer Position außerhalb des konfigurierten Fiduzial-Suchradius bricht OpenPnP ab, bevor der Maschinenursprung korrigiert wird.
+
+Die Gewichte stammen aus der Fiduzial-Vergleichsreihe im Projekt Lumen Vision und sind unter `org/openpnp/vision/alternative/homing-fiducial.onnx` im Programm enthalten. SHA-256 `3a8fc99ce608c600fa1a9b54255635d9a4711a0ac8825ea34aa927b49178ac65`. Für Maschinen mit anderen Homing-Marken kann die Java-Startoption `-Dopenpnp.vision.onnxHoming=false` die bisherige visuelle Erkennung auswählen. Die Abschaltung des visuellen Homings in den Kopfeinstellungen gilt weiterhin.
+
 ## Bohrung prüfen und Rundlauf kalibrieren
 
 Die Seite **Kalibrierung** des montierten Tips enthält **Saugbohrung und Fokus**. Für eine nackte Düse den in der Maschine eingerichteten Stand-in wählen und die gewünschte Düse in der Maschinensteuerung auswählen. Die Tip-Auswahl gibt dem Detektor den erwarteten Durchmesserbereich. Sie ist keine bildbasierte Identitätsprüfung.

@@ -52,6 +52,7 @@ import org.openpnp.util.QuickHull;
 import org.openpnp.util.TravellingSalesman;
 import org.openpnp.util.Utils2D;
 import org.openpnp.util.VisionUtils;
+import org.openpnp.vision.alternative.OnnxHomingFiducial;
 import org.openpnp.vision.pipeline.CvPipeline;
 import org.pmw.tinylog.Logger;
 import org.simpleframework.xml.Attribute;
@@ -452,7 +453,16 @@ public class ReferenceFiducialLocator extends AbstractPartSettingsHolder impleme
         // so the 3D units per pixel scaling will be correct. 
         Camera camera = getVisionCamera();
         location = location.deriveLengths(null, null, camera.getDefaultZ(), null);
-        return getFiducialLocation(location, part);
+        if (!Boolean.parseBoolean(System.getProperty("openpnp.vision.onnxHoming", "true"))
+                || camera instanceof org.openpnp.machine.reference.camera.SimulatedUpCamera) {
+            return getFiducialLocation(location, part);
+        }
+        try (OnnxHomingFiducial detector = new OnnxHomingFiducial()) {
+            return getFiducialLocation(location, part, detector);
+        }
+        catch (LinkageError failure) {
+            throw new Exception("The ONNX visual homing runtime could not be loaded.", failure);
+        }
     }
 
     /**
@@ -552,6 +562,11 @@ public class ReferenceFiducialLocator extends AbstractPartSettingsHolder impleme
     }
 
     public Location getFiducialLocation(Location nominalLocation, PartSettingsHolder partSettingsHolder) throws Exception {
+        return getFiducialLocation(nominalLocation, partSettingsHolder, null);
+    }
+
+    private Location getFiducialLocation(Location nominalLocation, PartSettingsHolder partSettingsHolder,
+            OnnxHomingFiducial detector) throws Exception {
         Location location = nominalLocation;
         Camera camera = getVisionCamera();
         FiducialVisionSettings visionSettings = getInheritedVisionSettings(partSettingsHolder);
@@ -567,20 +582,23 @@ public class ReferenceFiducialLocator extends AbstractPartSettingsHolder impleme
             parallaxDisplacement = parallaxDisplacement.multiply(-1);
         }
         Location viewPointLocation = location.add(parallaxDisplacement);
-        MovableUtils.moveToLocationAtSafeZ(camera, viewPointLocation);
-
         List<Location> matchedLocations = new ArrayList<Location>();
 
-        try(CvPipeline pipeline = getFiducialPipeline(camera, partSettingsHolder, nominalLocation)) {
+        try (CvPipeline pipeline = detector == null ? getFiducialPipeline(camera, partSettingsHolder, nominalLocation)
+                : OnnxHomingFiducial.captureOnly(visionSettings.getPipeline(), camera)) {
             int repeatFiducialRecognition = visionSettings.getMaxVisionPasses();
+            if (detector != null && (!visionSettings.isEnabled() || repeatFiducialRecognition < 1)) {
+                throw new Exception("Visual homing requires enabled fiducial settings and at least one attempt.");
+            }
+            MovableUtils.moveToLocationAtSafeZ(camera, viewPointLocation);
             for (int i = 0; i < repeatFiducialRecognition; i++) {
                 Location newLocation = detectFiducialFromViewpoint(camera, nominalLocation, pipeline,
-                        partSettingsHolder);
+                        partSettingsHolder, detector);
                 if (parallaxOperation) {
                     Location viewPointLocation2 = location.subtract(parallaxDisplacement);
                     camera.moveTo(viewPointLocation2);
                     Location newLocation2 = detectFiducialFromViewpoint(camera, nominalLocation, pipeline,
-                            partSettingsHolder);
+                            partSettingsHolder, detector);
                     // Mid-point is the detected location, canceling out any errors.
                     newLocation = newLocation.add(newLocation2).multiply(0.5);
                     // Next iteration will go to the second point first.
@@ -626,7 +644,14 @@ public class ReferenceFiducialLocator extends AbstractPartSettingsHolder impleme
     }
 
     private Location detectFiducialFromViewpoint(Camera camera, Location location,
-            CvPipeline pipeline, PartSettingsHolder partSettingsHolder) throws Exception {
+            CvPipeline pipeline, PartSettingsHolder partSettingsHolder, OnnxHomingFiducial detector) throws Exception {
+        if (detector != null) {
+            Location detected = detector.locate(camera, location, pipeline);
+            if (location.getLinearLengthTo(detected).compareTo(getMaxDistance()) > 0) {
+                throw new Exception("ONNX visual homing result is outside the configured fiducial search distance.");
+            }
+            return detected;
+        }
         // Perform vision operation
         try {
             pipeline.setProperty("fiducial.center", location);
