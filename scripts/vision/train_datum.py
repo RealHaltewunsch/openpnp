@@ -14,6 +14,8 @@ from torch.utils.data import DataLoader, Dataset, WeightedRandomSampler
 from datum_training import (CROP_PX, HEATMAP_PX, INPUT_PX, MARKS, affine,
                             read_jsonl)
 
+from datum_decode import HOMING_WINDOW, decode, geometry
+
 VISIBLE_THRESHOLD = .5
 
 
@@ -106,34 +108,52 @@ def loss_for(logits, targets, states):
     return (loss * weights).sum() / weights.sum().clamp(min=1)
 
 
+def homing_peak_loss(logits, targets, states, xy, window):
+    """Train the worst competing FID1 peaks as negatives, including covered centers."""
+    center = logits[:, 0]
+    state = states[:, 0]
+    positive = state == 1
+    # The sub-pixel Gaussian still supervises localization in the main loss.
+    # Suppress competing peaks well outside it, without flattening its shoulders.
+    distractors = window & ((targets[:, 0] < .02) | ~positive[:, None, None])
+    hardest = center.masked_fill(~distractors, -20).flatten(1).topk(8, dim=1).values
+    negative_loss = F.softplus(hardest + 2).mean(dim=1) * (state >= 0)
+    indices = (xy[:, 0] / 2).round().long().clamp(0, HEATMAP_PX - 1)
+    peak = center[torch.arange(len(center), device=center.device), indices[:, 1], indices[:, 0]]
+    positive_loss = F.softplus(2 - peak) * positive
+    return (negative_loss.sum() + positive_loss.sum()) / (state >= 0).sum().clamp(min=1)
+
+
 @torch.no_grad()
 def validate(model, loader, device):
     model.eval()
     errors = [[] for _ in MARKS]
     missed = np.zeros(len(MARKS), dtype=int)
     visible = np.zeros(len(MARKS), dtype=int)
-    covered = false_homing = geometry_count = 0
+    covered = false_homing = geometry_count = rejected_geometry = 0
     inferred_center_error = []
     geometry_scales = []
     geometry_angle_errors = []
     geometry_scale_errors = []
     for pixels, _, states, xy in loader:
-        maps = model(pixels.to(device)).cpu().sigmoid().flatten(2)
-        scores, indexes = maps.max(dim=2)
-        locations = 2 * torch.stack((indexes % HEATMAP_PX, indexes // HEATMAP_PX), dim=2)
-        detected = scores.numpy() >= VISIBLE_THRESHOLD
+        maps = model(pixels.to(device)).cpu().numpy()
+        locations, _, detected = map(np.array, zip(*(decode(sample) for sample in maps)))
         present = states.numpy() == 1
         visible += present.sum(axis=0)
         missed += (present & ~detected).sum(axis=0)
         covered += int((states[:, 0] == 0).sum())
         false_homing += int(((states[:, 0].numpy() == 0) & detected[:, 0]).sum())
-        distance = np.linalg.norm(locations.numpy() - xy.numpy(), axis=2) * CROP_PX / INPUT_PX
+        distance = np.linalg.norm(locations - xy.numpy(), axis=2) * CROP_PX / INPUT_PX
         for index, values in enumerate(distance.T):
             errors[index].extend(values[(present & detected)[:, index]].tolist())
-        for loc, found, labels, expected in zip(locations.numpy(), detected, present, xy.numpy()):
-            if (found[1:] & labels[1:]).all():
+        for loc, found, labels, expected in zip(locations, detected, present, xy.numpy()):
+            if labels[1:].all():
+                fit = geometry(loc, found)
+                if fit is None:
+                    rejected_geometry += 1
+                    continue
                 geometry_count += 1
-                transform, predicted = affine(loc * CROP_PX / INPUT_PX)
+                transform, predicted = fit
                 reference, _ = affine(expected * CROP_PX / INPUT_PX)
                 scales = np.linalg.norm(transform[:2], axis=1)
                 reference_scales = np.linalg.norm(reference[:2], axis=1)
@@ -151,7 +171,7 @@ def validate(model, loader, device):
                             "p95_error_source_px": float(np.percentile(err, 95)) if err else None}
                       for mark, n, miss, err in zip(MARKS, visible, missed, errors)},
         "covered_fid1": covered, "false_homing": false_homing,
-        "geometry_frames": geometry_count,
+        "geometry_frames": geometry_count, "geometry_rejected": rejected_geometry,
         "median_pixels_per_mm_xy": np.median(geometry_scales, axis=0).tolist() if geometry_scales else None,
         "geometry_scale_error_p95_percent_xy": (np.percentile(geometry_scale_errors, 95, axis=0).tolist()
                                                 if geometry_scale_errors else None),
@@ -182,10 +202,16 @@ def main():
     parser.add_argument("--epochs", type=int, default=30)
     parser.add_argument("--batch-size", type=int, default=8)
     parser.add_argument("--device", choices=("mps", "cpu"), default="mps")
+    parser.add_argument("--resume-weights", type=Path)
+    parser.add_argument("--learning-rate", type=float, default=.001)
+    parser.add_argument("--homing-peak-weight", type=float, default=0,
+                        help="Fine-tune with extra loss on competing and covered FID1 peaks")
     parser.add_argument("--smoke", action="store_true", help="Run one small offline train/export check")
     args = parser.parse_args()
     if args.epochs < 1 or args.batch_size < 1:
         parser.error("--epochs and --batch-size must be positive")
+    if not (args.learning_rate > 0 and args.homing_peak_weight >= 0):
+        parser.error("Expected positive learning rate and nonnegative homing peak weight")
     if args.device == "mps" and not torch.backends.mps.is_available():
         parser.error("MPS unavailable; use --device cpu")
     torch.manual_seed(101)
@@ -197,17 +223,24 @@ def main():
         validation.limit(8)
     args.output.mkdir(parents=True, exist_ok=False)
     model = DatumModel().to(args.device)
-    optimizer = torch.optim.AdamW(model.parameters(), lr=.001)
+    if args.resume_weights:
+        model.load_state_dict(torch.load(args.resume_weights, map_location="cpu", weights_only=True))
+    optimizer = torch.optim.AdamW(model.parameters(), lr=args.learning_rate)
+    window = torch.from_numpy(HOMING_WINDOW).to(args.device)
     batches = DataLoader(train, batch_size=args.batch_size, sampler=train.balanced_sampler())
     validation_batches = DataLoader(validation, batch_size=args.batch_size)
     with (args.output / "metrics.jsonl").open("w") as log:
         for epoch in range(1, (1 if args.smoke else args.epochs) + 1):
             model.train()
             losses = []
-            for pixels, targets, states, _ in batches:
+            for pixels, targets, states, xy in batches:
                 optimizer.zero_grad()
-                loss = loss_for(model(pixels.to(args.device)), targets.to(args.device),
-                                states.to(args.device))
+                logits = model(pixels.to(args.device))
+                targets, states = targets.to(args.device), states.to(args.device)
+                loss = loss_for(logits, targets, states)
+                if args.homing_peak_weight:
+                    loss += args.homing_peak_weight * homing_peak_loss(
+                        logits, targets, states, xy.to(args.device, dtype=torch.float32), window)
                 loss.backward()
                 optimizer.step()
                 losses.append(loss.item())
@@ -222,6 +255,9 @@ def main():
     (args.output / "settings.json").write_text(json.dumps({
         "landmarks": MARKS, "input_px": INPUT_PX, "heatmap_stride": 2,
         "crop_px": CROP_PX, "rgb_divisor": 255, "validation_detection_threshold": VISIBLE_THRESHOLD,
+        "decoder": "datum-pcb-windowed-v1",
+        "resume_weights": str(args.resume_weights.resolve()) if args.resume_weights else None,
+        "homing_peak_weight": args.homing_peak_weight,
         "pilot": True, "smoke": args.smoke, "labels": str(args.labels.resolve()),
         "training_images": len(train), "validation_images": len(validation),
         "training_cohorts": dict(Counter(row[3] for row in train.samples)),

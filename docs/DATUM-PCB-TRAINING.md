@@ -34,6 +34,25 @@ Der Startbefehl nutzt standardmäßig Apple MPS und 30 Epochen. Die Ausgabe enth
 
 Der aktuelle Homing-Detektor verwendet einen eigenen Ein-Punkt-Vertrag. Den neuen Export zuerst auf einem unabhängigen RGB-Testsplit prüfen und dann für eine Offline-Auswertung nach Windows kopieren. Für die spätere Integration den Maßstab anhand der PCB-Skala und die XY-Bewegung anhand einer zweiten unabhängigen Strecke prüfen. Nach erfolgreicher Übertragung die Mac-Rohkopien bei Bedarf löschen. Labels, Modell, Metriken und die Originale auf Windows behalten.
 
+## Vorhandenen Export offline prüfen
+
+```sh
+datum_project=/Users/julius/Documents/PNPMachine/lumen-vision
+datum_data="$datum_project/data/datum-rgb"
+"$datum_project/.venv/bin/python" /Users/julius/openpnp/scripts/vision/evaluate_datum.py \
+  --model "$datum_data/runs/datum-fid1-hard-peaks-20261204-142638/landmarks.onnx" \
+  --labels "$datum_data/prepared/labels-training-inkling.jsonl" \
+  --archive-project "$datum_project"
+```
+
+Der Decoder sucht jede Eckmarke in ihrem eigenen Quadranten. Maßstab, Drehung und Mittelpunkt aus der PCB-Geometrie werden nur bei vier gültigen Eckpunkten und plausibler Skalierung, Orientierung und Anpassung ausgegeben. Die Grenzen gelten für die aktuelle Top-Kamera und die erwartete Orientierung der Datum-PCB. FID1 hat ein eigenes Suchfenster um die Sollposition mit einem Radius von 88 Originalpixeln. Eine akzeptierte Eckgeometrie kann eine abgedeckte FID1 nicht freigeben. Der Benchmark arbeitet mit aufgezeichneten Bildern. Die beiden RGB-Sitzungen ersetzen keine Maschinenabnahme.
+
+Für einen weiteren Trainingslauf können vorhandene Gewichte mit `--resume-weights Pfad/landmarks.pt` geladen werden. `--homing-peak-weight` aktiviert einen zusätzlichen Verlust für starke falsche FID1-Peaks. Beide Parameter lassen sich mit `--epochs` und `--learning-rate` kombinieren. Die aufgezeichneten Testbilder bleiben außerhalb des Trainings.
+
+Für den geprüften zweiten Export wurden sechs Epochen mit Lernrate `0.00015` und Peak-Gewicht `0.045` trainiert. Im historischen Replay akzeptierte er 243/243 freie Marken, 0/243 abgedeckte Marken und 0/45 Fehlkandidaten. Der bisherige ONNX-Detektor erreichte 240/243, 0/243 und 0/45. Für akzeptierte Marken mit Positionsreferenz lag der Positionsfehler im 95. Perzentil bei 2,09 Originalpixeln (bisher 2,17). Die optische Nachmessung der sichtbaren Kupferkante im Originalbild reduzierte den Wert auf 2,00 Pixel. Sie verändert nur die Position bereits akzeptierter Marken. In der RGB-Validierung bestanden alle 63 Bilder mit vier Inkling-geprüften Ecklabels die Geometrieprüfung. Die p95-Abweichungen gegenüber den Labels betrugen 0,19 % in X und 0,60 % in Y sowie 0,21° beim Winkel.
+
+
+
 ## Labeldaten neu vorbereiten
 
 ```sh
