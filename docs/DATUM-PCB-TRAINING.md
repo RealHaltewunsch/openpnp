@@ -12,17 +12,23 @@ Beide Windows-Originalserien wurden kopiert und anhand ihrer Manifeste auf Volls
 
 Der kombinierte Satz verwendet **alle 1.410 Bilder aus dem bisherigen Homing-Trainingssplit** (692 sichtbare, 718 abgedeckte Marken). Sie werden für denselben Eingabeausschnitt neu aufbereitet. FID1 übernimmt die vorhandenen Labels. Für die Ecken wurden die alten Vollbilder erneut ausgewertet. In 606 Bildern erfüllten die vier Eckmarken die optischen und geometrischen Kriterien. In 690 Fällen blieb die Zuordnung unklar, in 114 lag mindestens eine benötigte Bildregion zu nah am Rand oder außerhalb des Bildes. Die Eckkanäle dieser 804 Bilder werden maskiert. Der frühere historische Testblock bleibt ausgespart. Im neuen Split liegen 360 RGB-Bilder plus 1.410 historische Bilder im Training und 90 RGB-Bilder in der Validierung. Die beiden Datenquellen erhalten im Training im Mittel gleich viele Ziehungen.
 
-## Training starten
+## Inkling prüfen lassen und trainieren
+
+Der Startbefehl lässt Inkling über das lokale oMLX auf `127.0.0.1:8000` die vorhandenen Labelkandidaten alter und neuer Bilder prüfen. Inkling sieht vergrößerte Ausschnitte aus dem Original und eine PCB-Übersicht. Die Prüfungen bestätigen eine sichtbare und zentrierte Marke, eine abgedeckte Mitte oder markieren die Stelle als unklar. Widersprüche zum vorhandenen Label und unklare Antworten maskieren nur die betroffene Marke. Vorher schon fehlende oder unklare Labels bleiben maskiert. Die Bildregistrierung liefert weiterhin die Pixelkoordinaten.
 
 Auf dem Mac im Terminal ausführen.
 
 ```sh
-data=/Users/julius/Documents/PNPMachine/lumen-vision/data/datum-rgb
-/Users/julius/Documents/PNPMachine/lumen-vision/.venv/bin/python \
-  /Users/julius/openpnp/scripts/vision/train_datum.py \
-  --labels "$data/prepared/labels-training.jsonl" \
-  --output "$data/runs/datum-pilot-$(date +%Y%m%d-%H%M%S)"
+datum_data=/Users/julius/Documents/PNPMachine/lumen-vision/data/datum-rgb
+datum_python=/Users/julius/Documents/PNPMachine/lumen-vision/.venv/bin/python
+datum_scripts=/Users/julius/openpnp/scripts/vision
+"$datum_python" "$datum_scripts/supervise_datum.py" --labels "$datum_data/prepared/labels-training.jsonl" &&
+"$datum_python" "$datum_scripts/train_datum.py" \
+  --labels "$datum_data/prepared/labels-training-inkling.jsonl" \
+  --output "$datum_data/runs/datum-pilot-$(date +%Y%m%d-%H%M%S)"
 ```
+
+Der Supervisor nutzt den Schlüssel aus `OMLX_API_KEY` oder aus der lokalen oMLX-Konfiguration. Erfolgreiche Einzelprüfungen stehen in `labels-training-inkling-review.jsonl`. Derselbe Befehl setzt einen unterbrochenen Prüflauf anhand dieses Protokolls fort. Das geprüfte Manifest entsteht erst nach Abschluss. Bei Verbindungsfehlern oder fehlender Klassenabdeckung startet das Training nicht. Mit `--pilot` am Supervisor lassen sich vorab acht gemischte Stichproben mit getrennten Ausgabedateien prüfen.
 
 Der Startbefehl nutzt standardmäßig Apple MPS und 30 Epochen. Die Ausgabe enthält `landmarks.pt`, `landmarks.onnx`, `settings.json` und `metrics.jsonl`. Die Validierungszahlen erfassen übersehene Marken, Fehlfreigaben bei abgedeckter Mitte, Positionsfehler sowie Abweichungen für Maßstab, Drehung und aus den Eckmarken abgeleitete Mitte. Die Zielwerte stammen in diesem Pilot aus den automatischen Bildlabels. Das Training schreibt ausschließlich in den Ergebnisordner.
 
