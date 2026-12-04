@@ -27,6 +27,8 @@
 
 ## Parallel oder nach dem ersten Pilot – Datum-PCB und weitere Tips
 
+- [x] **RGB-Datensatz und Datum-PCB-Trainingspilot vorbereiten.** Zwei vollständige Läufe mit 450 PNGs unter warmem, neutralem und kaltem Ringlicht. Ein Lauf zeigt FID1, im anderen bleibt die Mitte abgedeckt. Alle 1.410 PNGs aus dem bisherigen Trainingssplit mit vorhandenen Homing-Labels neu aufbereitet. Für 606 historische Bilder liefert die erneute Auswertung zusätzlich Kandidaten für alle vier Eckmarken. Aus den KiCad-Koordinaten lassen sich Maßstab und Drehung geometrisch berechnen. [Trainingsstart und Datenprüfung](docs/DATUM-PCB-TRAINING.md)
+- [ ] **Datum-PCB-Modell trainieren und mit unabhängigen RGB-Läufen prüfen.** Reale Drehabweichungen, Pixel/mm, Fehler bei abgedeckter Mitte und Wiederholbarkeit messen. Anschließend den ONNX-Kandidaten für eine Auswertung nach Windows übertragen.
 - [ ] **Datum-PCB-Skala als Referenz für XY-Bewegung und Bildmaßstab nutzen.** Die Skalenstriche mit der Top-Kamera erfassen und ihren bekannten Abstand als Referenz verwenden. Auf der PCB-Ebene für X und Y prüfen, ob die kommandierte Bewegung mit der optisch gemessenen Strecke übereinstimmt. Aus derselben Aufnahmereihe den Top-Kamera-Maßstab in Pixel/mm bestimmen und beides an einer zweiten Strecke überprüfen. Diese Kalibrierung ist Voraussetzung für metrische Top-Referenzen im späteren Ablauf mit Ablage und erneutem Pick. Erste Bottom-Pixel-Labels lassen sich direkt im Bottom-Bild prüfen.
 - [ ] Weitere Tip-Profile bedarfsweise prüfen. Eine gezielte Z-Reihe ist sinnvoll, wenn der konkrete Tip keinen brauchbaren Fokus findet.
 
