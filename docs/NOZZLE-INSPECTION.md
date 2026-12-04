@@ -16,6 +16,13 @@ OpenPnP verwendet standardmäßig das trainierte Modell `fiducial-qwen-large`, w
 
 Die Gewichte stammen aus der Fiduzial-Vergleichsreihe im Projekt Lumen Vision und sind unter `org/openpnp/vision/alternative/homing-fiducial.onnx` im Programm enthalten. SHA-256 `3a8fc99ce608c600fa1a9b54255635d9a4711a0ac8825ea34aa927b49178ac65`. Für Maschinen mit anderen Homing-Marken kann die Java-Startoption `-Dopenpnp.vision.onnxHoming=false` die bisherige visuelle Erkennung auswählen. Die Abschaltung des visuellen Homings in den Kopfeinstellungen gilt weiterhin.
 
+### Trainingsbilder für wechselndes Homing-Ringlicht
+
+1. Nach erfolgreichem Homing mit der Top-Kamera auf die Datum-Marke fahren. Auflösung, Bildtransformation, Belichtung, Verstärkung und Weißabgleich für den ersten Vergleich festhalten. Je einen Lauf mit warmem, neutralem und kaltem Ringlicht erfassen. Das aktuell abgelehnte Lichtprofil gehört in die Stichprobe. Sichtbare Details an der Homing-Marke müssen erhalten bleiben.
+2. Auf der Windows-Maschine speichert das vorhandene Skript **15-Compact-Fiduzial-Aufnahmen** Original-PNGs und Metadaten einschließlich Ringlichtbefehl. In der kurzen Standard-Serie bewegt es die Kamera bis 10 mm um die Marke. Den Bereich vor jedem Lauf freigeben. Die Aufnahmen werden im OpenPnP-Konfigurationsordner als `fiducial-capture-…` abgelegt. Das Lichtprofil pro Ordner dokumentieren und bei einer abgedeckten Marke den gesamten Lauf als negativ kennzeichnen.
+3. Mit mehreren unabhängigen Sitzungen pro Lichtprofil arbeiten. Sichtbare Marken, abgedeckte Marken und ähnliche Konturen als getrennte Fälle prüfen. Ganze Sitzungen für die Auswertung zurückhalten. Das Training kann die realen Lichtprofile durch moderate Änderungen einzelner Farbkanäle, der Helligkeit und des Kontrasts ergänzen.
+4. Bei sichtbaren Marken die Annahmerate und den Mittelpunktfehler je Lichtprofil ausweisen. Bei abgedeckten Marken und Verwechslungsfällen falsche Annahmen zählen. Zusätzlich einen Test mit einem ausgelassenen Lichtprofil durchführen. Im Maschinenlauf Modelltreffer und Rückfall auf den bisherigen Detektor getrennt protokollieren.
+
 ## Bohrung prüfen und Rundlauf kalibrieren
 
 Die Seite **Kalibrierung** des montierten Tips enthält **Saugbohrung und Fokus**. Für eine nackte Düse den in der Maschine eingerichteten Stand-in wählen und die gewünschte Düse in der Maschinensteuerung auswählen. Die Tip-Auswahl gibt dem Detektor den erwarteten Durchmesserbereich. Sie ist keine bildbasierte Identitätsprüfung.
