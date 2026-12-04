@@ -23,12 +23,12 @@ def p95(values):
     return round(float(np.percentile(values, 95)), 3) if len(values) else None
 
 
-def rgb_report(session, manifest):
+def rgb_report(session, manifest, split="validation"):
     errors = {name: [] for name in MARKS}
     counts = Counter()
     scale_errors, angle_errors, center_errors, edge_errors = [], [], [], []
     for row in read_jsonl(manifest):
-        if row["split"] != "validation":
+        if split != "all" and row["split"] != split:
             continue
         with Image.open(manifest.parent / row["crop"]) as image:
             points, _, accepted = inference(session, image)
@@ -125,12 +125,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", type=Path, required=True)
     parser.add_argument("--labels", type=Path, required=True)
+    parser.add_argument("--split", choices=("validation", "all"), default="validation")
     parser.add_argument("--archive-project", type=Path, help="Local lumen-vision project")
     args = parser.parse_args()
     options = ort.SessionOptions()
     options.intra_op_num_threads = 4
     session = ort.InferenceSession(str(args.model), options, providers=["CPUExecutionProvider"])
-    print(json.dumps({"model": str(args.model), "rgb": rgb_report(session, args.labels)}), flush=True)
+    print(json.dumps({"model": str(args.model), "rgb": rgb_report(session, args.labels, args.split)}), flush=True)
     if args.archive_project:
         print(json.dumps({"archive": archive_report(session, args.archive_project)}), flush=True)
 

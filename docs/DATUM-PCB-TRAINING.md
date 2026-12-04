@@ -53,6 +53,18 @@ Für den geprüften zweiten Export wurden sechs Epochen mit Lernrate `0.00015` u
 
 
 
+## Weitertraining mit Inkling-Nachprüfung
+
+```sh
+/Users/julius/openpnp/scripts/vision/run_datum_feedback.sh
+```
+
+Der Befehl prüft alle nutzbaren Trainingsbilder mit dem zuletzt geprüften ONNX-Export. Er testet auch leicht verschobene Ausschnitte aus den Original-PNGs, um Abweichungen zwischen Sollposition und Bildlage zu prüfen. Aus den auffälligsten Fällen untersucht Inkling bis zu 120 Ausschnitte. Der Bericht unterscheidet verfehlte Marken, konkurrierende Peaks und Grenzfälle mit geringem Abstand zur Entscheidungsschwelle. Wenn Inkling das vorhandene Label bestätigt, erhält die betroffene Marke beim Weitertraining dreifaches Verlustgewicht. Widersprüche landen im Prüfprotokoll und werden für den betroffenen Ausschnitt maskiert. Bestätigte verschobene Ausschnitte kommen zusätzlich ins Training. Das ursprüngliche Labelmanifest bleibt erhalten.
+
+Der Befehl trainiert standardmäßig zwölf weitere Epochen mit allen nutzbaren Trainingsbildern je Epoche. Für einen längeren Lauf lässt sich davor zum Beispiel `DATUM_EPOCHS=30` setzen. Danach bewertet er Ausgangs- und Folgemodell auf denselben unveränderten RGB-Validierungsbildern und dem historischen Testblock. Der Ergebnisordner enthält separate Replay-Berichte. Inkling-Prüfungen werden bei einem Neustart aus dem Protokoll wiederverwendet.
+
+Für den frischen Abnahmetest zwei neue RGB-Sitzungen mit freier und abgedeckter FID1 im selben Kamerasetup erfassen. Das Labelskript `datum_training.py prepare` erzeugt daraus ein eigenes `labels.jsonl`. Dieses Manifest als einziges Argument an `run_datum_feedback.sh` übergeben. So bleiben die zusätzlichen Sitzungen vollständig außerhalb von Fehlersuche und Training. Der Befehl weist Sitzungen zurück, die im vorhandenen Trainings- oder Validierungsmanifest stehen.
+
 ## Labeldaten neu vorbereiten
 
 ```sh

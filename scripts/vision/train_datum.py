@@ -29,8 +29,10 @@ class Captures(Dataset):
             states = [row["landmarks"][mark] for mark in MARKS]
             if max(states) < 0:
                 continue
+            weights = row.get("training_weights", {}) if self.training else {}
             self.samples.append((path.parent / row["crop"], states, row["xy_input_px"],
-                                 row.get("cohort", "rgb")))
+                                 row.get("cohort", "rgb"), [weights.get(mark, 1) for mark in MARKS],
+                                 "feedback_offset_px" in row))
         center_states = {sample[1][0] for sample in self.samples}
         if not {0, 1} <= center_states or not any(all(s == 1 for s in row[1][1:])
                                                  for row in self.samples):
@@ -52,13 +54,13 @@ class Captures(Dataset):
         return len(self.samples)
 
     def __getitem__(self, index):
-        path, states, xy, _ = self.samples[index]
+        path, states, xy, _, weights, shifted = self.samples[index]
         with Image.open(path) as image:
             if image.size != (INPUT_PX, INPUT_PX):
                 raise ValueError(f"Wrong prepared image size: {path}")
             image = image.convert("RGB")
-            angle = np.random.uniform(-5, 5) if self.training else 0
-            if self.training:
+            angle = np.random.uniform(-5, 5) if self.training and not shifted else 0
+            if angle:
                 image = image.rotate(angle, resample=Image.Resampling.BILINEAR)
             pixels = np.array(image, dtype=np.float32) / 255
         xy = np.array(xy, dtype=np.float32)
@@ -69,7 +71,7 @@ class Captures(Dataset):
             rotation = np.array([[cosine, -sine], [sine, cosine]])
             midpoint = (INPUT_PX - 1) / 2
             xy = (xy - midpoint) @ rotation + midpoint
-            dx, dy = np.random.randint(-20, 21, size=2)
+            dx, dy = (0, 0) if shifted else np.random.randint(-20, 21, size=2)
             padded = np.pad(pixels, ((20, 20), (20, 20), (0, 0)), mode="edge")
             pixels = padded[20-dy:20-dy+INPUT_PX, 20-dx:20-dx+INPUT_PX]
             pixels = np.clip(pixels * np.random.uniform(.8, 1.2, size=3), 0, 1)
@@ -80,7 +82,8 @@ class Captures(Dataset):
         targets = np.exp(-(dy[:, :, None] ** 2 + dx[:, None, :] ** 2) / 8)
         targets *= (states == 1)[:, None, None]
         return (torch.from_numpy(pixels.transpose(2, 0, 1).astype(np.float32)),
-                torch.from_numpy(targets.astype(np.float32)), torch.from_numpy(states), torch.from_numpy(xy))
+                torch.from_numpy(targets.astype(np.float32)), torch.from_numpy(states),
+                torch.from_numpy(xy), torch.tensor(weights, dtype=torch.float32))
 
 
 def conv(inputs, outputs, stride=1):
@@ -102,13 +105,13 @@ class DatumModel(nn.Module):
         return self.keypoints(torch.cat((detail, context), dim=1))
 
 
-def loss_for(logits, targets, states):
+def loss_for(logits, targets, states, mark_weights):
     loss = F.binary_cross_entropy_with_logits(logits, targets, reduction="none")
-    weights = (states >= 0)[..., None, None] * (1 + 100 * targets)
+    weights = ((states >= 0) * mark_weights)[..., None, None] * (1 + 100 * targets)
     return (loss * weights).sum() / weights.sum().clamp(min=1)
 
 
-def homing_peak_loss(logits, targets, states, xy, window):
+def homing_peak_loss(logits, targets, states, xy, window, mark_weights):
     """Train the worst competing FID1 peaks as negatives, including covered centers."""
     center = logits[:, 0]
     state = states[:, 0]
@@ -121,7 +124,9 @@ def homing_peak_loss(logits, targets, states, xy, window):
     indices = (xy[:, 0] / 2).round().long().clamp(0, HEATMAP_PX - 1)
     peak = center[torch.arange(len(center), device=center.device), indices[:, 1], indices[:, 0]]
     positive_loss = F.softplus(2 - peak) * positive
-    return (negative_loss.sum() + positive_loss.sum()) / (state >= 0).sum().clamp(min=1)
+    weights = mark_weights[:, 0]
+    return ((negative_loss + positive_loss) * weights).sum() / (
+        ((state >= 0) * weights).sum().clamp(min=1))
 
 
 @torch.no_grad()
@@ -135,7 +140,7 @@ def validate(model, loader, device):
     geometry_scales = []
     geometry_angle_errors = []
     geometry_scale_errors = []
-    for pixels, _, states, xy in loader:
+    for pixels, _, states, xy, _ in loader:
         maps = model(pixels.to(device)).cpu().numpy()
         locations, _, detected = map(np.array, zip(*(decode(sample) for sample in maps)))
         present = states.numpy() == 1
@@ -206,6 +211,8 @@ def main():
     parser.add_argument("--learning-rate", type=float, default=.001)
     parser.add_argument("--homing-peak-weight", type=float, default=0,
                         help="Fine-tune with extra loss on competing and covered FID1 peaks")
+    parser.add_argument("--all-training-images", action="store_true",
+                        help="Show each usable training image once per epoch")
     parser.add_argument("--smoke", action="store_true", help="Run one small offline train/export check")
     args = parser.parse_args()
     if args.epochs < 1 or args.batch_size < 1:
@@ -227,20 +234,23 @@ def main():
         model.load_state_dict(torch.load(args.resume_weights, map_location="cpu", weights_only=True))
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.learning_rate)
     window = torch.from_numpy(HOMING_WINDOW).to(args.device)
-    batches = DataLoader(train, batch_size=args.batch_size, sampler=train.balanced_sampler())
+    sampler = None if args.all_training_images else train.balanced_sampler()
+    batches = DataLoader(train, batch_size=args.batch_size,
+                         sampler=sampler, shuffle=args.all_training_images)
     validation_batches = DataLoader(validation, batch_size=args.batch_size)
     with (args.output / "metrics.jsonl").open("w") as log:
         for epoch in range(1, (1 if args.smoke else args.epochs) + 1):
             model.train()
             losses = []
-            for pixels, targets, states, xy in batches:
+            for pixels, targets, states, xy, weights in batches:
                 optimizer.zero_grad()
                 logits = model(pixels.to(args.device))
                 targets, states = targets.to(args.device), states.to(args.device)
-                loss = loss_for(logits, targets, states)
+                weights = weights.to(args.device)
+                loss = loss_for(logits, targets, states, weights)
                 if args.homing_peak_weight:
                     loss += args.homing_peak_weight * homing_peak_loss(
-                        logits, targets, states, xy.to(args.device, dtype=torch.float32), window)
+                        logits, targets, states, xy.to(args.device, dtype=torch.float32), window, weights)
                 loss.backward()
                 optimizer.step()
                 losses.append(loss.item())
@@ -259,7 +269,7 @@ def main():
         "resume_weights": str(args.resume_weights.resolve()) if args.resume_weights else None,
         "homing_peak_weight": args.homing_peak_weight,
         "pilot": True, "smoke": args.smoke, "labels": str(args.labels.resolve()),
-        "training_images": len(train), "validation_images": len(validation),
+        "all_training_images": args.all_training_images, "training_images": len(train), "validation_images": len(validation),
         "training_cohorts": dict(Counter(row[3] for row in train.samples)),
     }, indent=2) + "\n")
 
