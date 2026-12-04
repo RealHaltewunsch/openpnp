@@ -171,14 +171,32 @@ public class ReferenceFiducialLocatorTest {
         };
         locator.setMaxDistance(new Length(0.5, units));
         var part = new Part("FIDUCIAL-HOME");
-        assertEquals(0.02, locator.getHomeFiducialLocation(origin, part).getX(), 1e-8);
-        assertEquals(1, legacyRuns[0]);
-        try (var diagnostics = Files.list(configDir.resolve("homing-diagnostics"))) {
-            assertEquals(1, diagnostics.filter(file -> file.toString().endsWith(".png")).count());
+        String property = "openpnp.vision.onnxHomingFallback";
+        String originalSetting = System.getProperty(property);
+        try {
+            System.clearProperty(property);
+            var rejected = assertThrows(Exception.class, () -> locator.getHomeFiducialLocation(origin, part));
+            assertTrue(rejected.getMessage().contains("rejected FID1"));
+            assertEquals(0, legacyRuns[0]);
+            try (var diagnostics = Files.list(configDir.resolve("homing-diagnostics"))) {
+                assertEquals(1, diagnostics.filter(file -> file.toString().endsWith(".png")).count());
+            }
+
+            System.setProperty(property, "true");
+            assertEquals(0.02, locator.getHomeFiducialLocation(origin, part).getX(), 1e-8);
+            assertEquals(1, legacyRuns[0]);
+            locationX[0] = 196;
+            var failure = assertThrows(Exception.class, () -> locator.getHomeFiducialLocation(origin, part));
+            assertTrue(failure.getMessage().contains("outside the configured fiducial search distance"));
+            assertEquals(2, legacyRuns[0]);
         }
-        locationX[0] = 196;
-        var failure = assertThrows(Exception.class, () -> locator.getHomeFiducialLocation(origin, part));
-        assertTrue(failure.getMessage().contains("outside the configured fiducial search distance"));
-        assertEquals(2, legacyRuns[0]);
+        finally {
+            if (originalSetting == null) {
+                System.clearProperty(property);
+            }
+            else {
+                System.setProperty(property, originalSetting);
+            }
+        }
     }
 }
