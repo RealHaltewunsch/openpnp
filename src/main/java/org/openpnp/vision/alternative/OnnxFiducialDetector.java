@@ -20,6 +20,7 @@ final class OnnxFiducialDetector implements AutoCloseable {
     private static final double SCALE = (double) CROP_SIZE / INPUT_SIZE;
     private static final double RADIUS = 88;
     private static final Resample[] FILTERS = filters();
+    private static final int[] DARKEN = darkeningTable();
 
     static final class Prediction {
         final double x;
@@ -67,9 +68,14 @@ final class OnnxFiducialDetector implements AutoCloseable {
 
     Prediction analyze(BufferedImage image, double expectedX, double expectedY, boolean rotate180,
             boolean grayscale) throws OrtException {
+        return analyze(image, expectedX, expectedY, rotate180, grayscale, false);
+    }
+
+    Prediction analyze(BufferedImage image, double expectedX, double expectedY, boolean rotate180,
+            boolean grayscale, boolean darken) throws OrtException {
         int left = (int) Math.rint(expectedX) - CROP_SIZE / 2;
         int top = (int) Math.rint(expectedY) - CROP_SIZE / 2;
-        try (var input = OnnxTensor.createTensor(environment, FloatBuffer.wrap(tensor(image, left, top, rotate180, grayscale)),
+        try (var input = OnnxTensor.createTensor(environment, FloatBuffer.wrap(tensor(image, left, top, rotate180, grayscale, darken)),
                 new long[] {1, 3, INPUT_SIZE, INPUT_SIZE});
                 var result = session.run(Map.of("image", input))) {
             var logits = (float[][][][]) result.get("landmark_logits").orElseThrow().getValue();
@@ -132,7 +138,8 @@ final class OnnxFiducialDetector implements AutoCloseable {
     }
 
     /** Black-padded RGB crop and separable Lanczos-3, as in the training preprocessing. */
-    private static float[] tensor(BufferedImage image, int left, int top, boolean rotate180, boolean grayscale) {
+    private static float[] tensor(BufferedImage image, int left, int top, boolean rotate180,
+            boolean grayscale, boolean darken) {
         int[] pixels = new int[CROP_SIZE * CROP_SIZE];
         int x = Math.max(left, 0);
         int y = Math.max(top, 0);
@@ -147,6 +154,13 @@ final class OnnxFiducialDetector implements AutoCloseable {
                 int levels = (299 * ((rgb >>> 16) & 255) + 587 * ((rgb >>> 8) & 255)
                         + 114 * (rgb & 255) + 500) / 1000;
                 pixels[i] = levels * 0x010101;
+            }
+        }
+        if (darken) {
+            for (int i = 0; i < pixels.length; i++) {
+                int rgb = pixels[i];
+                pixels[i] = DARKEN[(rgb >>> 16) & 255] << 16
+                        | DARKEN[(rgb >>> 8) & 255] << 8 | DARKEN[rgb & 255];
             }
         }
         if (rotate180) {
@@ -183,6 +197,14 @@ final class OnnxFiducialDetector implements AutoCloseable {
             }
         }
         return tensor;
+    }
+
+    private static int[] darkeningTable() {
+        int[] levels = new int[256];
+        for (int i = 0; i < levels.length; i++) {
+            levels[i] = roundChannel(255 * Math.pow(i / 255.0, 1.3));
+        }
+        return levels;
     }
 
     private static int roundChannel(double value) {

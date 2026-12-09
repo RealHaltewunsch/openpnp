@@ -33,7 +33,18 @@ public final class DatumCalibrationFiducial implements AutoCloseable {
 
     public Point2D.Double locate(BufferedImage frame, double expectedX, double expectedY,
             boolean secondary) throws Exception {
-        var result = inspect(frame, expectedX, expectedY, secondary);
+        return locate(frame, expectedX, expectedY, secondary, false);
+    }
+
+    /** Track FID1 in the raw frames from advanced camera calibration. */
+    public Point2D.Double locateForSweep(BufferedImage frame, double expectedX, double expectedY,
+            boolean secondary) throws Exception {
+        return locate(frame, expectedX, expectedY, secondary, true);
+    }
+
+    private Point2D.Double locate(BufferedImage frame, double expectedX, double expectedY,
+            boolean secondary, boolean sweep) throws Exception {
+        var result = inspect(frame, expectedX, expectedY, secondary, sweep);
         if (!result.accepted) {
             throw new IOException("Datum FID1 was not detected near the expected position. "
                     + "Center the camera on the small copper dot in the middle of the Datum PCB.");
@@ -43,6 +54,11 @@ public final class DatumCalibrationFiducial implements AutoCloseable {
 
     OnnxFiducialDetector.Prediction inspect(BufferedImage frame, double expectedX, double expectedY,
             boolean secondary) throws Exception {
+        return inspect(frame, expectedX, expectedY, secondary, false);
+    }
+
+    private OnnxFiducialDetector.Prediction inspect(BufferedImage frame, double expectedX, double expectedY,
+            boolean secondary, boolean sweep) throws Exception {
         if (frame == null) {
             throw new IOException("Top camera returned no image for Datum FID1.");
         }
@@ -67,17 +83,17 @@ public final class DatumCalibrationFiducial implements AutoCloseable {
             finally {
                 graphics.dispose();
             }
-            var hit = locateAtTrainingScale(crop, size, size, secondary);
+            var hit = locateAtTrainingScale(crop, size, size, secondary, sweep);
             double x = left + (hit.x + .5) / 2 - .5;
             double y = top + (hit.y + .5) / 2 - .5;
             return new OnnxFiducialDetector.Prediction(x, y, hit.peak, hit.accepted
                     && x >= 0 && y >= 0 && x < frame.getWidth() && y < frame.getHeight());
         }
-        return locateAtTrainingScale(frame, expectedX, expectedY, secondary);
+        return locateAtTrainingScale(frame, expectedX, expectedY, secondary, sweep);
     }
 
     private OnnxFiducialDetector.Prediction locateAtTrainingScale(BufferedImage frame, double expectedX, double expectedY,
-            boolean secondary) throws Exception {
+            boolean secondary, boolean sweep) throws Exception {
         // The lower Datum PCB is mounted upside down. Raw camera frames can
         // invert either board, so try the other orientation if necessary.
         var result = detector.analyze(frame, expectedX, expectedY, secondary, false);
@@ -89,6 +105,13 @@ public final class DatumCalibrationFiducial implements AutoCloseable {
             result = detector.analyze(frame, expectedX, expectedY, true, true);
             if (!result.accepted) {
                 result = detector.analyze(frame, expectedX, expectedY, false, true);
+            }
+        }
+        if (!result.accepted && sweep) {
+            // Moving the ring light off-center changes the balance between reflections and copper edges.
+            result = detector.analyze(frame, expectedX, expectedY, secondary, false, true);
+            if (!result.accepted) {
+                result = detector.analyze(frame, expectedX, expectedY, !secondary, false, true);
             }
         }
         return result;

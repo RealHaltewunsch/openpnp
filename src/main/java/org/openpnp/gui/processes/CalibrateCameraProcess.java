@@ -1196,19 +1196,27 @@ public abstract class CalibrateCameraProcess {
         if (swingWorker.isCancelled() || Thread.currentThread().isInterrupted()) {
             return null;
         }
+        BufferedImage frame = null;
         try {
             if (datumDetector == null) {
                 datumDetector = new DatumCalibrationFiducial();
             }
-            resultImage = camera.lightSettleAndCapture();
-            var point = datumDetector.locate(resultImage, expectedPoint.getX(), expectedPoint.getY(),
+            frame = camera.lightSettleAndCapture();
+            var point = datumDetector.locateForSweep(frame, expectedPoint.getX(), expectedPoint.getY(),
                     calibrationHeightIndex == 1);
-            showPointAndCircle(new org.opencv.core.Point(point.x, point.y),
-                    new org.opencv.core.Point(point.x, point.y), 20, Color.GREEN);
+            if (swingWorker.isCancelled() || Thread.currentThread().isInterrupted()) {
+                return null;
+            }
+            BufferedImage marked = DatumCalibrationFiducial.preview(frame, point);
+            cameraView.setCameraViewFilter((cam, image) -> marked);
             return new Point(point.x, point.y);
         }
         catch (Exception e) {
-            Logger.debug(e, "Advanced camera calibration rejected Datum FID1");
+            if (!swingWorker.isCancelled()) {
+                BufferedImage rejected = frame;
+                cameraView.setCameraViewFilter(rejected == null ? null : (cam, image) -> rejected);
+                Logger.debug(e, "Advanced camera calibration rejected Datum FID1 near " + expectedPoint);
+            }
             return null;
         }
     }
