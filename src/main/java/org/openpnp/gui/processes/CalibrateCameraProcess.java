@@ -66,6 +66,7 @@ import org.openpnp.util.OpenCvUtils;
 import org.openpnp.util.UiUtils;
 import org.openpnp.util.UiUtils.Thrunnable;
 import org.openpnp.util.VisionUtils;
+import org.openpnp.vision.alternative.DatumCalibrationFiducial;
 import org.openpnp.vision.pipeline.CvPipeline;
 import org.pmw.tinylog.Logger;
 
@@ -83,6 +84,8 @@ public abstract class CalibrateCameraProcess {
     private int automationLevel;
     private final Camera camera;
     private final boolean isHeadMountedCamera;
+    private final boolean useDatumPrimary;
+    private DatumCalibrationFiducial datumDetector;
     private Nozzle nozzle;
     private CvPipeline pipeline;
     private double apparentMotionDirection;
@@ -191,6 +194,8 @@ public abstract class CalibrateCameraProcess {
         calibrationHeightIndex = 0;
         
         isHeadMountedCamera = camera.getHead() != null;
+        useDatumPrimary = isHeadMountedCamera && camera.getLooking() == Camera.Looking.Down
+                && camera == camera.getHead().getDefaultCamera() && DatumCalibrationFiducial.isEnabled(camera);
         apparentMotionDirection = isHeadMountedCamera ? -1.0 : +1.0;
         
         angleIncrement = isHeadMountedCamera ? 360 : 180;
@@ -306,6 +311,23 @@ public abstract class CalibrateCameraProcess {
     private boolean requestOperatorToAdjustDiameterAction() {
         Logger.trace("Entering requestOperatorToAdjustDiameterAction");
         Point2D expectedPoint = new Point2D.Double((pixelsX-1)/2.0, (pixelsY-1)/2.0);
+        if (useDatumPrimary && calibrationHeightIndex == 0) {
+            Integer nominalPixels = detectionDiameters.get(0);
+            if (nominalPixels == null || nominalPixels <= 0) {
+                nominalPixels = props.defaultDetectionDiameter;
+            }
+            // Used only to plan how close sampling may go to the edge of the frame.
+            detectionDiameters.set(0, nominalPixels);
+            advCal.setFiducialDiameter(nominalPixels);
+            if (automatic) {
+                return fiducialDiameterIsSetAction();
+            }
+            setInstructionsAndProceedAction("Center the Top camera on the small copper dot in the middle "
+                    + "of the Datum PCB and click Next. The primary measurements use Datum FID1.",
+                    () -> fiducialDiameterIsSetAction());
+            return true;
+        }
+
         pipeline.setProperty("MaskCircle.center", new org.opencv.core.Point(expectedPoint.getX(), 
                 expectedPoint.getY()));
         pipeline.setProperty("DetectCircularSymmetry.center", new org.openpnp.model.Point(
@@ -983,6 +1005,9 @@ public abstract class CalibrateCameraProcess {
      * @return the location in pixels of the fiducial center
      */
     private Point findCalibrationRigFiducialPoint(Point expectedPoint) {
+        if (useDatumPrimary && calibrationHeightIndex == 0) {
+            return findDatumFiducialPoint(expectedPoint);
+        }
         //Mask off everything that is not near the expected location
         pipeline.setProperty("MaskCircle.center", expectedPoint);
         pipeline.setProperty("DetectCircularSymmetry.center", expectedPoint);
@@ -1077,6 +1102,41 @@ public abstract class CalibrateCameraProcess {
         return null;
     }
 
+    private synchronized Point findDatumFiducialPoint(Point expectedPoint) {
+        if (swingWorker.isCancelled() || Thread.currentThread().isInterrupted()) {
+            return null;
+        }
+        try {
+            if (datumDetector == null) {
+                datumDetector = new DatumCalibrationFiducial();
+            }
+            resultImage = camera.lightSettleAndCapture();
+            var point = datumDetector.locate(resultImage, expectedPoint.getX(), expectedPoint.getY());
+            showPointAndCircle(new org.opencv.core.Point(point.x, point.y),
+                    new org.opencv.core.Point(point.x, point.y), 20, Color.GREEN);
+            return new Point(point.x, point.y);
+        }
+        catch (Exception e) {
+            Logger.debug(e, "Advanced camera calibration rejected Datum FID1");
+            return null;
+        }
+    }
+
+    private synchronized void closeDatumDetector() {
+        if (datumDetector == null) {
+            return;
+        }
+        try {
+            datumDetector.close();
+        }
+        catch (Exception e) {
+            Logger.warn(e, "Could not close the Datum PCB model");
+        }
+        finally {
+            datumDetector = null;
+        }
+    }
+
     /**
      * Clean-up when the process is done/cancelled
      */
@@ -1085,6 +1145,7 @@ public abstract class CalibrateCameraProcess {
             swingWorker.cancel(true);
         }
         
+        closeDatumDetector();
         cameraView.setCameraViewFilter(null);
         
         if (pipeline != null) {

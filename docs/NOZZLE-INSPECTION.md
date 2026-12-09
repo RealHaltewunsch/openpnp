@@ -18,6 +18,12 @@ Für den beaufsichtigten Test die vorhandene Homing-Konfiguration verwenden und 
 
 Das Modell ist unter `org/openpnp/vision/alternative/datum-homing.onnx` im Programm enthalten. SHA-256 `e18b690f289f75ec8b4ca39727a83551ee24437e5deb0a81aa37b377f80ff67e`.
 
+### Primäre Top-Kamera-Kalibrierung mit Datum FID1
+
+Ab 2.6.7 nutzt der Schritt **Primary calibration fiducial position and initial camera calibration** an der Top-Capture-Kamera die mittlere Kupfermarke FID1. **Preview Datum FID1** zeigt den Modelltreffer. **Accept** nutzt denselben Detektor beim Messlauf und beim Zentrieren. Ist eine gültige erweiterte Kamerakalibrierung aktiv, erfasst **Accept** nur die neue XY-Position aus dem vorhandenen Maßstab. Für eine vollständige erweiterte Kalibrierung die separate Aufgabe **Advanced camera Top calibration** verwenden. Auch dort stammen die Messpunkte der primären Ebene von FID1.
+
+Der Detektor akzeptiert nur FID1 im Suchfenster. Er verwendet für diese Schritte keinen eingegebenen Pixeldurchmesser. Der geometrische Nominaldurchmesser der vorhandenen Marke beträgt 1 mm. Die separate Sekundärmarke auf der anderen Z-Ebene verwendet ihre eigene Erkennung. Maschinen mit anderen Kalibriermarken können über `-Dopenpnp.vision.datumCalibration=false` die klassische Kalibrierung auswählen.
+
 ### Fiduzialpositionen nach einer XY-Verschiebung neu einlernen
 
 Wenn Höhe und Kameraaufbau gleich geblieben sind, die XY-Positionen unter **Machine Setup → Heads → ReferenceHead H1 → Configuration** aktualisieren. Dazu **Homing Method** vorübergehend auf **None** stellen, **Apply** klicken und die Maschine per Endschalter referenzieren. Top jeweils auf den Mittelpunkt des kleinen Kupferpunkts zentrieren. Die angezeigten Kamera-X/Y-Werte unter **Locations → Homing Fiducial** und für die versetzten Kalibriermarken unter **Calibration Rig → Primary Fiducial** bzw. **Secondary Fiducial** eintragen. Sind Homing und Primary dieselbe physische Marke, verwenden beide dieselben X/Y-Werte. Die vorhandenen Z-Werte, Durchmesser und Kameraparameter bei reiner XY-Verschiebung beibehalten.

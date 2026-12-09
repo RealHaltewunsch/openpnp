@@ -62,16 +62,28 @@ final class OnnxFiducialDetector implements AutoCloseable {
     }
 
     Prediction analyze(BufferedImage image, double expectedX, double expectedY) throws OrtException {
+        return analyze(image, expectedX, expectedY, false);
+    }
+
+    Prediction analyze(BufferedImage image, double expectedX, double expectedY, boolean rotate180)
+            throws OrtException {
         int left = (int) Math.rint(expectedX) - CROP_SIZE / 2;
         int top = (int) Math.rint(expectedY) - CROP_SIZE / 2;
-        try (var input = OnnxTensor.createTensor(environment, FloatBuffer.wrap(tensor(image, left, top)),
+        try (var input = OnnxTensor.createTensor(environment, FloatBuffer.wrap(tensor(image, left, top, rotate180)),
                 new long[] {1, 3, INPUT_SIZE, INPUT_SIZE});
                 var result = session.run(Map.of("image", input))) {
             var logits = (float[][][][]) result.get("landmark_logits").orElseThrow().getValue();
             if (logits.length != 1 || logits[0].length != 5) {
                 throw new IllegalStateException("Unexpected Datum PCB model output.");
             }
-            return decode(logits[0][0], left, top, image.getWidth(), image.getHeight());
+            if (!rotate180) {
+                return decode(logits[0][0], left, top, image.getWidth(), image.getHeight());
+            }
+            Prediction rotated = decode(logits[0][0], 0, 0, CROP_SIZE, CROP_SIZE);
+            double x = left + CROP_SIZE - 1 - rotated.x;
+            double y = top + CROP_SIZE - 1 - rotated.y;
+            return new Prediction(x, y, rotated.peak, rotated.accepted
+                    && x >= 0 && x < image.getWidth() && y >= 0 && y < image.getHeight());
         }
     }
 
@@ -120,7 +132,7 @@ final class OnnxFiducialDetector implements AutoCloseable {
     }
 
     /** Black-padded RGB crop and separable Lanczos-3, as in the training preprocessing. */
-    private static float[] tensor(BufferedImage image, int left, int top) {
+    private static float[] tensor(BufferedImage image, int left, int top, boolean rotate180) {
         int[] pixels = new int[CROP_SIZE * CROP_SIZE];
         int x = Math.max(left, 0);
         int y = Math.max(top, 0);
@@ -128,6 +140,13 @@ final class OnnxFiducialDetector implements AutoCloseable {
         int height = Math.min(image.getHeight(), top + CROP_SIZE) - y;
         if (width > 0 && height > 0) {
             image.getRGB(x, y, width, height, pixels, (y - top) * CROP_SIZE + x - left, CROP_SIZE);
+        }
+        if (rotate180) {
+            for (int i = 0, j = pixels.length - 1; i < j; i++, j--) {
+                int pixel = pixels[i];
+                pixels[i] = pixels[j];
+                pixels[j] = pixel;
+            }
         }
         float[] tensor = new float[3 * AREA];
         int[] horizontal = new int[CROP_SIZE * INPUT_SIZE];

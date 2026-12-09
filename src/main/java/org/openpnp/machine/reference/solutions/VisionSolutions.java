@@ -72,6 +72,7 @@ import org.openpnp.util.MovableUtils;
 import org.openpnp.util.OpenCvUtils;
 import org.openpnp.util.UiUtils;
 import org.openpnp.util.VisionUtils;
+import org.openpnp.vision.alternative.DatumCalibrationFiducial;
 import org.openpnp.vision.pipeline.CvStage.Result.Circle;
 import org.openpnp.vision.pipeline.stages.DetectCircularSymmetry;
 import org.openpnp.vision.pipeline.stages.DetectCircularSymmetry.ScoreRange;
@@ -438,6 +439,7 @@ public class VisionSolutions implements Solutions.Subject {
 
         // Find the calibration fiducials.
         if (camera == defaultCamera) {
+            final boolean useDatum = DatumCalibrationFiducial.isEnabled(camera);
             final Location oldPrimaryFiducialLocation = head.getCalibrationPrimaryFiducialLocation();
             final Length oldFiducialDiameter = head.getCalibrationPrimaryFiducialDiameter();
             final CameraCalibrationState cameraCalibrationState = new CameraCalibrationState(camera); 
@@ -456,8 +458,38 @@ public class VisionSolutions implements Solutions.Subject {
                     MainFrame.get().getMachineControls().setSelectedTool(camera);
                 }
 
+                @Override
+                public Solutions.Issue.CustomProperty[] getProperties() {
+                    if (!useDatum) {
+                        return super.getProperties();
+                    }
+                    return new Solutions.Issue.CustomProperty[] {
+                            new Solutions.Issue.ActionProperty("", "Check the central Datum PCB mark without moving the camera") {
+                                @Override
+                                public Action get() {
+                                    return new AbstractAction("Preview Datum FID1") {
+                                        @Override
+                                        public void actionPerformed(ActionEvent event) {
+                                            UiUtils.submitUiMachineTask(() -> {
+                                                try (var detector = new DatumCalibrationFiducial()) {
+                                                    captureDatumFiducial(camera, detector, null, "Datum FID1 preview");
+                                                }
+                                            });
+                                        }
+                                    };
+                                }
+                            }
+                    };
+                }
+
                 @Override 
                 public String getExtendedDescription() {
+                    if (useDatum) {
+                        return "<html><p>Jog the Top camera over the small copper dot at the center of the Datum PCB. "
+                                + "Preview Datum FID1 shows the detected center without moving the camera.</p>"
+                                + "<p>Accept uses FID1 for the camera calibration measurements. If advanced calibration "
+                                + "is active and valid, this step records the new position with that calibration.</p></html>";
+                    }
                     return "<html>"
                             + "<p>Camera calibration can be performed automatically by looking at fiducials while moving the "
                             + "camera around in a certain pattern. This solution determines the X, Y position of the primary "
@@ -489,12 +521,39 @@ public class VisionSolutions implements Solutions.Subject {
                         final State oldState = getState();
                         UiUtils.submitUiMachineTask(
                                 () -> {
-                                    // Perform preliminary camera calibration. 
-                                    Length fiducialDiameter = autoCalibrateCamera(camera, camera, (double) featureDiameter, "Primary Fiducial & Camera Calibration", false, false);
-                                    // Get the precise fiducial location.
-                                    Location fiducialLocation = centerInOnSubjectLocation(camera, camera, fiducialDiameter, "Primary Fiducial & Camera Calibration", false);
-                                    // Store it.
-                                    head.setCalibrationPrimaryFiducialLocation(fiducialLocation);
+                                    Length fiducialDiameter;
+                                    Location fiducialLocation;
+                                    if (useDatum) {
+                                        try (var detector = new DatumCalibrationFiducial()) {
+                                            var advanced = camera.getAdvancedCalibration();
+                                            if (advanced.isOverridingOldTransformsAndDistortionCorrectionSettings()) {
+                                                if (!advanced.isEnabled() || !advanced.isValid()) {
+                                                    throw new Exception("Top camera has an active advanced override "
+                                                            + "without a valid calibration.");
+                                                }
+                                                Circle hit = captureDatumFiducial(camera, detector, null, "Datum FID1");
+                                                Location scale = camera.getUnitsPerPixel(oldPrimaryFiducialLocation.getLengthZ());
+                                                fiducialLocation = datumLocation(camera.getLocation(), scale,
+                                                        camera.getWidth(), camera.getHeight(), hit);
+                                                fiducialDiameter = new Length(
+                                                        DatumCalibrationFiducial.NOMINAL_DIAMETER_MM, LengthUnit.Millimeters);
+                                            }
+                                            else {
+                                                fiducialDiameter = autoCalibrateCamera(camera, camera, null,
+                                                        "Primary Datum FID1 calibration", false, false, detector);
+                                                fiducialLocation = centerInOnSubjectLocation(camera, camera,
+                                                        fiducialDiameter, "Primary Datum FID1 calibration", false, detector);
+                                            }
+                                        }
+                                    }
+                                    else {
+                                        fiducialDiameter = autoCalibrateCamera(camera, camera, (double) featureDiameter,
+                                                "Primary Fiducial & Camera Calibration", false, false);
+                                        fiducialLocation = centerInOnSubjectLocation(camera, camera,
+                                                fiducialDiameter, "Primary Fiducial & Camera Calibration", false);
+                                    }
+                                    head.setCalibrationPrimaryFiducialLocation(oldPrimaryFiducialLocation
+                                            .derive(fiducialLocation, true, true, false, false));
                                     head.setCalibrationPrimaryFiducialDiameter(fiducialDiameter);
                                     return true;
                                 },
@@ -1132,18 +1191,21 @@ public class VisionSolutions implements Solutions.Subject {
         boolean flipY;
         double rotation;
         Location unitsPerPixel;
+        Length primaryZ;
 
         CameraCalibrationState (ReferenceCamera camera) {
             flipX = camera.isFlipX();
             flipY = camera.isFlipY();
             rotation = camera.getRotation();
             unitsPerPixel = camera.getUnitsPerPixelPrimary();
+            primaryZ = camera.getCameraPrimaryZ();
         }
 
         void restoreTo(ReferenceCamera camera) {
             camera.setFlipX(flipX);
             camera.setFlipY(flipY);
             camera.setRotation(rotation);
+            camera.setCameraPrimaryZ(primaryZ);
             camera.setUnitsPerPixel(camera.getUnitsPerPixelPrimary()
                     .derive(unitsPerPixel, true, true, false, false));
         }
@@ -1164,6 +1226,12 @@ public class VisionSolutions implements Solutions.Subject {
      */
     public Length autoCalibrateCamera(ReferenceCamera camera, HeadMountable movable, Double expectedDiameter, String diagnostics, boolean secondary, boolean autoFocus) 
             throws Exception {
+        return autoCalibrateCamera(camera, movable, expectedDiameter, diagnostics, secondary, autoFocus, null);
+    }
+
+    private Length autoCalibrateCamera(ReferenceCamera camera, HeadMountable movable, Double expectedDiameter,
+            String diagnostics, boolean secondary, boolean autoFocus, DatumCalibrationFiducial detector)
+            throws Exception {
         if (camera.getAdvancedCalibration().isOverridingOldTransformsAndDistortionCorrectionSettings()) {
             throw new Exception("Preliminary camera "+camera.getName()+" calibration cannot be performed, "
                     + "because the Advanced Camera Calibration is already active.");
@@ -1174,6 +1242,7 @@ public class VisionSolutions implements Solutions.Subject {
         long oldSettleTime = camera.getSettleTimeMs();
         camera.setSettleMethod(SettleMethod.FixedTime);
         camera.setSettleTimeMs(Math.max(oldSettleTime, zeroKnowledgeSettleTimeMs));
+        boolean moved = false;
         try {
             if (!secondary) {
                 // Reset camera transforms.
@@ -1185,12 +1254,12 @@ public class VisionSolutions implements Solutions.Subject {
             Circle expectedOffsetsAndDiameter; 
             if (expectedDiameter == null) { 
                 // Detect the diameter.
-                expectedOffsetsAndDiameter = getSubjectPixelLocation(camera, movable, null, zeroKnowledgeDisplacementRatio, diagnostics, null, false);
+                expectedOffsetsAndDiameter = calibrationObservation(camera, movable, detector, null, zeroKnowledgeDisplacementRatio, diagnostics);
             }
             else {
                 expectedOffsetsAndDiameter = new Circle(0,  0, expectedDiameter);
                 // Detect the true diameter.
-                expectedOffsetsAndDiameter = getSubjectPixelLocation(camera, movable, expectedOffsetsAndDiameter, zeroKnowledgeDisplacementRatio, diagnostics, null, false);
+                expectedOffsetsAndDiameter = calibrationObservation(camera, movable, detector, expectedOffsetsAndDiameter, zeroKnowledgeDisplacementRatio, diagnostics);
             }
             // Center offset 0, 0 expected.
             expectedOffsetsAndDiameter.setX(0); 
@@ -1213,18 +1282,19 @@ public class VisionSolutions implements Solutions.Subject {
                 // X Axis 
                 Location originLocationX = initialLocation.add(new Location(LengthUnit.Millimeters,
                         -displacementMm * 0.5, 0, 0, 0));
+                moved = true;
                 zeroKnowledgeMoveTo(movable, originLocationX, pass == 0);
                 if (featureDiameter != null) {
                     expectedOffsetsAndDiameter = getExpectedOffsetsAndDiameter(camera, movable, initialLocation, featureDiameter, secondary);
                 }
-                Circle originX = getSubjectPixelLocation(camera, movable, expectedOffsetsAndDiameter, zeroKnowledgeDisplacementRatio, diagnostics, null, false);
+                Circle originX = calibrationObservation(camera, movable, detector, expectedOffsetsAndDiameter, zeroKnowledgeDisplacementRatio, diagnostics);
                 Location displacedXLocation = originLocationX.add(
                         new Location(LengthUnit.Millimeters, displacementMm, 0, 0, 0));
                 zeroKnowledgeMoveTo(movable, displacedXLocation, false);
                 if (featureDiameter != null) {
                     expectedOffsetsAndDiameter = getExpectedOffsetsAndDiameter(camera, movable, initialLocation, featureDiameter, secondary);
                 }
-                Circle displacedX = getSubjectPixelLocation(camera, movable, expectedOffsetsAndDiameter, zeroKnowledgeDisplacementRatio, diagnostics, null, false);
+                Circle displacedX = calibrationObservation(camera, movable, detector, expectedOffsetsAndDiameter, zeroKnowledgeDisplacementRatio, diagnostics);
                 // Note: pixel coordinate system has flipped Y.
                 double dxX = displacedX.x - originX.x;
                 double dyX = -(displacedX.y - originX.y);
@@ -1236,14 +1306,14 @@ public class VisionSolutions implements Solutions.Subject {
                 if (featureDiameter != null) {
                     expectedOffsetsAndDiameter = getExpectedOffsetsAndDiameter(camera, movable, initialLocation, featureDiameter, secondary);
                 }
-                Circle originY = getSubjectPixelLocation(camera, movable, expectedOffsetsAndDiameter, zeroKnowledgeDisplacementRatio, diagnostics, null, false);
+                Circle originY = calibrationObservation(camera, movable, detector, expectedOffsetsAndDiameter, zeroKnowledgeDisplacementRatio, diagnostics);
                 Location displacedYLocation = originLocationY.add(
                         new Location(LengthUnit.Millimeters, 0, displacementMm, 0, 0));
                 zeroKnowledgeMoveTo(movable, displacedYLocation, false);
                 if (featureDiameter != null) {
                     expectedOffsetsAndDiameter = getExpectedOffsetsAndDiameter(camera, movable, initialLocation, featureDiameter, secondary);
                 }
-                Circle displacedY = getSubjectPixelLocation(camera, movable, expectedOffsetsAndDiameter, zeroKnowledgeDisplacementRatio, diagnostics, null, false);
+                Circle displacedY = calibrationObservation(camera, movable, detector, expectedOffsetsAndDiameter, zeroKnowledgeDisplacementRatio, diagnostics);
                 // Note: pixel coordinate system has flipped Y.
                 double dxY = displacedY.x - originY.x;
                 double dyY = -(displacedY.y - originY.y);
@@ -1301,7 +1371,9 @@ public class VisionSolutions implements Solutions.Subject {
                 }
                 // Settings after this pass.
                 unitsPerPixel = measuredUnitsPerPixel;
-                featureDiameter = new Length(expectedOffsetsAndDiameter.getDiameter()*unitsPerPixel.getX(), unitsPerPixel.getUnits());
+                featureDiameter = detector == null
+                        ? new Length(expectedOffsetsAndDiameter.getDiameter() * unitsPerPixel.getX(), unitsPerPixel.getUnits())
+                        : new Length(DatumCalibrationFiducial.NOMINAL_DIAMETER_MM, LengthUnit.Millimeters);
                 if (secondary) {
                     // Keep Z (for now).
                     if (camera.getUnitsPerPixelSecondary() != null) {
@@ -1349,8 +1421,9 @@ public class VisionSolutions implements Solutions.Subject {
         }
         finally {
             try {
-                // Restore the camera location.
-                zeroKnowledgeMoveTo(movable, initialLocation, true);
+                if (moved) {
+                    zeroKnowledgeMoveTo(movable, initialLocation, true);
+                }
             }
             finally {
                 camera.setSettleMethod(oldSettleMethod);
@@ -1387,12 +1460,18 @@ public class VisionSolutions implements Solutions.Subject {
      */
     public Location centerInOnSubjectLocation(ReferenceCamera camera, HeadMountable movable, Length subjectDiameter, String diagnostics, boolean secondary) 
             throws Exception {
+        return centerInOnSubjectLocation(camera, movable, subjectDiameter, diagnostics, secondary, null);
+    }
+
+    private Location centerInOnSubjectLocation(ReferenceCamera camera, HeadMountable movable,
+            Length subjectDiameter, String diagnostics, boolean secondary, DatumCalibrationFiducial detector)
+            throws Exception {
         Location location = movable.getLocation();
         Circle expectedOffsetsAndDiameter =
                 getExpectedOffsetsAndDiameter(camera, movable, location, subjectDiameter, secondary);
         for (int pass = 0; pass < zeroKnowledgeFiducialLocatorPasses ; pass++) {
             // Note, we cannot use the VisionUtils functionality yet, need to do it ourselves. 
-            Circle detected = getSubjectPixelLocation(camera, movable, expectedOffsetsAndDiameter, 0, diagnostics, null, false);
+            Circle detected = calibrationObservation(camera, movable, detector, expectedOffsetsAndDiameter, 0, diagnostics);
             // Calculate the difference between the center of the image to the center of the match.
             double offsetX = detected.x - ((double) camera.getWidth() / 2);
             double offsetY = ((double) camera.getHeight() / 2) - detected.y;
@@ -1413,6 +1492,42 @@ public class VisionSolutions implements Solutions.Subject {
                 location = location.add(offsets);
             }
             zeroKnowledgeMoveTo(movable, location, pass == 0);
+        }
+        return location;
+    }
+
+    private Circle calibrationObservation(ReferenceCamera camera, HeadMountable movable,
+            DatumCalibrationFiducial detector, Circle expected, double search, String diagnostics) throws Exception {
+        return detector == null ? getSubjectPixelLocation(camera, movable, expected, search, diagnostics, null, false)
+                : captureDatumFiducial(camera, detector, expected, diagnostics);
+    }
+
+    private Circle captureDatumFiducial(ReferenceCamera camera, DatumCalibrationFiducial detector,
+            Circle expected, String diagnostics) throws Exception {
+        BufferedImage frame = camera.lightSettleAndCapture();
+        if (frame == null) {
+            throw new IOException("Top camera returned no image for Datum FID1.");
+        }
+        double x = frame.getWidth() / 2.0 + (expected == null ? 0 : expected.getX());
+        double y = frame.getHeight() / 2.0 + (expected == null ? 0 : expected.getY());
+        var point = detector.locate(frame, x, y);
+        BufferedImage marked = DatumCalibrationFiducial.preview(frame, point);
+        SwingUtilities.invokeLater(() -> MainFrame.get().getCameraViews()
+                .getCameraView(camera).showFilteredImage(marked, diagnostics, diagnosticsMilliseconds));
+        return new Circle(point.x, point.y, 0);
+    }
+
+    static Location datumLocation(Location camera, Location unitsPerPixel,
+            int width, int height, Circle hit) throws Exception {
+        if (!(Double.isFinite(unitsPerPixel.getX()) && unitsPerPixel.getX() > 0
+                && Double.isFinite(unitsPerPixel.getY()) && unitsPerPixel.getY() > 0)) {
+            throw new Exception("Top camera has no valid scale at the Datum FID1 height.");
+        }
+        Location location = camera.add(new Location(unitsPerPixel.getUnits(),
+                (hit.x - width / 2.0) * unitsPerPixel.getX(),
+                (height / 2.0 - hit.y) * unitsPerPixel.getY(), 0, 0));
+        if (!Double.isFinite(location.getX()) || !Double.isFinite(location.getY())) {
+            throw new Exception("Top camera produced an invalid Datum FID1 position.");
         }
         return location;
     }
