@@ -68,6 +68,12 @@ Nach der Messung von Arbeitshöhe und Maßstab **Machine Setup → Heads → Noz
 
 Die Korrektur wird je Düse und Kamera gespeichert. Das Anfahren der Kameramitte und die Bauteilerkennung verwenden sie. Kopf-Offsets und das Drehen mit Rundlaufkompensation behalten ihre eigene Kalibrierung. Bei einem älteren Rundlaufmodell, das den statischen Versatz bereits in die Düsenbewegung einrechnet, verwendet OpenPnP diese vorhandene Korrektur und vermeidet eine Doppelkorrektur.
 
+### Initiale und erweiterte Bottom-Kamera-Kalibrierung
+
+In **Issues & Solutions → Determine the up-looking camera … position and initial calibration** ein leeres Tip auf der angegebenen Düse über die Kameramitte fahren. **Preview nozzle bore** markiert die Saugluftbohrung und zeigt ihren gemessenen Durchmesser in Pixeln. **Accept** verwendet diese Kontur bei den X/Y-Messfahrten und mittelt die Zentren aus mehreren Düsenwinkeln. Die Option **Use Auto-Focus** bewertet dieselbe Bohrung beim Z-Scan.
+
+**Advanced camera Bottom calibration** prüft die Bohrung auf jeder Kalibrierhöhe und bestimmt den Pixeldurchmesser aus dem Kamerabild. Bei manueller Ausführung zeigt OpenPnP vor den Messfahrten die erkannte Bohrung an. Der Kalibrierablauf verfolgt die Bohrung in der Nähe der erwarteten Bildposition und mittelt die Messungen bei 0° und 180°. Fehlende Messpunkte werden verworfen. Bei zu vielen Fehldetektionen wird die Kalibrierung abgebrochen.
+
 ### Offline-Abnahme
 
 Verglichen wurden 42 Kamerabilder bei Z 4, 6 und 8 mm mit beiden Düsen und den Profilen N045, N08, N14, N24, N40, N75 und nackter Düse. Java fand alle 42 Bohrungen. Gegenüber dem bisherigen OpenCV-Kantendetektor betrug die Abweichung des Mittelpunkts im Median 0,32 px und maximal 3,54 px. 37 Bilder lagen innerhalb von 1 px. Die größten Differenzen betrafen N75 und die nackte Düse auf N2. Die Vergleichsbilder zeigen keine vollständigen Drehungen und der bisherige Detektor ist eine Vergleichsmessung. In der separaten N045-Feinreihe mit 54 Bildern lag der höchste Median des Java-Schärfewerts auf beiden Düsen bei Z 6,00 mm. Auf N1 lagen Z 6,00 und 6,25 mm nahezu gleichauf.

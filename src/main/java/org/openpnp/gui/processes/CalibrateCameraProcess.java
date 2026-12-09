@@ -66,6 +66,7 @@ import org.openpnp.util.OpenCvUtils;
 import org.openpnp.util.UiUtils;
 import org.openpnp.util.UiUtils.Thrunnable;
 import org.openpnp.util.VisionUtils;
+import org.openpnp.vision.NozzleBoreFocus;
 import org.openpnp.vision.alternative.DatumCalibrationFiducial;
 import org.openpnp.vision.pipeline.CvPipeline;
 import org.pmw.tinylog.Logger;
@@ -85,6 +86,7 @@ public abstract class CalibrateCameraProcess {
     private final Camera camera;
     private final boolean isHeadMountedCamera;
     private final boolean useDatumRig;
+    private final boolean useNozzleBore;
     private DatumCalibrationFiducial datumDetector;
     private Nozzle nozzle;
     private CvPipeline pipeline;
@@ -196,14 +198,17 @@ public abstract class CalibrateCameraProcess {
         isHeadMountedCamera = camera.getHead() != null;
         useDatumRig = isHeadMountedCamera && camera.getLooking() == Camera.Looking.Down
                 && camera == camera.getHead().getDefaultCamera() && DatumCalibrationFiducial.isEnabled(camera);
+        useNozzleBore = !isHeadMountedCamera && camera.getLooking() == Camera.Looking.Up;
         apparentMotionDirection = isHeadMountedCamera ? -1.0 : +1.0;
         
         angleIncrement = isHeadMountedCamera ? 360 : 180;
         numberOfAngles = 360 / angleIncrement;
         observationWeight = 1.0 / numberOfAngles;
         
-        pipeline = advCal.getPipeline();
-        pipeline.setProperty("camera", camera);
+        if (!useNozzleBore) {
+            pipeline = advCal.getPipeline();
+            pipeline.setProperty("camera", camera);
+        }
         
         initialMaskDiameter = (int) (props.initialMaskDiameterFraction * Math.min(pixelsX, pixelsY));
         maskDiameter = initialMaskDiameter;
@@ -310,6 +315,9 @@ public abstract class CalibrateCameraProcess {
      */
     private boolean requestOperatorToAdjustDiameterAction() {
         Logger.trace("Entering requestOperatorToAdjustDiameterAction");
+        if (useNozzleBore) {
+            return requestNozzleBorePreview();
+        }
         Point2D expectedPoint = new Point2D.Double((pixelsX-1)/2.0, (pixelsY-1)/2.0);
         if (useDatumRig && calibrationHeightIndex < 2) {
             Integer nominalPixels = detectionDiameters.get(calibrationHeightIndex);
@@ -441,6 +449,26 @@ public abstract class CalibrateCameraProcess {
         return true;
     }
     
+    private boolean requestNozzleBorePreview() {
+        if (automatic) {
+            return estimateUnitsPerPixelAction();
+        }
+        setInstructionsAndProceedAction("Verify that the green marker is on the suction bore. "
+                + "Center and focus the empty tip at this height, then click Next.", () -> fiducialDiameterIsSetAction());
+        swingWorker = new SwingWorker<Void, String>() {
+            @Override
+            protected Void doInBackground() throws Exception {
+                while (!isCancelled()) {
+                    captureNozzleBore(imageCenterPoint, 0, this);
+                    Thread.sleep(100);
+                }
+                return null;
+            }
+        };
+        swingWorker.execute();
+        return true;
+    }
+
     /**
      * Cancels the background task that displayed the fiducial/nozzle tip detection to the operator
      * and then moves on to the unit per pixel estimation
@@ -490,15 +518,30 @@ public abstract class CalibrateCameraProcess {
         
         swingWorker = new SwingWorker<Void, String>() {
 
+            private Exception estimationFailure;
+
             @Override
             protected Void doInBackground() throws Exception {
                 publish("Estimating Units Per Pixel.");
 
                 try {
+                    if (useNozzleBore) {
+                        var bore = captureNozzleBore(imageCenterPoint, 0, this);
+                        if (bore == null) {
+                            throw new Exception("Bottom camera could not locate the suction bore at this calibration height.");
+                        }
+                        int diameter = (int) Math.round(bore.diameter);
+                        detectionDiameters.set(calibrationHeightIndex, diameter);
+                        advCal.setFiducialDiameter(diameter);
+                    }
+                    if (isCancelled()) {
+                        return null;
+                    }
                     cameraWalker.estimateScaling(advCal.getTrialStep(), new Point(pixelsX/2, pixelsY/2));
                 }
                 catch (Exception e) {
                     Logger.trace(e);
+                    estimationFailure = e;
                     return null;
                 }
                 
@@ -536,7 +579,8 @@ public abstract class CalibrateCameraProcess {
                 
                 if (!cameraWalker.isReadyToWalk()) {
                     if (!isCancelled()) {
-                        UiUtils.showError(new Exception("Could not estimate units per pixel - calibration aborting."));
+                        UiUtils.showError(estimationFailure != null ? estimationFailure
+                                : new Exception("Could not estimate units per pixel - calibration aborting."));
                     }
                     cleanUpWhenCancelled();
                     return;
@@ -590,8 +634,10 @@ public abstract class CalibrateCameraProcess {
             protected Void doInBackground() throws Exception {
                 maskDiameter = Math.max(initialMaskDiameter, 3*detectionDiameters.get(calibrationHeightIndex)/2);
                 List<Integer> randomIdx = new ArrayList<>();
-                double coverageX = pixelsX - detectionDiameters.get(calibrationHeightIndex)*1.2;
-                double coverageY = pixelsY - detectionDiameters.get(calibrationHeightIndex)*1.2;
+                int diameter = detectionDiameters.get(calibrationHeightIndex);
+                double edgeClearance = useNozzleBore ? 2 * (Math.min(10, diameter * 0.3) + 8) : 0;
+                double coverageX = pixelsX - diameter * 1.2 - edgeClearance;
+                double coverageY = pixelsY - diameter * 1.2 - edgeClearance;
                 // Start from a diagonal to the corner for better coverage when numberOfLines is small.
                 // Note, because numberOfLines is always a multiple of 4, this will create two lines going to opposing corners. 
                 // We also swap the targeted corners on Z heights.
@@ -878,6 +924,11 @@ public abstract class CalibrateCameraProcess {
     private boolean captureCentralLocationAction() {
         Logger.trace("Entering captureCentralLocationAction");
         nozzle = MainFrame.get().getMachineControls().getSelectedNozzle();
+        if (nozzle == null || !(nozzle.getNozzleTip() instanceof ReferenceNozzleTip)) {
+            UiUtils.showError(new Exception("Load an empty nozzle tip before starting Bottom camera calibration."));
+            cleanUpWhenCancelled();
+            return false;
+        }
         ((ReferenceNozzleTip) nozzle.getNozzleTip()).getCalibration().resetAll();
         movable = nozzle;
         
@@ -996,7 +1047,7 @@ public abstract class CalibrateCameraProcess {
             }
         } while (count < numberOfAngles && !swingWorker.isCancelled() && !Thread.interrupted());
 
-        return measuredPoint;
+        return count == numberOfAngles && !swingWorker.isCancelled() ? measuredPoint : null;
     }
     
     /**
@@ -1007,6 +1058,17 @@ public abstract class CalibrateCameraProcess {
     private Point findCalibrationRigFiducialPoint(Point expectedPoint) {
         if (useDatumRig && calibrationHeightIndex < 2) {
             return findDatumFiducialPoint(expectedPoint);
+        }
+        if (useNozzleBore) {
+            int diameter = detectionDiameters.get(calibrationHeightIndex);
+            for (int attempt = 0; attempt < 3 && !swingWorker.isCancelled()
+                    && !Thread.currentThread().isInterrupted(); attempt++) {
+                var bore = captureNozzleBore(expectedPoint, diameter, swingWorker);
+                if (bore != null) {
+                    return new Point(bore.x, bore.y);
+                }
+            }
+            return null;
         }
         //Mask off everything that is not near the expected location
         pipeline.setProperty("MaskCircle.center", expectedPoint);
@@ -1098,6 +1160,34 @@ public abstract class CalibrateCameraProcess {
                 return Point.fromOpencv(bestKeyPoint.pt);
             }
             attempts++;
+        }
+        return null;
+    }
+
+    private synchronized NozzleBoreFocus.Measurement captureNozzleBore(Point expectedPoint,
+            int diameter, SwingWorker<?, ?> worker) {
+        if (worker.isCancelled() || Thread.currentThread().isInterrupted() || nozzle.getNozzleTip() == null) {
+            return null;
+        }
+        BufferedImage frame;
+        try {
+            frame = camera.lightSettleAndCapture();
+        }
+        catch (Exception e) {
+            Logger.debug(e, "Could not capture the Bottom camera image for nozzle calibration");
+            return null;
+        }
+        var bore = NozzleBoreFocus.measure(frame, nozzle.getNozzleTip().getName(), expectedPoint.x, expectedPoint.y,
+                Math.max(60, Math.min(pixelsX, pixelsY) / 12.0), diameter);
+        if (!worker.isCancelled() && !Thread.currentThread().isInterrupted()) {
+            if (bore != null) {
+                BufferedImage marked = NozzleBoreFocus.preview(frame, bore);
+                cameraView.setCameraViewFilter((cam, image) -> marked);
+                return bore;
+            }
+            if (frame != null) {
+                cameraView.setCameraViewFilter((cam, image) -> frame);
+            }
         }
         return null;
     }

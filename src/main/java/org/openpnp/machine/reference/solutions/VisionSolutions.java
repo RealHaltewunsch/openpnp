@@ -72,6 +72,7 @@ import org.openpnp.util.MovableUtils;
 import org.openpnp.util.OpenCvUtils;
 import org.openpnp.util.UiUtils;
 import org.openpnp.util.VisionUtils;
+import org.openpnp.vision.NozzleBoreFocus;
 import org.openpnp.vision.alternative.DatumCalibrationFiducial;
 import org.openpnp.vision.pipeline.CvStage.Result.Circle;
 import org.openpnp.vision.pipeline.stages.DetectCircularSymmetry;
@@ -764,15 +765,8 @@ public class VisionSolutions implements Solutions.Subject {
                 && (defaultNozzle.getHeadOffsets().isInitialized() || camera instanceof SimulatedUpCamera)) {
             final Location oldCameraOffsets = camera.getHeadOffsets();
             final CameraCalibrationState cameraCalibrationState = new CameraCalibrationState(camera); 
-            final ReferenceNozzleTip referenceNozzleTip = ((defaultNozzle.getNozzleTip() instanceof ReferenceNozzleTip) ?
-                    (ReferenceNozzleTip)defaultNozzle.getNozzleTip() :
-                        null
-                    );
-            final Length oldVisionDiameter = (referenceNozzleTip == null ? null : referenceNozzleTip.getCalibration().getCalibrationTipDiameter());
             solutions.add(new VisionFeatureIssue(
-                    camera, 
-                    camera,
-                    oldVisionDiameter,
+                    camera, camera, null,
                     "Determine the up-looking camera "+camera.getName()+" position and initial calibration.", 
                     "Move the nozzle "+defaultNozzle.getName()+" over the up-looking camera "+camera.getName()+" and capture the position.", 
                     Solutions.Severity.Fundamental,
@@ -780,30 +774,37 @@ public class VisionSolutions implements Solutions.Subject {
 
                 @Override 
                 public void activate() throws Exception {
-                    super.activate();
+                    camera.ensureCameraVisible();
                     MainFrame.get().getMachineControls().setSelectedTool(defaultNozzle);
                 }
 
-                @Override 
+                @Override
+                public Solutions.Issue.CustomProperty[] getProperties() {
+                    return new Solutions.Issue.CustomProperty[] {
+                            new ActionProperty("", "Check the suction bore without moving the nozzle") {
+                                @Override
+                                public Action get() {
+                                    return new AbstractAction("Preview nozzle bore") {
+                                        @Override
+                                        public void actionPerformed(ActionEvent event) {
+                                            UiUtils.submitUiMachineTask(() -> {
+                                                captureNozzleBore(camera, defaultNozzle, null, 60, "Nozzle bore", 1);
+                                            });
+                                        }
+                                    };
+                                }
+                            }
+                    };
+                }
+
+                @Override
                 public String getExtendedDescription() {
-                    return "<html>"
-                            + "<p>Up-looking camera calibration can be performed automatically by looking at a nozzle tip while moving the "
-                            + "nozzle around in a certain pattern. This solution determines the X, Y position of the camera "
-                            + "and it performs preliminary camera calibration.</p><br/>"
-                            + "<p>Load nozzle "+ defaultNozzle.getName() + " with the smallest nozzle tip that you can reliably detect "
-                            + "(it may take some trial and error).</p><br/>"
-                            + "<p>Jog nozzle " + defaultNozzle.getName()
-                            + " over the camera "+camera.getName()+". Target it with the cross-hairs.</p><br/>"
-                            + "<p>Jog the nozzle tip point down in Z so it is in focus. This should be more or less on the same Z level "
-                            + "as the PCB surface. If not, consider adjusting the camera focus to make it so.</p><br/>"
-                            + "<p>If enabled, auto-focus will be used to detect the precise Z location.</p><br/>"
-                            + "<p>Adjust the <strong>Feature diameter</strong> up and down and see if it is detected right in the "
-                            + "camera view. A green circle and cross-hairs should appear and hug the wanted contour. "
-                            + "Zoom the camera using the scroll-wheel.</p><br/>"
-                            + "<p>Make sure to target a circular edge that can be detected consistently even when seen from the side. "
-                            + "This means it has to be a rather sharp-angled edge. Typically, the air bore contour is targeted.</p><br/>"
-                            + "<p>Then press Accept to capture the camera position.</p>"
-                            + "</html>";
+                    return "<html><p>Load an empty nozzle tip on " + defaultNozzle.getName()
+                            + " and jog it over the center of " + camera.getName() + " at its working height.</p>"
+                            + "<p>Use Preview nozzle bore to verify the green marker is on the suction bore. "
+                            + "Accept measures that bore at multiple positions and rotation angles to determine "
+                            + "the camera position, orientation and scale.</p>"
+                            + "<p>If enabled, autofocus will determine the precise Z location.</p></html>";
                 }
 
                 @Override
@@ -836,7 +837,7 @@ public class VisionSolutions implements Solutions.Subject {
                         UiUtils.submitUiMachineTask(
                                 () -> {
                                     // Perform preliminary camera calibration. 
-                                    Length visionDiameter = autoCalibrateCamera(camera, defaultNozzle, Double.valueOf(featureDiameter), "Camera Positional Calibration", false, autoFocus);
+                                    Length visionDiameter = autoCalibrateCamera(camera, defaultNozzle, null, "Camera Positional Calibration", false, autoFocus);
                                     // Get the nozzle location.
                                     Location nozzleLocation = centerInOnSubjectLocation(camera, defaultNozzle, visionDiameter, "Camera Positional Calibration", false);
                                     // Determine the camera offsets, the nozzle now shows the true offset.
@@ -1316,6 +1317,7 @@ public class VisionSolutions implements Solutions.Subject {
             throw new Exception("Preliminary camera "+camera.getName()+" calibration cannot be performed, "
                     + "because the Advanced Camera Calibration is already active.");
         }
+        boolean nozzleBore = camera.getLooking() == Looking.Up && movable instanceof Nozzle;
         Location initialLocation = movable.getLocation();
         // Temporarily set very conservative settling (calibration can happen before or after Camera Settling has been configured).
         SettleMethod oldSettleMethod = camera.getSettleMethod();
@@ -1331,6 +1333,9 @@ public class VisionSolutions implements Solutions.Subject {
                 camera.setRotation(0);
             }
 
+            if (nozzleBore) {
+                moved = true;
+            }
             Circle expectedOffsetsAndDiameter; 
             if (expectedDiameter == null) { 
                 // Detect the diameter.
@@ -1454,8 +1459,11 @@ public class VisionSolutions implements Solutions.Subject {
                 }
                 // Settings after this pass.
                 unitsPerPixel = measuredUnitsPerPixel;
+                double diameterPixels = nozzleBore
+                        ? (originX.getDiameter() + displacedX.getDiameter() + originY.getDiameter() + displacedY.getDiameter()) / 4
+                        : expectedOffsetsAndDiameter.getDiameter();
                 featureDiameter = detector == null
-                        ? new Length(expectedOffsetsAndDiameter.getDiameter() * unitsPerPixel.getX(), unitsPerPixel.getUnits())
+                        ? new Length(diameterPixels * unitsPerPixel.getX(), unitsPerPixel.getUnits())
                         : datumDiameter();
                 if (secondary) {
                     // Keep Z (for now).
@@ -1476,7 +1484,11 @@ public class VisionSolutions implements Solutions.Subject {
                     // Auto-focus and set Z of camera.
                     Location location0 = initialLocation.add(new Location(LengthUnit.Millimeters, 0, 0, zeroKnowledgeAutoFocusDepthMm, 0));
                     Location location1 = initialLocation.add(new Location(LengthUnit.Millimeters, 0, 0, -zeroKnowledgeAutoFocusDepthMm, 0));
-                    initialLocation = new AutoFocusProvider().autoFocus(camera, movable, featureDiameter.multiply(4), location0, location1);
+                    AutoFocusProvider focus = new AutoFocusProvider();
+                    initialLocation = nozzleBore
+                            ? focus.autoFocusNozzleBore(camera, movable, location0, location1,
+                                    ((Nozzle) movable).getNozzleTip().getName())
+                            : focus.autoFocus(camera, movable, featureDiameter.multiply(4), location0, location1);
                     Location cameraHeadOffsetsNew = camera.getHeadOffsets().derive(initialLocation, false, false, true, false);
                     Logger.info("Setting camera "+camera.getName()+" Z to "+cameraHeadOffsetsNew.getLengthZ()+" (previously "+camera.getHeadOffsets().getLengthZ());
                     camera.setHeadOffsets(cameraHeadOffsetsNew);
@@ -1584,8 +1596,41 @@ public class VisionSolutions implements Solutions.Subject {
     private Circle calibrationObservation(ReferenceCamera camera, HeadMountable movable,
             DatumCalibrationFiducial detector, Circle expected, double search, String diagnostics,
             boolean secondary) throws Exception {
+        if (camera.getLooking() == Looking.Up && movable instanceof Nozzle) {
+            double searchPixels = Math.max(60, Math.min(camera.getWidth(), camera.getHeight()) * search / 2);
+            return averageNozzleShots((Nozzle) movable, () ->
+                    captureNozzleBore(camera, (Nozzle) movable, expected, searchPixels, diagnostics, 3));
+        }
         return detector == null ? getSubjectPixelLocation(camera, movable, expected, search, diagnostics, null, false)
                 : captureDatumFiducial(camera, detector, expected, diagnostics, secondary);
+    }
+
+    private Circle captureNozzleBore(ReferenceCamera camera, Nozzle nozzle, Circle expected,
+            double search, String diagnostics, int attempts) throws Exception {
+        if (nozzle.getNozzleTip() == null) {
+            throw new Exception("Load an empty nozzle tip on " + nozzle.getName() + ".");
+        }
+        String tipName = nozzle.getNozzleTip().getName();
+        for (int attempt = 0; attempt < attempts; attempt++) {
+            BufferedImage frame = camera.lightSettleAndCapture();
+            if (frame == null) {
+                continue;
+            }
+            double x = frame.getWidth() / 2.0 + (expected == null ? 0 : expected.getX());
+            double y = frame.getHeight() / 2.0 + (expected == null ? 0 : expected.getY());
+            var bore = NozzleBoreFocus.measure(frame, tipName, x, y, search, expected == null ? 0 : expected.getDiameter());
+            if (bore != null) {
+                if (diagnostics != null) {
+                    BufferedImage marked = NozzleBoreFocus.preview(frame, bore);
+                    String title = String.format("%s · bore %.1f px", diagnostics, bore.diameter);
+                    SwingUtilities.invokeLater(() -> MainFrame.get().getCameraViews()
+                            .getCameraView(camera).showFilteredImage(marked, title, diagnosticsMilliseconds));
+                }
+                return new Circle(bore.x, bore.y, bore.diameter);
+            }
+        }
+        throw new Exception("Could not locate the suction bore on " + nozzle.getName()
+                + ". Check the empty tip, focus and position over the Bottom camera.");
     }
 
     private Circle captureDatumFiducial(ReferenceCamera camera, DatumCalibrationFiducial detector,
@@ -1657,71 +1702,73 @@ public class VisionSolutions implements Solutions.Subject {
         }
         BufferedImage bufferedImage = (retainedImage != null ?
                 retainedImage : camera.lightSettleAndCapture());
+        int subjectAreaDiameter = (int) (Math.min(bufferedImage.getWidth(), bufferedImage.getHeight())
+                * maxCameraRelativeFiducialAreaDiameter);
+        int expectedDiameter = expectedOffsetAndDiameter == null ? subjectAreaDiameter / 2
+                : (int) expectedOffsetAndDiameter.getDiameter();
+        int maxDiameter = (int) (expectedDiameter * fiducialMargin + 1);
+        int minDiameter = expectedOffsetAndDiameter == null ? 7 : (int) (expectedDiameter / fiducialMargin - 1);
+        int searchDiameter = (int) (Math.max(subjectAreaDiameter, maxDiameter * fiducialMargin * 2)
+                + Math.min(bufferedImage.getWidth(), bufferedImage.getHeight()) * extraSearchRange * 2);
+        int expectedX = bufferedImage.getWidth() / 2
+                + (int) (expectedOffsetAndDiameter == null ? 0 : expectedOffsetAndDiameter.getX());
+        int expectedY = bufferedImage.getHeight() / 2
+                + (int) (expectedOffsetAndDiameter == null ? 0 : expectedOffsetAndDiameter.getY());
+
+        final ScoreRange firstScore = scoreRange;
+        if (movable instanceof Nozzle) {
+            return averageNozzleShots((Nozzle) movable, new CalibrationShot() {
+                private boolean first = true;
+
+                @Override
+                public Circle capture() throws Exception {
+                    Mat image = OpenCvUtils.toMat(camera.lightSettleAndCapture());
+                    try {
+                        return getPixelLocationShot(camera, diagnostics, image, minDiameter, maxDiameter,
+                                searchDiameter, expectedX, expectedY, first ? firstScore : new ScoreRange(), rough);
+                    }
+                    finally {
+                        first = false;
+                        image.release();
+                    }
+                }
+            });
+        }
         Mat image = OpenCvUtils.toMat(bufferedImage);
         try {
-            int subjectAreaDiameter = (int) (Math.min(image.cols(), image.rows())
-                    * maxCameraRelativeFiducialAreaDiameter);
-            int expectedDiameter = (expectedOffsetAndDiameter != null ? 
-                    (int)expectedOffsetAndDiameter.getDiameter()
-                    : subjectAreaDiameter/2);
-            int maxDiameter = (int) (expectedDiameter*fiducialMargin + 1);
-            int minDiameter = (int) (expectedOffsetAndDiameter != null ? 
-                    expectedDiameter/fiducialMargin - 1
-                    : 7);
-            int searchDiameter = (int) (Math.max(subjectAreaDiameter, maxDiameter*fiducialMargin*2)
-                    + Math.min(image.cols(), image.rows())*extraSearchRange*2);
-            int expectedX = bufferedImage.getWidth()/2 + (int) (expectedOffsetAndDiameter != null ? expectedOffsetAndDiameter.getX() : 0);
-            int expectedY = bufferedImage.getHeight()/2 + (int) (expectedOffsetAndDiameter != null ? expectedOffsetAndDiameter.getY() : 0);
-
-            Circle result = null;
-            if (movable instanceof Nozzle) {
-                // A nozzle can have runout, we average rotated shots. 
-                Location l = movable.getLocation();
-                double x = 0;
-                double y = 0;
-                int n = 0;
-                int da = 360/zeroKnowledgeRunoutCompensationShots;
-                int angle0 = 0;
-                int angle1 = 360-da;
-                if (movable instanceof Nozzle
-                        && ((Nozzle) movable).getRotationMode() == RotationMode.LimitedArticulation) {
-                    // Make sure it is compliant.
-                    zeroKnowledgeRunoutCompensationShots = Math.min(zeroKnowledgeRunoutCompensationShots, 2);
-                    da = 360/zeroKnowledgeRunoutCompensationShots;
-                    angle0 = 0;
-                    angle1 = 360-da;
-                    Location l0 = l.derive(new Location(l.getUnits(), 0, 0, 0, angle0), false, false, false, true);
-                    Location l1 = l.derive(new Location(l.getUnits(), 0, 0, 0, angle1), false, false, false, true);
-                    ((Nozzle) movable).prepareForPickAndPlaceArticulation(l0, l1);
-                }
-                for (int angle = angle0; angle <= angle1; angle += da) {
-                    l = l.derive(new Location(l.getUnits(), 0, 0, 0, angle), false, false, false, true);
-                    movable.moveTo(l);
-                    bufferedImage = camera.lightSettleAndCapture();
-                    image.release();
-                    image = OpenCvUtils.toMat(bufferedImage);
-                    result = getPixelLocationShot(camera, diagnostics, image, minDiameter,
-                            maxDiameter, searchDiameter, expectedX, expectedY, 
-                            n == 0 ? scoreRange : new ScoreRange(), rough);
-                    // Accumulate
-                    x += result.getX();
-                    y += result.getY();
-                    ++n;
-                }
-                // Average
-                result.setX(x/n);
-                result.setY(y/n);
-            }
-            else {
-                // Fiducial can be detected by one shot.
-                result = getPixelLocationShot(camera, diagnostics, image, minDiameter,
-                        maxDiameter, searchDiameter, expectedX, expectedY, scoreRange, rough);
-            }
-            return result;
+            return getPixelLocationShot(camera, diagnostics, image, minDiameter, maxDiameter,
+                    searchDiameter, expectedX, expectedY, scoreRange, rough);
         }
         finally {
             image.release();
         }
+    }
+
+    @FunctionalInterface
+    private interface CalibrationShot {
+        Circle capture() throws Exception;
+    }
+
+    private Circle averageNozzleShots(Nozzle nozzle, CalibrationShot shot) throws Exception {
+        Location location = nozzle.getLocation();
+        boolean limited = nozzle.getRotationMode() == RotationMode.LimitedArticulation;
+        int shots = Math.max(1, Math.min(zeroKnowledgeRunoutCompensationShots, limited ? 2 : 360));
+        double step = 360.0 / shots;
+        if (limited) {
+            nozzle.prepareForPickAndPlaceArticulation(location.derive(null, null, null, 0.0),
+                    location.derive(null, null, null, step * (shots - 1)));
+        }
+        double x = 0, y = 0;
+        Circle result = null;
+        for (int i = 0; i < shots; i++) {
+            nozzle.moveTo(location.derive(null, null, null, step * i));
+            result = shot.capture();
+            x += result.getX();
+            y += result.getY();
+        }
+        result.setX(x / shots);
+        result.setY(y / shots);
+        return result;
     }
 
     private Circle getPixelLocationShot(ReferenceCamera camera, String diagnostics, Mat image,

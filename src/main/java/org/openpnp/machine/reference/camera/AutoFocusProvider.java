@@ -35,6 +35,7 @@ import org.openpnp.spi.FocusProvider;
 import org.openpnp.spi.HeadMountable;
 import org.openpnp.util.ImageUtils;
 import org.openpnp.util.MovableUtils;
+import org.openpnp.vision.NozzleBoreFocus;
 import org.pmw.tinylog.Logger;
 import org.simpleframework.xml.Attribute;
 import org.simpleframework.xml.Element;
@@ -88,14 +89,27 @@ public class AutoFocusProvider implements FocusProvider {
     public Location autoFocus(Camera camera, HeadMountable movable,
             Length subjectMaxSize,
             Location location0, Location location1) throws Exception {
-        // Compute the pixel diameter of the subject maximum size. 
-        // As we don't know the focus [Z] plane, we take standard UnitsPerPixel.
-        Location unitsPerPixel = camera.getUnitsPerPixel();
-        int diameter = (int) Math.ceil(Math.max(
-                subjectMaxSize.divide(unitsPerPixel.getLengthX()),
-                subjectMaxSize.divide(unitsPerPixel.getLengthY())));
-        diameter = Math.min(Math.min(diameter, camera.getHeight()-50), camera.getWidth()-50);
-        diameter &= ~1; // Must be an even number.
+        return autoFocus(camera, movable, subjectMaxSize, location0, location1, null);
+    }
+
+    /** Focus the Bottom camera on the measured dark-to-light edge of an empty tip. */
+    public Location autoFocusNozzleBore(Camera camera, HeadMountable movable,
+            Location location0, Location location1, String tipName) throws Exception {
+        return autoFocus(camera, movable, null, location0, location1, tipName);
+    }
+
+    private Location autoFocus(Camera camera, HeadMountable movable, Length subjectMaxSize,
+            Location location0, Location location1, String tipName) throws Exception {
+        int diameter = 0;
+        if (tipName == null) {
+            // Compute the pixel diameter of the subject maximum size.
+            // The focus plane is unknown, so use the standard UnitsPerPixel.
+            Location unitsPerPixel = camera.getUnitsPerPixel();
+            diameter = (int) Math.ceil(Math.max(subjectMaxSize.divide(unitsPerPixel.getLengthX()),
+                    subjectMaxSize.divide(unitsPerPixel.getLengthY())));
+            diameter = Math.min(Math.min(diameter, camera.getHeight() - 50), camera.getWidth() - 50);
+            diameter &= ~1;
+        }
 
         double speed = Configuration.get().getMachine().getSpeed();
         // Try to start from a 1mm retract location to get rid of any backlash that may not be compensated (typical in Z axes).
@@ -124,27 +138,41 @@ public class AutoFocusProvider implements FocusProvider {
                     movable.moveTo(l, focusSpeed*speed);
                     BufferedImage image = camera.settleAndCapture();
                     BufferedImage filteredImage = null;
-                    if (showDiagnostics) {
-                        final int xCrop = (image.getWidth() - diameter)/2;
-                        final int yCrop = (image.getHeight() - diameter)/2;
-                        filteredImage = ImageUtils.clone(image.getSubimage(xCrop, yCrop, diameter+1, diameter+1)); 
+                    double focusScore;
+                    if (tipName != null) {
+                        var bore = NozzleBoreFocus.measure(image, tipName);
+                        focusScore = bore == null ? Double.NaN : bore.sharpness;
+                        if (showDiagnostics && bore != null) {
+                            filteredImage = NozzleBoreFocus.preview(image, bore);
+                        }
                     }
-                    double focusScore = focusScore(image, diameter, filteredImage);
+                    else {
+                        if (showDiagnostics) {
+                            int xCrop = (image.getWidth() - diameter) / 2;
+                            int yCrop = (image.getHeight() - diameter) / 2;
+                            filteredImage = ImageUtils.clone(image.getSubimage(xCrop, yCrop, diameter + 1, diameter + 1));
+                        }
+                        focusScore = focusScore(image, diameter, filteredImage);
+                    }
                     for (int i = 1; i < averagedFrames; i++) {
                         image = camera.capture();
-                        focusScore += focusScore(image, diameter, null);
+                        focusScore += tipName == null ? focusScore(image, diameter, null) : NozzleBoreFocus.score(image, tipName);
                     }
                     focusCurve[step] = focusScore;
-                    if (bestFocus == null || focusCurve[bestFocus] < focusScore) {
+                    if (Double.isFinite(focusScore) && (bestFocus == null || focusCurve[bestFocus] < focusScore)) {
                         bestFocus = step;
                         bestFilteredImage = filteredImage;
                     }
                     if (filteredImage != null) { 
-                        cameraView.showFilteredImage(filteredImage, "Auto Focus "+(bestFocus == step ? "▲" : "▼"), 1000);
+                        cameraView.showFilteredImage(filteredImage, "Auto Focus "+(bestFocus != null && bestFocus == step ? "▲" : "▼"), 1000);
                     }
                     Logger.trace("Focus score at "+l+" is "+focusScore+", step size "+focalStep);
                 }
 
+                if (bestFocus == null) {
+                    throw new Exception(tipName == null ? "Autofocus could not score any image."
+                            : "Autofocus could not measure the suction bore in the Z range.");
+                }
                 if (focalStep.getXyzLengthTo(Location.origin).divide(focalResolution) < 1.5) {
                     // We reached focal resolution, just take the best focus location.
                     Location l = location0.add(focalStep.multiply(bestFocus));

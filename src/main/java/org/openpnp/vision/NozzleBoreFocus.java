@@ -1,5 +1,11 @@
 package org.openpnp.vision;
 
+import java.awt.BasicStroke;
+import java.awt.Color;
+import java.awt.Graphics2D;
+import java.awt.RenderingHints;
+import java.awt.geom.Ellipse2D;
+import java.awt.geom.Line2D;
 import java.awt.image.BufferedImage;
 import java.util.Arrays;
 
@@ -33,11 +39,30 @@ public final class NozzleBoreFocus {
 
     /** Returns null when there is too little contrast or the geometry cannot be measured. */
     public static Measurement measure(BufferedImage image, String tipLabel) {
+        return image == null ? null : measure(image, tipLabel, image.getWidth() / 2.0,
+                image.getHeight() / 2.0, 60, 0);
+    }
+
+    /**
+     * Search around a predicted center in original image pixels. A positive expected diameter
+     * constrains later measurements to the bore size already observed at this height.
+     */
+    public static Measurement measure(BufferedImage image, String tipLabel, double expectedX,
+            double expectedY, double search, double expectedDiameter) {
+        if (image == null || !Double.isFinite(expectedX) || !Double.isFinite(expectedY)
+                || expectedX < 0 || expectedY < 0 || expectedX >= image.getWidth()
+                || expectedY >= image.getHeight() || !Double.isFinite(search) || search < 0) {
+            return null;
+        }
         String tip = tipLabel.trim().toUpperCase(java.util.Locale.ROOT).split("[\\s_-]+", 2)[0];
         // Broad search windows from the nozzle replay, in original pixels at the machine's capture resolution.
         int min = tip.equals("N045") ? 8 : tip.equals("N08") ? 20 : 42;
         int max = tip.equals("N045") ? 35 : tip.equals("N08") ? 67 : tip.equals("N24") ? 178 : 130;
-        Bore bore = locateBore(image, min, max);
+        if (Double.isFinite(expectedDiameter) && expectedDiameter > 0) {
+            min = Math.max(min, (int) Math.floor(expectedDiameter * 0.7));
+            max = Math.min(max, (int) Math.ceil(expectedDiameter * 1.3));
+        }
+        Bore bore = min <= max ? locateBore(image, min, max, expectedX, expectedY, search) : null;
         if (bore == null) {
             return null;
         }
@@ -79,8 +104,8 @@ public final class NozzleBoreFocus {
                 continue;
             }
             double narrow = 0;
-            double search = Math.min(4, span - 2);
-            for (double offset = -search; offset <= search; offset += 0.5) {
+            double edgeSearch = Math.min(4, span - 2);
+            for (double offset = -edgeSearch; offset <= edgeSearch; offset += 0.5) {
                 narrow = Math.max(narrow, contrast(pixels, size, x, y, dx, dy, offset, 1));
             }
             scores[count++] = Math.min(1.5, narrow / wide);
@@ -92,15 +117,35 @@ public final class NozzleBoreFocus {
         return new Measurement(bore, (scores[(count - 1) / 2] + scores[count / 2]) / 2);
     }
 
-    private static Bore locateBore(BufferedImage image, int min, int max) {
-        final int search = 60;
-        int half = search + max / 2 + 3;
-        int left = Math.max(0, image.getWidth() / 2 - half);
-        int top = Math.max(0, image.getHeight() / 2 - half);
-        int width = Math.min(image.getWidth(), image.getWidth() / 2 + half + 1) - left;
-        int height = Math.min(image.getHeight(), image.getHeight() / 2 + half + 1) - top;
-        double nominalX = image.getWidth() / 2.0 - left;
-        double nominalY = image.getHeight() / 2.0 - top;
+    /** Draw the measured bore on a copy of the captured image. */
+    public static BufferedImage preview(BufferedImage frame, Measurement bore) {
+        BufferedImage marked = new BufferedImage(frame.getWidth(), frame.getHeight(), BufferedImage.TYPE_INT_RGB);
+        Graphics2D graphics = marked.createGraphics();
+        try {
+            graphics.drawImage(frame, 0, 0, null);
+            graphics.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+            graphics.setColor(Color.GREEN);
+            graphics.setStroke(new BasicStroke(2));
+            double r = bore.diameter / 2;
+            graphics.draw(new Ellipse2D.Double(bore.x - r, bore.y - r, bore.diameter, bore.diameter));
+            graphics.draw(new Line2D.Double(bore.x - 4, bore.y, bore.x + 4, bore.y));
+            graphics.draw(new Line2D.Double(bore.x, bore.y - 4, bore.x, bore.y + 4));
+            return marked;
+        }
+        finally {
+            graphics.dispose();
+        }
+    }
+
+    private static Bore locateBore(BufferedImage image, int min, int max,
+            double expectedX, double expectedY, double search) {
+        int half = (int) Math.ceil(search) + max / 2 + 8;
+        int left = Math.max(0, (int) expectedX - half);
+        int top = Math.max(0, (int) expectedY - half);
+        int width = Math.min(image.getWidth(), (int) expectedX + half + 1) - left;
+        int height = Math.min(image.getHeight(), (int) expectedY + half + 1) - top;
+        double nominalX = expectedX - left;
+        double nominalY = expectedY - top;
         int[] pixels = image.getRGB(left, top, width, height, null, 0, width);
         int[] queue = new int[pixels.length];
         Bore best = null;
