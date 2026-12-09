@@ -18,11 +18,13 @@ Für den beaufsichtigten Test die vorhandene Homing-Konfiguration verwenden und 
 
 Das Modell ist unter `org/openpnp/vision/alternative/datum-homing.onnx` im Programm enthalten. SHA-256 `e18b690f289f75ec8b4ca39727a83551ee24437e5deb0a81aa37b377f80ff67e`.
 
-### Primäre Top-Kamera-Kalibrierung mit Datum FID1
+### Top-Kamera-Kalibrierung mit Datum FID1
 
-Ab 2.6.7 nutzt der Schritt **Primary calibration fiducial position and initial camera calibration** an der Top-Capture-Kamera die mittlere Kupfermarke FID1. **Preview Datum FID1** zeigt den Modelltreffer. **Accept** nutzt denselben Detektor beim Messlauf und beim Zentrieren. Ist eine gültige erweiterte Kamerakalibrierung aktiv, erfasst **Accept** nur die neue XY-Position aus dem vorhandenen Maßstab. Für eine vollständige erweiterte Kalibrierung die separate Aufgabe **Advanced camera Top calibration** verwenden. Auch dort stammen die Messpunkte der primären Ebene von FID1.
+Der Assistent verwendet das ONNX-Modell zur Messung von FID1 auf beiden Datum-PCBs. Wähle **Preview Datum FID1** für die primäre Marke und **Preview secondary Datum FID1** für das um 180° gedrehte Board auf der tieferen Ebene. Die Vorschau zeigt den erkannten Mittelpunkt ohne Fahrt. **Accept** verwendet dasselbe Modell für den Messlauf. Ist eine gültige erweiterte Kamera-Kalibrierung aktiv, erfasst **Accept** die neue XY-Position mit dem vorhandenen Maßstab an der jeweiligen Z-Ebene.
 
-Der Detektor akzeptiert nur FID1 im Suchfenster. Er verwendet für diese Schritte keinen eingegebenen Pixeldurchmesser. Der geometrische Nominaldurchmesser der vorhandenen Marke beträgt 1 mm. Die separate Sekundärmarke auf der anderen Z-Ebene verwendet ihre eigene Erkennung. Maschinen mit anderen Kalibriermarken können über `-Dopenpnp.vision.datumCalibration=false` die klassische Kalibrierung auswählen.
+**Advanced camera Top calibration** verwendet den Detektor während der Messung an beiden Höhen. Auch das Anlernen des visuellen Homings, Offsets zusätzlicher Capture-Kameras anhand der Primärmarke sowie die auf FID1 beruhende XY-Spiel- und Genauigkeitskalibrierung verwenden diese Erkennung. Die separate Z-Tastung und die Erkennung von Düsen und Testobjekten behalten ihre eigenen Messverfahren.
+
+Der ONNX-Pfad prüft FID1 im Suchfenster. Er verwendet keinen eingegebenen Pixeldurchmesser. Der geometrische Nominaldurchmesser der vorhandenen Marke beträgt 1 mm. In der niedrigeren Top-Kamera-Auflösung wird der Bildausschnitt auf den Trainingsmaßstab gebracht. Für die tiefere Ebene kann das Modell bei starkem Farbstich zusätzlich den Graustufenausschnitt prüfen. Maschinen mit anderen Kalibriermarken können über `-Dopenpnp.vision.datumCalibration=false` die klassische Kalibrierung auswählen.
 
 ### Fiduzialpositionen nach einer XY-Verschiebung neu einlernen
 

@@ -21,7 +21,7 @@ import ai.onnxruntime.OrtException;
 
 /** Trained fiducial detector used only by the visual homing entry point. */
 public final class OnnxHomingFiducial implements AutoCloseable {
-    private final OnnxFiducialDetector detector;
+    private final DatumCalibrationFiducial detector;
 
     public static final class RejectedFiducialException extends IOException {
         RejectedFiducialException(String message) {
@@ -30,7 +30,7 @@ public final class OnnxHomingFiducial implements AutoCloseable {
     }
 
     public OnnxHomingFiducial() throws IOException, OrtException {
-        detector = new OnnxFiducialDetector();
+        detector = new DatumCalibrationFiducial();
     }
 
     public static ImageCapture cameraSettings(CvPipeline configured) throws IOException {
@@ -58,7 +58,7 @@ public final class OnnxHomingFiducial implements AutoCloseable {
         if (!(expected.x >= 0 && expected.y >= 0 && expected.x < frame.getWidth() && expected.y < frame.getHeight())) {
             throw new IOException("Expected homing fiducial is outside the camera image.");
         }
-        var prediction = detector.analyze(frame, expected.x, expected.y);
+        var prediction = detector.inspect(frame, expected.x, expected.y, false);
         if (!prediction.accepted) {
             String detail = String.format(java.util.Locale.US,
                     "ONNX visual homing %s rejected FID1 (peak %.2f, frame %dx%d, expected %.1f/%.1f px).",

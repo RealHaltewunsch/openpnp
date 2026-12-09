@@ -62,6 +62,7 @@ import org.openpnp.util.NanosecondTime;
 import org.openpnp.util.SimpleGraph;
 import org.openpnp.util.UiUtils;
 import org.openpnp.util.VisionUtils;
+import org.openpnp.vision.alternative.DatumCalibrationFiducial;
 import org.openpnp.vision.pipeline.CvStage.Result.Circle;
 import org.pmw.tinylog.Logger;
 import org.simpleframework.xml.Attribute;
@@ -520,6 +521,15 @@ public class CalibrationSolutions implements Solutions.Subject {
 
     public void calibrateAxisBacklash(ReferenceHead head, ReferenceCamera camera,
             HeadMountable movable, ReferenceControllerAxis axis) throws Exception {
+        try (var detector = movable == camera && DatumCalibrationFiducial.isEnabled(camera)
+                ? new DatumCalibrationFiducial() : null) {
+            calibrateAxisBacklash(head, camera, movable, axis, detector);
+        }
+    }
+
+    private void calibrateAxisBacklash(ReferenceHead head, ReferenceCamera camera,
+            HeadMountable movable, ReferenceControllerAxis axis, DatumCalibrationFiducial detector)
+            throws Exception {
         // Check pre-conditions (this method can be called from outside Issues & Solutions).
         if (!(axis.isSoftLimitLowEnabled() && axis.isSoftLimitHighEnabled())) {
             throw new Exception("Axis "+axis.getName()+" must have soft limits enabled for backlash calibration.");
@@ -634,7 +644,7 @@ public class CalibrationSolutions implements Solutions.Subject {
         MovableUtils.moveToLocationAtSafeZ(movable, location);
         location = machine.getVisionSolutions()
                 .centerInOnSubjectLocation(camera, movable,
-                        fiducialDiameter, "Backlash Calibration Speed Control Test", false);
+                        fiducialDiameter, "Backlash Calibration Speed Control Test", false, detector);
 
         // General note: We always use mm.
         // Calculate the unit vector for the axis in both logical and axis coordinates. 
@@ -720,7 +730,7 @@ public class CalibrationSolutions implements Solutions.Subject {
             // the nominal camera location relative to it is already accounted for. 
             // If we'd ever use the bottom camera and a movable nozzle instead of the fiducial, we'd have to account for this ourselves.
             Location stepLocation1 = machine.getVisionSolutions().getDetectedLocation(camera, movable, 
-                    location, fiducialDiameter, "Accuracy Test Step "+step, false);
+                    location, fiducialDiameter, "Accuracy Test Step "+step, false, detector);
             if (stepLocation0 != null) {
                 absoluteErr = stepLocation1.subtract(referenceLocation).dotProduct(unit);
                 double absoluteErrUnits = absoluteErr.convertToUnits(axis.getUnits()).getValue();
@@ -813,7 +823,7 @@ public class CalibrationSolutions implements Solutions.Subject {
                     String passTitle = pass == 0 ? "Backlash at Sneak-up Distance " : "Overshoot at Distance ";
                     String distanceOutput = lengthConverter.convertForward(effectiveDistance0);
                     Location effective0 = machine.getVisionSolutions().getDetectedLocation(camera, movable, 
-                            location, fiducialDiameter, passTitle+distanceOutput+signPositive, false);
+                            location, fiducialDiameter, passTitle+distanceOutput+signPositive, false, detector);
 
                     // Approach from plus.
                     displacedAxisLocation = displacedAxisLocation(movable, axis, location, distance*mmAxis, distance > backlashTestMoveMm);
@@ -845,7 +855,7 @@ public class CalibrationSolutions implements Solutions.Subject {
                     }
                     distanceOutput = lengthConverter.convertForward(effectiveDistance1);
                     Location effective1 = machine.getVisionSolutions().getDetectedLocation(camera, movable, 
-                            location, fiducialDiameter, passTitle+distanceOutput+signNegative, false);
+                            location, fiducialDiameter, passTitle+distanceOutput+signNegative, false, detector);
 
                     double mmError = effective1.subtract(effective0).dotProduct(unit).getValue();
                     if (movable == camera) {
@@ -923,13 +933,13 @@ public class CalibrationSolutions implements Solutions.Subject {
                 MovableUtils.moveToLocationAtSafeZ(movable, displacedAxisLocation(movable, axis, location, -backlashTestMoveLargeMm*mmAxis, false));
                 movable.moveTo(location);
                 Location effective0 = machine.getVisionSolutions().getDetectedLocation(camera, movable, 
-                        location, fiducialDiameter, "Backlash at Speed "+speed+"×"+signPositive, false);
+                        location, fiducialDiameter, "Backlash at Speed "+speed+"×"+signPositive, false, detector);
 
                 // Approach from plus.
                 MovableUtils.moveToLocationAtSafeZ(movable, displacedAxisLocation(movable, axis, location, backlashTestMoveLargeMm*mmAxis, false));
                 movable.moveTo(location);
                 Location effective1 = machine.getVisionSolutions().getDetectedLocation(camera, movable, 
-                        location, fiducialDiameter, "Backlash at Speed "+speed+"×"+signNegative, false);
+                        location, fiducialDiameter, "Backlash at Speed "+speed+"×"+signNegative, false, detector);
 
                 double mmError = effective1.subtract(effective0).dotProduct(unit).getValue();
                 if (movable == camera) {
@@ -1026,7 +1036,7 @@ public class CalibrationSolutions implements Solutions.Subject {
         // Test the new settings with random moves.
         referenceLocation = machine.getVisionSolutions()
                 .centerInOnSubjectLocation(camera, movable,
-                        fiducialDiameter, "Backlash Compensation Test Location", false);
+                        fiducialDiameter, "Backlash Compensation Test Location", false, detector);
         final int fraction = 2;
         final double minLog = Math.log(stepMm);
         final double maxLog = Math.log(backlashTestMoveLargeMm);
@@ -1041,7 +1051,7 @@ public class CalibrationSolutions implements Solutions.Subject {
             Location nominalStepLocation = displacedAxisLocation(movable, axis, location, stepPos*mmAxis, false);
             movable.moveTo(nominalStepLocation);
             Location stepLocation1 = machine.getVisionSolutions().getDetectedLocation(camera, movable, 
-                    location, fiducialDiameter, "Random Move Accuracy Test Step "+step, false);
+                    location, fiducialDiameter, "Random Move Accuracy Test Step "+step, false, detector);
             absoluteErr = stepLocation1.subtract(referenceLocation).dotProduct(unit);
             double absoluteErrUnits = absoluteErr.convertToUnits(axis.getUnits()).getValue();
             stepTestGraph.getRow(ERROR, ABSOLUTE_RANDOM)

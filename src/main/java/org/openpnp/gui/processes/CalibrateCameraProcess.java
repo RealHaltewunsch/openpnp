@@ -84,7 +84,7 @@ public abstract class CalibrateCameraProcess {
     private int automationLevel;
     private final Camera camera;
     private final boolean isHeadMountedCamera;
-    private final boolean useDatumPrimary;
+    private final boolean useDatumRig;
     private DatumCalibrationFiducial datumDetector;
     private Nozzle nozzle;
     private CvPipeline pipeline;
@@ -194,7 +194,7 @@ public abstract class CalibrateCameraProcess {
         calibrationHeightIndex = 0;
         
         isHeadMountedCamera = camera.getHead() != null;
-        useDatumPrimary = isHeadMountedCamera && camera.getLooking() == Camera.Looking.Down
+        useDatumRig = isHeadMountedCamera && camera.getLooking() == Camera.Looking.Down
                 && camera == camera.getHead().getDefaultCamera() && DatumCalibrationFiducial.isEnabled(camera);
         apparentMotionDirection = isHeadMountedCamera ? -1.0 : +1.0;
         
@@ -311,19 +311,19 @@ public abstract class CalibrateCameraProcess {
     private boolean requestOperatorToAdjustDiameterAction() {
         Logger.trace("Entering requestOperatorToAdjustDiameterAction");
         Point2D expectedPoint = new Point2D.Double((pixelsX-1)/2.0, (pixelsY-1)/2.0);
-        if (useDatumPrimary && calibrationHeightIndex == 0) {
-            Integer nominalPixels = detectionDiameters.get(0);
+        if (useDatumRig && calibrationHeightIndex < 2) {
+            Integer nominalPixels = detectionDiameters.get(calibrationHeightIndex);
             if (nominalPixels == null || nominalPixels <= 0) {
                 nominalPixels = props.defaultDetectionDiameter;
             }
             // Used only to plan how close sampling may go to the edge of the frame.
-            detectionDiameters.set(0, nominalPixels);
+            detectionDiameters.set(calibrationHeightIndex, nominalPixels);
             advCal.setFiducialDiameter(nominalPixels);
             if (automatic) {
                 return fiducialDiameterIsSetAction();
             }
             setInstructionsAndProceedAction("Center the Top camera on the small copper dot in the middle "
-                    + "of the Datum PCB and click Next. The primary measurements use Datum FID1.",
+                    + "of the Datum PCB at the specified height and click Next. The measurements use Datum FID1.",
                     () -> fiducialDiameterIsSetAction());
             return true;
         }
@@ -1005,7 +1005,7 @@ public abstract class CalibrateCameraProcess {
      * @return the location in pixels of the fiducial center
      */
     private Point findCalibrationRigFiducialPoint(Point expectedPoint) {
-        if (useDatumPrimary && calibrationHeightIndex == 0) {
+        if (useDatumRig && calibrationHeightIndex < 2) {
             return findDatumFiducialPoint(expectedPoint);
         }
         //Mask off everything that is not near the expected location
@@ -1111,7 +1111,8 @@ public abstract class CalibrateCameraProcess {
                 datumDetector = new DatumCalibrationFiducial();
             }
             resultImage = camera.lightSettleAndCapture();
-            var point = datumDetector.locate(resultImage, expectedPoint.getX(), expectedPoint.getY());
+            var point = datumDetector.locate(resultImage, expectedPoint.getX(), expectedPoint.getY(),
+                    calibrationHeightIndex == 1);
             showPointAndCircle(new org.opencv.core.Point(point.x, point.y),
                     new org.opencv.core.Point(point.x, point.y), 20, Color.GREEN);
             return new Point(point.x, point.y);

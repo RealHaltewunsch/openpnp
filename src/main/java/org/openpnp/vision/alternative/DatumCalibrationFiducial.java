@@ -28,6 +28,21 @@ public final class DatumCalibrationFiducial implements AutoCloseable {
     }
 
     public Point2D.Double locate(BufferedImage frame, double expectedX, double expectedY) throws Exception {
+        return locate(frame, expectedX, expectedY, false);
+    }
+
+    public Point2D.Double locate(BufferedImage frame, double expectedX, double expectedY,
+            boolean secondary) throws Exception {
+        var result = inspect(frame, expectedX, expectedY, secondary);
+        if (!result.accepted) {
+            throw new IOException("Datum FID1 was not detected near the expected position. "
+                    + "Center the camera on the small copper dot in the middle of the Datum PCB.");
+        }
+        return new Point2D.Double(result.x, result.y);
+    }
+
+    OnnxFiducialDetector.Prediction inspect(BufferedImage frame, double expectedX, double expectedY,
+            boolean secondary) throws Exception {
         if (frame == null) {
             throw new IOException("Top camera returned no image for Datum FID1.");
         }
@@ -35,16 +50,48 @@ public final class DatumCalibrationFiducial implements AutoCloseable {
                 && expectedY < frame.getHeight())) {
             throw new IOException("Expected Datum FID1 is outside the Top camera image.");
         }
-        var result = detector.analyze(frame, expectedX, expectedY);
-        if (!result.accepted) {
-            // The uncorrected Top image can be upside down during camera calibration.
-            result = detector.analyze(frame, expectedX, expectedY, true);
+        if (frame.getWidth() < 2600) {
+            // The Compact Top camera's Full HD mode shows the same board at half
+            // the training scale. Upsample the search crop, not the whole frame.
+            int size = OnnxFiducialDetector.CROP_SIZE / 2;
+            int left = (int) Math.rint(expectedX) - size / 2;
+            int top = (int) Math.rint(expectedY) - size / 2;
+            BufferedImage crop = new BufferedImage(size * 2, size * 2, BufferedImage.TYPE_INT_RGB);
+            Graphics2D graphics = crop.createGraphics();
+            try {
+                graphics.setRenderingHint(java.awt.RenderingHints.KEY_INTERPOLATION,
+                        java.awt.RenderingHints.VALUE_INTERPOLATION_BICUBIC);
+                graphics.scale(2, 2);
+                graphics.drawImage(frame, -left, -top, null);
+            }
+            finally {
+                graphics.dispose();
+            }
+            var hit = locateAtTrainingScale(crop, size, size, secondary);
+            double x = left + (hit.x + .5) / 2 - .5;
+            double y = top + (hit.y + .5) / 2 - .5;
+            return new OnnxFiducialDetector.Prediction(x, y, hit.peak, hit.accepted
+                    && x >= 0 && y >= 0 && x < frame.getWidth() && y < frame.getHeight());
         }
+        return locateAtTrainingScale(frame, expectedX, expectedY, secondary);
+    }
+
+    private OnnxFiducialDetector.Prediction locateAtTrainingScale(BufferedImage frame, double expectedX, double expectedY,
+            boolean secondary) throws Exception {
+        // The lower Datum PCB is mounted upside down. Raw camera frames can
+        // invert either board, so try the other orientation if necessary.
+        var result = detector.analyze(frame, expectedX, expectedY, secondary, false);
         if (!result.accepted) {
-            throw new IOException("Datum FID1 was not detected near the expected position. "
-                    + "Center the camera on the small copper dot in the middle of the Datum PCB.");
+            result = detector.analyze(frame, expectedX, expectedY, !secondary, false);
         }
-        return new Point2D.Double(result.x, result.y);
+        if (!result.accepted && secondary) {
+            // Intense blue reflections can hide the copper edge in RGB.
+            result = detector.analyze(frame, expectedX, expectedY, true, true);
+            if (!result.accepted) {
+                result = detector.analyze(frame, expectedX, expectedY, false, true);
+            }
+        }
+        return result;
     }
 
     public static BufferedImage preview(BufferedImage frame, Point2D hit) {
