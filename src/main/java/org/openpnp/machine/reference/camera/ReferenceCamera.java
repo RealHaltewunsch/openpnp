@@ -572,15 +572,18 @@ public abstract class ReferenceCamera extends AbstractBroadcastingCamera impleme
                 return null;
             }
 
-            if (advancedCalibration.isOverridingOldTransformsAndDistortionCorrectionSettings()) {
+            boolean applyAdvanced = advancedCalibration.isApplied();
+            if (advancedCalibration.isCollectingRawImages() || applyAdvanced) {
                 //Skip all the old style image transforms and distortion corrections except for 
                 //deinterlacing, cropping, and white balancing
-                if (isDeinterlaced() || isCropped() || isWhiteBalanced() || advancedCalibration.isEnabled()) {
+                if (isDeinterlaced() || isCropped() || isWhiteBalanced() || applyAdvanced) {
                     Mat mat = OpenCvUtils.toMat(image);
                     mat = deinterlace(mat);
                     mat = crop(mat);
                     mat = whiteBalance(mat);
-                    mat = advancedUndistort(mat);
+                    if (applyAdvanced) {
+                        mat = advancedUndistort(mat);
+                    }
                     image = OpenCvUtils.toBufferedImage(mat);
                     mat.release();
                 }
@@ -637,8 +640,7 @@ public abstract class ReferenceCamera extends AbstractBroadcastingCamera impleme
 
     @Override
     public synchronized Location getUnitsPerPixel(Length viewingPlaneZ) {
-        if (advancedCalibration.isOverridingOldTransformsAndDistortionCorrectionSettings() && 
-                advancedCalibration.isValid()) {
+        if (advancedCalibration.isApplied()) {
             double upp = 0;
             upp = advancedCalibration.getDistanceToCameraAtZ(viewingPlaneZ).
                         convertToUnits(LengthUnit.Millimeters).getValue() / 

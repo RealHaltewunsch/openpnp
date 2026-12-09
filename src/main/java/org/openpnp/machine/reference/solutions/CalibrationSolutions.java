@@ -313,7 +313,7 @@ public class CalibrationSolutions implements Solutions.Subject {
             if (visionSolutions.isSolvedPrimaryZ(head) // In addition to XY checked in the outer if()
                     && visionSolutions.isSolvedSecondaryXY(head)
                     && visionSolutions.isSolvedSecondaryZ(head)
-                    && !camera.getAdvancedCalibration().isOverridingOldTransformsAndDistortionCorrectionSettings()) {
+                    && !camera.getAdvancedCalibration().isApplied()) {
                 solutions.add(new Solutions.Issue(
                         camera, 
                         "Advanced camera "+camera.getName()+" calibration.", 
@@ -471,7 +471,7 @@ public class CalibrationSolutions implements Solutions.Subject {
                 && visionSolutions.isSolvedPrimaryZ((ReferenceHead) defaultNozzle.getHead())
                 && camera.getLocation().isInitialized()
                 && camera.getUnitsPerPixel().isInitialized()
-                && !camera.getAdvancedCalibration().isOverridingOldTransformsAndDistortionCorrectionSettings()) {
+                && !camera.getAdvancedCalibration().isApplied()) {
             solutions.add(new Solutions.Issue(
                     camera, 
                     "Advanced camera "+camera.getName()+" calibration.", 
@@ -1196,13 +1196,8 @@ public class CalibrationSolutions implements Solutions.Subject {
             throw new Exception("Machine is not enabled and homed.");
         }
         AdvancedCalibration advCal = camera.getAdvancedCalibration();
+        Length oldDefaultZ = camera.getDefaultZ();
         try {
-            // Switch on the override but disable the calibration, get a frames to make sure the camera is now
-            // in the raw format.
-            advCal.setOverridingOldTransformsAndDistortionCorrectionSettings(true);
-            advCal.setEnabled(false);
-            camera.clearCalibrationCache();
-            camera.captureTransformed(); //force image width and height to be recomputed
             Location primaryLocation;
             Location secondaryLocation;
             Integer primaryDiameter;
@@ -1256,7 +1251,6 @@ public class CalibrationSolutions implements Solutions.Subject {
             ArrayList<Integer> detectionDiameters = new ArrayList<>();
             detectionDiameters.add(primaryDiameter);
             detectionDiameters.add(secondaryDiameter);
-            Length oldDefaultZ = camera.getDefaultZ();
             camera.setDefaultZ(primaryLocation.getLengthZ());
             CameraView cameraView = MainFrame.get()
                                              .getCameraViews()
@@ -1312,9 +1306,6 @@ public class CalibrationSolutions implements Solutions.Subject {
 
                 @Override
                 protected void processCanceled() {
-                    advCal.setValid(false);
-                    advCal.setEnabled(false);
-                    advCal.setOverridingOldTransformsAndDistortionCorrectionSettings(false);
                     camera.setDefaultZ(oldDefaultZ);
 
                     try {
@@ -1329,8 +1320,7 @@ public class CalibrationSolutions implements Solutions.Subject {
             };
         }
         catch (Exception e) {
-            // Aborted 
-            advCal.setOverridingOldTransformsAndDistortionCorrectionSettings(false);
+            camera.setDefaultZ(oldDefaultZ);
             throw e;
         }
     }

@@ -334,6 +334,22 @@ public class AdvancedCalibration extends LensCalibrationParams {
         version = LATEST_VERSION;
     }
 
+    private volatile boolean collectingRawImages;
+
+    public boolean isCollectingRawImages() {
+        return collectingRawImages;
+    }
+
+    public void setCollectingRawImages(boolean collectingRawImages) {
+        this.collectingRawImages = collectingRawImages;
+    }
+
+    /** Whether normal camera images and coordinates use the fitted calibration. */
+    public boolean isApplied() {
+        return !collectingRawImages && overridingOldTransformsAndDistortionCorrectionSettings
+                && isEnabled() && Boolean.TRUE.equals(valid);
+    }
+
     /**
      * Checks if the new advanced calibration settings are overriding the old image
      * transform and lens distortion settings
@@ -711,7 +727,7 @@ public class AdvancedCalibration extends LensCalibrationParams {
      * @return the calibratedOffsets
      */
     public Location getCalibratedOffsets() {
-        if (overridingOldTransformsAndDistortionCorrectionSettings && isEnabled()) {
+        if (isApplied()) {
             return calibratedOffsets;
         }
         return new Location(LengthUnit.Millimeters);
@@ -1469,6 +1485,7 @@ public class AdvancedCalibration extends LensCalibrationParams {
         setCalibratedOffsets(calibratedOffsets);
         setValid(true);
         setEnabled(true);
+        setOverridingOldTransformsAndDistortionCorrectionSettings(true);
         // Make sure the camera undistort and virtual matrix are updated.
         camera.clearCalibrationCache();
         camera.captureTransformed();

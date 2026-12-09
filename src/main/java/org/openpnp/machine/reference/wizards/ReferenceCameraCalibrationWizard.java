@@ -996,11 +996,6 @@ public class ReferenceCameraCalibrationWizard extends AbstractConfigurationWizar
                 
                 boolean savedEnabledState = advCal.isEnabled();
                 boolean savedValidState = advCal.isValid();
-                advCal.setEnabled(false);
-                chckbxEnable.setSelected(false);
-                referenceCamera.clearCalibrationCache();
-                referenceCamera.captureTransformed(); //force image width and height to be recomputed
-                
                 if (!chckbxUseSavedData.isSelected()) {
                     spinnerDiameter.setEnabled(true);
                     

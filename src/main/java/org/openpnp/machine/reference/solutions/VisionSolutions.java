@@ -1254,10 +1254,7 @@ public class VisionSolutions implements Solutions.Subject {
             String diagnostics) throws Exception {
         try (var detector = new DatumCalibrationFiducial()) {
             var advanced = camera.getAdvancedCalibration();
-            if (advanced.isOverridingOldTransformsAndDistortionCorrectionSettings()) {
-                if (!advanced.isEnabled() || !advanced.isValid()) {
-                    throw new Exception("Top camera has an active advanced override without a valid calibration.");
-                }
+            if (advanced.isApplied()) {
                 Circle hit = captureDatumFiducial(camera, detector, null, diagnostics, secondary);
                 Location scale = camera.getUnitsPerPixel(previous.getLengthZ());
                 return datumLocation(camera.getLocation(), scale, camera.getWidth(), camera.getHeight(), hit);
@@ -1313,7 +1310,7 @@ public class VisionSolutions implements Solutions.Subject {
     private Length autoCalibrateCamera(ReferenceCamera camera, HeadMountable movable, Double expectedDiameter,
             String diagnostics, boolean secondary, boolean autoFocus, DatumCalibrationFiducial detector)
             throws Exception {
-        if (camera.getAdvancedCalibration().isOverridingOldTransformsAndDistortionCorrectionSettings()) {
+        if (camera.getAdvancedCalibration().isApplied()) {
             throw new Exception("Preliminary camera "+camera.getName()+" calibration cannot be performed, "
                     + "because the Advanced Camera Calibration is already active.");
         }

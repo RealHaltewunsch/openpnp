@@ -181,46 +181,57 @@ public abstract class CalibrateCameraProcess {
         }
         
         camera = cameraView.getCamera();
-        pixelsX = camera.getWidth();
-        pixelsY = camera.getHeight();
-        imageCenterPoint = new Point((pixelsX-1.0)/2, (pixelsY-1.0)/2);
-
-        advCal = ((ReferenceCamera)camera).getAdvancedCalibration();
-        
-        advCal.setRawCroppedImageWidth(pixelsX);
-        advCal.setRawCroppedImageHeight(pixelsY);
-        
-        testPattern3dPointsList = new ArrayList<>();
-        testPatternImagePointsList = new ArrayList<>();
-        
-        calibrationHeightIndex = 0;
-        
-        isHeadMountedCamera = camera.getHead() != null;
-        useDatumRig = isHeadMountedCamera && camera.getLooking() == Camera.Looking.Down
-                && camera == camera.getHead().getDefaultCamera() && DatumCalibrationFiducial.isEnabled(camera);
-        useNozzleBore = !isHeadMountedCamera && camera.getLooking() == Camera.Looking.Up;
-        apparentMotionDirection = isHeadMountedCamera ? -1.0 : +1.0;
-        
-        angleIncrement = isHeadMountedCamera ? 360 : 180;
-        numberOfAngles = 360 / angleIncrement;
-        observationWeight = 1.0 / numberOfAngles;
-        
-        if (!useNozzleBore) {
-            pipeline = advCal.getPipeline();
-            pipeline.setProperty("camera", camera);
+        ReferenceCamera referenceCamera = (ReferenceCamera) camera;
+        advCal = referenceCamera.getAdvancedCalibration();
+        if (advCal.isCollectingRawImages()) {
+            throw new IllegalStateException("Camera calibration is already collecting images.");
         }
-        
-        initialMaskDiameter = (int) (props.initialMaskDiameterFraction * Math.min(pixelsX, pixelsY));
-        maskDiameter = initialMaskDiameter;
-        
-        savedAutoToolSelect = Configuration.get().getMachine().isAutoToolSelect();
-        ((ReferenceMachine) Configuration.get().getMachine()).setAutoToolSelect(false);
-        
-        SwingUtilities.invokeLater(() -> {
-            MainFrame.get().getCameraViews().ensureCameraVisible(camera);
-        });
-        
-        initialAction();
+        advCal.setCollectingRawImages(true);
+        try {
+            referenceCamera.captureTransformed();
+            pixelsX = camera.getWidth();
+            pixelsY = camera.getHeight();
+            imageCenterPoint = new Point((pixelsX-1.0)/2, (pixelsY-1.0)/2);
+
+            advCal.setRawCroppedImageWidth(pixelsX);
+            advCal.setRawCroppedImageHeight(pixelsY);
+
+            testPattern3dPointsList = new ArrayList<>();
+            testPatternImagePointsList = new ArrayList<>();
+
+            calibrationHeightIndex = 0;
+
+            isHeadMountedCamera = camera.getHead() != null;
+            useDatumRig = isHeadMountedCamera && camera.getLooking() == Camera.Looking.Down
+                    && camera == camera.getHead().getDefaultCamera() && DatumCalibrationFiducial.isEnabled(camera);
+            useNozzleBore = !isHeadMountedCamera && camera.getLooking() == Camera.Looking.Up;
+            apparentMotionDirection = isHeadMountedCamera ? -1.0 : +1.0;
+
+            angleIncrement = isHeadMountedCamera ? 360 : 180;
+            numberOfAngles = 360 / angleIncrement;
+            observationWeight = 1.0 / numberOfAngles;
+
+            if (!useNozzleBore) {
+                pipeline = advCal.getPipeline();
+                pipeline.setProperty("camera", camera);
+            }
+
+            initialMaskDiameter = (int) (props.initialMaskDiameterFraction * Math.min(pixelsX, pixelsY));
+            maskDiameter = initialMaskDiameter;
+
+            savedAutoToolSelect = Configuration.get().getMachine().isAutoToolSelect();
+            ((ReferenceMachine) Configuration.get().getMachine()).setAutoToolSelect(false);
+
+            SwingUtilities.invokeLater(() -> {
+                MainFrame.get().getCameraViews().ensureCameraVisible(camera);
+            });
+
+            initialAction();
+        }
+        catch (Exception e) {
+            advCal.setCollectingRawImages(false);
+            throw e;
+        }
     }
 
     /**
@@ -758,6 +769,18 @@ public abstract class CalibrateCameraProcess {
                     return;
                 }
                 
+                try {
+                    get();
+                    if (testPattern3dPointsList.size() != calibrationHeightIndex + 1) {
+                        throw new Exception("Camera calibration did not finish collecting this plane.");
+                    }
+                }
+                catch (Exception e) {
+                    UiUtils.showError(e);
+                    cleanUpWhenCancelled();
+                    return;
+                }
+
                 cameraView.setCameraViewFilter(null);
                 
                 calibrationHeightIndex++;
@@ -792,6 +815,7 @@ public abstract class CalibrateCameraProcess {
                         }
                     }
                     
+                    advCal.setCollectingRawImages(false);
                     try {
                         processRawCalibrationData(testPattern3dPointsArray, testPatternImagePointsArray, 
                             new Size(pixelsX, pixelsY), mirrored, apparentMotionDirection);
@@ -1244,6 +1268,7 @@ public abstract class CalibrateCameraProcess {
             swingWorker.cancel(true);
         }
         
+        advCal.setCollectingRawImages(false);
         closeDatumDetector();
         cameraView.setCameraViewFilter(null);
         

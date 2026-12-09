@@ -22,6 +22,7 @@ import org.openpnp.gui.components.CameraView;
 import org.openpnp.gui.support.LengthConverter;
 import org.openpnp.gui.support.PropertySheetWizardAdapter;
 import org.openpnp.gui.support.Wizard;
+import org.openpnp.machine.reference.camera.ReferenceCamera;
 import org.openpnp.machine.reference.camera.ImageCamera;
 import org.openpnp.machine.reference.camera.SimulatedUpCamera;
 import org.openpnp.machine.reference.vision.wizards.FiducialVisionSettingsConfigurationWizard;
@@ -455,6 +456,10 @@ public class ReferenceFiducialLocator extends AbstractPartSettingsHolder impleme
         // Because the homing fiducial must by definition be at default Z, we supply it here,
         // so the 3D units per pixel scaling will be correct. 
         Camera camera = getVisionCamera();
+        if (camera instanceof ReferenceCamera
+                && ((ReferenceCamera) camera).getAdvancedCalibration().isCollectingRawImages()) {
+            throw new Exception("Finish or cancel camera calibration before running visual homing.");
+        }
         location = location.deriveLengths(null, null, camera.getDefaultZ(), null);
         String modelEnabled = System.getProperty("openpnp.vision.onnxHoming");
         boolean useModel = modelEnabled == null
