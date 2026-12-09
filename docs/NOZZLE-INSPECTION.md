@@ -18,6 +18,12 @@ Für den beaufsichtigten Test die vorhandene Homing-Konfiguration verwenden und 
 
 Das Modell ist unter `org/openpnp/vision/alternative/datum-homing.onnx` im Programm enthalten. SHA-256 `e18b690f289f75ec8b4ca39727a83551ee24437e5deb0a81aa37b377f80ff67e`.
 
+### Fiduzialpositionen nach einer XY-Verschiebung neu einlernen
+
+Wenn Höhe und Kameraaufbau gleich geblieben sind, die XY-Positionen unter **Machine Setup → Heads → ReferenceHead H1 → Configuration** aktualisieren. Dazu **Homing Method** vorübergehend auf **None** stellen, **Apply** klicken und die Maschine per Endschalter referenzieren. Top jeweils auf den Mittelpunkt des kleinen Kupferpunkts zentrieren. Die angezeigten Kamera-X/Y-Werte unter **Locations → Homing Fiducial** und für die versetzten Kalibriermarken unter **Calibration Rig → Primary Fiducial** bzw. **Secondary Fiducial** eintragen. Sind Homing und Primary dieselbe physische Marke, verwenden beide dieselben X/Y-Werte. Die vorhandenen Z-Werte, Durchmesser und Kameraparameter bei reiner XY-Verschiebung beibehalten.
+
+Anschließend **ResetToFiducialLocation** wieder aktivieren, **Apply** klicken und **Visual Test** ausführen. Der Test fährt die Marke an und prüft die Erkennung ohne Änderung des Koordinatenursprungs. Nach erfolgreicher Prüfung **File → Save Configuration** wählen und normal homen.
+
 ### Trainingsbilder für wechselndes Homing-Ringlicht
 
 1. Nach erfolgreichem Homing mit der Top-Kamera auf die Datum-Marke fahren. Auflösung, Bildtransformation, Belichtung, Verstärkung und Weißabgleich festhalten. Der Bildausschnitt muss die Homing-Marke mit sichtbaren Details zeigen.

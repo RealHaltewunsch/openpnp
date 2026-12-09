@@ -1248,9 +1248,13 @@ public class VisionSolutions implements Solutions.Subject {
                 double dxY = displacedY.x - originY.x;
                 double dyY = -(displacedY.y - originY.y);
 
+                boolean landscape = Math.abs(dxX) > Math.abs(dyX);
+                Location measuredUnitsPerPixel = calibrationUnitsPerPixel(displacementAbsMm,
+                        landscape ? dxX : dyX, landscape ? dyY : dxY);
+
                 // Compute or confirm camera transform
                 boolean confirmed = false;
-                if (Math.abs(dxX) > Math.abs(dyX)) {
+                if (landscape) {
                     // Landscape orientation.
                     if (dxX > 0 && dyY > 0) {
                         // 0°
@@ -1269,11 +1273,6 @@ public class VisionSolutions implements Solutions.Subject {
                         // Mirrored on Y axis
                         camera.setFlipY(true);
                     }
-                    unitsPerPixel = new Location(LengthUnit.Millimeters, 
-                            displacementAbsMm/Math.abs(dxX), 
-                            displacementAbsMm/Math.abs(dyY), 
-                            0,
-                            0);
                 }
                 else {
                     // Portrait orientation.
@@ -1299,13 +1298,9 @@ public class VisionSolutions implements Solutions.Subject {
                         camera.setRotation(90);
                         camera.setFlipX(true);
                     }
-                    unitsPerPixel = new Location(LengthUnit.Millimeters, 
-                            displacementAbsMm/Math.abs(dyX), 
-                            displacementAbsMm/Math.abs(dxY), 
-                            0,
-                            0);
                 }
                 // Settings after this pass.
+                unitsPerPixel = measuredUnitsPerPixel;
                 featureDiameter = new Length(expectedOffsetsAndDiameter.getDiameter()*unitsPerPixel.getX(), unitsPerPixel.getUnits());
                 if (secondary) {
                     // Keep Z (for now).
@@ -1353,12 +1348,29 @@ public class VisionSolutions implements Solutions.Subject {
             return featureDiameter;
         }
         finally {
-            // Restore the camera location
-            zeroKnowledgeMoveTo(movable, initialLocation, true);
-            // Restore settling.
-            camera.setSettleMethod(oldSettleMethod);
-            camera.setSettleTimeMs(oldSettleTime);
+            try {
+                // Restore the camera location.
+                zeroKnowledgeMoveTo(movable, initialLocation, true);
+            }
+            finally {
+                camera.setSettleMethod(oldSettleMethod);
+                camera.setSettleTimeMs(oldSettleTime);
+            }
         }
+    }
+
+    static Location calibrationUnitsPerPixel(double travelMm, double xPixels, double yPixels)
+            throws Exception {
+        if (!Double.isFinite(travelMm) || travelMm <= 0
+                || !Double.isFinite(xPixels) || !Double.isFinite(yPixels)
+                || Math.abs(xPixels) < 1 || Math.abs(yPixels) < 1) {
+            throw new Exception(String.format(java.util.Locale.ROOT,
+                    "Camera calibration could not measure XY motion (X %.2f px, Y %.2f px). "
+                    + "Center the camera on the calibration dot and verify it follows movement along both axes.",
+                    Math.abs(xPixels), Math.abs(yPixels)));
+        }
+        return new Location(LengthUnit.Millimeters,
+                travelMm / Math.abs(xPixels), travelMm / Math.abs(yPixels), 0, 0);
     }
 
     /**
@@ -1572,6 +1584,11 @@ public class VisionSolutions implements Solutions.Subject {
      */
     public void zeroKnowledgeMoveTo(HeadMountable hm, Location location, boolean safeZ) throws Exception {
         Location backlashCompensatedLocation = location.subtract(zeroKnowledgeBacklashOffsets);
+        if (!Double.isFinite(location.getX()) || !Double.isFinite(location.getY())
+                || !Double.isFinite(backlashCompensatedLocation.getX())
+                || !Double.isFinite(backlashCompensatedLocation.getY())) {
+            throw new Exception("Camera calibration produced an invalid XY target. Check the camera scale and fiducial.");
+        }
         if (safeZ) {
             MovableUtils.moveToLocationAtSafeZ(hm, backlashCompensatedLocation);
         }
