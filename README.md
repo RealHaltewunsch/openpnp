@@ -49,9 +49,6 @@ an enabled feeder, a nozzle on the default head, and a compatible tip, then
 writes the logical feed, pick and place sequence as JSON. It uses saved
 nominal placements and assumes every simulated pick succeeds.
 
-Live fiducial alignment, camera processing, motion control, and the desktop UI
-still run in Java.
-
 Import a KiCad position file as an OpenPnP board:
 
 ```sh
@@ -64,6 +61,19 @@ exports with unmirrored bottom X coordinates, pass `--unmirrored-bottom-x`.
 Enter the PCB's actual dimensions for bottom-side job positioning. The default
 part ID is `footprint-value`. Use `--value-only` to match a library that uses
 values as IDs.
+
+Open the Rust desktop job viewer with a sample job:
+
+```sh
+cargo run --locked --features desktop --bin openpnp-desktop -- \
+  samples/pnp-test/pnp-test-panelized.job.xml
+```
+
+Open another job from the toolbar or drop its XML file into the window.
+The preview shows nominal placement positions, rectangular board bounds and
+available fiducials. Scroll to zoom, drag to pan, and click a placement to
+inspect its coordinates. Live camera processing, machine setup, and hardware
+control are still provided by the Java application.
 
 ## Contributing
 

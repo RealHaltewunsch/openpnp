@@ -38,8 +38,17 @@ pub struct FiducialTarget {
 pub struct JobPlan {
     pub board_count: usize,
     pub panel_count: usize,
+    pub boards: Vec<BoardInstance>,
     pub placements: Vec<PlacementTarget>,
     pub fiducials: Vec<FiducialTarget>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct BoardInstance {
+    pub id: String,
+    pub side: Side,
+    pub enabled: bool,
+    pub corners_mm: [[f64; 2]; 4],
 }
 
 impl JobPlan {
@@ -171,6 +180,7 @@ fn parse_children(parent: Element<'_, '_>) -> Result<Vec<Instance>> {
 
 struct Placements {
     width_mm: f64,
+    height_mm: f64,
     entries: Vec<Placement>,
 }
 
@@ -211,8 +221,10 @@ impl Placements {
                 rank,
             });
         }
+        let dimensions = xml::location(root, "dimensions")?;
         Ok(Self {
-            width_mm: xml::location(root, "dimensions")?.x_mm,
+            width_mm: dimensions.x_mm,
+            height_mm: dimensions.y_mm,
             entries,
         })
     }
@@ -286,6 +298,15 @@ impl PlanBuilder<'_> {
                     };
                     let scope = parent.child(instance, id, placements.width_mm, enabled);
                     self.plan.board_count += 1;
+                    let width = placements.width_mm;
+                    let height = placements.height_mm;
+                    self.plan.boards.push(BoardInstance {
+                        id: scope.id.clone(),
+                        side: scope.frame.side,
+                        enabled: scope.enabled,
+                        corners_mm: [[0.0, 0.0], [width, 0.0], [width, height], [0.0, height]]
+                            .map(|[x, y]| scope.frame.point(x, y)),
+                    });
                     add_targets(
                         &mut self.plan,
                         &scope,

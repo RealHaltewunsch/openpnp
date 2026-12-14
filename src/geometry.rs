@@ -78,7 +78,7 @@ impl Frame {
         ]
     }
 
-    fn point(self, x: f64, y: f64) -> [f64; 2] {
+    pub(crate) fn point(self, x: f64, y: f64) -> [f64; 2] {
         let [x, y] = self.vector(x, y);
         [self.origin[0] + x, self.origin[1] + y]
     }

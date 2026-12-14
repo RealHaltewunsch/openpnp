@@ -2,6 +2,7 @@
 name = "openpnp"
 version = "0.1.0"
 edition = "2024"
+default-run = "openpnp"
 rust-version = "1.85"
 license = "GPL-3.0-or-later"
 description = "OpenPnP pick-and-place job engine"
@@ -14,3 +15,14 @@ csv = "1.3"
 roxmltree = "0.21"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+
+eframe = { version = "0.31.1", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"], optional = true }
+rfd = { version = "0.15.3", optional = true }
+
+[features]
+desktop = ["dep:eframe", "dep:rfd"]
+
+[[bin]]
+name = "openpnp-desktop"
+path = "src/desktop/main.rs"
+required-features = ["desktop"]
