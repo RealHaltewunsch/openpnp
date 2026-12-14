@@ -75,6 +75,18 @@ available fiducials. Scroll to zoom, drag to pan, and click a placement to
 inspect its coordinates. Live camera processing, machine setup, and hardware
 control are still provided by the Java application.
 
+With the existing Python vision service running, the Rust client can report
+model status and run a vision task on a saved PNG camera frame:
+
+```sh
+cargo run --locked -- vision health
+cargo run --locked -- vision infer vision-service/tests/images/fixture.png --task bottom-vision
+cargo run --locked -- vision infer vision-service/tests/images/fixture.png --task homing
+```
+
+These commands use the versioned loopback service on port 8010 by default.
+Synthetic weights are intended for integration tests.
+
 ## Contributing
 
 ![Build Status](https://github.com/openpnp/openpnp/workflows/Build%20and%20Deploy%20OpenPnP/badge.svg)

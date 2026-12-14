@@ -5,4 +5,5 @@ pub mod import;
 pub mod job;
 pub mod machine;
 pub mod simulation;
+pub mod vision;
 mod xml;

@@ -1,6 +1,7 @@
 use std::fs::File;
 use std::io::{self, BufReader};
 use std::path::PathBuf;
+use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand, ValueEnum};
@@ -8,6 +9,7 @@ use openpnp::import::{self, BottomX, PartIds};
 use openpnp::job::load_job;
 use openpnp::machine::MachineConfiguration;
 use openpnp::simulation::simulate;
+use openpnp::vision::{DEFAULT_PORT, VisionClient, VisionHints, VisionTask};
 
 #[derive(Parser)]
 #[command(version, about)]
@@ -48,6 +50,15 @@ enum Command {
         #[arg(long)]
         value_only: bool,
     },
+    /// Inspect or run a task on the local OpenPnP vision service.
+    Vision {
+        #[arg(long, default_value_t = DEFAULT_PORT)]
+        port: u16,
+        #[arg(long, default_value_t = 10)]
+        timeout_seconds: u64,
+        #[command(subcommand)]
+        command: VisionCommand,
+    },
     /// Export nominal placement coordinates for an existing OpenPnP job.
     Plan {
         job: PathBuf,
@@ -70,6 +81,24 @@ enum ImportFormat {
     KicadPos,
     KicadCsv,
     AltiumCsv,
+}
+
+#[derive(Subcommand)]
+enum VisionCommand {
+    /// Read service and model status.
+    Health,
+    /// Send a PNG camera frame to a task head.
+    Infer {
+        image: PathBuf,
+        #[arg(long, value_enum)]
+        task: InferenceTask,
+    },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum InferenceTask {
+    BottomVision,
+    Homing,
 }
 
 fn main() -> Result<()> {
@@ -132,6 +161,28 @@ fn main() -> Result<()> {
                 &placements,
                 part_ids,
             )?;
+        }
+        Command::Vision {
+            port,
+            timeout_seconds,
+            command,
+        } => {
+            let client = VisionClient::new(port, Duration::from_secs(timeout_seconds))?;
+            let stdout = io::stdout().lock();
+            match command {
+                VisionCommand::Health => serde_json::to_writer_pretty(stdout, &client.health()?)?,
+                VisionCommand::Infer { image, task } => {
+                    let stream = File::open(&image)
+                        .with_context(|| format!("opening {}", image.display()))?;
+                    let task = match task {
+                        InferenceTask::BottomVision => VisionTask::BottomVision,
+                        InferenceTask::Homing => VisionTask::Homing,
+                    };
+                    let result = client.infer(task, stream, &VisionHints::default())?;
+                    serde_json::to_writer_pretty(stdout, &result)?;
+                }
+            }
+            println!();
         }
         Command::Plan { job, format, all } => {
             let plan = load_job(job)?;
