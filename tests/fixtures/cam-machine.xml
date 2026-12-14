@@ -1,0 +1,29 @@
+<openpnp-machine>
+   <machine>
+      <axes>
+         <axis class="org.openpnp.machine.reference.axis.ReferenceControllerAxis" id="motor" type="Z"
+               driver-id="controller" letter="Z" soft-limit-low-enabled="true" soft-limit-high-enabled="true"
+               safe-zone-low-enabled="true" safe-zone-high-enabled="true">
+            <soft-limit-low units="Millimeters" value="-90"/>
+            <soft-limit-high units="Millimeters" value="90"/>
+            <safe-zone-low units="Millimeters" value="-10"/>
+            <safe-zone-high units="Millimeters" value="10"/>
+         </axis>
+         <axis class="org.openpnp.machine.reference.axis.ReferenceCamCounterClockwiseAxis" id="left" type="Z"
+               input-axis-id="motor">
+            <cam-radius units="Millimeters" value="24"/>
+            <cam-arms-angle>180</cam-arms-angle>
+         </axis>
+         <axis class="org.openpnp.machine.reference.axis.ReferenceCamClockwiseAxis" id="right" type="Z"
+               input-axis-id="left"/>
+      </axes>
+      <heads>
+         <head>
+            <nozzles>
+               <nozzle id="N1" axis-Z-id="left"/>
+               <nozzle id="N2" axis-Z-id="right"/>
+            </nozzles>
+         </head>
+      </heads>
+   </machine>
+</openpnp-machine>

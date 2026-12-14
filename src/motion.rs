@@ -98,6 +98,13 @@ enum AxisKind {
         terms: Vec<(String, f64)>,
         offset: f64,
     },
+    CounterCam {
+        input: String,
+        cam: Cam,
+    },
+    ClockwiseCam {
+        counter: String,
+    },
     Unsupported(String),
 }
 
@@ -112,6 +119,20 @@ struct NozzleMount {
 struct Expression {
     terms: BTreeMap<String, f64>,
     offset: f64,
+    stages: Vec<UnaryTransform>,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum UnaryTransform {
+    Linear { scale: f64, offset: f64 },
+    Cam { cam: Cam, direction: f64 },
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Cam {
+    arms_angle_deg: f64,
+    radius_mm: f64,
+    wheel_offset_mm: f64,
 }
 
 impl Kinematics {
@@ -171,7 +192,10 @@ impl Kinematics {
             let target = coordinates[index] - offsets[index];
             if let Some(expression) = &expressions[index] {
                 ids.extend(expression.terms.keys().map(String::as_str));
-                equations.push((expression, target - expression.offset));
+                let affine = expression
+                    .invert_stages(target)
+                    .with_context(|| format!("mapping nozzle {nozzle_id} {}", CHANNELS[index]))?;
+                equations.push((expression, affine - expression.offset));
             } else {
                 ensure!(
                     target == 0.0,
@@ -215,13 +239,14 @@ impl Kinematics {
         let mut pose = pose_array(mount.offsets);
         for (index, expression) in expressions.iter().enumerate() {
             if let Some(expression) = expression {
-                pose[index] += expression.offset;
+                let mut affine = expression.offset;
                 for (id, factor) in &expression.terms {
-                    pose[index] += factor
+                    affine += factor
                         * values
                             .get(id.as_str())
                             .with_context(|| format!("missing coordinate for {id}"))?;
                 }
+                pose[index] += expression.apply_stages(affine);
                 ensure!(pose[index].is_finite(), "non-finite nozzle coordinate");
             }
         }
@@ -253,7 +278,9 @@ impl Kinematics {
             "Safe Z requires an independent Z axis"
         );
         let (raw_id, factor) = expression.terms.first_key_value().unwrap();
-        let to_nozzle_z = |coordinate| factor * coordinate + expression.offset + mount.offsets.z_mm;
+        let to_nozzle_z = |coordinate| {
+            expression.apply_stages(factor * coordinate + expression.offset) + mount.offsets.z_mm
+        };
         let (low, high) = match &self.axes[raw_id].kind {
             AxisKind::Controller {
                 safe_low,
@@ -267,7 +294,14 @@ impl Kinematics {
                 if let Some(high) = high {
                     (low.min(high), Some(low.max(high)))
                 } else {
-                    ensure!(*factor > 0.0, "reversed Z axis requires both Safe Z bounds");
+                    let direction = expression
+                        .stages
+                        .iter()
+                        .fold(factor.signum(), |sign, stage| sign * stage.direction());
+                    ensure!(
+                        direction > 0.0,
+                        "reversed Z axis requires both Safe Z bounds"
+                    );
                     (low, None)
                 }
             }
@@ -330,18 +364,30 @@ impl Kinematics {
         let expression = match &axis.kind {
             AxisKind::Controller { .. } | AxisKind::Virtual { .. } => Expression {
                 terms: BTreeMap::from([(id.to_owned(), 1.0)]),
-                offset: 0.0,
+                ..Expression::default()
             },
             AxisKind::Linear { terms, offset } => {
                 let mut expression = Expression {
-                    terms: BTreeMap::new(),
                     offset: *offset,
+                    ..Expression::default()
                 };
                 for (input, factor) in terms {
-                    let input = self.expand(input, cache, stack)?;
-                    expression.offset += factor * input.offset;
-                    for (id, amount) in input.terms {
-                        *expression.terms.entry(id).or_insert(0.0) += factor * amount;
+                    let mut input = self.expand(input, cache, stack)?;
+                    if input.stages.is_empty() {
+                        expression.offset += factor * input.offset;
+                        for (id, amount) in input.terms {
+                            *expression.terms.entry(id).or_insert(0.0) += factor * amount;
+                        }
+                    } else {
+                        ensure!(
+                            terms.len() == 1,
+                            "linear transform {id} mixes nonlinear axes"
+                        );
+                        input.stages.push(UnaryTransform::Linear {
+                            scale: *factor,
+                            offset: *offset,
+                        });
+                        expression = input;
                     }
                 }
                 expression.terms.retain(|_, factor| *factor != 0.0);
@@ -350,6 +396,29 @@ impl Kinematics {
                         && expression.terms.values().all(|n| n.is_finite()),
                     "non-finite axis transform at {id}"
                 );
+                expression
+            }
+            AxisKind::CounterCam { input, cam } => {
+                let mut expression = self.expand(input, cache, stack)?;
+                expression.stages.push(UnaryTransform::Cam {
+                    cam: *cam,
+                    direction: 1.0,
+                });
+                expression
+            }
+            AxisKind::ClockwiseCam { counter } => {
+                let axis = self
+                    .axes
+                    .get(counter)
+                    .with_context(|| format!("unknown cam axis {counter}"))?;
+                let AxisKind::CounterCam { input, cam } = &axis.kind else {
+                    bail!("clockwise cam {id} must reference a counter-clockwise cam");
+                };
+                let mut expression = self.expand(input, cache, stack)?;
+                expression.stages.push(UnaryTransform::Cam {
+                    cam: *cam,
+                    direction: -1.0,
+                });
                 expression
             }
             AxisKind::Unsupported(name) => bail!("axis {id} uses unsupported mapping {name}"),
@@ -423,6 +492,34 @@ impl Axis {
                     offset: xml::length_mm(node, "offset")?,
                 }
             }
+            "ReferenceCamCounterClockwiseAxis" => {
+                let radius_mm = xml::length_mm_or(node, "cam-radius", 24.0)?;
+                let arms_angle_deg = xml::child(node, "cam-arms-angle")
+                    .and_then(|value| value.text())
+                    .unwrap_or("180")
+                    .trim()
+                    .parse::<f64>()
+                    .context("invalid cam arms angle")?;
+                let wheel_offset_mm = xml::length_mm(node, "cam-wheel-radius")?
+                    + xml::length_mm(node, "cam-wheel-gap")?;
+                ensure!(
+                    radius_mm > 0.0
+                        && (0.0..=180.0).contains(&arms_angle_deg)
+                        && wheel_offset_mm.is_finite(),
+                    "invalid cam geometry"
+                );
+                AxisKind::CounterCam {
+                    input: xml::required(node, "input-axis-id")?.into(),
+                    cam: Cam {
+                        arms_angle_deg,
+                        radius_mm,
+                        wheel_offset_mm,
+                    },
+                }
+            }
+            "ReferenceCamClockwiseAxis" => AxisKind::ClockwiseCam {
+                counter: xml::required(node, "input-axis-id")?.into(),
+            },
             class => AxisKind::Unsupported(class.to_owned()),
         };
         Ok(Self {
@@ -464,6 +561,73 @@ impl Axis {
             axis_type: self.axis_type,
             coordinate,
         })
+    }
+}
+
+impl Expression {
+    fn apply_stages(&self, mut value: f64) -> f64 {
+        for stage in &self.stages {
+            value = match stage {
+                UnaryTransform::Linear { scale, offset } => scale * value + offset,
+                UnaryTransform::Cam { cam, direction } => cam.height(value * direction),
+            };
+        }
+        value
+    }
+
+    fn invert_stages(&self, mut value: f64) -> Result<f64> {
+        for stage in self.stages.iter().rev() {
+            value = match stage {
+                UnaryTransform::Linear { scale, offset } => (value - offset) / scale,
+                UnaryTransform::Cam { cam, direction } => cam.angle(value)? * direction,
+            };
+        }
+        Ok(value)
+    }
+}
+
+impl UnaryTransform {
+    fn direction(self) -> f64 {
+        match self {
+            Self::Linear { scale, .. } => scale.signum(),
+            Self::Cam { direction, .. } => direction,
+        }
+    }
+}
+
+impl Cam {
+    const CUTOFF_DEG: f64 = 89.99;
+    const EXTENSION_SLOPE: f64 = 0.0001 / 180.0;
+
+    fn height(self, angle_deg: f64) -> f64 {
+        let shifted = angle_deg + 90.0 - self.arms_angle_deg / 2.0;
+        let cutoff_sine = Self::CUTOFF_DEG.to_radians().sin();
+        let displacement = if shifted.abs() >= Self::CUTOFF_DEG {
+            let extended = cutoff_sine + (shifted.abs() - Self::CUTOFF_DEG) * Self::EXTENSION_SLOPE;
+            extended.copysign(shifted)
+        } else {
+            shifted.to_radians().sin()
+        };
+        self.wheel_offset_mm + self.radius_mm * displacement
+    }
+
+    fn angle(self, height_mm: f64) -> Result<f64> {
+        let displacement = (height_mm - self.wheel_offset_mm) / self.radius_mm;
+        let cutoff_sine = Self::CUTOFF_DEG.to_radians().sin();
+        let shifted = if displacement.abs() >= cutoff_sine {
+            let extended =
+                Self::CUTOFF_DEG + (displacement.abs() - cutoff_sine) / Self::EXTENSION_SLOPE;
+            extended.copysign(displacement)
+        } else {
+            displacement.asin().to_degrees()
+        };
+        let angle = shifted - (90.0 - self.arms_angle_deg / 2.0);
+        let limit = 180.0 - self.arms_angle_deg / 2.0;
+        ensure!(
+            angle.is_finite() && angle.abs() <= limit + 1e-8,
+            "requested Z {height_mm} is outside the configured cam range"
+        );
+        Ok(angle.clamp(-limit, limit))
     }
 }
 
