@@ -154,6 +154,17 @@ calibration. The input should already have OpenPnP's camera crop and flip
 applied. For depth-dependent scales, use `--object-z-mm` and supply
 `--camera-z-mm` when the camera is mounted on a physical Z axis.
 
+Prepare a raw frame with the saved camera transforms:
+
+```sh
+cargo run --locked -- camera-frame raw.png --machine path/to/machine.xml \
+  --camera CAMERA_ID > prepared.png
+```
+
+This supports the camera's crop, white balance, legacy lens calibration,
+resize, rotation, offset, and flips. For an advanced calibration profile,
+use a camera frame already processed by OpenPnP.
+
 Measure suction bore focus from saved bottom-camera frames:
 
 ```sh

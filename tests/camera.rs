@@ -29,3 +29,24 @@ fn interpolates_using_absolute_object_and_physical_camera_z() {
         .unwrap();
     assert_eq!(frame.scale_mm_per_px, [0.01, 0.02]);
 }
+
+#[test]
+fn crops_balances_offsets_and_flips_raw_camera_pixels_in_openpnp_order() {
+    use image::{Rgb, RgbImage};
+    use openpnp::camera_image::CameraImageTransform;
+
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/image-camera.xml");
+    let input = RgbImage::from_fn(6, 4, |x, y| Rgb([x as u8 * 20, y as u8 * 40, 10]));
+    let output = CameraImageTransform::load(&fixture, "crop")
+        .unwrap()
+        .transform(input.clone())
+        .unwrap();
+    assert_eq!(output.dimensions(), (3, 2));
+    assert_eq!(output.get_pixel(0, 0).0, [120, 80, 10]);
+    assert_eq!(output.get_pixel(1, 0).0, [80, 80, 10]);
+    assert_eq!(output.get_pixel(2, 0).0, [0, 0, 0]);
+    assert_eq!(output.get_pixel(0, 1).0, [120, 40, 10]);
+
+    let correction = CameraImageTransform::load(fixture, "lens").unwrap();
+    assert_eq!(correction.transform(input.clone()).unwrap(), input);
+}

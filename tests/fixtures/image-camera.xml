@@ -1,0 +1,13 @@
+<openpnp-machine>
+   <machine>
+      <cameras>
+         <camera id="crop" crop-width="3" crop-height="2" red-balance="2" offset-x="1" flip-x="true" flip-y="true"/>
+         <camera id="lens">
+            <calibration enabled="true">
+               <camera-matrix length="9">120.0, 0.0, 2.5, 0.0, 120.0, 1.5, 0.0, 0.0, 1.0</camera-matrix>
+               <distortion-coefficients length="5">0.0, 0.0, 0.0, 0.0, 0.0</distortion-coefficients>
+            </calibration>
+         </camera>
+      </cameras>
+   </machine>
+</openpnp-machine>

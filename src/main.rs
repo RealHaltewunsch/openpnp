@@ -7,6 +7,7 @@ use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand, ValueEnum};
 use openpnp::alignment::{Alignment, read_measurements};
 use openpnp::camera::CameraCalibration;
+use openpnp::camera_image::CameraImageTransform;
 use openpnp::gcode::GcodeConfiguration;
 use openpnp::geometry::{Pose, Side};
 use openpnp::import::{self, BottomX, PartIds};
@@ -106,6 +107,14 @@ enum Command {
         radius_px: f64,
         #[arg(long)]
         expected_diameter_px: Option<f64>,
+    },
+    /// Apply a saved camera configuration to a raw frame and write PNG to stdout.
+    CameraFrame {
+        image: PathBuf,
+        #[arg(long)]
+        machine: PathBuf,
+        #[arg(long)]
+        camera: String,
     },
     /// Detect a row of tape sprocket holes in a saved camera frame.
     TapeVision {
@@ -407,6 +416,14 @@ fn main() -> Result<()> {
             }
             serde_json::to_writer_pretty(io::stdout().lock(), &results)?;
             println!();
+        }
+        Command::CameraFrame {
+            image,
+            machine,
+            camera,
+        } => {
+            CameraImageTransform::load(machine, &camera)?
+                .transform_file(image, io::stdout().lock())?;
         }
         Command::TapeVision {
             image,

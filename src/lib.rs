@@ -2,6 +2,7 @@
 
 pub mod alignment;
 pub mod camera;
+pub mod camera_image;
 #[cfg(feature = "controller")]
 pub mod controller;
 mod feeder;

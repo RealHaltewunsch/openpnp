@@ -46,22 +46,7 @@ pub struct MeasuredFeature {
 
 impl CameraCalibration {
     pub fn load(machine_xml: impl AsRef<Path>, camera_id: &str) -> Result<Self> {
-        xml::read(machine_xml.as_ref(), "openpnp-machine", |root| {
-            let machine = xml::child(root, "machine").context("missing <machine> element")?;
-            let head_cameras =
-                xml::elements(machine, "heads").flat_map(|head| xml::elements(head, "cameras"));
-            let mut matching = xml::elements(machine, "cameras")
-                .chain(head_cameras)
-                .filter(|camera| camera.attribute("id") == Some(camera_id));
-            let camera = matching
-                .next()
-                .with_context(|| format!("unknown camera {camera_id:?}"))?;
-            ensure!(
-                matching.next().is_none(),
-                "multiple cameras named {camera_id:?}"
-            );
-            Self::parse(machine, camera)
-        })
+        read_camera(machine_xml.as_ref(), camera_id, Self::parse)
     }
 
     fn parse(machine: Element<'_, '_>, camera: Element<'_, '_>) -> Result<Self> {
@@ -194,4 +179,27 @@ impl CameraFrame {
             housing_size_mm: size_mm,
         }))
     }
+}
+
+pub(crate) fn read_camera<T>(
+    machine_xml: &Path,
+    camera_id: &str,
+    parse: impl FnOnce(Element<'_, '_>, Element<'_, '_>) -> Result<T>,
+) -> Result<T> {
+    xml::read(machine_xml, "openpnp-machine", |root| {
+        let machine = xml::child(root, "machine").context("missing <machine> element")?;
+        let head_cameras =
+            xml::elements(machine, "heads").flat_map(|head| xml::elements(head, "cameras"));
+        let mut matching = xml::elements(machine, "cameras")
+            .chain(head_cameras)
+            .filter(|camera| camera.attribute("id") == Some(camera_id));
+        let camera = matching
+            .next()
+            .with_context(|| format!("unknown camera {camera_id:?}"))?;
+        ensure!(
+            matching.next().is_none(),
+            "multiple cameras named {camera_id:?}"
+        );
+        parse(machine, camera)
+    })
 }
