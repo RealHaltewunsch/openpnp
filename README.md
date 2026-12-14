@@ -20,6 +20,24 @@ If you would like to keep up with our progress you can
 [our Twitter](http://twitter.com/openpnp), [join the discussion group](http://groups.google.com/group/openpnp),
 or come chat with us on [Discord](https://discord.gg/EmsrFVx).
 
+## Rust port
+
+The Rust command-line application reads OpenPnP job, board and panel files. It
+lists pending placements and exports their nominal machine coordinates in
+millimeters and degrees.
+
+```sh
+cargo build --locked
+cargo run --locked -- inspect samples/pnp-test/pnp-test-panelized.job.xml
+cargo run --locked -- plan samples/pnp-test/pnp-test-panelized.job.xml --format csv
+cargo test --locked
+```
+
+Use `plan --format json` for JSON or add `--all` to include entries marked
+disabled or already placed. The output uses saved board and panel locations.
+Live fiducial alignment, camera processing, motion control, and the desktop UI
+still run in Java.
+
 ## Contributing
 
 ![Build Status](https://github.com/openpnp/openpnp/workflows/Build%20and%20Deploy%20OpenPnP/badge.svg)
