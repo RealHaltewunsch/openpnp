@@ -1,5 +1,6 @@
 //! OpenPnP project data and hardware-independent job planning.
 
+pub mod alignment;
 pub mod geometry;
 pub mod import;
 pub mod job;

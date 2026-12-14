@@ -9,7 +9,7 @@ use serde::Serialize;
 use crate::geometry::{Frame, Pose, Side};
 use crate::xml::{self, Element};
 
-const ID_SEPARATOR: &str = "⇒";
+pub(crate) const ID_SEPARATOR: &str = "⇒";
 
 #[derive(Clone, Debug, Serialize)]
 pub struct PlacementTarget {
@@ -20,6 +20,8 @@ pub struct PlacementTarget {
     pub enabled: bool,
     pub already_placed: bool,
     pub rank: i32,
+    #[serde(skip)]
+    pub(crate) frame_rotation_deg: f64,
     #[serde(flatten)]
     pub pose: Pose,
 }
@@ -30,6 +32,8 @@ pub struct FiducialTarget {
     pub fiducial_id: String,
     pub part_id: Option<String>,
     pub side: Side,
+    #[serde(skip)]
+    pub(crate) frame_rotation_deg: f64,
     #[serde(flatten)]
     pub pose: Pose,
 }
@@ -401,6 +405,7 @@ fn add_targets(
                 fiducial_id: entry.id.clone(),
                 part_id: entry.part_id.clone(),
                 side: entry.side,
+                frame_rotation_deg: scope.frame.rotation_deg(),
                 pose,
             });
         } else if !entry.fiducial && is_board {
@@ -412,6 +417,7 @@ fn add_targets(
                 enabled,
                 already_placed: placed_status.get(&id).copied().unwrap_or(false),
                 rank: entry.rank,
+                frame_rotation_deg: scope.frame.rotation_deg(),
                 pose,
             });
         }

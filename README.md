@@ -36,6 +36,19 @@ cargo test --locked
 Use `plan --format json` for JSON or add `--all` to include entries marked
 disabled or already placed. The output uses saved board and panel locations.
 
+Export a fiducial CSV and replace the nominal positions with measurements in
+machine millimeters. Supply at least two measured fiducials per board or panel
+you want to align.
+
+```sh
+cargo run --locked -- fiducials samples/EAT001/EAT001.job.xml > measurements.csv
+cargo run --locked -- plan samples/EAT001/EAT001.job.xml --measurements measurements.csv
+```
+
+Two points determine translation, rotation and uniform scale. Three or more
+noncollinear points allow an affine fit. Where both a board and its parent
+panel have measurements, the board uses its own fit.
+
 Run a job offline against a matching OpenPnP configuration:
 
 ```sh

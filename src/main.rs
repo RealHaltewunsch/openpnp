@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand, ValueEnum};
+use openpnp::alignment::{Alignment, read_measurements};
 use openpnp::import::{self, BottomX, PartIds};
 use openpnp::job::load_job;
 use openpnp::machine::MachineConfiguration;
@@ -59,7 +60,9 @@ enum Command {
         #[command(subcommand)]
         command: VisionCommand,
     },
-    /// Export nominal placement coordinates for an existing OpenPnP job.
+    /// Export nominal fiducial coordinates as a measurement CSV template.
+    Fiducials { job: PathBuf },
+    /// Export placement coordinates for an existing OpenPnP job.
     Plan {
         job: PathBuf,
         #[arg(long, value_enum, default_value_t = Format::Csv)]
@@ -67,6 +70,9 @@ enum Command {
         /// Include disabled and already placed components on the active side.
         #[arg(long)]
         all: bool,
+        /// Align the exported coordinates to measured fiducials in this CSV.
+        #[arg(long)]
+        measurements: Option<PathBuf>,
     },
 }
 
@@ -184,8 +190,38 @@ fn main() -> Result<()> {
             }
             println!();
         }
-        Command::Plan { job, format, all } => {
+        Command::Fiducials { job } => {
             let plan = load_job(job)?;
+            let mut writer = csv::WriterBuilder::new()
+                .has_headers(false)
+                .from_writer(io::stdout().lock());
+            writer.write_record(["holder_id", "fiducial_id", "x_mm", "y_mm"])?;
+            for fiducial in plan.fiducials {
+                writer.serialize((
+                    fiducial.holder_id,
+                    fiducial.fiducial_id,
+                    fiducial.pose.x_mm,
+                    fiducial.pose.y_mm,
+                ))?;
+            }
+            writer.flush()?;
+        }
+        Command::Plan {
+            job,
+            format,
+            all,
+            measurements,
+        } => {
+            let mut plan = load_job(job)?;
+            if let Some(path) = measurements {
+                let reader =
+                    File::open(&path).with_context(|| format!("opening {}", path.display()))?;
+                let alignment = Alignment::fit(&plan, &read_measurements(reader)?)?;
+                plan = alignment.apply(plan)?;
+                for (id, rms) in alignment.residuals() {
+                    eprintln!("{id}: fiducial fit RMS {rms:.4} mm");
+                }
+            }
             let rows = plan
                 .placements
                 .iter()

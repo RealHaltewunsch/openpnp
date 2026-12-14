@@ -59,16 +59,20 @@ impl Frame {
 
     pub fn placement(self, pose: Pose) -> Pose {
         let [x_mm, y_mm] = self.point(pose.x_mm, pose.y_mm);
-        // OpenPnP reports the transform angle without its X reflection and adds
-        // the stored placement angle, including for placements on the bottom.
-        let sign = if self.side == Side::Top { 1.0 } else { -1.0 };
-        let angle = (sign * self.x_axis[1]).atan2(sign * self.x_axis[0]);
         Pose {
             x_mm,
             y_mm,
             z_mm: self.origin[2] + pose.z_mm,
-            rotation_deg: angle.to_degrees() + pose.rotation_deg,
+            rotation_deg: self.rotation_deg() + pose.rotation_deg,
         }
+    }
+
+    pub fn rotation_deg(self) -> f64 {
+        // OpenPnP reports the frame angle without its X reflection.
+        let sign = if self.side == Side::Top { 1.0 } else { -1.0 };
+        (sign * self.x_axis[1])
+            .atan2(sign * self.x_axis[0])
+            .to_degrees()
     }
 
     fn vector(self, x: f64, y: f64) -> [f64; 2] {
