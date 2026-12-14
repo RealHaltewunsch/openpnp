@@ -132,6 +132,17 @@ The report includes the detected center, diameter and normalized sharpness.
 Supply `--center-x`, `--center-y` and `--radius-px` to inspect a bore near a
 known image position. An optional `--expected-diameter-px` constrains the fit.
 
+Detect a strip feeder's sprocket row in a calibrated frame:
+
+```sh
+cargo run --locked -- tape-vision tape.png --mm-per-pixel-x 0.05 --mm-per-pixel-y 0.0625
+```
+
+Set `--lateral-distance-mm` to the expected offset from the pocket center to the
+sprocket row. Use `--tape-start` if the reference point can lie on the row.
+The fitted points and step are reported in millimeters from the upper-left
+corner of the image.
+
 ## Contributing
 
 ![Build Status](https://github.com/openpnp/openpnp/workflows/Build%20and%20Deploy%20OpenPnP/badge.svg)

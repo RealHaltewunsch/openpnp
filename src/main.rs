@@ -15,6 +15,7 @@ use openpnp::machine::MachineConfiguration;
 use openpnp::motion::Kinematics;
 use openpnp::nozzle::{BoreSearch, inspect_file};
 use openpnp::simulation::simulate;
+use openpnp::tape_vision::{TapeSearch, detect_file};
 use openpnp::vision::{DEFAULT_PORT, VisionClient, VisionHints, VisionTask};
 
 #[derive(Parser)]
@@ -96,6 +97,29 @@ enum Command {
         radius_px: f64,
         #[arg(long)]
         expected_diameter_px: Option<f64>,
+    },
+    /// Detect a row of tape sprocket holes in a saved camera frame.
+    TapeVision {
+        image: PathBuf,
+        #[arg(long)]
+        mm_per_pixel_x: f64,
+        #[arg(long)]
+        mm_per_pixel_y: f64,
+        #[arg(long, default_value_t = 1.5)]
+        diameter_mm: f64,
+        #[arg(long, default_value_t = 4.0)]
+        pitch_mm: f64,
+        #[arg(long, requires = "center_y")]
+        center_x: Option<f64>,
+        #[arg(long, requires = "center_x")]
+        center_y: Option<f64>,
+        #[arg(long, default_value_t = 3.5)]
+        lateral_distance_mm: f64,
+        #[arg(long, default_value_t = 1.75)]
+        lateral_tolerance_mm: f64,
+        /// Allow the expected center to be on the row, requiring adjacent observed holes.
+        #[arg(long)]
+        tape_start: bool,
     },
     /// Export nominal fiducial coordinates as a measurement CSV template.
     Fiducials { job: PathBuf },
@@ -306,6 +330,31 @@ fn main() -> Result<()> {
                 );
             }
             serde_json::to_writer_pretty(io::stdout().lock(), &results)?;
+            println!();
+        }
+        Command::TapeVision {
+            image,
+            mm_per_pixel_x,
+            mm_per_pixel_y,
+            diameter_mm,
+            pitch_mm,
+            center_x,
+            center_y,
+            lateral_distance_mm,
+            lateral_tolerance_mm,
+            tape_start,
+        } => {
+            let options = TapeSearch {
+                mm_per_pixel: [mm_per_pixel_x, mm_per_pixel_y],
+                diameter_mm,
+                pitch_mm,
+                expected_px: center_x.zip(center_y).map(|(x, y)| [x, y]),
+                lateral_distance_mm,
+                lateral_tolerance_mm,
+                allow_center_on_row: tape_start,
+            };
+            let row = detect_file(image, options)?;
+            serde_json::to_writer_pretty(io::stdout().lock(), &row)?;
             println!();
         }
         Command::Fiducials { job } => {

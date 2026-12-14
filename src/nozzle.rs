@@ -5,9 +5,11 @@ use std::{
     path::Path,
 };
 
-use anyhow::{Context, Result};
-use image::{ImageReader, RgbImage};
+use anyhow::Result;
+use image::RgbImage;
 use serde::Serialize;
+
+use crate::image_tools::{Component, load_rgb};
 
 #[derive(Clone, Copy, Debug)]
 pub struct BoreSearch {
@@ -58,19 +60,8 @@ pub fn inspect_file(
     tip_label: &str,
     search: BoreSearch,
 ) -> Result<BoreInspection> {
-    let path = path.as_ref();
-    let mut reader = ImageReader::open(path)
-        .with_context(|| format!("opening {}", path.display()))?
-        .with_guessed_format()
-        .with_context(|| format!("identifying {}", path.display()))?;
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(8192);
-    limits.max_image_height = Some(8192);
-    reader.limits(limits);
-    let frame = reader
-        .decode()
-        .with_context(|| format!("decoding {}", path.display()))?;
-    Ok(inspect_bore(&frame.to_rgb8(), tip_label, search))
+    let frame = load_rgb(path.as_ref())?;
+    Ok(inspect_bore(&frame, tip_label, search))
 }
 
 pub fn inspect_bore(frame: &RgbImage, tip_label: &str, search: BoreSearch) -> BoreInspection {
@@ -207,12 +198,13 @@ fn locate_bore(
             if !dark[seed] {
                 continue;
             }
-            let region = pixels.component(&mut dark, &mut queue, seed);
-            let area = queue.len() as f64;
+            let region =
+                Component::from_mask(&mut dark, &mut queue, pixels.width, pixels.height, seed);
+            let area = region.count as f64;
             if region.clipped || area < PI * min * min / 8.0 || area > PI * max * max / 3.0 {
                 continue;
             }
-            let Some(ellipse) = region.ellipse(pixels, area) else {
+            let Some(ellipse) = ellipse(&region, pixels, area) else {
                 continue;
             };
             let distance = (ellipse.x - center[0]).hypot(ellipse.y - center[1]);
@@ -299,38 +291,6 @@ impl Plane {
         }
     }
 
-    fn component(&self, dark: &mut [bool], queue: &mut Vec<usize>, seed: usize) -> Region {
-        queue.clear();
-        enqueue(seed, dark, queue);
-        let mut region = Region::default();
-        let mut index = 0;
-        while let Some(&position) = queue.get(index) {
-            index += 1;
-            let x = position % self.width;
-            let y = position / self.width;
-            region.clipped |= x == 0 || y == 0 || x + 1 == self.width || y + 1 == self.height;
-            if x > 0 {
-                enqueue(position - 1, dark, queue);
-            }
-            if x + 1 < self.width {
-                enqueue(position + 1, dark, queue);
-            }
-            if y > 0 {
-                enqueue(position - self.width, dark, queue);
-            }
-            if y + 1 < self.height {
-                enqueue(position + self.width, dark, queue);
-            }
-            let (x, y) = (x as f64, y as f64);
-            region.x += x;
-            region.y += y;
-            region.xx += x * x;
-            region.yy += y * y;
-            region.xy += x * y;
-        }
-        region
-    }
-
     fn contains(&self, x: f64, y: f64, margin: f64) -> bool {
         (margin..self.width as f64 - margin - 1.0).contains(&(x - self.left))
             && (margin..self.height as f64 - margin - 1.0).contains(&(y - self.top))
@@ -355,43 +315,24 @@ impl Plane {
     }
 }
 
-fn enqueue(position: usize, dark: &mut [bool], queue: &mut Vec<usize>) {
-    if std::mem::take(&mut dark[position]) {
-        queue.push(position);
+fn ellipse(region: &Component, plane: &Plane, area: f64) -> Option<Ellipse> {
+    let [x, y] = region.centroid();
+    let vx = region.sum_xx / area - x * x;
+    let vy = region.sum_yy / area - y * y;
+    let cross = region.sum_xy / area - x * y;
+    let spread = (vx - vy).hypot(2.0 * cross);
+    let major = (2.0 * (vx + vy + spread)).sqrt();
+    let minor = (2.0 * (vx + vy - spread)).sqrt();
+    if !major.is_finite() || !minor.is_finite() {
+        return None;
     }
-}
-
-#[derive(Default)]
-struct Region {
-    x: f64,
-    y: f64,
-    xx: f64,
-    yy: f64,
-    xy: f64,
-    clipped: bool,
-}
-
-impl Region {
-    fn ellipse(&self, plane: &Plane, area: f64) -> Option<Ellipse> {
-        let x = self.x / area;
-        let y = self.y / area;
-        let vx = self.xx / area - x * x;
-        let vy = self.yy / area - y * y;
-        let cross = self.xy / area - x * y;
-        let spread = (vx - vy).hypot(2.0 * cross);
-        let major = (2.0 * (vx + vy + spread)).sqrt();
-        let minor = (2.0 * (vx + vy - spread)).sqrt();
-        if !major.is_finite() || !minor.is_finite() {
-            return None;
-        }
-        let (sin, cos) = (0.5 * (2.0 * cross).atan2(vx - vy)).sin_cos();
-        Some(Ellipse {
-            x: x + plane.left,
-            y: y + plane.top,
-            major,
-            minor,
-            sin,
-            cos,
-        })
-    }
+    let (sin, cos) = (0.5 * (2.0 * cross).atan2(vx - vy)).sin_cos();
+    Some(Ellipse {
+        x: x + plane.left,
+        y: y + plane.top,
+        major,
+        minor,
+        sin,
+        cos,
+    })
 }
