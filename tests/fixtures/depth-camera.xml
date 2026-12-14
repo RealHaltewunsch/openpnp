@@ -1,0 +1,14 @@
+<openpnp-machine>
+   <machine>
+      <cameras>
+         <camera id="C1" enable-units-per-pixel-3-d="true">
+            <units-per-pixel units="Millimeters" x="0.01" y="0.02" z="0"/>
+            <units-per-pixel-secondary units="Millimeters" x="0.02" y="0.04" z="0"/>
+            <camera-primary-z units="Millimeters" value="10"/>
+            <camera-secondary-z units="Millimeters" value="20"/>
+            <default-z units="Millimeters" value="0"/>
+            <head-offsets units="Millimeters" z="15"/>
+         </camera>
+      </cameras>
+   </machine>
+</openpnp-machine>

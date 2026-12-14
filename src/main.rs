@@ -6,12 +6,14 @@ use std::time::Duration;
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand, ValueEnum};
 use openpnp::alignment::{Alignment, read_measurements};
+use openpnp::camera::CameraCalibration;
 use openpnp::gcode::GcodeConfiguration;
 use openpnp::geometry::Pose;
 use openpnp::import::{self, BottomX, PartIds};
 use openpnp::job::load_job;
 use openpnp::machine::MachineConfiguration;
 use openpnp::motion::Kinematics;
+use openpnp::nozzle::{BoreSearch, inspect_file};
 use openpnp::simulation::simulate;
 use openpnp::vision::{DEFAULT_PORT, VisionClient, VisionHints, VisionTask};
 
@@ -80,6 +82,21 @@ enum Command {
         #[arg(long)]
         gcode_feed_mm_per_min: Option<f64>,
     },
+    /// Measure suction bore focus in saved bottom-camera frames.
+    NozzleFocus {
+        #[arg(required = true)]
+        images: Vec<PathBuf>,
+        #[arg(long)]
+        tip: String,
+        #[arg(long, requires = "center_y")]
+        center_x: Option<f64>,
+        #[arg(long, requires = "center_x")]
+        center_y: Option<f64>,
+        #[arg(long, default_value_t = 60.0)]
+        radius_px: f64,
+        #[arg(long)]
+        expected_diameter_px: Option<f64>,
+    },
     /// Export nominal fiducial coordinates as a measurement CSV template.
     Fiducials { job: PathBuf },
     /// Export placement coordinates for an existing OpenPnP job.
@@ -118,6 +135,15 @@ enum VisionCommand {
         image: PathBuf,
         #[arg(long, value_enum)]
         task: InferenceTask,
+        /// Read camera calibration from this machine.xml and report machine-unit offsets.
+        #[arg(long, requires = "camera")]
+        machine: Option<PathBuf>,
+        #[arg(long, requires = "machine")]
+        camera: Option<String>,
+        #[arg(long, requires = "camera", allow_negative_numbers = true)]
+        object_z_mm: Option<f64>,
+        #[arg(long, requires = "camera", allow_negative_numbers = true)]
+        camera_z_mm: Option<f64>,
     },
 }
 
@@ -197,7 +223,14 @@ fn main() -> Result<()> {
             let stdout = io::stdout().lock();
             match command {
                 VisionCommand::Health => serde_json::to_writer_pretty(stdout, &client.health()?)?,
-                VisionCommand::Infer { image, task } => {
+                VisionCommand::Infer {
+                    image,
+                    task,
+                    machine,
+                    camera,
+                    object_z_mm,
+                    camera_z_mm,
+                } => {
                     let stream = File::open(&image)
                         .with_context(|| format!("opening {}", image.display()))?;
                     let task = match task {
@@ -205,7 +238,22 @@ fn main() -> Result<()> {
                         InferenceTask::Homing => VisionTask::Homing,
                     };
                     let result = client.infer(task, stream, &VisionHints::default())?;
-                    serde_json::to_writer_pretty(stdout, &result)?;
+                    if let Some((machine, camera)) = machine.zip(camera) {
+                        let calibration = CameraCalibration::load(machine, &camera)?;
+                        let frame =
+                            calibration.frame(result.image_size_px(), object_z_mm, camera_z_mm)?;
+                        let measurement = frame.project_detection(&result)?;
+                        serde_json::to_writer_pretty(
+                            stdout,
+                            &serde_json::json!({
+                                "detection": result,
+                                "frame": frame,
+                                "camera_measurement": measurement,
+                            }),
+                        )?;
+                    } else {
+                        serde_json::to_writer_pretty(stdout, &result)?;
+                    }
                 }
             }
             println!();
@@ -235,6 +283,29 @@ fn main() -> Result<()> {
             } else {
                 serde_json::to_writer_pretty(writer, &coordinates)?;
             }
+            println!();
+        }
+        Command::NozzleFocus {
+            images,
+            tip,
+            center_x,
+            center_y,
+            radius_px,
+            expected_diameter_px,
+        } => {
+            let search = BoreSearch {
+                center_px: center_x.zip(center_y).map(|(x, y)| [x, y]),
+                radius_px,
+                expected_diameter_px,
+            };
+            let mut results = Vec::with_capacity(images.len());
+            for image in images {
+                let report = inspect_file(&image, &tip, search)?;
+                results.push(
+                    serde_json::json!({ "image": image.to_string_lossy(), "inspection": report }),
+                );
+            }
+            serde_json::to_writer_pretty(io::stdout().lock(), &results)?;
             println!();
         }
         Command::Fiducials { job } => {

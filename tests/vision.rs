@@ -5,7 +5,10 @@ use std::{
     time::Duration,
 };
 
-use openpnp::vision::{DetectionStatus, VisionClient, VisionHints, VisionTask};
+use openpnp::{
+    camera::CameraFrame,
+    vision::{DetectionStatus, VisionClient, VisionHints, VisionTask},
+};
 
 const PNG: &[u8] = include_bytes!("../vision-service/tests/images/fixture.png");
 
@@ -25,6 +28,10 @@ fn sends_a_png_and_decodes_the_service_result() {
 
     assert_eq!(detection.status, DetectionStatus::Detected);
     assert_eq!(detection.center_px, Some([160.0, 120.0]));
+    let frame = CameraFrame::new(detection.image_size_px(), [0.01; 2]).unwrap();
+    let measurement = frame.project_detection(&detection).unwrap().unwrap();
+    assert_eq!(measurement.center_offset_mm, [0.0, 0.0]);
+    assert_eq!(measurement.rotation_deg, Some(-12.5));
     let request = server.join().unwrap();
     assert_eq!(request["task"], "bottom-vision");
     assert_eq!(request["expected_housing"]["width_px"], 80.0);

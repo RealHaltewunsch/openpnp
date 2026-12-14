@@ -39,6 +39,8 @@ pub enum Ambiguity {
 
 #[derive(Debug, Deserialize, Serialize)]
 pub struct Detection {
+    #[serde(skip)]
+    image_size_px: [u32; 2],
     pub task: VisionTask,
     pub status: DetectionStatus,
     pub confidence: f64,
@@ -53,6 +55,12 @@ pub struct Detection {
     pub ambiguity: Option<Ambiguity>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub visibility: Option<f64>,
+}
+
+impl Detection {
+    pub fn image_size_px(&self) -> [u32; 2] {
+        self.image_size_px
+    }
 }
 
 #[derive(Default, Debug)]
@@ -152,6 +160,7 @@ impl VisionClient {
         let body = response_json(response)?;
         let mut detection: Detection =
             serde_json::from_value(body).context("invalid vision result")?;
+        detection.image_size_px = [width, height];
         ensure!(
             detection.task == task,
             "vision response is for a different task"

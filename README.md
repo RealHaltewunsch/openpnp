@@ -116,6 +116,22 @@ cargo run --locked -- vision infer vision-service/tests/images/fixture.png --tas
 These commands use the versioned loopback service on port 8010 by default.
 Synthetic weights are intended for integration tests.
 
+Add `--machine path/to/machine.xml --camera CAMERA_ID` to an inference command
+to convert its center and geometry to machine units using the saved camera
+calibration. The input should already have OpenPnP's camera crop and flip
+applied. For depth-dependent scales, use `--object-z-mm` and supply
+`--camera-z-mm` when the camera is mounted on a physical Z axis.
+
+Measure suction bore focus from saved bottom-camera frames:
+
+```sh
+cargo run --locked -- nozzle-focus --tip N045 capture-1.png capture-2.png
+```
+
+The report includes the detected center, diameter and normalized sharpness.
+Supply `--center-x`, `--center-y` and `--radius-px` to inspect a bore near a
+known image position. An optional `--expected-diameter-px` constrains the fit.
+
 ## Contributing
 
 ![Build Status](https://github.com/openpnp/openpnp/workflows/Build%20and%20Deploy%20OpenPnP/badge.svg)

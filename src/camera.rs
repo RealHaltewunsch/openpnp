@@ -1,0 +1,197 @@
+//! Map coordinates from already transformed OpenPnP camera frames into machine units.
+
+use std::path::Path;
+
+use anyhow::{Context, Result, ensure};
+use serde::Serialize;
+
+use crate::{
+    vision::{Detection, DetectionStatus},
+    xml::{self, Element},
+};
+
+#[derive(Clone, Debug)]
+pub struct CameraCalibration {
+    primary: ScaleSample,
+    depth: Option<DepthCalibration>,
+    fixed_camera_z_mm: Option<f64>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ScaleSample {
+    scale_mm_per_px: [f64; 2],
+    relative_z_mm: f64,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct DepthCalibration {
+    secondary: ScaleSample,
+    default_object_z_mm: f64,
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct CameraFrame {
+    pub image_size_px: [u32; 2],
+    pub scale_mm_per_px: [f64; 2],
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct MeasuredFeature {
+    pub center_offset_mm: [f64; 2],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rotation_deg: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub housing_size_mm: Option<[f64; 2]>,
+}
+
+impl CameraCalibration {
+    pub fn load(machine_xml: impl AsRef<Path>, camera_id: &str) -> Result<Self> {
+        xml::read(machine_xml.as_ref(), "openpnp-machine", |root| {
+            let machine = xml::child(root, "machine").context("missing <machine> element")?;
+            let head_cameras =
+                xml::elements(machine, "heads").flat_map(|head| xml::elements(head, "cameras"));
+            let mut matching = xml::elements(machine, "cameras")
+                .chain(head_cameras)
+                .filter(|camera| camera.attribute("id") == Some(camera_id));
+            let camera = matching
+                .next()
+                .with_context(|| format!("unknown camera {camera_id:?}"))?;
+            ensure!(
+                matching.next().is_none(),
+                "multiple cameras named {camera_id:?}"
+            );
+            Self::parse(machine, camera)
+        })
+    }
+
+    fn parse(machine: Element<'_, '_>, camera: Element<'_, '_>) -> Result<Self> {
+        let primary = xml::location(camera, "units-per-pixel")?;
+        let camera_axis_z = camera.attribute("axis-Z-id").filter(|id| !id.is_empty());
+        let virtual_z = camera_axis_z.is_some_and(|id| {
+            xml::elements(machine, "axes").any(|axis| {
+                axis.attribute("id") == Some(id)
+                    && axis.attribute("class")
+                        == Some("org.openpnp.machine.reference.axis.ReferenceVirtualAxis")
+            })
+        });
+        let fixed_camera_z_mm = if virtual_z || camera_axis_z.is_none() {
+            Some(xml::location(camera, "head-offsets")?.z_mm)
+        } else {
+            None
+        };
+        let depth_enabled = xml::bool_attr(camera, "enable-units-per-pixel-3-d", false)?;
+        let mut calibration = Self {
+            primary: ScaleSample {
+                scale_mm_per_px: [primary.x_mm, primary.y_mm],
+                relative_z_mm: 0.0,
+            },
+            depth: None,
+            fixed_camera_z_mm,
+        };
+        if depth_enabled
+            && [
+                "units-per-pixel-secondary",
+                "default-z",
+                "camera-primary-z",
+                "camera-secondary-z",
+            ]
+            .iter()
+            .all(|element| xml::child(camera, element).is_some())
+        {
+            let secondary = xml::location(camera, "units-per-pixel-secondary")?;
+            let relative_z1 = primary.z_mm - xml::length_mm(camera, "camera-primary-z")?;
+            let relative_z2 = secondary.z_mm - xml::length_mm(camera, "camera-secondary-z")?;
+            if secondary.x_mm > 0.0 && secondary.y_mm > 0.0 && relative_z1 != relative_z2 {
+                calibration.primary.relative_z_mm = relative_z1;
+                calibration.depth = Some(DepthCalibration {
+                    secondary: ScaleSample {
+                        scale_mm_per_px: [secondary.x_mm, secondary.y_mm],
+                        relative_z_mm: relative_z2,
+                    },
+                    default_object_z_mm: xml::length_mm(camera, "default-z")?,
+                });
+            }
+        }
+        Ok(calibration)
+    }
+
+    pub fn frame(
+        &self,
+        image_size_px: [u32; 2],
+        object_z_mm: Option<f64>,
+        physical_camera_z_mm: Option<f64>,
+    ) -> Result<CameraFrame> {
+        let mut scale = self.primary.scale_mm_per_px;
+        if let Some(depth) = self.depth {
+            let camera_z = physical_camera_z_mm
+                .or(self.fixed_camera_z_mm)
+                .context("provide the physical camera Z for depth calibration")?;
+            let relative = object_z_mm.unwrap_or(depth.default_object_z_mm) - camera_z;
+            let secondary = depth.secondary;
+            let k = (relative - secondary.relative_z_mm)
+                / (self.primary.relative_z_mm - secondary.relative_z_mm);
+            for (value, secondary_scale) in scale.iter_mut().zip(secondary.scale_mm_per_px) {
+                *value = k * (*value - secondary_scale) + secondary_scale;
+            }
+        }
+        CameraFrame::new(image_size_px, scale)
+    }
+}
+
+impl CameraFrame {
+    pub fn new(image_size_px: [u32; 2], scale_mm_per_px: [f64; 2]) -> Result<Self> {
+        ensure!(
+            image_size_px.iter().all(|n| *n > 0),
+            "camera image dimensions must be positive"
+        );
+        ensure!(
+            scale_mm_per_px.iter().all(|n| n.is_finite() && *n > 0.0),
+            "camera must have positive units per pixel on both axes"
+        );
+        Ok(Self {
+            image_size_px,
+            scale_mm_per_px,
+        })
+    }
+
+    pub fn pixel_offset_mm(&self, [x, y]: [f64; 2]) -> [f64; 2] {
+        let [width, height] = self.image_size_px.map(f64::from);
+        let [scale_x, scale_y] = self.scale_mm_per_px;
+        [(x - width / 2.0) * scale_x, (height / 2.0 - y) * scale_y]
+    }
+
+    pub fn pixel_at_offset(&self, [x, y]: [f64; 2]) -> [f64; 2] {
+        let [width, height] = self.image_size_px.map(f64::from);
+        let [scale_x, scale_y] = self.scale_mm_per_px;
+        [width / 2.0 + x / scale_x, height / 2.0 - y / scale_y]
+    }
+
+    pub fn project_detection(&self, detection: &Detection) -> Result<Option<MeasuredFeature>> {
+        ensure!(
+            detection.image_size_px() == self.image_size_px,
+            "camera frame size differs from the inference input"
+        );
+        if detection.status != DetectionStatus::Detected {
+            return Ok(None);
+        }
+        let center_px = detection
+            .center_px
+            .context("detected feature has no center")?;
+        let size_mm = detection
+            .size_px
+            .zip(detection.angle_deg)
+            .map(|([w, h], angle)| {
+                let (sin, cos) = angle.to_radians().sin_cos();
+                let [sx, sy] = self.scale_mm_per_px;
+                [
+                    w * (cos * sx).hypot(sin * sy),
+                    h * (sin * sx).hypot(cos * sy),
+                ]
+            });
+        Ok(Some(MeasuredFeature {
+            center_offset_mm: self.pixel_offset_mm(center_px),
+            rotation_deg: detection.angle_deg.map(|angle| -angle),
+            housing_size_mm: size_mm,
+        }))
+    }
+}
