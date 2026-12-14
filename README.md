@@ -62,6 +62,15 @@ an enabled feeder, a nozzle on the default head, and a compatible tip, then
 writes the logical feed, pick and place sequence as JSON. It uses saved
 nominal placements and assumes every simulated pick succeeds.
 
+To inspect a requested nozzle position in controller coordinates, use the saved
+`machine.xml`. The conversion handles controller axes, virtual axes, mapped
+axes, affine transforms, static head offsets and configured soft limits.
+
+```sh
+cargo run --locked -- axes src/test/resources/config/SampleJobTest/machine.xml \
+  --nozzle N1 --x-mm 150 --y-mm 60 --z-mm -10 --rotation-deg 25
+```
+
 Import a KiCad position file as an OpenPnP board:
 
 ```sh

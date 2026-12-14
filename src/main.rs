@@ -6,9 +6,11 @@ use std::time::Duration;
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand, ValueEnum};
 use openpnp::alignment::{Alignment, read_measurements};
+use openpnp::geometry::Pose;
 use openpnp::import::{self, BottomX, PartIds};
 use openpnp::job::load_job;
 use openpnp::machine::MachineConfiguration;
+use openpnp::motion::Kinematics;
 use openpnp::simulation::simulate;
 use openpnp::vision::{DEFAULT_PORT, VisionClient, VisionHints, VisionTask};
 
@@ -59,6 +61,20 @@ enum Command {
         timeout_seconds: u64,
         #[command(subcommand)]
         command: VisionCommand,
+    },
+    /// Calculate a nozzle target in configured controller coordinates.
+    Axes {
+        machine: PathBuf,
+        #[arg(long)]
+        nozzle: String,
+        #[arg(long, allow_negative_numbers = true)]
+        x_mm: f64,
+        #[arg(long, allow_negative_numbers = true)]
+        y_mm: f64,
+        #[arg(long, allow_negative_numbers = true)]
+        z_mm: f64,
+        #[arg(long, default_value_t = 0.0, allow_negative_numbers = true)]
+        rotation_deg: f64,
     },
     /// Export nominal fiducial coordinates as a measurement CSV template.
     Fiducials { job: PathBuf },
@@ -188,6 +204,25 @@ fn main() -> Result<()> {
                     serde_json::to_writer_pretty(stdout, &result)?;
                 }
             }
+            println!();
+        }
+        Command::Axes {
+            machine,
+            nozzle,
+            x_mm,
+            y_mm,
+            z_mm,
+            rotation_deg,
+        } => {
+            let kinematics = Kinematics::load(machine)?;
+            let target = Pose {
+                x_mm,
+                y_mm,
+                z_mm,
+                rotation_deg,
+            };
+            let coordinates = kinematics.raw_from_nozzle(&nozzle, target)?;
+            serde_json::to_writer_pretty(io::stdout().lock(), &coordinates)?;
             println!();
         }
         Command::Fiducials { job } => {
