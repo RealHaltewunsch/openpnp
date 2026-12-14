@@ -2,4 +2,6 @@
 
 pub mod geometry;
 pub mod job;
+pub mod machine;
+pub mod simulation;
 mod xml;

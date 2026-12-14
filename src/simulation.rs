@@ -1,0 +1,157 @@
+//! Offline pick-and-place sequence using saved part, feeder and nozzle declarations.
+
+use anyhow::{Context, Result};
+use serde::Serialize;
+
+use crate::geometry::Pose;
+use crate::job::{JobPlan, PlacementTarget};
+use crate::machine::MachineConfiguration;
+
+#[derive(Debug, Serialize)]
+pub struct Simulation<'a> {
+    pub placements: usize,
+    pub tip_changes: usize,
+    pub operations: Vec<Operation<'a>>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(tag = "operation", rename_all = "snake_case")]
+pub enum Operation<'a> {
+    UnloadTip {
+        nozzle_id: &'a str,
+        tip_id: &'a str,
+    },
+    LoadTip {
+        nozzle_id: &'a str,
+        tip_id: &'a str,
+    },
+    Feed {
+        feeder_id: &'a str,
+        part_id: &'a str,
+    },
+    Pick {
+        nozzle_id: &'a str,
+        feeder_id: &'a str,
+        part_id: &'a str,
+    },
+    Place {
+        nozzle_id: &'a str,
+        board_id: &'a str,
+        placement_id: &'a str,
+        nominal_pose: Pose,
+    },
+}
+
+/// Preflight and simulate a complete job. Operations are returned only if all
+/// pending placements have an enabled feeder and a compatible, available tip.
+pub fn simulate<'a>(job: &'a JobPlan, config: &'a MachineConfiguration) -> Result<Simulation<'a>> {
+    let mut pending = job.pending().collect::<Vec<_>>();
+    pending.sort_by_key(|target| target.rank);
+
+    let mut state = SimulationState {
+        config,
+        loaded: config
+            .nozzles
+            .iter()
+            .map(|nozzle| nozzle.loaded_tip.as_deref())
+            .collect(),
+        result: Simulation {
+            placements: 0,
+            tip_changes: 0,
+            operations: Vec::new(),
+        },
+    };
+
+    for target in pending {
+        state
+            .place(target)
+            .with_context(|| format!("placement {} on {}", target.placement_id, target.board_id))?;
+    }
+    Ok(state.result)
+}
+
+struct SimulationState<'a> {
+    config: &'a MachineConfiguration,
+    loaded: Vec<Option<&'a str>>,
+    result: Simulation<'a>,
+}
+
+impl<'a> SimulationState<'a> {
+    fn place(&mut self, target: &'a PlacementTarget) -> Result<()> {
+        let part_id = target.part_id.as_deref().context("missing part ID")?;
+        let package_id = self
+            .config
+            .parts
+            .get(part_id)
+            .with_context(|| format!("unknown part {part_id:?}"))?;
+        let package_tips = self
+            .config
+            .packages
+            .get(package_id)
+            .with_context(|| format!("unknown package {package_id:?} for {part_id:?}"))?;
+        let feeder_id = self
+            .config
+            .feeders
+            .get(part_id)
+            .with_context(|| format!("no enabled feeder for {part_id:?}"))?;
+
+        let loaded = self
+            .loaded
+            .iter()
+            .position(|tip| tip.is_some_and(|id| package_tips.contains(id)));
+        let index = if let Some(index) = loaded {
+            index
+        } else {
+            let candidate = self
+                .config
+                .nozzles
+                .iter()
+                .enumerate()
+                .filter(|(_, nozzle)| nozzle.changer_enabled)
+                .filter_map(|(index, nozzle)| {
+                    nozzle
+                        .compatible_tips
+                        .iter()
+                        .map(String::as_str)
+                        .find(|tip| {
+                            package_tips.contains(*tip) && !self.loaded.contains(&Some(*tip))
+                        })
+                        .map(|tip| (index, tip))
+                })
+                .min_by_key(|(index, _)| self.loaded[*index].is_some());
+            let (index, tip_id) = candidate.with_context(|| {
+                format!("no available compatible nozzle tip for package {package_id:?}")
+            })?;
+            let nozzle_id = &self.config.nozzles[index].id;
+            if let Some(previous) = self.loaded[index].replace(tip_id) {
+                self.result.operations.push(Operation::UnloadTip {
+                    nozzle_id,
+                    tip_id: previous,
+                });
+            }
+            self.result
+                .operations
+                .push(Operation::LoadTip { nozzle_id, tip_id });
+            self.result.tip_changes += 1;
+            index
+        };
+
+        let nozzle_id = &self.config.nozzles[index].id;
+        self.result.operations.extend([
+            Operation::Feed { feeder_id, part_id },
+            Operation::Pick {
+                nozzle_id,
+                feeder_id,
+                part_id,
+            },
+            Operation::Place {
+                nozzle_id,
+                board_id: &target.board_id,
+                placement_id: &target.placement_id,
+                nominal_pose: target.pose,
+            },
+        ]);
+        self.result.placements += 1;
+        Ok(())
+    }
+}

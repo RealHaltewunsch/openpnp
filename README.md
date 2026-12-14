@@ -35,6 +35,20 @@ cargo test --locked
 
 Use `plan --format json` for JSON or add `--all` to include entries marked
 disabled or already placed. The output uses saved board and panel locations.
+
+Run a job offline against a matching OpenPnP configuration:
+
+```sh
+cargo run --locked -- simulate \
+  src/test/resources/config/JobProcessorTest/pnp-test-panelized.job.xml \
+  --config src/test/resources/config/JobProcessorTest
+```
+
+The simulator reads `parts.xml`, `packages.xml` and `machine.xml`. It selects
+an enabled feeder, a nozzle on the default head, and a compatible tip, then
+writes the logical feed, pick and place sequence as JSON. It uses saved
+nominal placements and assumes every simulated pick succeeds.
+
 Live fiducial alignment, camera processing, motion control, and the desktop UI
 still run in Java.
 

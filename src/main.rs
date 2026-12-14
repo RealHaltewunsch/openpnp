@@ -4,6 +4,8 @@ use std::path::PathBuf;
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 use openpnp::job::load_job;
+use openpnp::machine::MachineConfiguration;
+use openpnp::simulation::simulate;
 
 #[derive(Parser)]
 #[command(version, about)]
@@ -16,6 +18,13 @@ struct Cli {
 enum Command {
     /// Summarize an existing OpenPnP job.
     Inspect { job: PathBuf },
+    /// Simulate feeder and nozzle selection with an existing machine configuration.
+    Simulate {
+        job: PathBuf,
+        /// Directory containing machine.xml, parts.xml and packages.xml.
+        #[arg(long)]
+        config: PathBuf,
+    },
     /// Export nominal placement coordinates for an existing OpenPnP job.
     Plan {
         job: PathBuf,
@@ -41,6 +50,13 @@ fn main() -> Result<()> {
             println!("Panels: {}", plan.panel_count);
             println!("Pending placements: {}", plan.pending().count());
             println!("Active fiducials: {}", plan.fiducials.len());
+        }
+        Command::Simulate { job, config } => {
+            let job = load_job(job)?;
+            let config = MachineConfiguration::load(config)?;
+            let result = simulate(&job, &config)?;
+            serde_json::to_writer_pretty(io::stdout().lock(), &result)?;
+            println!();
         }
         Command::Plan { job, format, all } => {
             let plan = load_job(job)?;
