@@ -12,12 +12,24 @@ use crate::{
 };
 
 #[derive(Debug, Serialize)]
-pub struct RoutePreview<'a> {
+pub struct RoutePreview {
     pub operation_index: usize,
-    pub nozzle_id: &'a str,
+    pub nozzle_id: String,
     pub approach: RoutePoint,
     pub contact: RoutePoint,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vacuum: Option<BooleanActuation>,
     pub retract: RoutePoint,
+}
+
+/// A mock-only actuator transition followed by an optional dwell.
+#[derive(Clone, Debug, Serialize)]
+pub struct BooleanActuation {
+    pub driver_id: String,
+    pub actuator_id: String,
+    pub on: bool,
+    pub commands: Vec<String>,
+    pub dwell_ms: u32,
 }
 
 #[derive(Debug, Serialize)]
@@ -30,12 +42,12 @@ pub struct RoutePoint {
 
 /// Preview each pick or place between its traverse and contact positions.
 /// The logical simulation identifies feeder and tool-change operations separately.
-pub fn preview_routes<'a>(
-    simulation: &Simulation<'a>,
+pub fn preview_routes(
+    simulation: &Simulation<'_>,
     machine: &MachineConfiguration,
     kinematics: &Kinematics,
     gcode: Option<(&GcodeConfiguration, f64)>,
-) -> Result<Vec<RoutePreview<'a>>> {
+) -> Result<Vec<RoutePreview>> {
     simulation
         .operations
         .iter()
@@ -63,7 +75,7 @@ pub fn preview_routes<'a>(
             _ => None,
         })
         .map(|(index, nozzle, part, placing, target)| {
-            let preview = || -> Result<RoutePreview<'a>> {
+            let preview = || -> Result<RoutePreview> {
                 let height = machine
                     .parts
                     .get(part)
@@ -91,12 +103,13 @@ pub fn preview_routes<'a>(
                 };
                 Ok(RoutePreview {
                     operation_index: index,
-                    nozzle_id: nozzle,
+                    nozzle_id: nozzle.to_owned(),
                     approach: point(Pose {
                         z_mm: approach_z,
                         ..contact
                     })?,
                     contact: point(contact)?,
+                    vacuum: None,
                     retract: point(Pose {
                         z_mm: retract_z,
                         ..contact

@@ -1,0 +1,278 @@
+//! Synchronous job execution. The caller supplies the operation executor.
+//! Pausing or aborting between steps does not release held parts or stop hardware.
+
+mod actuator;
+mod auto_feed;
+mod vacuum;
+
+use std::{collections::HashMap, path::Path};
+
+use anyhow::{Context, Result, ensure};
+use serde::Serialize;
+
+use crate::{
+    gcode::GcodeConfiguration,
+    job::{JobPlan, PlacementStateChange},
+    machine::MachineConfiguration,
+    motion::Kinematics,
+    routes::{BooleanActuation, RoutePoint, RoutePreview, preview_routes},
+    simulation::{Operation, OwnedOperation, Simulation, simulate},
+};
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum RunState {
+    Ready,
+    Running,
+    Paused,
+    Aborted,
+    Failed,
+    Completed,
+}
+
+#[derive(Clone, Copy, Default, Serialize)]
+pub struct PreviewOptions {
+    pub vacuum: bool,
+    pub auto_feed: bool,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum PreviewEvent<'a> {
+    Feed(&'a BooleanActuation),
+    SkipFeed,
+    Approach(&'a RoutePoint),
+    Contact(&'a RoutePoint),
+    Vacuum(&'a BooleanActuation),
+    Retract(&'a RoutePoint),
+    PostPick(&'a BooleanActuation),
+}
+
+/// One logical operation with optional preflighted actions in execution order.
+pub struct StepPreview<'a> {
+    pub operation: &'a OwnedOperation,
+    pub route: Option<&'a RoutePreview>,
+    feeder: Option<&'a auto_feed::Action>,
+}
+
+impl<'a> StepPreview<'a> {
+    pub fn events(&self) -> impl Iterator<Item = PreviewEvent<'a>> {
+        use auto_feed::Action;
+        [
+            match self.feeder {
+                Some(Action::Feed(action)) => Some(PreviewEvent::Feed(action)),
+                Some(Action::Skip) => Some(PreviewEvent::SkipFeed),
+                _ => None,
+            },
+            self.route.map(|r| PreviewEvent::Approach(&r.approach)),
+            self.route.map(|r| PreviewEvent::Contact(&r.contact)),
+            self.route
+                .and_then(|r| r.vacuum.as_ref())
+                .map(PreviewEvent::Vacuum),
+            self.route.map(|r| PreviewEvent::Retract(&r.retract)),
+            match self.feeder {
+                Some(Action::PostPick(action)) => Some(PreviewEvent::PostPick(action)),
+                _ => None,
+            },
+        ]
+        .into_iter()
+        .flatten()
+    }
+}
+
+pub struct JobRun {
+    steps: Vec<OwnedOperation>,
+    feeders: HashMap<usize, auto_feed::Action>,
+    routes: Vec<RoutePreview>,
+    state: RunState,
+    next: usize,
+    changes: Vec<PlacementStateChange>,
+    tip_changes: usize,
+    placements: usize,
+}
+
+impl JobRun {
+    /// Resolve every pending placement before dispatching any operations.
+    pub fn new(job: &JobPlan, config: &MachineConfiguration) -> Result<Self> {
+        Ok(Self::from_plan(
+            simulate(job, config)?,
+            Vec::new(),
+            HashMap::new(),
+        ))
+    }
+
+    /// Preflight pick and place routes and optional mock actuator transitions.
+    /// No transport is opened and no readiness for physical execution is implied.
+    pub fn preview(
+        job: &JobPlan,
+        directory: impl AsRef<Path>,
+        feed_mm_per_min: f64,
+        options: PreviewOptions,
+    ) -> Result<Self> {
+        let directory = directory.as_ref();
+        ensure!(
+            feed_mm_per_min.is_finite() && feed_mm_per_min > 0.0,
+            "feed rate must be finite and positive"
+        );
+        let machine = MachineConfiguration::load(directory)?;
+        let plan = simulate(job, &machine)?;
+        let path = directory.join("machine.xml");
+        let kinematics = Kinematics::load(&path)?;
+        let gcode = GcodeConfiguration::load(&path)?;
+        let mut routes = preview_routes(
+            &plan,
+            &machine,
+            &kinematics,
+            Some((&gcode, feed_mm_per_min)),
+        )?;
+        if options.vacuum {
+            vacuum::attach(directory, &plan, &machine, &gcode, &mut routes)?;
+        }
+        let feeders = if options.auto_feed {
+            auto_feed::plan(directory, &plan, &gcode)?
+        } else {
+            HashMap::new()
+        };
+        Ok(Self::from_plan(plan, routes, feeders))
+    }
+
+    fn from_plan(
+        plan: Simulation<'_>,
+        routes: Vec<RoutePreview>,
+        feeders: HashMap<usize, auto_feed::Action>,
+    ) -> Self {
+        Self {
+            feeders,
+            routes,
+            state: if plan.operations.is_empty() {
+                RunState::Completed
+            } else {
+                RunState::Ready
+            },
+            next: 0,
+            changes: Vec::with_capacity(plan.placements),
+            steps: plan
+                .operations
+                .into_iter()
+                .map(Operation::into_owned)
+                .collect(),
+            placements: plan.placements,
+            tip_changes: plan.tip_changes,
+        }
+    }
+
+    pub fn total_placements(&self) -> usize {
+        self.placements
+    }
+
+    pub fn tip_changes(&self) -> usize {
+        self.tip_changes
+    }
+
+    pub fn operations(&self) -> &[OwnedOperation] {
+        &self.steps
+    }
+
+    pub fn has_routes(&self) -> bool {
+        !self.routes.is_empty()
+    }
+
+    /// Routes are emitted in operation order, skipping logical-only operations.
+    pub fn route(&self, operation_index: usize) -> Option<&RoutePreview> {
+        self.routes
+            .binary_search_by_key(&operation_index, |route| route.operation_index)
+            .ok()
+            .map(|index| &self.routes[index])
+    }
+
+    pub fn step_preview(&self, index: usize) -> Option<StepPreview<'_>> {
+        Some(StepPreview {
+            operation: self.steps.get(index)?,
+            route: self.route(index),
+            feeder: self.feeders.get(&index),
+        })
+    }
+
+    pub fn state(&self) -> RunState {
+        self.state
+    }
+
+    pub fn completed_operations(&self) -> usize {
+        self.next
+    }
+
+    pub fn total_operations(&self) -> usize {
+        self.steps.len()
+    }
+
+    /// Confirmed placements for write_edited_job. This excludes feeder and nozzle state.
+    pub fn placement_changes(&self) -> &[PlacementStateChange] {
+        &self.changes
+    }
+
+    pub fn start(&mut self) -> Result<()> {
+        ensure!(
+            matches!(self.state, RunState::Ready | RunState::Paused),
+            "cannot start a {:?} job",
+            self.state
+        );
+        self.state = RunState::Running;
+        Ok(())
+    }
+
+    pub fn pause(&mut self) -> Result<()> {
+        ensure!(self.state == RunState::Running, "job is not running");
+        self.state = RunState::Paused;
+        Ok(())
+    }
+
+    pub fn abort(&mut self) -> Result<()> {
+        ensure!(
+            matches!(
+                self.state,
+                RunState::Ready | RunState::Running | RunState::Paused
+            ),
+            "job has already ended"
+        );
+        self.state = RunState::Aborted;
+        Ok(())
+    }
+
+    /// Dispatch one operation. Return Ok only after its completion is confirmed.
+    /// A failed operation may have had side effects, so it cannot be replayed.
+    pub fn step(&mut self, execute: impl FnOnce(&OwnedOperation) -> Result<()>) -> Result<()> {
+        self.step_with_preview(|step| execute(step.operation))
+    }
+
+    /// Supply the matching preview to an offline executor. Returning an error at
+    /// any waypoint fails the operation before a placement can be recorded.
+    pub fn step_with_preview(
+        &mut self,
+        execute: impl FnOnce(StepPreview<'_>) -> Result<()>,
+    ) -> Result<()> {
+        ensure!(self.state == RunState::Running, "job is not running");
+        self.state = RunState::Failed;
+        let operation = &self.steps[self.next];
+        execute(self.step_preview(self.next).context("missing operation")?)
+            .with_context(|| format!("operation {}: {operation:?}", self.next + 1))?;
+        if let OwnedOperation::Place {
+            board_id,
+            placement_id,
+            ..
+        } = operation
+        {
+            self.changes.push(PlacementStateChange {
+                board_id: board_id.clone(),
+                placement_id: placement_id.clone(),
+                enabled: None,
+                placed: Some(true),
+            });
+        }
+        self.next += 1;
+        self.state = if self.next == self.total_operations() {
+            RunState::Completed
+        } else {
+            RunState::Running
+        };
+        Ok(())
+    }
+}

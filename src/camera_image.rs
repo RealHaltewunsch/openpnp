@@ -11,6 +11,17 @@ use crate::{
     xml::{self, Element},
 };
 
+pub(crate) fn write_png(frame: &RgbImage, writer: impl Write) -> Result<()> {
+    PngEncoder::new(writer)
+        .write_image(
+            frame.as_raw(),
+            frame.width(),
+            frame.height(),
+            image::ExtendedColorType::Rgb8,
+        )
+        .context("writing transformed camera PNG")
+}
+
 pub struct CameraImageTransform {
     deinterlace: bool,
     flip: [bool; 2],
@@ -37,7 +48,7 @@ impl CameraImageTransform {
         })
     }
 
-    fn parse(camera: Element<'_, '_>) -> Result<Self> {
+    pub(crate) fn parse(camera: Element<'_, '_>) -> Result<Self> {
         if let Some(advanced) = xml::child(camera, "advanced-calibration") {
             let enabled = xml::bool_attr(advanced, "enabled", false)?;
             let overrides = xml::bool_attr(
@@ -90,6 +101,10 @@ impl CameraImageTransform {
             (scale[0] == 0) == (scale[1] == 0),
             "camera resize needs both target dimensions"
         );
+        ensure!(
+            scale.iter().all(|n| *n <= 8192),
+            "camera resize dimensions exceed 8192 pixels"
+        );
         let lens = match xml::child(camera, "calibration") {
             Some(calibration) if xml::bool_attr(calibration, "enabled", false)? => {
                 Some(LensDistortion::parse(calibration)?)
@@ -116,14 +131,7 @@ impl CameraImageTransform {
 
     pub fn transform_file(&self, image: impl AsRef<Path>, writer: impl Write) -> Result<()> {
         let frame = self.transform(load_rgb(image.as_ref())?)?;
-        PngEncoder::new(writer)
-            .write_image(
-                frame.as_raw(),
-                frame.width(),
-                frame.height(),
-                image::ExtendedColorType::Rgb8,
-            )
-            .context("writing transformed camera PNG")
+        write_png(&frame, writer)
     }
 
     pub fn transform(&self, mut frame: RgbImage) -> Result<RgbImage> {
@@ -177,10 +185,6 @@ impl CameraImageTransform {
         }
         if self.scale != [0; 2] {
             let [w, h] = self.scale;
-            ensure!(
-                w <= 8192 && h <= 8192,
-                "camera resize dimensions exceed 8192 pixels"
-            );
             frame = resize(&frame, w, h);
         }
         if self.rotation_deg != 0.0 {

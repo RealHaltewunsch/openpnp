@@ -1,0 +1,78 @@
+#[cfg(not(windows))]
+fn main() {}
+
+#[cfg(windows)]
+fn main() -> anyhow::Result<()> {
+    use image::{Rgb, RgbImage};
+    use std::{env, fs, process::Command};
+
+    let exe = env::current_exe()?;
+    if exe.file_name().unwrap() == "ffmpeg.exe" {
+        let args: Vec<_> = env::args().skip(1).collect();
+        assert!(args.windows(2).any(|p| p == ["-f", "dshow"]));
+        if args.windows(2).any(|p| p == ["-list_devices", "true"]) {
+            eprintln!(r#"[dshow @ 0001] "USB Camera (Top)" (video)"#);
+            eprintln!(r#"[dshow @ 0001] "Microphone" (audio)"#);
+            // FFmpeg exits unsuccessfully after printing its device list.
+            std::process::exit(1);
+        }
+        if args.windows(2).any(|p| p == ["-i", "video=Busy"]) {
+            eprintln!("Camera in use");
+            std::process::exit(9);
+        }
+        assert!(
+            args.windows(2)
+                .any(|p| p == ["-i", "video=USB Camera (Top)"])
+        );
+        assert!(args.windows(2).any(|p| p == ["-frames:v", "1"]));
+        RgbImage::from_pixel(8, 6, Rgb([80, 40, 20])).save(args.last().unwrap())?;
+        return Ok(());
+    }
+
+    // Windows searches the application directory before PATH. Keep both
+    // executables together so the test cannot open an installed FFmpeg.
+    let dir = tempfile::tempdir()?;
+    let cli = dir.path().join("openpnp.exe");
+    fs::copy(env!("CARGO_BIN_EXE_openpnp"), &cli)?;
+    fs::copy(exe, dir.path().join("ffmpeg.exe"))?;
+    let run = |args: &[&str]| {
+        Command::new(&cli)
+            .env("PATH", dir.path())
+            .args(args)
+            .output()
+    };
+    let success = |output: std::process::Output| -> anyhow::Result<Vec<u8>> {
+        anyhow::ensure!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(output.stdout)
+    };
+    let listing = run(&["camera-devices"])?;
+    let devices: serde_json::Value = serde_json::from_slice(&success(listing)?)?;
+    assert_eq!(devices["backend"], "dshow");
+    assert_eq!(devices["devices"].as_array().unwrap().len(), 1);
+    let capture = |device: &str| {
+        run(&[
+            "camera-capture",
+            "--device",
+            device,
+            "--machine",
+            "tests/fixtures/image-camera.xml",
+            "--camera",
+            "crop",
+        ])
+    };
+    let device = devices["devices"][0]["device"].as_str().unwrap();
+    let png = success(capture(device)?)?;
+    let frame = image::load_from_memory_with_format(&png, image::ImageFormat::Png)?.to_rgb8();
+    assert_eq!(frame.dimensions(), (3, 2));
+    assert_eq!(frame.get_pixel(1, 1).0, [160, 40, 20]);
+
+    let failed = capture("Busy")?;
+    assert!(!failed.status.success());
+    assert!(failed.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("Camera in use"));
+    Ok(())
+}

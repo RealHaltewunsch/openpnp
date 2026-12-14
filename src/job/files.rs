@@ -212,13 +212,45 @@ pub fn write_edited_job(
     output: impl AsRef<Path>,
     changes: &[PlacementStateChange],
 ) -> Result<()> {
-    let source = source.as_ref();
-    let output = output.as_ref();
+    write_job_copy(source.as_ref(), output.as_ref(), changes, false)
+}
+
+const SIMULATION_MARKER: &str = "OpenPnP offline simulation. Placed entries include simulated placements. Do not use for production.";
+
+pub(super) fn is_simulated(doc: &Document<'_>) -> bool {
+    doc.root()
+        .children()
+        .any(|node| node.is_comment() && node.text() == Some(SIMULATION_MARKER))
+}
+
+/// Save a new job containing offline placement results alongside the original.
+/// Only placement state is persisted. Feeders and nozzle state are not restored.
+pub fn write_simulated_job(
+    source: impl AsRef<Path>,
+    output: impl AsRef<Path>,
+    changes: &[PlacementStateChange],
+) -> Result<()> {
+    write_job_copy(source.as_ref(), output.as_ref(), changes, true)
+}
+
+fn write_job_copy(
+    source: &Path,
+    output: &Path,
+    changes: &[PlacementStateChange],
+    simulated: bool,
+) -> Result<()> {
     ensure!(
         canonical_directory(source)? == canonical_directory(output)?,
         "save the edited job beside its source so relative board and panel references stay valid"
     );
-    let xml = update_placement_xml(source, changes)?;
+    let mut xml = update_placement_xml(source, changes)?;
+    if simulated {
+        let doc = Document::parse(&xml).context("validating simulated job XML")?;
+        if !is_simulated(&doc) {
+            let start = doc.root_element().range().start;
+            xml.insert_str(start, &format!("<!--{SIMULATION_MARKER}-->\n"));
+        }
+    }
     write_new_job(output, xml.as_bytes())
 }
 

@@ -12,6 +12,7 @@ use crate::xml::{self, Element};
 mod files;
 pub use files::{
     JobMount, MountKind, PlacementStateChange, create_job, update_placement_xml, write_edited_job,
+    write_simulated_job,
 };
 
 pub(crate) const ID_SEPARATOR: &str = "⇒";
@@ -45,6 +46,9 @@ pub struct FiducialTarget {
 
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct JobPlan {
+    /// This file contains offline placement results, not verified machine state.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub simulated: bool,
     pub board_count: usize,
     pub panel_count: usize,
     pub boards: Vec<BoardInstance>,
@@ -71,8 +75,15 @@ impl JobPlan {
 /// Read project files without modifying them. Returned poses use nominal job coordinates.
 pub fn load_job(path: impl AsRef<Path>) -> Result<JobPlan> {
     let path = path.as_ref();
-    let job = xml::read(path, "openpnp-job", JobDefinition::parse)?;
-    build_plan(path, job)
+    let (job, simulated) = xml::read(path, "openpnp-job", |root| {
+        Ok((
+            JobDefinition::parse(root)?,
+            files::is_simulated(root.document()),
+        ))
+    })?;
+    let mut plan = build_plan(path, job)?;
+    plan.simulated = simulated;
+    Ok(plan)
 }
 
 fn build_plan(path: &Path, job: JobDefinition) -> Result<JobPlan> {

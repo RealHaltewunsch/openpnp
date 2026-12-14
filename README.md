@@ -70,6 +70,21 @@ to preview approach, contact, and retract waypoints in controller coordinates.
 Supply `--gcode-feed-mm-per-min 600` to include G-code for those waypoints.
 The trace is an offline preview of saved positions and part heights.
 
+To inspect every step and its ordered events in one JSON report, use a job
+and configuration with calibrated part heights and modeled pick positions.
+
+```sh
+cargo run --locked -- preview path/to/example.job.xml \
+  --config path/to/config --gcode-feed-mm-per-min 600 > preview.json
+```
+
+The report contains zero-based `operation_index` values and `events` arrays.
+Motion events include nozzle poses, controller axes and driver commands.
+Logical-only operations have empty event arrays. Add `--vacuum` or
+`--auto-feed` for the mock outputs described below. An unsupported requested
+mapping fails preflight before JSON output. The command opens no controller
+connection. `source_simulated` identifies jobs marked by the desktop exporter.
+
 To inspect a requested nozzle position in controller coordinates, use the saved
 `machine.xml`. The conversion handles controller axes, virtual axes, mapped
 axes, affine transforms, static head offsets and configured soft limits.
@@ -131,10 +146,68 @@ Open another job from the toolbar or drop its XML file into the window.
 The preview shows nominal placement positions, rectangular board bounds and
 available fiducials. Scroll to zoom, drag to pan, and click a placement to
 inspect its coordinates and change its enabled or placed state. Use **Job → Save
-copy…** to save those edits or **Job → Simulate…** to inspect the feed, pick,
-and place sequence against an existing OpenPnP configuration folder. Live
-camera processing, machine setup, and hardware control are still provided by
-the Java application.
+copy…** to save those edits.
+
+Choose **Job → Simulate…** and select the configuration folder that belongs
+to the job. For a complete offline example, open the panelized job from
+`src/test/resources/config/JobProcessorTest` and select that same folder.
+Use **Step** for one operation or **Run** for automatic playback. **Pause**
+and **Resume** preserve progress. **Abort** ends this run. No commands are
+sent to hardware.
+
+For configurations with calibrated part heights, modeled pick positions,
+nozzle axes, Safe Z zones and G-code move templates, enter a feed rate and
+choose **Preview G-code** before starting playback. Hover over a pick or
+place to see the approach, contact and retract commands for each driver.
+Tip changes remain logical operations. If a waypoint cannot be calculated,
+the window explains why.
+
+Under **Mock outputs**, **Boolean vacuum valve** adds valve commands and the combined
+nozzle and tip dwell time between contact and retract. It requires a preloaded
+reference tip, an explicit Boolean actuator and distinct on/off commands.
+Shared pump control, vacuum sensing, analog vacuum and blow-off are unsupported.
+
+**Boolean auto-feeder** previews `ReferenceAutoFeeder` commands before the
+pick and optional post-pick commands after retract. Select it for a job using
+at least one such feeder with explicit actuator names and numeric values.
+The preview resolves names on the head first and then on the machine. A
+nonzero value means on. `SkipNext` omits one feed command per feeder and
+`Disable` omits all feed commands. Both preserve post-pick commands.
+Move-before-feed is unsupported. Other feeder classes remain logical.
+
+Deselect mock outputs to return to logical playback after a failed preview.
+The preview does not verify physical hardware or timing.
+
+After at least one simulated placement, pause or end playback and choose
+**Export simulated job…**. Save the new `*-simulated.job.xml` beside its
+source. It includes staged edits and completed simulated placements. The
+open job stays unchanged. Reopen the copy and simulate again to plan the
+remaining placements from the saved machine configuration. Feeder counters
+and nozzle state are not checkpointed. These copies are for offline review
+only. Third-party XML editors may remove the simulation warning comment.
+
+Open **Camera…** in the desktop toolbar to list video inputs. Select an
+input and click **Capture** for a single raw frame. To apply saved transforms,
+use **Load machine.xml…** and choose a camera profile before capturing.
+Profiles are validated when loaded. Reload the file after edits. An invalid
+transform disables capture for that profile. Missing scale leaves pixel
+measurements available. Hover over the image to read coordinates and, with
+a valid default calibration, offsets from the frame center in millimeters.
+
+**Repeat** captures a new frame 1, 2 or 5 seconds after the last one finishes.
+**Stop**, closing or collapsing the preview, or a capture error ends the loop.
+A capture in progress may still finish. Use **Save PNG…** while stopped to
+save the current full-resolution frame to a new file, including any applied
+transforms. Discovery and capture run in the background. FFmpeg must be on
+the desktop application's `PATH`. The preview does not move the machine or
+control lights.
+
+To inspect a captured frame in the desktop app, stop repeated capture,
+select **Bottom vision** or **Homing** and click **Analyze**. This sends
+the full image to the local vision service on the displayed port. The
+preview shows detected centers, housing outlines when available, and
+calibrated measurements when the profile has a valid default scale.
+Overlays are excluded from saved PNGs.
 
 With the existing Python vision service running, the Rust client can report
 model status and run a vision task on a saved PNG camera frame:
@@ -150,9 +223,36 @@ Synthetic weights are intended for integration tests.
 
 Add `--machine path/to/machine.xml --camera CAMERA_ID` to an inference command
 to convert its center and geometry to machine units using the saved camera
-calibration. The input should already have OpenPnP's camera crop and flip
+calibration. Saved images should already have OpenPnP's camera crop and flip
 applied. For depth-dependent scales, use `--object-z-mm` and supply
 `--camera-z-mm` when the camera is mounted on a physical Z axis.
+
+Run `cargo run --locked -- camera-devices` to list the capture backend and
+video inputs as JSON. Pass the selected entry's `device` string as `--device`.
+On macOS and Windows the list comes from FFmpeg. Linux lists video nodes
+from `/sys/class/video4linux` that exist in `/dev`. Some nodes may provide
+metadata only. Listing an input does not verify capture permissions or format.
+
+Capture one frame and apply the saved camera transforms with FFmpeg on your
+`PATH`. The capture times out after 10 seconds. Use `--camera` for the
+OpenPnP camera ID and `--device` for the physical input. On macOS, supply
+an AVFoundation video index as shown below. On Windows, use a DirectShow
+device name such as `"USB Camera"`. On Linux, use a V4L2 path such as
+`/dev/video0`.
+
+```sh
+cargo run --locked -- camera-capture --device 0 --machine path/to/machine.xml \
+  --camera CAMERA_ID > prepared.png
+```
+
+Use the same device and camera options in place of a PNG path to send a
+freshly captured frame to the vision service. The command applies the camera
+transforms once and reports calibrated offsets alongside the detection.
+
+```sh
+cargo run --locked -- vision infer --device 0 --machine path/to/machine.xml \
+  --camera CAMERA_ID --task homing
+```
 
 Prepare a raw frame with the saved camera transforms:
 
@@ -165,10 +265,12 @@ This supports the camera's crop, white balance, legacy lens calibration,
 resize, rotation, offset, and flips. For an advanced calibration profile,
 use a camera frame already processed by OpenPnP.
 
-Measure suction bore focus from saved bottom-camera frames:
+Measure suction bore focus in saved frames or a single bottom-camera capture:
 
 ```sh
 cargo run --locked -- nozzle-focus --tip N045 capture-1.png capture-2.png
+cargo run --locked -- nozzle-focus --tip N045 --device 0 \
+  --machine path/to/machine.xml --camera CAMERA_ID
 ```
 
 The report includes the detected center, diameter and normalized sharpness.
@@ -179,7 +281,13 @@ Detect a strip feeder's sprocket row in a calibrated frame:
 
 ```sh
 cargo run --locked -- tape-vision tape.png --mm-per-pixel-x 0.05 --mm-per-pixel-y 0.0625
+cargo run --locked -- tape-vision --device 0 --machine path/to/machine.xml \
+  --camera CAMERA_ID
 ```
+
+For a saved tape image, supply both pixel scales or use `--machine` and
+`--camera` to read the calibration. Live capture always uses that calibration.
+The same depth options as for `vision infer` apply.
 
 Set `--lateral-distance-mm` to the expected offset from the pocket center to the
 sprocket row. Use `--tape-start` if the reference point can lie on the row.

@@ -17,37 +17,89 @@ pub struct Simulation<'a> {
     pub operations: Vec<Operation<'a>>,
 }
 
+pub type Operation<'a> = JobOperation<&'a str>;
+pub type OwnedOperation = JobOperation<String>;
+
 #[derive(Debug, Serialize)]
 #[serde(tag = "operation", rename_all = "snake_case")]
-pub enum Operation<'a> {
+pub enum JobOperation<Id> {
     UnloadTip {
-        nozzle_id: &'a str,
-        tip_id: &'a str,
+        nozzle_id: Id,
+        tip_id: Id,
     },
     LoadTip {
-        nozzle_id: &'a str,
-        tip_id: &'a str,
+        nozzle_id: Id,
+        tip_id: Id,
     },
     Feed {
-        feeder_id: &'a str,
-        part_id: &'a str,
+        feeder_id: Id,
+        part_id: Id,
         #[serde(skip_serializing_if = "Option::is_none")]
         pocket: Option<u64>,
     },
     Pick {
-        nozzle_id: &'a str,
-        feeder_id: &'a str,
-        part_id: &'a str,
+        nozzle_id: Id,
+        feeder_id: Id,
+        part_id: Id,
         #[serde(skip_serializing_if = "Option::is_none")]
         nominal_pose: Option<Pose>,
     },
     Place {
-        nozzle_id: &'a str,
-        board_id: &'a str,
-        placement_id: &'a str,
-        part_id: &'a str,
+        nozzle_id: Id,
+        board_id: Id,
+        placement_id: Id,
+        part_id: Id,
         nominal_pose: Pose,
     },
+}
+
+impl Operation<'_> {
+    /// Detach the plan from the job and machine configuration for interactive execution.
+    pub fn into_owned(self) -> OwnedOperation {
+        match self {
+            Self::UnloadTip { nozzle_id, tip_id } => OwnedOperation::UnloadTip {
+                nozzle_id: nozzle_id.into(),
+                tip_id: tip_id.into(),
+            },
+            Self::LoadTip { nozzle_id, tip_id } => OwnedOperation::LoadTip {
+                nozzle_id: nozzle_id.into(),
+                tip_id: tip_id.into(),
+            },
+            Self::Feed {
+                feeder_id,
+                part_id,
+                pocket,
+            } => OwnedOperation::Feed {
+                feeder_id: feeder_id.into(),
+                part_id: part_id.into(),
+                pocket,
+            },
+            Self::Pick {
+                nozzle_id,
+                feeder_id,
+                part_id,
+                nominal_pose,
+            } => OwnedOperation::Pick {
+                nozzle_id: nozzle_id.into(),
+                feeder_id: feeder_id.into(),
+                part_id: part_id.into(),
+                nominal_pose,
+            },
+            Self::Place {
+                nozzle_id,
+                board_id,
+                placement_id,
+                part_id,
+                nominal_pose,
+            } => OwnedOperation::Place {
+                nozzle_id: nozzle_id.into(),
+                board_id: board_id.into(),
+                placement_id: placement_id.into(),
+                part_id: part_id.into(),
+                nominal_pose,
+            },
+        }
+    }
 }
 
 /// Preflight and simulate a complete job. Operations are returned only if all

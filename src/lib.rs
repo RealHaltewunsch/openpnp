@@ -3,6 +3,7 @@
 pub mod alignment;
 pub mod camera;
 pub mod camera_image;
+pub mod capture;
 #[cfg(feature = "controller")]
 pub mod controller;
 mod feeder;
@@ -15,6 +16,7 @@ pub mod machine;
 pub mod motion;
 pub mod nozzle;
 pub mod routes;
+pub mod runtime;
 pub mod simulation;
 pub mod tape_vision;
 pub mod vision;

@@ -50,3 +50,43 @@ fn crops_balances_offsets_and_flips_raw_camera_pixels_in_openpnp_order() {
     let correction = CameraImageTransform::load(fixture, "lens").unwrap();
     assert_eq!(correction.transform(input.clone()).unwrap(), input);
 }
+
+#[test]
+fn lists_head_and_machine_profiles_with_ids_and_names() {
+    use openpnp::camera::camera_profiles;
+    let profiles =
+        camera_profiles("src/test/resources/config/JobProcessorTest/machine.xml").unwrap();
+    let mut names: Vec<_> = profiles
+        .iter()
+        .map(|p| (p.id.as_str(), p.name.as_str()))
+        .collect();
+    names.sort();
+    assert_eq!(names, [("C1", "Top"), ("C2", "Bottom")]);
+    let anonymous = camera_profiles("tests/fixtures/depth-camera.xml").unwrap();
+    assert_eq!(anonymous[0].name, "C1");
+}
+
+#[test]
+fn validates_each_profile_before_capture_and_rejects_duplicate_ids() {
+    use openpnp::camera::camera_profiles;
+    let dir = tempfile::tempdir().unwrap();
+    let machine = dir.path().join("machine.xml");
+    let source = r#"<openpnp-machine><machine><cameras>
+        <camera id="broken" scale-width="10000" scale-height="100"/>
+        <camera id="good"/>
+    </cameras></machine></openpnp-machine>"#;
+    std::fs::write(&machine, source).unwrap();
+    let profiles = camera_profiles(&machine).unwrap();
+    assert!(profiles[0].transform.is_err());
+    assert!(profiles[1].transform.is_ok());
+    assert!(
+        profiles[1]
+            .calibration
+            .as_ref()
+            .unwrap()
+            .scale_mm_per_px(None, None)
+            .is_err()
+    );
+    std::fs::write(&machine, source.replace("good", "broken")).unwrap();
+    assert!(camera_profiles(&machine).is_err());
+}

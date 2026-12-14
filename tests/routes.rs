@@ -1,16 +1,20 @@
-use std::{fs, path::Path};
+use std::{
+    fs,
+    io::{self, Read, Write},
+    path::Path,
+};
 
 use openpnp::{
-    gcode::GcodeConfiguration,
-    job::load_job,
+    gcode::{CommandSession, GcodeConfiguration, LineEnding},
+    job::{JobPlan, load_job},
     machine::MachineConfiguration,
     motion::Kinematics,
     routes::preview_routes,
-    simulation::{Operation, simulate},
+    runtime::{JobRun, PreviewOptions, RunState},
+    simulation::{Operation, OwnedOperation, simulate},
 };
 
-#[test]
-fn previews_pick_and_place_waypoints_for_the_reference_job() {
+fn fixture() -> (tempfile::TempDir, JobPlan) {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let directory = tempfile::tempdir().unwrap();
     let config = directory.path();
@@ -28,6 +32,13 @@ fn previews_pick_and_place_waypoints_for_the_reference_job() {
     .unwrap();
 
     let job = load_job(root.join("samples/pnp-test/pnp-test.job.xml")).unwrap();
+    (directory, job)
+}
+
+#[test]
+fn previews_pick_and_place_waypoints_for_the_reference_job() {
+    let (directory, job) = fixture();
+    let config = directory.path();
     let machine = MachineConfiguration::load(config).unwrap();
     let model = Kinematics::load(config.join("machine.xml")).unwrap();
     let gcode = GcodeConfiguration::load(config.join("machine.xml")).unwrap();
@@ -48,4 +59,396 @@ fn previews_pick_and_place_waypoints_for_the_reference_job() {
         panic!("missing paired placement");
     };
     assert!(place.contact.nozzle_pose.z_mm > nominal_pose.z_mm);
+}
+
+struct MockController {
+    confirmations: usize,
+    pending: Vec<u8>,
+    reply: &'static [u8],
+}
+
+impl Write for MockController {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        self.pending.extend_from_slice(data);
+        Ok(data.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        assert!(self.pending.starts_with(b"G1 "));
+        assert!(self.pending.ends_with(b"F600.00\n"));
+        self.pending.clear();
+        if self.confirmations > 0 {
+            self.confirmations -= 1;
+            self.reply = b"ok\n";
+        }
+        Ok(())
+    }
+}
+
+impl Read for MockController {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        self.reply.read(bytes)
+    }
+}
+
+#[test]
+fn dry_run_stops_if_the_controller_fails_to_confirm_a_place_retract() {
+    let (directory, job) = fixture();
+    let gcode = GcodeConfiguration::load(directory.path().join("machine.xml")).unwrap();
+    for confirmations in [5, 192] {
+        let mut run =
+            JobRun::preview(&job, directory.path(), 600.0, PreviewOptions::default()).unwrap();
+        let pick = run
+            .operations()
+            .iter()
+            .position(|op| matches!(op, OwnedOperation::Pick { .. }))
+            .unwrap();
+        let driver = run.route(pick).unwrap().contact.driver_commands[0]
+            .driver_id
+            .clone();
+        let mock = MockController {
+            confirmations,
+            pending: Vec::new(),
+            reply: &[],
+        };
+        let mut session = CommandSession::new(
+            mock,
+            gcode.response_patterns(&driver).unwrap(),
+            LineEnding::Lf,
+        );
+        let mut sent = 0;
+        run.start().unwrap();
+        while run.state() == RunState::Running {
+            let index = run.completed_operations();
+            let result = run.step_with_preview(|step| {
+                let (op, route) = (step.operation, step.route);
+                assert_eq!(
+                    route.is_some(),
+                    matches!(
+                        op,
+                        OwnedOperation::Pick { .. } | OwnedOperation::Place { .. }
+                    )
+                );
+                if let Some(route) = route {
+                    assert_eq!(index, route.operation_index);
+                    for waypoint in [&route.approach, &route.contact, &route.retract] {
+                        for movement in &waypoint.driver_commands {
+                            assert_eq!(driver, movement.driver_id);
+                            for line in &movement.commands {
+                                session.send(line)?;
+                                sent += 1;
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            });
+            if let Err(error) = result {
+                assert!(format!("{error:#}").contains("disconnected before confirming"));
+                break;
+            }
+        }
+        assert_eq!(sent, confirmations);
+        if confirmations == 5 {
+            assert_eq!(run.state(), RunState::Failed);
+            assert!(run.placement_changes().is_empty());
+            assert!(run.start().is_err());
+        } else {
+            assert_eq!(run.state(), RunState::Completed);
+            assert_eq!(run.placement_changes().len(), 32);
+        }
+    }
+}
+
+const VALVE: &str = r#"<command type="ACTUATE_BOOLEAN_COMMAND" head-mountable-id="A1">
+   <text><![CDATA[{True:VALVE <((Index:%%d))> ON ; engage}]]></text>
+   <text><![CDATA[{False:VALVE <((Index:%%d))> OFF}]]></text>
+</command>"#;
+
+#[test]
+fn mock_vacuum_uses_head_actuator_and_combined_tip_dwell() {
+    let (directory, job) = fixture();
+    let path = directory.path().join("machine.xml");
+    let xml = fs::read_to_string(&path)
+        .unwrap()
+        .replace("</driver>", &format!("{VALVE}</driver>"))
+        .replace(
+            "pick-dwell-milliseconds=\"0\"",
+            "pick-dwell-milliseconds=\"15\"",
+        )
+        .replace(
+            "place-dwell-milliseconds=\"0\"",
+            "place-dwell-milliseconds=\"7\"",
+        );
+    fs::write(&path, xml).unwrap();
+    let mut run = JobRun::preview(
+        &job,
+        directory.path(),
+        600.0,
+        PreviewOptions {
+            vacuum: true,
+            auto_feed: false,
+        },
+    )
+    .unwrap();
+    run.start().unwrap();
+    let mut valves = Vec::new();
+    while run.state() == RunState::Running {
+        run.step_with_preview(|step| {
+            let (operation, route) = (step.operation, step.route);
+            if let Some(route) = route {
+                let valve = route.vacuum.as_ref().unwrap();
+                assert_eq!(valve.on, matches!(operation, OwnedOperation::Pick { .. }));
+                assert_eq!(valve.actuator_id, "A1");
+                assert_eq!(valve.driver_id, route.contact.driver_commands[0].driver_id);
+                assert_eq!(valve.dwell_ms, if valve.on { 30 } else { 14 });
+                valves.extend_from_slice(&valve.commands);
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
+    assert_eq!(valves.len(), 64);
+    assert!(
+        valves
+            .chunks_exact(2)
+            .all(|pair| pair == ["VALVE 0 ON", "VALVE 0 OFF"])
+    );
+}
+
+#[test]
+fn vacuum_preview_fails_closed_before_dispatch() {
+    let (directory, job) = fixture();
+    let path = directory.path().join("machine.xml");
+    let original = fs::read_to_string(&path).unwrap();
+    let xml = original.replace("</driver>", &format!("{VALVE}</driver>"));
+    for (input, message) in [
+        (original, "missing ACTUATE_BOOLEAN_COMMAND"),
+        (xml.replace("</vacuum-actuator-name>", "</vacuum-actuator-name><vacuum-actuator-name>Other</vacuum-actuator-name>"), "ambiguous vacuum-actuator-name"),
+        (xml.replace("head-mountable-id=\"A1\"", "head-mountable-id=\"*\"").replace("</driver>", "<command type=\"ACTUATE_BOOLEAN_COMMAND\"><text>MOCK {BooleanValue}</text></command></driver>"), "ambiguous ACTUATE_BOOLEAN_COMMAND default"),
+        (
+            xml.replace(
+                "A1</vacuum-actuator-name>",
+                "MISSING</vacuum-actuator-name>",
+            ),
+            "missing actuators entry",
+        ),
+        (
+            xml.replace("name=\"TOP_LIGHT\"", "name=\"A1\""),
+            "ambiguous actuators",
+        ),
+        (
+            xml.replace("value-type=\"Boolean\"", "value-type=\"Double\""),
+            "Boolean ReferenceActuator",
+        ),
+        (
+            xml.replace("VALVE <((Index:%%d))> OFF", "VALVE <((Index:%%d))> ON"),
+            "identical on and off",
+        ),
+        (
+            xml.replace("{False:VALVE <((Index:%%d))> OFF}", ""),
+            "empty Boolean command",
+        ),
+        (
+            xml.replace("Index:%%d", "Unknown:%%d"),
+            "unresolved actuator template",
+        ),
+        (
+            xml.replace(
+                "<nozzles>",
+                "<pump-actuator-name>PUMP</pump-actuator-name><nozzles>",
+            ),
+            "shared pump",
+        ),
+        (
+            xml.replace("id=\"NT1\"", "id=\"NT1\" place-blow-off-level=\"0.1\""),
+            "needs blow-off",
+        ),
+    ] {
+        fs::write(&path, input).unwrap();
+        let error = JobRun::preview(
+            &job,
+            directory.path(),
+            600.0,
+            PreviewOptions {
+                vacuum: true,
+                auto_feed: false,
+            },
+        )
+        .err()
+        .unwrap();
+        assert!(format!("{error:#}").contains(message), "{error:#}");
+    }
+}
+
+const ALL_OUTPUTS: PreviewOptions = PreviewOptions {
+    vacuum: true,
+    auto_feed: true,
+};
+
+fn auto_feed_fixture() -> (tempfile::TempDir, JobPlan, String) {
+    let (directory, job) = fixture();
+    let path = directory.path().join("machine.xml");
+    let xml = fs::read_to_string(path).unwrap()
+        .replace("ReferenceStripFeeder\"", r#"ReferenceAutoFeeder" feed-options="Normal" actuator-name="Advance" actuator-value="2.5" post-pick-actuator-name="Reset" post-pick-actuator-value="0""#)
+        .replace(r#"x="0.0" y="0.0" z="-10.0""#, r#"x="30.0" y="35.0" z="-10.0""#)
+        .replacen("<actuators>", r#"<actuators>
+           <actuator class="org.openpnp.machine.reference.ReferenceActuator" id="AF1" name="Advance" value-type="Boolean" driver-id="DRV165852d288e966d4"/>"#, 1)
+        .replace(r#"<actuator class="org.openpnp.machine.reference.ReferenceActuator" id="ACT16584ca976098384""#, r#"<actuator id="IGNORED" name="Advance"/>
+           <actuator class="org.openpnp.machine.reference.ReferenceActuator" id="AF2" name="Reset" value-type="Boolean" driver-id="DRV165852d288e966d4"/>
+           <actuator class="org.openpnp.machine.reference.ReferenceActuator" id="ACT16584ca976098384""#)
+        .replace("</driver>", &format!(r#"{VALVE}
+           <command type="ACTUATE_BOOLEAN_COMMAND" head-mountable-id="*"><text>MOCK {{Id}} {{BooleanValue}}</text></command></driver>"#));
+    (directory, job, xml)
+}
+
+#[test]
+fn auto_feed_resolves_head_then_machine_and_runs_post_pick_after_retract() {
+    use openpnp::runtime::PreviewEvent::*;
+    let (directory, job, xml) = auto_feed_fixture();
+    for mode in ["Normal", "SkipNext", "Disable"] {
+        fs::write(
+            directory.path().join("machine.xml"),
+            xml.replace(
+                "feed-options=\"Normal\"",
+                &format!("feed-options=\"{mode}\""),
+            ),
+        )
+        .unwrap();
+        let mut run = JobRun::preview(&job, directory.path(), 600.0, ALL_OUTPUTS).unwrap();
+        run.start().unwrap();
+        let mut used = std::collections::HashSet::new();
+        let mut fed = 0;
+        while run.state() == RunState::Running {
+            run.step_with_preview(|step| {
+                let events: Vec<_> = step.events().collect();
+                match step.operation {
+                    OwnedOperation::Feed {feeder_id, ..} => {
+                        let first = used.insert(feeder_id.clone());
+                        if mode == "Disable" || (first && mode == "SkipNext") {
+                            assert!(matches!(events.as_slice(), [SkipFeed]));
+                        } else {
+                            assert!(matches!(events.as_slice(), [Feed(action)] if action.commands == ["MOCK AF1 true"]));
+                            fed += 1;
+                        }
+                    }
+                    OwnedOperation::Pick {..} => assert!(matches!(events.as_slice(),
+                        [Approach(_), Contact(_), Vacuum(on), Retract(_), PostPick(reset)] if on.on && reset.commands == ["MOCK AF2 false"]
+                    )),
+                    OwnedOperation::Place {..} => assert!(matches!(events.as_slice(),
+                        [Approach(_), Contact(_), Vacuum(off), Retract(_)] if !off.on
+                    )),
+                    _ => panic!("unexpected operation"),
+                }
+                Ok(())
+            }).unwrap();
+        }
+        assert_eq!(
+            fed,
+            match mode {
+                "Normal" => 32,
+                "Disable" => 0,
+                _ => 32 - used.len(),
+            }
+        );
+    }
+}
+
+#[test]
+fn auto_feed_refuses_undefined_mappings_and_unsupported_motion() {
+    let (directory, job, xml) = auto_feed_fixture();
+    for (input, message) in [
+        (
+            xml.replace(
+                "actuator-value=\"2.5\"",
+                "actuator-type=\"Double\" actuator-value=\"2.5\"",
+            ),
+            "unsupported legacy actuator-type",
+        ),
+        (
+            xml.replace("actuator-value=\"2.5\"", ""),
+            "requires actuator-value",
+        ),
+        (
+            xml.replace("actuator-name=\"Advance\"", ""),
+            "requires actuator-name",
+        ),
+        (
+            xml.replace(
+                "post-pick-actuator-name=\"Reset\"",
+                "post-pick-actuator-name=\"unknown\"",
+            ),
+            "missing actuators entry",
+        ),
+        (
+            xml.replace(
+                "actuator-value=\"2.5\"",
+                "move-before-feed=\"true\" actuator-value=\"2.5\"",
+            ),
+            "move-before-feed is unsupported",
+        ),
+    ] {
+        fs::write(directory.path().join("machine.xml"), input).unwrap();
+        let error = JobRun::preview(&job, directory.path(), 600.0, ALL_OUTPUTS)
+            .err()
+            .unwrap();
+        assert!(format!("{error:#}").contains(message), "{error:#}");
+    }
+}
+
+#[test]
+fn cli_reports_ordered_offline_events_and_no_partial_plan_on_error() {
+    let (directory, _, xml) = auto_feed_fixture();
+    let machine = directory.path().join("machine.xml");
+    let preview = || {
+        std::process::Command::new(env!("CARGO_BIN_EXE_openpnp"))
+            .args(["preview", "samples/pnp-test/pnp-test.job.xml", "--config"])
+            .arg(directory.path())
+            .args(["--gcode-feed-mm-per-min", "600", "--vacuum", "--auto-feed"])
+            .output()
+            .unwrap()
+    };
+    fs::write(
+        &machine,
+        xml.replace("feed-options=\"Normal\"", "feed-options=\"SkipNext\""),
+    )
+    .unwrap();
+    let output = preview();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["offline"], true);
+    assert_eq!(report["source_simulated"], false);
+    assert_eq!(report["placements"], 32);
+    let steps = report["steps"].as_array().unwrap();
+    assert_eq!(steps.len(), 96);
+    for (index, step) in steps.iter().enumerate() {
+        assert_eq!(step["operation_index"], index);
+    }
+    assert_eq!(steps[0]["events"][0]["event"], "skip_feed");
+    assert_eq!(steps[1]["operation"], "pick");
+    let pick = steps[1]["events"].as_array().unwrap();
+    assert_eq!(
+        pick.iter()
+            .map(|event| event["event"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["approach", "contact", "vacuum", "retract", "post_pick"]
+    );
+    assert_eq!(pick[2]["on"], true);
+    assert_eq!(pick[4]["commands"][0], "MOCK AF2 false");
+    assert_eq!(steps[2]["events"][2]["on"], false);
+    fs::write(
+        machine,
+        xml.replace(
+            "post-pick-actuator-name=\"Reset\"",
+            "post-pick-actuator-name=\"Missing\"",
+        ),
+    )
+    .unwrap();
+    let failed = preview();
+    assert!(!failed.status.success());
+    assert!(failed.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("Missing"));
 }

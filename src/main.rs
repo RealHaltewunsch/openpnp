@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use openpnp::alignment::{Alignment, read_measurements};
 use openpnp::camera::CameraCalibration;
 use openpnp::camera_image::CameraImageTransform;
@@ -16,10 +16,11 @@ use openpnp::job::{
 };
 use openpnp::machine::MachineConfiguration;
 use openpnp::motion::Kinematics;
-use openpnp::nozzle::{BoreSearch, inspect_file};
+use openpnp::nozzle::{BoreSearch, inspect_bore, inspect_file};
 use openpnp::routes::preview_routes;
-use openpnp::simulation::simulate;
-use openpnp::tape_vision::{TapeSearch, detect_file};
+use openpnp::runtime::{JobRun, PreviewEvent, PreviewOptions};
+use openpnp::simulation::{OwnedOperation, simulate};
+use openpnp::tape_vision::{TapeSearch, detect_file, detect_row};
 use openpnp::vision::{DEFAULT_PORT, VisionClient, VisionHints, VisionTask};
 
 #[derive(Parser)]
@@ -33,6 +34,22 @@ struct Cli {
 enum Command {
     /// Summarize an existing OpenPnP job.
     Inspect { job: PathBuf },
+    /// Print ordered offline steps and driver commands as JSON without connecting.
+    Preview {
+        job: PathBuf,
+        /// Folder containing machine.xml, parts.xml and packages.xml.
+        #[arg(long)]
+        config: PathBuf,
+        /// Requested feed rate for G-code template expansion in mm/min.
+        #[arg(long)]
+        gcode_feed_mm_per_min: f64,
+        /// Require mock Boolean vacuum commands for each pick and place.
+        #[arg(long)]
+        vacuum: bool,
+        /// Require mock Boolean commands for selected ReferenceAutoFeeders.
+        #[arg(long)]
+        auto_feed: bool,
+    },
     /// Simulate feeder and nozzle selection with an existing machine configuration.
     Simulate {
         job: PathBuf,
@@ -93,10 +110,16 @@ enum Command {
         #[arg(long)]
         gcode_feed_mm_per_min: Option<f64>,
     },
-    /// Measure suction bore focus in saved bottom-camera frames.
+    /// Measure suction bore focus in saved frames or one camera capture.
     NozzleFocus {
-        #[arg(required = true)]
+        #[arg(required_unless_present = "device")]
         images: Vec<PathBuf>,
+        #[arg(long, conflicts_with = "images", requires_all = ["machine", "camera"])]
+        device: Option<String>,
+        #[arg(long, requires = "device")]
+        machine: Option<PathBuf>,
+        #[arg(long, requires = "device")]
+        camera: Option<String>,
         #[arg(long)]
         tip: String,
         #[arg(long, requires = "center_y")]
@@ -108,6 +131,17 @@ enum Command {
         #[arg(long)]
         expected_diameter_px: Option<f64>,
     },
+    /// List video inputs and their --device values for the current platform.
+    CameraDevices,
+    /// Capture one frame with FFmpeg and write the transformed PNG to stdout.
+    CameraCapture {
+        #[arg(long)]
+        device: String,
+        #[arg(long)]
+        machine: PathBuf,
+        #[arg(long)]
+        camera: String,
+    },
     /// Apply a saved camera configuration to a raw frame and write PNG to stdout.
     CameraFrame {
         image: PathBuf,
@@ -116,13 +150,14 @@ enum Command {
         #[arg(long)]
         camera: String,
     },
-    /// Detect a row of tape sprocket holes in a saved camera frame.
+    /// Detect a row of tape sprocket holes in a saved or live camera frame.
     TapeVision {
-        image: PathBuf,
-        #[arg(long)]
-        mm_per_pixel_x: f64,
-        #[arg(long)]
-        mm_per_pixel_y: f64,
+        #[command(flatten)]
+        input: CameraInput,
+        #[arg(long, required_unless_present = "machine", conflicts_with = "machine")]
+        mm_per_pixel_x: Option<f64>,
+        #[arg(long, required_unless_present = "machine", conflicts_with = "machine")]
+        mm_per_pixel_y: Option<f64>,
         #[arg(long, default_value_t = 1.5)]
         diameter_mm: f64,
         #[arg(long, default_value_t = 4.0)]
@@ -211,24 +246,52 @@ enum ImportFormat {
     AltiumCsv,
 }
 
+#[derive(Args)]
+struct CameraInput {
+    /// Already transformed image. Omit when using --device.
+    #[arg(required_unless_present = "device")]
+    image: Option<PathBuf>,
+    /// Capture one raw frame via FFmpeg and apply the camera transforms.
+    #[arg(long, conflicts_with = "image", requires_all = ["machine", "camera"])]
+    device: Option<String>,
+    /// Read camera calibration from this machine.xml.
+    #[arg(long, requires = "camera")]
+    machine: Option<PathBuf>,
+    #[arg(long, requires = "machine")]
+    camera: Option<String>,
+    #[arg(long, requires = "camera", allow_negative_numbers = true)]
+    object_z_mm: Option<f64>,
+    #[arg(long, requires = "camera", allow_negative_numbers = true)]
+    camera_z_mm: Option<f64>,
+}
+
+impl CameraInput {
+    fn calibration(&self) -> Result<Option<CameraCalibration>> {
+        self.machine
+            .as_ref()
+            .zip(self.camera.as_deref())
+            .map(|(path, id)| CameraCalibration::load(path, id))
+            .transpose()
+    }
+
+    fn live_transform(&self) -> Result<(&str, CameraImageTransform)> {
+        let device = self.device.as_deref().context("missing camera device")?;
+        let path = self.machine.as_ref().context("missing machine.xml")?;
+        let id = self.camera.as_deref().context("missing camera ID")?;
+        Ok((device, CameraImageTransform::load(path, id)?))
+    }
+}
+
 #[derive(Subcommand)]
 enum VisionCommand {
     /// Read service and model status.
     Health,
-    /// Send a PNG camera frame to a task head.
+    /// Send a saved PNG or a newly captured camera frame to a task head.
     Infer {
-        image: PathBuf,
+        #[command(flatten)]
+        input: CameraInput,
         #[arg(long, value_enum)]
         task: InferenceTask,
-        /// Read camera calibration from this machine.xml and report machine-unit offsets.
-        #[arg(long, requires = "camera")]
-        machine: Option<PathBuf>,
-        #[arg(long, requires = "machine")]
-        camera: Option<String>,
-        #[arg(long, requires = "camera", allow_negative_numbers = true)]
-        object_z_mm: Option<f64>,
-        #[arg(long, requires = "camera", allow_negative_numbers = true)]
-        camera_z_mm: Option<f64>,
     },
 }
 
@@ -238,14 +301,69 @@ enum InferenceTask {
     Homing,
 }
 
+#[derive(serde::Serialize)]
+struct PreviewReport<'a> {
+    offline: bool,
+    source_simulated: bool,
+    requested_feed_mm_per_min: f64,
+    mock_outputs: PreviewOptions,
+    placements: usize,
+    tip_changes: usize,
+    steps: Vec<ReportStep<'a>>,
+}
+
+#[derive(serde::Serialize)]
+struct ReportStep<'a> {
+    operation_index: usize,
+    #[serde(flatten)]
+    operation: &'a OwnedOperation,
+    events: Vec<PreviewEvent<'a>>,
+}
+
 fn main() -> Result<()> {
     match Cli::parse().command {
         Command::Inspect { job } => {
             let plan = load_job(job)?;
+            if plan.simulated {
+                println!("Offline simulation. Placed entries include simulated placements.");
+            }
             println!("Boards: {}", plan.board_count);
             println!("Panels: {}", plan.panel_count);
             println!("Pending placements: {}", plan.pending().count());
             println!("Active fiducials: {}", plan.fiducials.len());
+        }
+        Command::Preview {
+            job,
+            config,
+            gcode_feed_mm_per_min,
+            vacuum,
+            auto_feed,
+        } => {
+            let job = load_job(job)?;
+            let mock_outputs = PreviewOptions { vacuum, auto_feed };
+            let run = JobRun::preview(&job, config, gcode_feed_mm_per_min, mock_outputs)?;
+            let mut steps = Vec::with_capacity(run.total_operations());
+            for operation_index in 0..run.total_operations() {
+                let step = run
+                    .step_preview(operation_index)
+                    .context("missing preview step")?;
+                steps.push(ReportStep {
+                    operation_index,
+                    operation: step.operation,
+                    events: step.events().collect(),
+                });
+            }
+            let report = PreviewReport {
+                offline: true,
+                source_simulated: job.simulated,
+                requested_feed_mm_per_min: gcode_feed_mm_per_min,
+                mock_outputs,
+                placements: run.total_placements(),
+                tip_changes: run.tip_changes(),
+                steps,
+            };
+            serde_json::to_writer_pretty(io::stdout().lock(), &report)?;
+            println!();
         }
         Command::Simulate {
             job,
@@ -332,25 +450,28 @@ fn main() -> Result<()> {
             let stdout = io::stdout().lock();
             match command {
                 VisionCommand::Health => serde_json::to_writer_pretty(stdout, &client.health()?)?,
-                VisionCommand::Infer {
-                    image,
-                    task,
-                    machine,
-                    camera,
-                    object_z_mm,
-                    camera_z_mm,
-                } => {
-                    let stream = File::open(&image)
-                        .with_context(|| format!("opening {}", image.display()))?;
+                VisionCommand::Infer { input, task } => {
                     let task = match task {
                         InferenceTask::BottomVision => VisionTask::BottomVision,
                         InferenceTask::Homing => VisionTask::Homing,
                     };
-                    let result = client.infer(task, stream, &VisionHints::default())?;
-                    if let Some((machine, camera)) = machine.zip(camera) {
-                        let calibration = CameraCalibration::load(machine, &camera)?;
-                        let frame =
-                            calibration.frame(result.image_size_px(), object_z_mm, camera_z_mm)?;
+                    let calibration = input.calibration()?;
+                    let hints = VisionHints::default();
+                    let result = if let Some(path) = &input.image {
+                        let stream = File::open(path)
+                            .with_context(|| format!("opening {}", path.display()))?;
+                        client.infer(task, stream, &hints)?
+                    } else {
+                        let (device, transform) = input.live_transform()?;
+                        let frame = openpnp::capture::capture_rgb(device, &transform)?;
+                        client.infer_rgb(task, &frame, &hints)?
+                    };
+                    if let Some(calibration) = calibration {
+                        let frame = calibration.frame(
+                            result.image_size_px(),
+                            input.object_z_mm,
+                            input.camera_z_mm,
+                        )?;
                         let measurement = frame.project_detection(&result)?;
                         serde_json::to_writer_pretty(
                             stdout,
@@ -396,6 +517,9 @@ fn main() -> Result<()> {
         }
         Command::NozzleFocus {
             images,
+            device,
+            machine,
+            camera,
             tip,
             center_x,
             center_y,
@@ -408,6 +532,14 @@ fn main() -> Result<()> {
                 expected_diameter_px,
             };
             let mut results = Vec::with_capacity(images.len());
+            if let (Some(device), Some(machine), Some(camera)) = (device, machine, camera) {
+                let transform = CameraImageTransform::load(machine, &camera)?;
+                let frame = openpnp::capture::capture_rgb(&device, &transform)?;
+                let report = inspect_bore(&frame, &tip, search);
+                results.push(
+                    serde_json::json!({ "camera": camera, "device": device, "inspection": report }),
+                );
+            }
             for image in images {
                 let report = inspect_file(&image, &tip, search)?;
                 results.push(
@@ -416,6 +548,19 @@ fn main() -> Result<()> {
             }
             serde_json::to_writer_pretty(io::stdout().lock(), &results)?;
             println!();
+        }
+        Command::CameraDevices => {
+            let devices = openpnp::capture::discover()?;
+            serde_json::to_writer_pretty(io::stdout().lock(), &devices)?;
+            println!();
+        }
+        Command::CameraCapture {
+            device,
+            machine,
+            camera,
+        } => {
+            let transform = CameraImageTransform::load(machine, &camera)?;
+            openpnp::capture::capture(&device, &transform, io::stdout().lock())?;
         }
         Command::CameraFrame {
             image,
@@ -426,7 +571,7 @@ fn main() -> Result<()> {
                 .transform_file(image, io::stdout().lock())?;
         }
         Command::TapeVision {
-            image,
+            input,
             mm_per_pixel_x,
             mm_per_pixel_y,
             diameter_mm,
@@ -437,8 +582,17 @@ fn main() -> Result<()> {
             lateral_tolerance_mm,
             tape_start,
         } => {
+            let mm_per_pixel = match input.calibration()? {
+                Some(calibration) => {
+                    calibration.scale_mm_per_px(input.object_z_mm, input.camera_z_mm)?
+                }
+                None => [
+                    mm_per_pixel_x.context("missing X scale")?,
+                    mm_per_pixel_y.context("missing Y scale")?,
+                ],
+            };
             let options = TapeSearch {
-                mm_per_pixel: [mm_per_pixel_x, mm_per_pixel_y],
+                mm_per_pixel,
                 diameter_mm,
                 pitch_mm,
                 expected_px: center_x.zip(center_y).map(|(x, y)| [x, y]),
@@ -446,7 +600,13 @@ fn main() -> Result<()> {
                 lateral_tolerance_mm,
                 allow_center_on_row: tape_start,
             };
-            let row = detect_file(image, options)?;
+            let row = if let Some(image) = &input.image {
+                detect_file(image, options)?
+            } else {
+                let (device, transform) = input.live_transform()?;
+                let frame = openpnp::capture::capture_rgb(device, &transform)?;
+                detect_row(&frame, options)?
+            };
             serde_json::to_writer_pretty(io::stdout().lock(), &row)?;
             println!();
         }

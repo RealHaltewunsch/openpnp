@@ -32,3 +32,8 @@ desktop = ["dep:eframe", "dep:rfd"]
 name = "openpnp-desktop"
 path = "src/desktop/main.rs"
 required-features = ["desktop"]
+
+# The Windows capture test also runs as a stand-in ffmpeg.exe.
+[[test]]
+name = "capture_windows"
+harness = false

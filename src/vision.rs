@@ -123,11 +123,27 @@ impl VisionClient {
             .take(MAX_PNG_BYTES + 1)
             .read_to_end(&mut png)
             .context("reading vision PNG")?;
+        self.infer_png(task, &png, hints)
+    }
+
+    /// Encode the original RGB pixels once, independently of any preview texture.
+    pub fn infer_rgb(
+        &self,
+        task: VisionTask,
+        frame: &image::RgbImage,
+        hints: &VisionHints,
+    ) -> Result<Detection> {
+        let mut png = LimitedPng::default();
+        crate::camera_image::write_png(frame, &mut png)?;
+        self.infer_png(task, &png.0, hints)
+    }
+
+    fn infer_png(&self, task: VisionTask, png: &[u8], hints: &VisionHints) -> Result<Detection> {
         ensure!(
             png.len() as u64 <= MAX_PNG_BYTES,
             "vision PNG is larger than {MAX_PNG_BYTES} bytes"
         );
-        let [width, height] = png_dimensions(&png)?;
+        let [width, height] = png_dimensions(png)?;
 
         let mut request = serde_json::json!({
             "task": task,
@@ -175,6 +191,11 @@ impl VisionClient {
         );
 
         if task == VisionTask::Homing {
+            // A homing result has no component housing. Never draw fields
+            // that were not validated for this task.
+            detection.size_px = None;
+            detection.angle_deg = None;
+            detection.ambiguity = None;
             ensure!(
                 detection.visibility.is_some_and(unit_interval),
                 "invalid homing visibility"
@@ -210,6 +231,27 @@ impl VisionClient {
             detection.ambiguity = None;
         }
         Ok(detection)
+    }
+}
+
+// Stop the encoder as soon as the service limit is reached instead of
+// buffering an entire oversized camera frame before rejecting it.
+#[derive(Default)]
+struct LimitedPng(Vec<u8>);
+
+impl std::io::Write for LimitedPng {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        if data.len() > MAX_PNG_BYTES as usize - self.0.len() {
+            return Err(std::io::Error::other(format!(
+                "vision PNG is larger than {MAX_PNG_BYTES} bytes"
+            )));
+        }
+        self.0.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
     }
 }
 

@@ -118,6 +118,57 @@ impl GcodeConfiguration {
             .collect()
     }
 
+    /// Expand the Boolean actuator subset for an offline preview. Both states
+    /// must produce distinct, nonempty commands before either can be used.
+    pub(crate) fn boolean_commands(
+        &self,
+        driver_id: &str,
+        id: &str,
+        name: &str,
+        index: i32,
+    ) -> Result<[Vec<String>; 2]> {
+        let driver = self
+            .drivers
+            .get(driver_id)
+            .with_context(|| format!("unknown G-code driver {driver_id:?}"))?;
+        let template = driver
+            .command("ACTUATE_BOOLEAN_COMMAND", id)
+            .with_context(|| format!("missing ACTUATE_BOOLEAN_COMMAND for actuator {id}"))?;
+        if template.mount_id.as_deref() != Some(id) {
+            let defaults = driver.commands.iter().filter(|candidate| {
+                candidate.kind == "ACTUATE_BOOLEAN_COMMAND"
+                    && matches!(candidate.mount_id.as_deref(), None | Some("*"))
+            });
+            ensure!(
+                defaults.count() == 1,
+                "ambiguous ACTUATE_BOOLEAN_COMMAND default for {id}"
+            );
+        }
+        let render = |on: bool| -> Result<Vec<String>> {
+            let mut lines = Vec::new();
+            for text in template.lines.iter().flat_map(|text| text.lines()) {
+                let expanded = expand_boolean(text, on, id, name, index)?;
+                let code = expanded.split(';').next().unwrap_or_default().trim();
+                ensure!(
+                    !code.contains(['\n', '\r', '\0', '{', '}', '¿']),
+                    "unresolved actuator template"
+                );
+                if !code.is_empty() {
+                    lines.push(code.to_owned());
+                }
+            }
+            ensure!(
+                !lines.is_empty(),
+                "empty Boolean command for actuator {id} state {on}"
+            );
+            Ok(lines)
+        };
+        let off = render(false)?;
+        let on = render(true)?;
+        ensure!(on != off, "identical on and off commands for actuator {id}");
+        Ok([off, on])
+    }
+
     /// Compile the controller acknowledgement and error patterns from a saved driver.
     pub fn response_patterns(&self, driver_id: &str) -> Result<ResponsePatterns> {
         let driver = self
@@ -251,6 +302,63 @@ impl Driver {
 enum Value<'a> {
     Text(&'a str),
     Number(f64),
+}
+
+// GcodeDriver substitutes True and False before processing escaped nested
+// placeholders such as {True:M42 P<((Index:%%d))> S1}.
+fn expand_boolean(line: &str, on: bool, id: &str, name: &str, index: i32) -> Result<String> {
+    let mut result = line.to_owned();
+    for (variable, value) in [
+        ("True", on.then_some("true")),
+        ("False", (!on).then_some("false")),
+        ("Id", Some(id)),
+        ("Name", Some(name)),
+        ("Index", Some(index.to_string().as_str())),
+        ("BooleanValue", Some(if on { "true" } else { "false" })),
+    ] {
+        let mut rest = result.as_str();
+        let mut buffer = String::new();
+        while let Some((prefix, marker)) = rest.split_once('{') {
+            buffer.push_str(prefix);
+            let (token, tail) = marker
+                .split_once('}')
+                .context("unclosed actuator variable")?;
+            let (key, format) = token.split_once(':').unwrap_or((token, "%s"));
+            if key != variable {
+                buffer.push('{');
+                buffer.push_str(token);
+                buffer.push('}');
+            } else if let Some(value) = value {
+                let mut formatted = String::new();
+                let mut chars = format.chars();
+                let mut replaced = false;
+                while let Some(ch) = chars.next() {
+                    if ch != '%' {
+                        formatted.push(ch);
+                        continue;
+                    }
+                    match chars.next() {
+                        Some('%') => {
+                            formatted.push('%');
+                            continue;
+                        }
+                        Some('s') => (),
+                        Some('d') if key == "Index" => (),
+                        Some('b') if matches!(key, "BooleanValue" | "True" | "False") => (),
+                        _ => bail!("unsupported actuator format {format:?}"),
+                    }
+                    ensure!(!replaced, "multiple replacements in actuator format");
+                    replaced = true;
+                    formatted.push_str(value);
+                }
+                buffer.push_str(&formatted.replace("<((", "{").replace("))>", "}"));
+            }
+            rest = tail;
+        }
+        buffer.push_str(rest);
+        result = buffer;
+    }
+    Ok(result)
 }
 
 fn expand(

@@ -106,6 +106,18 @@ impl CameraCalibration {
         object_z_mm: Option<f64>,
         physical_camera_z_mm: Option<f64>,
     ) -> Result<CameraFrame> {
+        CameraFrame::new(
+            image_size_px,
+            self.scale_mm_per_px(object_z_mm, physical_camera_z_mm)?,
+        )
+    }
+
+    /// Resolve the depth-dependent scale independently of the image dimensions.
+    pub fn scale_mm_per_px(
+        &self,
+        object_z_mm: Option<f64>,
+        physical_camera_z_mm: Option<f64>,
+    ) -> Result<[f64; 2]> {
         let mut scale = self.primary.scale_mm_per_px;
         if let Some(depth) = self.depth {
             let camera_z = physical_camera_z_mm
@@ -119,8 +131,17 @@ impl CameraCalibration {
                 *value = k * (*value - secondary_scale) + secondary_scale;
             }
         }
-        CameraFrame::new(image_size_px, scale)
+        validate_scale(scale)?;
+        Ok(scale)
     }
+}
+
+fn validate_scale(scale_mm_per_px: [f64; 2]) -> Result<()> {
+    ensure!(
+        scale_mm_per_px.iter().all(|n| n.is_finite() && *n > 0.0),
+        "camera must have positive units per pixel on both axes"
+    );
+    Ok(())
 }
 
 impl CameraFrame {
@@ -129,10 +150,7 @@ impl CameraFrame {
             image_size_px.iter().all(|n| *n > 0),
             "camera image dimensions must be positive"
         );
-        ensure!(
-            scale_mm_per_px.iter().all(|n| n.is_finite() && *n > 0.0),
-            "camera must have positive units per pixel on both axes"
-        );
+        validate_scale(scale_mm_per_px)?;
         Ok(Self {
             image_size_px,
             scale_mm_per_px,
@@ -181,6 +199,40 @@ impl CameraFrame {
     }
 }
 
+/// A snapshot of one profile. An invalid scale still allows pixel-only work.
+pub struct CameraProfile {
+    pub id: String,
+    pub name: String,
+    pub transform: Result<crate::camera_image::CameraImageTransform>,
+    pub calibration: Result<CameraCalibration>,
+}
+
+/// List both machine-mounted and head-mounted camera profiles.
+pub fn camera_profiles(machine_xml: impl AsRef<Path>) -> Result<Vec<CameraProfile>> {
+    xml::read(machine_xml.as_ref(), "openpnp-machine", |root| {
+        let machine = xml::child(root, "machine").context("missing <machine> element")?;
+        let mut ids = std::collections::HashSet::new();
+        cameras(machine)
+            .map(|camera| {
+                let id = xml::required(camera, "id")?;
+                ensure!(ids.insert(id), "multiple cameras named {id:?}");
+                Ok(CameraProfile {
+                    id: id.to_owned(),
+                    name: camera.attribute("name").unwrap_or(id).to_owned(),
+                    transform: crate::camera_image::CameraImageTransform::parse(camera),
+                    calibration: CameraCalibration::parse(machine, camera),
+                })
+            })
+            .collect()
+    })
+}
+
+fn cameras<'a, 'input>(machine: Element<'a, 'input>) -> impl Iterator<Item = Element<'a, 'input>> {
+    let head_cameras =
+        xml::elements(machine, "heads").flat_map(|head| xml::elements(head, "cameras"));
+    xml::elements(machine, "cameras").chain(head_cameras)
+}
+
 pub(crate) fn read_camera<T>(
     machine_xml: &Path,
     camera_id: &str,
@@ -188,11 +240,8 @@ pub(crate) fn read_camera<T>(
 ) -> Result<T> {
     xml::read(machine_xml, "openpnp-machine", |root| {
         let machine = xml::child(root, "machine").context("missing <machine> element")?;
-        let head_cameras =
-            xml::elements(machine, "heads").flat_map(|head| xml::elements(head, "cameras"));
-        let mut matching = xml::elements(machine, "cameras")
-            .chain(head_cameras)
-            .filter(|camera| camera.attribute("id") == Some(camera_id));
+        let mut matching =
+            cameras(machine).filter(|camera| camera.attribute("id") == Some(camera_id));
         let camera = matching
             .next()
             .with_context(|| format!("unknown camera {camera_id:?}"))?;

@@ -1,5 +1,7 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
+mod camera;
+mod playback;
 mod preview;
 
 use std::collections::BTreeMap;
@@ -9,11 +11,15 @@ use std::sync::Arc;
 use eframe::egui::{self, Color32, RichText};
 use openpnp::{
     geometry::Side,
-    job::{JobPlan, PlacementStateChange, PlacementTarget, load_job, write_edited_job},
+    job::{
+        JobPlan, PlacementStateChange, PlacementTarget, load_job, write_edited_job,
+        write_simulated_job,
+    },
     machine::MachineConfiguration,
-    simulation::{Operation, simulate},
+    runtime::JobRun,
 };
 
+use playback::Playback;
 use preview::Preview;
 
 const BACKGROUND: Color32 = Color32::from_rgb(15, 20, 26);
@@ -74,9 +80,10 @@ struct Desktop {
     only_pending: bool,
     selection: Option<usize>,
     preview: Preview,
+    camera: camera::CameraWindow,
     edits: BTreeMap<usize, StagedPlacement>,
     pending_navigation: Option<Navigation>,
-    simulation: Option<SimulationReport>,
+    simulation: Option<Playback>,
 }
 
 impl Desktop {
@@ -120,38 +127,11 @@ impl Desktop {
         let Some((source, job)) = &self.job else {
             return false;
         };
-        let stem = source
-            .file_name()
-            .unwrap_or(source.as_os_str())
-            .to_string_lossy();
-        let stem = stem.strip_suffix(".job.xml").unwrap_or(&stem);
-        let output = rfd::FileDialog::new()
-            .set_title("Save edited OpenPnP job")
-            .set_directory(
-                source
-                    .parent()
-                    .filter(|p| !p.as_os_str().is_empty())
-                    .unwrap_or(Path::new(".")),
-            )
-            .set_file_name(format!("{stem}-edited.job.xml"))
-            .add_filter("OpenPnP XML", &["xml"])
-            .save_file();
+        let output = copy_dialog(source, "Save edited OpenPnP job", "edited");
         let Some(output) = output else {
             return false;
         };
-        let changes = self
-            .edits
-            .iter()
-            .map(|(index, original)| {
-                let row = &job.placements[*index];
-                PlacementStateChange {
-                    board_id: row.board_id.clone(),
-                    placement_id: row.placement_id.clone(),
-                    enabled: (row.enabled != original.enabled).then_some(row.enabled),
-                    placed: (row.already_placed != original.placed).then_some(row.already_placed),
-                }
-            })
-            .collect::<Vec<_>>();
+        let changes = self.staged_changes(job);
         match write_edited_job(source, &output, &changes) {
             Ok(()) => {
                 self.open(output);
@@ -168,6 +148,49 @@ impl Desktop {
         }
     }
 
+    fn staged_changes(&self, job: &JobPlan) -> Vec<PlacementStateChange> {
+        self.edits
+            .iter()
+            .map(|(index, original)| {
+                let row = &job.placements[*index];
+                PlacementStateChange {
+                    board_id: row.board_id.clone(),
+                    placement_id: row.placement_id.clone(),
+                    enabled: (row.enabled != original.enabled).then_some(row.enabled),
+                    placed: (row.already_placed != original.placed).then_some(row.already_placed),
+                }
+            })
+            .collect()
+    }
+
+    fn export_simulation(&self, output: &Path) -> anyhow::Result<()> {
+        let (Some((source, job)), Some(report)) = (&self.job, &self.simulation) else {
+            anyhow::bail!("no simulation available")
+        };
+        anyhow::ensure!(
+            report.can_export(),
+            "pause after a simulated placement before exporting"
+        );
+        let mut changes = self.staged_changes(job);
+        changes.extend_from_slice(report.completed_placements());
+        write_simulated_job(source, output, &changes)
+    }
+
+    fn select_simulation_output(&mut self) {
+        let Some((source, _)) = &self.job else { return };
+        let Some(output) = copy_dialog(
+            source,
+            "Save offline simulation beside the source job",
+            "simulated",
+        ) else {
+            return;
+        };
+        self.error = self
+            .export_simulation(&output)
+            .err()
+            .map(|error| format!("Exporting {}\n{error:#}", output.display()));
+    }
+
     fn simulate_job(&mut self) {
         let Some((_, job)) = &self.job else { return };
         let Some(directory) = rfd::FileDialog::new()
@@ -176,48 +199,9 @@ impl Desktop {
         else {
             return;
         };
-        let result = MachineConfiguration::load(&directory).and_then(|config| {
-            let result = simulate(job, &config)?;
-            let operations = result
-                .operations
-                .iter()
-                .map(|operation| match operation {
-                    Operation::LoadTip { nozzle_id, tip_id } => {
-                        format!("{nozzle_id} loads {tip_id}")
-                    }
-                    Operation::UnloadTip { nozzle_id, tip_id } => {
-                        format!("{nozzle_id} unloads {tip_id}")
-                    }
-                    Operation::Feed {
-                        feeder_id,
-                        part_id,
-                        pocket,
-                    } => {
-                        let pocket = pocket
-                            .map(|pocket| format!(" · pocket {pocket}"))
-                            .unwrap_or_default();
-                        format!("{feeder_id} feeds {part_id}{pocket}")
-                    }
-                    Operation::Pick {
-                        nozzle_id,
-                        feeder_id,
-                        part_id,
-                        ..
-                    } => format!("{nozzle_id} picks {part_id} from {feeder_id}"),
-                    Operation::Place {
-                        nozzle_id,
-                        board_id,
-                        placement_id,
-                        ..
-                    } => format!("{nozzle_id} places {placement_id} on {board_id}"),
-                })
-                .collect();
-            Ok(SimulationReport {
-                placements: result.placements,
-                tip_changes: result.tip_changes,
-                operations,
-            })
-        });
+        let result = MachineConfiguration::load(&directory)
+            .and_then(|config| JobRun::new(job, &config))
+            .map(|run| Playback::new(run, directory));
         match result {
             Ok(report) => {
                 self.simulation = Some(report);
@@ -296,34 +280,49 @@ impl Desktop {
     }
 
     fn show_simulation(&mut self, ctx: &egui::Context) {
-        let Some(report) = &self.simulation else {
+        let (Some(report), Some((_, job))) = (&mut self.simulation, &self.job) else {
             return;
         };
         let mut open = true;
+        let mut export = false;
         egui::Window::new("Offline simulation")
             .open(&mut open)
             .default_size([540.0, 360.0])
             .show(ctx, |ui| {
-                ui.label(format!(
-                    "{} placements · {} tip changes",
-                    report.placements, report.tip_changes
-                ));
-                ui.separator();
-                egui::ScrollArea::vertical().show_rows(
-                    ui,
-                    18.0,
-                    report.operations.len(),
-                    |ui, range| {
-                        for line in &report.operations[range] {
-                            ui.label(line);
-                        }
-                    },
-                );
+                export = ui.add_enabled(report.can_export(), egui::Button::new("Export simulated job…"))
+                    .on_disabled_hover_text("Pause after at least one completed placement.")
+                    .on_hover_text("Save staged edits and simulated placements in a new job. Feeder and nozzle state are excluded.")
+                    .clicked();
+                if let Err(error) = report.show(ui, job) {
+                    self.error = Some(format!("Offline simulation\n{error:#}"));
+                }
             });
+        if export {
+            self.select_simulation_output();
+        }
         if !open {
             self.simulation = None;
         }
     }
+}
+
+fn copy_dialog(source: &Path, title: &str, suffix: &str) -> Option<PathBuf> {
+    let stem = source
+        .file_name()
+        .unwrap_or(source.as_os_str())
+        .to_string_lossy();
+    let stem = stem.strip_suffix(".job.xml").unwrap_or(&stem);
+    rfd::FileDialog::new()
+        .set_title(title)
+        .set_directory(
+            source
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new(".")),
+        )
+        .set_file_name(format!("{stem}-{suffix}.job.xml"))
+        .add_filter("OpenPnP XML", &["xml"])
+        .save_file()
 }
 
 #[derive(Clone)]
@@ -336,12 +335,6 @@ enum Navigation {
 struct StagedPlacement {
     enabled: bool,
     placed: bool,
-}
-
-struct SimulationReport {
-    placements: usize,
-    tip_changes: usize,
-    operations: Vec<String>,
 }
 
 impl eframe::App for Desktop {
@@ -407,6 +400,9 @@ impl eframe::App for Desktop {
                             self.simulate_job();
                         }
                     });
+                    if ui.button("Camera…").clicked() {
+                        self.camera.open(ctx);
+                    }
                     if let Some((path, job)) = &self.job {
                         ui.separator();
                         ui.label(
@@ -464,6 +460,12 @@ impl eframe::App for Desktop {
             });
             return;
         };
+
+        if job.simulated {
+            egui::TopBottomPanel::top("simulation_warning").show(ctx, |ui| {
+                ui.colored_label(AMBER, "Offline simulation · Placed entries include simulated placements. Do not use for production.");
+            });
+        }
 
         let visible = egui::SidePanel::left("placements")
             .default_width(280.0)
@@ -556,6 +558,7 @@ impl eframe::App for Desktop {
         }
         self.confirm_navigation(ctx);
         self.show_simulation(ctx);
+        self.camera.show(ctx);
     }
 }
 
@@ -614,6 +617,54 @@ fn placement_color(row: &PlacementTarget) -> Color32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn simulated_copy_restarts_with_remaining_placements_and_preserves_source() {
+        let fixtures = Path::new("src/test/resources/config/JobProcessorTest");
+        let dir = tempfile::tempdir().unwrap();
+        let name = "pnp-test-panelized.job.xml";
+        for file in [name, "pnp-test.board.xml", "pnp-test.panel.xml"] {
+            std::fs::copy(fixtures.join(file), dir.path().join(file)).unwrap();
+        }
+        let source = dir.path().join(name);
+        let original = std::fs::read(&source).unwrap();
+        let mut desktop = Desktop::default();
+        desktop.open(source.clone());
+        desktop.stage(
+            0,
+            StagedPlacement {
+                enabled: false,
+                placed: false,
+            },
+        );
+        let config = MachineConfiguration::load(fixtures).unwrap();
+        let job = &desktop.job.as_ref().unwrap().1;
+        assert!(!job.simulated);
+        assert_eq!(job.pending().count(), 95);
+        desktop.simulation = Some(Playback::new(
+            JobRun::new(job, &config).unwrap(),
+            fixtures.to_owned(),
+        ));
+        let output = dir.path().join("offline-simulated.job.xml");
+        assert!(desktop.export_simulation(&output).is_err());
+        let playback = desktop.simulation.as_mut().unwrap();
+        for _ in 0..4 {
+            playback.single_step().unwrap();
+        }
+        assert_eq!(playback.completed_placements().len(), 1);
+        desktop.export_simulation(&output).unwrap();
+        assert!(desktop.export_simulation(&source).is_err());
+        assert!(desktop.export_simulation(&output).is_err());
+        assert_eq!(std::fs::read(&source).unwrap(), original);
+        assert_eq!(desktop.edits.len(), 1);
+        assert_eq!(desktop.job.as_ref().unwrap().1.pending().count(), 95);
+
+        let copy = load_job(output).unwrap();
+        assert!(copy.simulated);
+        assert!(!copy.placements[0].enabled);
+        let restarted = JobRun::new(&copy, &config).unwrap();
+        assert_eq!(restarted.total_placements(), 94);
+    }
 
     #[test]
     fn staging_can_be_reversed_without_creating_a_job_change() {
