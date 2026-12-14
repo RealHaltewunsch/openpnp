@@ -1,8 +1,10 @@
-use std::io;
+use std::fs::File;
+use std::io::{self, BufReader};
 use std::path::PathBuf;
 
-use anyhow::Result;
+use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand, ValueEnum};
+use openpnp::import::{self, BottomX, PartIds};
 use openpnp::job::load_job;
 use openpnp::machine::MachineConfiguration;
 use openpnp::simulation::simulate;
@@ -25,6 +27,27 @@ enum Command {
         #[arg(long)]
         config: PathBuf,
     },
+    /// Import CAD placements and write an OpenPnP board XML file to stdout.
+    Import {
+        input: PathBuf,
+        #[arg(long, value_enum)]
+        format: ImportFormat,
+        #[arg(long)]
+        name: String,
+        #[arg(long, default_value_t = 0.0)]
+        width_mm: f64,
+        #[arg(long, default_value_t = 0.0)]
+        height_mm: f64,
+        /// KiCad CSV coordinates are expressed in inches.
+        #[arg(long)]
+        inches: bool,
+        /// Preserve KiCad bottom X coordinates from an unmirrored export.
+        #[arg(long)]
+        unmirrored_bottom_x: bool,
+        /// Use the component value as the part ID.
+        #[arg(long)]
+        value_only: bool,
+    },
     /// Export nominal placement coordinates for an existing OpenPnP job.
     Plan {
         job: PathBuf,
@@ -42,6 +65,13 @@ enum Format {
     Json,
 }
 
+#[derive(Clone, Copy, PartialEq, ValueEnum)]
+enum ImportFormat {
+    KicadPos,
+    KicadCsv,
+    AltiumCsv,
+}
+
 fn main() -> Result<()> {
     match Cli::parse().command {
         Command::Inspect { job } => {
@@ -57,6 +87,51 @@ fn main() -> Result<()> {
             let result = simulate(&job, &config)?;
             serde_json::to_writer_pretty(io::stdout().lock(), &result)?;
             println!();
+        }
+        Command::Import {
+            input,
+            format,
+            name,
+            width_mm,
+            height_mm,
+            inches,
+            unmirrored_bottom_x,
+            value_only,
+        } => {
+            ensure!(
+                !inches || format == ImportFormat::KicadCsv,
+                "--inches applies to KiCad CSV"
+            );
+            ensure!(
+                !unmirrored_bottom_x || format != ImportFormat::AltiumCsv,
+                "--unmirrored-bottom-x applies to KiCad imports"
+            );
+            let reader = BufReader::new(
+                File::open(&input).with_context(|| format!("opening {}", input.display()))?,
+            );
+            let bottom_x = if unmirrored_bottom_x {
+                BottomX::Unmirrored
+            } else {
+                BottomX::Mirrored
+            };
+            let placements = match format {
+                ImportFormat::KicadPos => import::kicad_pos(reader, bottom_x),
+                ImportFormat::KicadCsv => import::kicad_csv(reader, inches, bottom_x),
+                ImportFormat::AltiumCsv => import::altium_csv(reader),
+            }
+            .with_context(|| format!("importing {}", input.display()))?;
+            let part_ids = if value_only {
+                PartIds::ValueOnly
+            } else {
+                PartIds::FootprintAndValue
+            };
+            import::write_board(
+                io::stdout().lock(),
+                &name,
+                [width_mm, height_mm],
+                &placements,
+                part_ids,
+            )?;
         }
         Command::Plan { job, format, all } => {
             let plan = load_job(job)?;

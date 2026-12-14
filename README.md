@@ -52,6 +52,19 @@ nominal placements and assumes every simulated pick succeeds.
 Live fiducial alignment, camera processing, motion control, and the desktop UI
 still run in Java.
 
+Import a KiCad position file as an OpenPnP board:
+
+```sh
+cargo run --locked -- import samples/kicad-example-F.Cu.pos \
+  --format kicad-pos --name Example --width-mm 150 --height-mm 90 > example.board.xml
+```
+
+Choose `kicad-csv` for KiCad CSV or `altium-csv` for Altium CSV. For KiCad
+exports with unmirrored bottom X coordinates, pass `--unmirrored-bottom-x`.
+Enter the PCB's actual dimensions for bottom-side job positioning. The default
+part ID is `footprint-value`. Use `--value-only` to match a library that uses
+values as IDs.
+
 ## Contributing
 
 ![Build Status](https://github.com/openpnp/openpnp/workflows/Build%20and%20Deploy%20OpenPnP/badge.svg)
