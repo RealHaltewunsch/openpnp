@@ -1,5 +1,6 @@
 use std::{
     cmp::Reverse,
+    collections::{BTreeMap, HashMap, HashSet},
     fmt::Write,
     fs,
     io::Write as _,
@@ -122,73 +123,83 @@ pub struct PlacementStateChange {
 /// is left on disk as read, and the edited document can be saved beside it.
 pub fn update_placement_xml(
     source: impl AsRef<Path>,
-    change: &PlacementStateChange,
+    changes: &[PlacementStateChange],
 ) -> Result<String> {
     let source = source.as_ref();
     ensure!(
-        change.enabled.is_some() || change.placed.is_some(),
-        "specify an enabled or placed state"
+        !changes.is_empty(),
+        "specify at least one placement state change"
     );
+
     let mut text =
         fs::read_to_string(source).with_context(|| format!("reading {}", source.display()))?;
     let doc = Document::parse(&text).with_context(|| format!("parsing {}", source.display()))?;
     let root = doc.root_element();
     ensure!(root.has_tag_name("openpnp-job"), "expected <openpnp-job>");
     let job = JobDefinition::parse(root)?;
-    let legacy_index = if change.placed.is_some() && xml::child(root, "root-panel").is_none() {
-        let id = if job.legacy_array.is_some() {
-            change
-                .board_id
-                .strip_prefix(&format!("Pnl1{ID_SEPARATOR}"))
-                .context("legacy array placement has no panel ID")?
-        } else {
-            &change.board_id
-        };
-        Some(
-            job.children
-                .iter()
-                .position(|instance| {
-                    instance.id == id && matches!(instance.kind, HolderKind::Board)
-                })
-                .context("legacy board location could not be resolved")?,
-        )
-    } else {
-        None
-    };
-    let plan = build_plan(source, job)?;
-    ensure!(
-        plan.placements
+    let legacy_ids: HashMap<_, _> = if xml::child(root, "root-panel").is_none() {
+        job.children
             .iter()
-            .any(|target| target.board_id == change.board_id
-                && target.placement_id == change.placement_id),
-        "unknown placement {} on {}",
-        change.placement_id,
-        change.board_id
-    );
+            .enumerate()
+            .filter(|(_, instance)| matches!(instance.kind, HolderKind::Board))
+            .map(|(index, instance)| {
+                let key = if job.legacy_array.is_some() {
+                    format!("Pnl1{ID_SEPARATOR}{}", instance.id)
+                } else {
+                    instance.id.clone()
+                };
+                (key, index)
+            })
+            .collect()
+    } else {
+        HashMap::new()
+    };
 
-    let key = format!("{}{ID_SEPARATOR}{}", change.board_id, change.placement_id);
-    let mut edits = Vec::new();
-    if let Some(value) = change.enabled {
-        edits.push(map_edit(&text, root, "enabled-state-map", &key, value)?);
-    }
-    if let Some(value) = change.placed {
-        edits.push(map_edit(&text, root, "placed-status-map", &key, value)?);
-        if let Some(index) = legacy_index {
-            let old_board = xml::elements(root, "board-locations")
-                .nth(index)
-                .context("legacy board location is missing")?;
-            if xml::child(old_board, "placed").is_some() {
-                edits.push(map_edit(
-                    &text,
-                    old_board,
-                    "placed",
-                    &change.placement_id,
-                    value,
-                )?);
+    let plan = build_plan(source, job)?;
+    let available: HashSet<_> = plan
+        .placements
+        .iter()
+        .map(|target| (target.board_id.as_str(), target.placement_id.as_str()))
+        .collect();
+    let mut enabled = BTreeMap::new();
+    let mut placed = BTreeMap::new();
+    let mut legacy_placed = BTreeMap::<_, BTreeMap<_, _>>::new();
+    for change in changes {
+        ensure!(
+            change.enabled.is_some() || change.placed.is_some(),
+            "specify an enabled or placed state"
+        );
+        ensure!(
+            available.contains(&(change.board_id.as_str(), change.placement_id.as_str())),
+            "unknown placement {} on {}",
+            change.placement_id,
+            change.board_id
+        );
+        let key = format!("{}{ID_SEPARATOR}{}", change.board_id, change.placement_id);
+        if let Some(value) = change.enabled {
+            enabled.insert(key.clone(), value);
+        }
+        if let Some(value) = change.placed {
+            placed.insert(key, value);
+            if let Some(index) = legacy_ids.get(&change.board_id) {
+                legacy_placed
+                    .entry(*index)
+                    .or_default()
+                    .insert(change.placement_id.clone(), value);
             }
         }
     }
 
+    let mut edits = Vec::new();
+    map_edits(&text, root, "enabled-state-map", enabled, &mut edits)?;
+    map_edits(&text, root, "placed-status-map", placed, &mut edits)?;
+    for (index, board) in xml::elements(root, "board-locations").enumerate() {
+        if let Some(changes) = legacy_placed.remove(&index) {
+            if xml::child(board, "placed").is_some() {
+                map_edits(&text, board, "placed", changes, &mut edits)?;
+            }
+        }
+    }
     edits.sort_by_key(|edit| Reverse(edit.range.start));
     for edit in edits {
         text.replace_range(edit.range, &edit.replacement);
@@ -199,7 +210,7 @@ pub fn update_placement_xml(
 pub fn write_edited_job(
     source: impl AsRef<Path>,
     output: impl AsRef<Path>,
-    change: &PlacementStateChange,
+    changes: &[PlacementStateChange],
 ) -> Result<()> {
     let source = source.as_ref();
     let output = output.as_ref();
@@ -207,7 +218,7 @@ pub fn write_edited_job(
         canonical_directory(source)? == canonical_directory(output)?,
         "save the edited job beside its source so relative board and panel references stay valid"
     );
-    let xml = update_placement_xml(source, change)?;
+    let xml = update_placement_xml(source, changes)?;
     write_new_job(output, xml.as_bytes())
 }
 
@@ -240,51 +251,64 @@ struct Edit {
     replacement: String,
 }
 
-fn map_edit(
+fn map_edits(
     text: &str,
     parent: Element<'_, '_>,
     name: &str,
-    key: &str,
-    value: bool,
-) -> Result<Edit> {
+    mut changes: BTreeMap<String, bool>,
+    edits: &mut Vec<Edit>,
+) -> Result<()> {
     let element = xml::child(parent, name);
     if let Some(map) = element {
-        let existing = map
-            .children()
-            .filter(|node| node.has_tag_name("entry"))
-            .find(|entry| xml::child(*entry, "string").and_then(|node| node.text()) == Some(key));
-        if let Some(existing) = existing {
-            let boolean = xml::child(existing, "boolean")
-                .with_context(|| format!("missing boolean value for {key}"))?;
-            return Ok(Edit {
-                range: boolean.range(),
-                replacement: format!("<boolean>{value}</boolean>"),
-            });
+        for entry in map.children().filter(|node| node.has_tag_name("entry")) {
+            let Some(key) = xml::child(entry, "string").and_then(|node| node.text()) else {
+                continue;
+            };
+            if let Some(value) = changes.remove(key) {
+                let boolean = xml::child(entry, "boolean")
+                    .with_context(|| format!("missing boolean value for {key}"))?;
+                edits.push(Edit {
+                    range: boolean.range(),
+                    replacement: format!("<boolean>{value}</boolean>"),
+                });
+            }
         }
     }
+    if changes.is_empty() {
+        return Ok(());
+    }
 
-    let key = xml::attribute_value(key)?;
-    let entry = format!("<entry><string>{key}</string><boolean>{value}</boolean></entry>");
-    if let Some(map) = element {
+    let mut entries = String::new();
+    for (key, value) in changes {
+        let key = xml::attribute_value(&key)?;
+        write!(
+            entries,
+            "<entry><string>{key}</string><boolean>{value}</boolean></entry>"
+        )?;
+    }
+    let edit = if let Some(map) = element {
         let range = map.range();
         let markup = &text[range.clone()];
         if let Some(start) = markup.strip_suffix("/>") {
-            return Ok(Edit {
+            Edit {
                 range,
-                replacement: format!("{start}>{entry}</{name}>"),
-            });
+                replacement: format!("{start}>{entries}</{name}>"),
+            }
+        } else {
+            let offset = range.start + markup.rfind("</").context("missing map closing tag")?;
+            Edit {
+                range: offset..offset,
+                replacement: entries,
+            }
         }
-        let offset = range.start + markup.rfind("</").context("missing map closing tag")?;
-        Ok(Edit {
-            range: offset..offset,
-            replacement: entry,
-        })
     } else {
         let range = parent.range();
         let offset = range.start + text[range].rfind("</").context("missing job closing tag")?;
-        Ok(Edit {
+        Edit {
             range: offset..offset,
-            replacement: format!("   <{name}>{entry}</{name}>\n"),
-        })
-    }
+            replacement: format!("   <{name}>{entries}</{name}>\n"),
+        }
+    };
+    edits.push(edit);
+    Ok(())
 }

@@ -32,12 +32,20 @@ fn creates_and_edits_an_openpnp_job_without_overwriting_its_source() {
     write_edited_job(
         &job,
         &output,
-        &PlacementStateChange {
-            board_id: "Brd1".into(),
-            placement_id: "R1".into(),
-            enabled: Some(false),
-            placed: Some(true),
-        },
+        &[
+            PlacementStateChange {
+                board_id: "Brd1".into(),
+                placement_id: "R1".into(),
+                enabled: Some(false),
+                placed: Some(true),
+            },
+            PlacementStateChange {
+                board_id: "Brd1".into(),
+                placement_id: "R8".into(),
+                enabled: Some(false),
+                placed: Some(true),
+            },
+        ],
     )
     .unwrap();
     assert_eq!(fs::read_to_string(&job).unwrap(), original);
@@ -48,7 +56,7 @@ fn creates_and_edits_an_openpnp_job_without_overwriting_its_source() {
         .find(|row| row.placement_id == "R1")
         .unwrap();
     assert!(!entry.enabled && entry.already_placed);
-    assert_eq!(plan.pending().count(), 11);
+    assert_eq!(plan.pending().count(), 10);
 }
 
 #[test]
@@ -63,12 +71,12 @@ fn updates_saved_legacy_array_status_in_both_serialized_locations() {
     write_edited_job(
         &job,
         &output,
-        &PlacementStateChange {
+        &[PlacementStateChange {
             board_id: "Pnl1⇒Brd[1,2]".into(),
             placement_id: "R13".into(),
             placed: Some(false),
             ..Default::default()
-        },
+        }],
     )
     .unwrap();
 

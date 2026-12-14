@@ -113,8 +113,11 @@ cargo run --locked --features desktop --bin openpnp-desktop -- \
 Open another job from the toolbar or drop its XML file into the window.
 The preview shows nominal placement positions, rectangular board bounds and
 available fiducials. Scroll to zoom, drag to pan, and click a placement to
-inspect its coordinates. Live camera processing, machine setup, and hardware
-control are still provided by the Java application.
+inspect its coordinates and change its enabled or placed state. Use **Job → Save
+copy…** to save those edits or **Job → Simulate…** to inspect the feed, pick,
+and place sequence against an existing OpenPnP configuration folder. Live
+camera processing, machine setup, and hardware control are still provided by
+the Java application.
 
 With the existing Python vision service running, the Rust client can report
 model status and run a vision task on a saved PNG camera frame:

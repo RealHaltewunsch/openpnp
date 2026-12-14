@@ -454,12 +454,12 @@ fn main() -> Result<()> {
             write_edited_job(
                 job,
                 output,
-                &PlacementStateChange {
+                &[PlacementStateChange {
                     board_id: board,
                     placement_id: placement,
                     enabled,
                     placed,
-                },
+                }],
             )?;
         }
         Command::Plan {
