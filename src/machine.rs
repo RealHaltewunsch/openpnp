@@ -5,13 +5,14 @@ use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
 
+use crate::feeder::Feeder;
 use crate::xml::{self, Element};
 
 #[derive(Debug)]
 pub struct MachineConfiguration {
     pub(crate) parts: HashMap<String, String>,
     pub(crate) packages: HashMap<String, HashSet<String>>,
-    pub(crate) feeders: HashMap<String, String>,
+    pub(crate) feeders: HashMap<String, Vec<Feeder>>,
     pub(crate) nozzles: Vec<Nozzle>,
 }
 
@@ -70,18 +71,17 @@ impl MachineConfiguration {
     }
 }
 
-fn feeders(machine: Element<'_, '_>) -> Result<HashMap<String, String>> {
-    let mut feeders = HashMap::new();
+fn feeders(machine: Element<'_, '_>) -> Result<HashMap<String, Vec<Feeder>>> {
+    let mut feeders: HashMap<String, Vec<Feeder>> = HashMap::new();
     let mut ids = HashSet::new();
     for feeder in xml::elements(machine, "feeders") {
         let id = xml::required(feeder, "id")?;
         ensure!(ids.insert(id), "duplicate feeder ID {id:?}");
         if xml::bool_attr(feeder, "enabled", false)? {
             if let Some(part) = feeder.attribute("part-id").filter(|part| !part.is_empty()) {
-                // OpenPnP initially selects the first enabled feeder for each part.
-                feeders
-                    .entry(part.to_owned())
-                    .or_insert_with(|| id.to_owned());
+                let definition =
+                    Feeder::parse(feeder, id).with_context(|| format!("feeder {id}"))?;
+                feeders.entry(part.to_owned()).or_default().push(definition);
             }
         }
     }

@@ -1,0 +1,447 @@
+//! G-code move templates and confirmed command exchange.
+
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    io::{BufRead, BufReader, Read, Write},
+    path::Path,
+};
+
+use anyhow::{Context, Result, bail, ensure};
+use regex::Regex;
+use serde::Serialize;
+
+use crate::{
+    motion::{AxisCoordinate, AxisUnit},
+    xml::{self, Element},
+};
+
+#[derive(Debug)]
+pub struct GcodeConfiguration {
+    drivers: BTreeMap<String, Driver>,
+    nozzles: HashMap<String, String>,
+}
+
+#[derive(Debug)]
+struct Driver {
+    unit_mm: f64,
+    using_letter_variables: bool,
+    max_feed_rate: f64,
+    remove_comments: bool,
+    commands: Vec<Command>,
+}
+
+#[derive(Debug)]
+struct Command {
+    kind: String,
+    mount_id: Option<String>,
+    lines: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct DriverMove {
+    pub driver_id: String,
+    pub commands: Vec<String>,
+}
+
+impl GcodeConfiguration {
+    pub fn load(machine_xml: impl AsRef<Path>) -> Result<Self> {
+        xml::read(machine_xml.as_ref(), "openpnp-machine", |root| {
+            let machine = xml::child(root, "machine").context("missing <machine> element")?;
+            let mut drivers = BTreeMap::new();
+            for node in xml::elements(machine, "drivers") {
+                let class = node
+                    .attribute("class")
+                    .and_then(|name| name.rsplit('.').next());
+                if !matches!(class, Some("GcodeDriver" | "GcodeAsyncDriver")) {
+                    continue;
+                }
+                let id = xml::required(node, "id")?;
+                let driver =
+                    Driver::parse(node).with_context(|| format!("reading G-code driver {id}"))?;
+                ensure!(
+                    drivers.insert(id.into(), driver).is_none(),
+                    "duplicate driver {id}"
+                );
+            }
+            let mut nozzles = HashMap::new();
+            for head in xml::elements(machine, "heads") {
+                for nozzle in xml::elements(head, "nozzles") {
+                    let id = xml::required(nozzle, "id")?;
+                    let name = nozzle.attribute("name").unwrap_or(id);
+                    ensure!(
+                        nozzles.insert(id.into(), name.into()).is_none(),
+                        "duplicate nozzle {id}"
+                    );
+                }
+            }
+            Ok(Self { drivers, nozzles })
+        })
+    }
+
+    /// Expand the saved move template for each driver receiving a coordinate.
+    pub fn preview_absolute_move(
+        &self,
+        nozzle_id: &str,
+        coordinates: &[AxisCoordinate],
+        feed_mm_per_min: f64,
+    ) -> Result<Vec<DriverMove>> {
+        ensure!(
+            feed_mm_per_min.is_finite() && feed_mm_per_min > 0.0,
+            "feed rate must be finite and positive"
+        );
+        let name = self
+            .nozzles
+            .get(nozzle_id)
+            .with_context(|| format!("unknown nozzle {nozzle_id:?}"))?;
+        let mut grouped = BTreeMap::<&str, Vec<_>>::new();
+        for axis in coordinates {
+            if let Some(id) = axis.driver_id.as_deref() {
+                grouped.entry(id).or_default().push(axis);
+            }
+        }
+        ensure!(!grouped.is_empty(), "move has no controller coordinates");
+        grouped
+            .into_iter()
+            .map(|(id, axes)| {
+                let driver = self
+                    .drivers
+                    .get(id)
+                    .with_context(|| format!("missing or unsupported G-code driver {id:?}"))?;
+                let commands = driver
+                    .preview(nozzle_id, name, &axes, feed_mm_per_min)
+                    .with_context(|| format!("move for driver {id}"))?;
+                Ok(DriverMove {
+                    driver_id: id.into(),
+                    commands,
+                })
+            })
+            .collect()
+    }
+
+    /// Compile the controller acknowledgement and error patterns from a saved driver.
+    pub fn response_patterns(&self, driver_id: &str) -> Result<ResponsePatterns> {
+        let driver = self
+            .drivers
+            .get(driver_id)
+            .with_context(|| format!("unknown driver {driver_id:?}"))?;
+        let confirm = driver
+            .command("COMMAND_CONFIRM_REGEX", "")
+            .context("missing COMMAND_CONFIRM_REGEX")?
+            .lines
+            .join("\n");
+        let error = driver
+            .command("COMMAND_ERROR_REGEX", "")
+            .map(|command| command.lines.join("\n"));
+        ResponsePatterns::new(&confirm, error.as_deref())
+    }
+}
+
+impl Driver {
+    fn parse(node: Element<'_, '_>) -> Result<Self> {
+        let mut commands = Vec::new();
+        let mut seen = HashSet::new();
+        for command in node.children().filter(|node| node.has_tag_name("command")) {
+            let kind = xml::required(command, "type")?;
+            let mount_id = command.attribute("head-mountable-id");
+            ensure!(
+                seen.insert((kind, mount_id)),
+                "duplicate {kind} for {mount_id:?}"
+            );
+            let lines = command
+                .children()
+                .filter(|node| node.has_tag_name("text"))
+                .filter_map(|node| node.text())
+                .map(str::to_owned)
+                .collect();
+            commands.push(Command {
+                kind: kind.into(),
+                mount_id: mount_id.map(str::to_owned),
+                lines,
+            });
+        }
+        Ok(Self {
+            unit_mm: xml::mm_per_unit(node.attribute("units").unwrap_or("Millimeters"))?,
+            using_letter_variables: xml::bool_attr(node, "using-letter-variables", true)?,
+            max_feed_rate: xml::number_attr(node, "max-feed-rate", 0.0)?,
+            remove_comments: xml::bool_attr(node, "remove-comments", false)?,
+            commands,
+        })
+    }
+
+    fn command(&self, kind: &str, mount: &str) -> Option<&Command> {
+        self.commands
+            .iter()
+            .find(|c| c.kind == kind && c.mount_id.as_deref() == Some(mount))
+            .or_else(|| {
+                self.commands
+                    .iter()
+                    .find(|c| c.kind == kind && matches!(c.mount_id.as_deref(), None | Some("*")))
+            })
+    }
+
+    fn preview(
+        &self,
+        nozzle_id: &str,
+        nozzle_name: &str,
+        axes: &[&AxisCoordinate],
+        feed: f64,
+    ) -> Result<Vec<String>> {
+        let template = self
+            .command("MOVE_TO_COMMAND", nozzle_id)
+            .context("missing MOVE_TO_COMMAND")?;
+        let mut rate = feed / self.unit_mm;
+        if self.max_feed_rate > 0.0 {
+            rate = rate.min(self.max_feed_rate);
+        }
+        let mut vars = HashMap::from([
+            ("Id".to_owned(), Value::Text(nozzle_id)),
+            ("Name".to_owned(), Value::Text(nozzle_name)),
+            ("FeedRate".to_owned(), Value::Number(rate)),
+            ("FeedRateF".to_owned(), Value::Number(rate)),
+        ]);
+        let mut axis_keys = HashSet::new();
+        for axis in axes {
+            let letter = axis
+                .letter
+                .as_deref()
+                .context("controller axis has no letter")?;
+            let key = if self.using_letter_variables {
+                letter
+            } else {
+                axis.axis_type.variable()
+            };
+            ensure!(
+                axis_keys.insert(key.to_owned()),
+                "more than one axis bound to {key}"
+            );
+            let coordinate = match axis.unit {
+                AxisUnit::Millimeters => axis.coordinate / self.unit_mm,
+                AxisUnit::Degrees => axis.coordinate,
+            };
+            vars.insert(key.to_owned(), Value::Number(coordinate));
+            vars.insert(format!("{key}F"), Value::Number(coordinate));
+            vars.insert(format!("{key}L"), Value::Text(letter));
+        }
+        let mut lines = Vec::new();
+        let mut used = HashSet::new();
+        for line in template.lines.iter().flat_map(|text| text.lines()) {
+            let line = if self.remove_comments {
+                line.split_once(';').map_or(line, |(code, _)| code)
+            } else {
+                line
+            };
+            let code = expand(line, &vars, &mut used)?;
+            let code = code.trim();
+            if !code.is_empty() {
+                lines.push(code.to_owned());
+            }
+        }
+        for axis in axis_keys {
+            ensure!(
+                used.contains(&axis) || used.contains(&format!("{axis}F")),
+                "move template omits the coordinate for {axis}"
+            );
+        }
+        ensure!(!lines.is_empty(), "move template produced no commands");
+        Ok(lines)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Value<'a> {
+    Text(&'a str),
+    Number(f64),
+}
+
+fn expand(
+    template: &str,
+    variables: &HashMap<String, Value<'_>>,
+    used: &mut HashSet<String>,
+) -> Result<String> {
+    let mut buffer = String::new();
+    let mut rest = template;
+    while let Some((prefix, marker)) = rest.split_once('{') {
+        buffer.push_str(prefix);
+        let (token, tail) = marker
+            .split_once('}')
+            .context("unclosed G-code template variable")?;
+        let (name, format) = token.split_once(':').unwrap_or((token, "%s"));
+        if let Some(value) = variables.get(name) {
+            buffer.push_str(&format_value(*value, format)?);
+            used.insert(name.to_owned());
+        } else {
+            ensure!(
+                is_optional(name),
+                "unsupported G-code move variable {{{name}}}"
+            );
+        }
+        rest = tail;
+    }
+    buffer.push_str(rest);
+    Ok(buffer)
+}
+
+fn is_optional(name: &str) -> bool {
+    if matches!(name, "Acceleration" | "AccelerationF" | "Jerk" | "JerkF") {
+        return true;
+    }
+    let axis = name.trim_end_matches(['F', 'L']);
+    matches!(axis, "X" | "Y" | "Z" | "Rotation")
+        || (axis.len() == 1 && axis.bytes().all(|c| c.is_ascii_uppercase()))
+}
+
+fn format_value(value: Value<'_>, format: &str) -> Result<String> {
+    if !format.contains('%') {
+        return Ok(format.to_owned());
+    }
+    let (prefix, specifier) = format.split_once('%').unwrap();
+    let (kind, end) = specifier
+        .char_indices()
+        .find(|(_, ch)| matches!(ch, 's' | 'f'))
+        .map(|(index, ch)| (&specifier[..=index], ch))
+        .context("unsupported G-code format specifier")?;
+    let suffix = &specifier[kind.len()..];
+    ensure!(
+        !suffix.contains('%'),
+        "multiple replacements in one G-code format"
+    );
+    let formatted = match (value, kind, end) {
+        (Value::Text(text), "s", _) => text.to_owned(),
+        (Value::Number(number), "s", _) => number.to_string(),
+        (Value::Number(number), "f", _) => format!("{number:.6}"),
+        (Value::Number(number), precision, 'f') => {
+            let decimals = precision
+                .strip_prefix('.')
+                .and_then(|p| p.strip_suffix('f'))
+                .context("unsupported numeric G-code format")?
+                .parse::<usize>()?;
+            ensure!(decimals <= 15, "invalid G-code numeric precision");
+            format!("{number:.decimals$}")
+        }
+        _ => bail!("unsupported G-code format %{kind}"),
+    };
+    Ok(format!("{prefix}{formatted}{suffix}")
+        .replace("<((", "{")
+        .replace("))>", "}"))
+}
+
+#[derive(Debug)]
+pub struct ResponsePatterns {
+    confirmation: Regex,
+    error: Option<Regex>,
+}
+
+impl ResponsePatterns {
+    pub fn new(confirmation: &str, error: Option<&str>) -> Result<Self> {
+        fn exact(pattern: &str) -> Result<Regex> {
+            ensure!(!pattern.is_empty(), "empty controller response pattern");
+            Regex::new(&format!(r"\A(?:{pattern})\z"))
+                .context("invalid controller response pattern")
+        }
+        Ok(Self {
+            confirmation: exact(confirmation)?,
+            error: error.map(exact).transpose()?,
+        })
+    }
+}
+
+/// A confirmed, synchronous command stream. The supplied transport owns its
+/// read and write deadlines. Failed exchanges invalidate the session.
+pub struct CommandSession<T> {
+    transport: BufReader<T>,
+    patterns: ResponsePatterns,
+    line_ending: LineEnding,
+    usable: bool,
+}
+
+#[derive(Clone, Copy)]
+pub enum LineEnding {
+    Cr,
+    Lf,
+    CrLf,
+}
+
+impl LineEnding {
+    fn bytes(self) -> &'static [u8] {
+        match self {
+            Self::Cr => b"\r",
+            Self::Lf => b"\n",
+            Self::CrLf => b"\r\n",
+        }
+    }
+}
+
+impl<T: Read + Write> CommandSession<T> {
+    pub fn new(transport: T, patterns: ResponsePatterns, line_ending: LineEnding) -> Self {
+        Self {
+            transport: BufReader::new(transport),
+            patterns,
+            line_ending,
+            usable: true,
+        }
+    }
+
+    /// Wait for confirmation and return intermediate lines, for example position reports.
+    pub fn send(&mut self, command: &str) -> Result<Vec<String>> {
+        ensure!(
+            self.usable,
+            "command session needs a new connection after a failed exchange"
+        );
+        ensure!(
+            !command.is_empty() && !command.contains(['\n', '\r', '\0']),
+            "expected one controller command"
+        );
+        self.usable = false;
+        let writer = self.transport.get_mut();
+        writer
+            .write_all(command.as_bytes())
+            .context("sending controller command")?;
+        writer.write_all(self.line_ending.bytes())?;
+        writer.flush()?;
+
+        let mut messages = Vec::new();
+        for _ in 0..1024 {
+            let line = read_line(&mut self.transport)?;
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            ensure!(
+                !self
+                    .patterns
+                    .error
+                    .as_ref()
+                    .is_some_and(|pattern| pattern.is_match(line)),
+                "controller reported {line:?}"
+            );
+            if self.patterns.confirmation.is_match(line) {
+                self.usable = true;
+                return Ok(messages);
+            }
+            messages.push(line.to_owned());
+        }
+        bail!("controller did not confirm the command");
+    }
+}
+
+fn read_line(reader: &mut impl BufRead) -> Result<String> {
+    let mut line = Vec::new();
+    loop {
+        let chunk = reader.fill_buf().context("reading controller response")?;
+        ensure!(
+            !chunk.is_empty(),
+            "controller disconnected before confirming"
+        );
+        let ending = chunk.iter().position(|byte| matches!(byte, b'\r' | b'\n'));
+        let bytes = ending.unwrap_or(chunk.len());
+        ensure!(
+            line.len() + bytes <= 4096,
+            "controller response line exceeds 4096 bytes"
+        );
+        line.extend_from_slice(&chunk[..bytes]);
+        reader.consume(bytes + usize::from(ending.is_some()));
+        if ending.is_some() {
+            return String::from_utf8(line).context("controller response is not UTF-8");
+        }
+    }
+}

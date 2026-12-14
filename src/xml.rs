@@ -92,6 +92,25 @@ pub(crate) fn length_mm(parent: Element<'_, '_>, element: &str) -> Result<f64> {
     coordinate(node, "value", mm_per_unit(required(node, "units")?)?)
 }
 
+pub(crate) fn length_mm_or(parent: Element<'_, '_>, element: &str, default: f64) -> Result<f64> {
+    if child(parent, element).is_some() {
+        length_mm(parent, element)
+    } else {
+        Ok(default)
+    }
+}
+
+pub(crate) fn number_attr(node: Element<'_, '_>, name: &str, default: f64) -> Result<f64> {
+    let value = node
+        .attribute(name)
+        .map(str::parse::<f64>)
+        .transpose()
+        .with_context(|| format!("invalid {name}"))?
+        .unwrap_or(default);
+    ensure!(value.is_finite(), "non-finite {name}");
+    Ok(value)
+}
+
 pub(crate) fn mm_per_unit(unit: &str) -> Result<f64> {
     match unit {
         "Meters" => Ok(1_000.0),

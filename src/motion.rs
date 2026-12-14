@@ -37,6 +37,7 @@ pub struct AxisCoordinate {
     pub driver_id: Option<String>,
     pub letter: Option<String>,
     pub unit: AxisUnit,
+    pub axis_type: AxisType,
     pub coordinate: f64,
 }
 
@@ -47,11 +48,37 @@ pub enum AxisUnit {
     Degrees,
 }
 
+#[derive(Clone, Copy, Debug, Serialize)]
+pub enum AxisType {
+    X,
+    Y,
+    Z,
+    Rotation,
+}
+
+impl AxisType {
+    pub(crate) fn variable(self) -> &'static str {
+        match self {
+            Self::X => "X",
+            Self::Y => "Y",
+            Self::Z => "Z",
+            Self::Rotation => "Rotation",
+        }
+    }
+
+    fn unit(self) -> AxisUnit {
+        match self {
+            Self::Rotation => AxisUnit::Degrees,
+            _ => AxisUnit::Millimeters,
+        }
+    }
+}
+
 #[derive(Debug)]
 struct Axis {
     kind: AxisKind,
     name: String,
-    unit: AxisUnit,
+    axis_type: AxisType,
 }
 
 #[derive(Debug)]
@@ -276,9 +303,11 @@ impl Axis {
             .rsplit('.')
             .next()
             .unwrap_or_default();
-        let unit = match xml::required(node, "type")? {
-            "Rotation" => AxisUnit::Degrees,
-            "X" | "Y" | "Z" => AxisUnit::Millimeters,
+        let axis_type = match xml::required(node, "type")? {
+            "X" => AxisType::X,
+            "Y" => AxisType::Y,
+            "Z" => AxisType::Z,
+            "Rotation" => AxisType::Rotation,
             kind => bail!("unknown axis type {kind:?}"),
         };
         let kind = match class {
@@ -298,10 +327,10 @@ impl Axis {
             }
             "ReferenceVirtualAxis" => AxisKind::Virtual,
             "ReferenceMappedAxis" => {
-                let input_0 = length_or(node, "map-input-0", 0.0)?;
-                let input_1 = length_or(node, "map-input-1", 1.0)?;
-                let output_0 = length_or(node, "map-output-0", 0.0)?;
-                let output_1 = length_or(node, "map-output-1", 1.0)?;
+                let input_0 = xml::length_mm_or(node, "map-input-0", 0.0)?;
+                let input_1 = xml::length_mm_or(node, "map-input-1", 1.0)?;
+                let output_0 = xml::length_mm_or(node, "map-output-0", 0.0)?;
+                let output_1 = xml::length_mm_or(node, "map-output-1", 1.0)?;
                 let scale = (output_1 - output_0) / (input_1 - input_0);
                 ensure!(scale.is_finite() && scale != 0.0, "degenerate mapped axis");
                 AxisKind::Linear {
@@ -332,7 +361,7 @@ impl Axis {
         Ok(Self {
             kind,
             name: node.attribute("name").unwrap_or(id).to_owned(),
-            unit,
+            axis_type,
         })
     }
 
@@ -363,7 +392,8 @@ impl Axis {
             name: self.name.clone(),
             driver_id,
             letter,
-            unit: self.unit,
+            unit: self.axis_type.unit(),
+            axis_type: self.axis_type,
             coordinate,
         })
     }
@@ -432,14 +462,6 @@ fn enabled_distance(node: Element<'_, '_>, attribute: &str, child: &str) -> Resu
     xml::bool_attr(node, attribute, false)?
         .then(|| xml::length_mm(node, child))
         .transpose()
-}
-
-fn length_or(node: Element<'_, '_>, element: &str, default: f64) -> Result<f64> {
-    if xml::child(node, element).is_some() {
-        xml::length_mm(node, element)
-    } else {
-        Ok(default)
-    }
 }
 
 fn pose_array(pose: Pose) -> [f64; 4] {

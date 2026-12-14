@@ -1,8 +1,11 @@
 //! Offline pick-and-place sequence using saved part, feeder and nozzle declarations.
 
-use anyhow::{Context, Result};
+use std::collections::HashMap;
+
+use anyhow::{Context, Result, bail};
 use serde::Serialize;
 
+use crate::feeder::{Cursor, FeedSlot};
 use crate::geometry::Pose;
 use crate::job::{JobPlan, PlacementTarget};
 use crate::machine::MachineConfiguration;
@@ -28,11 +31,15 @@ pub enum Operation<'a> {
     Feed {
         feeder_id: &'a str,
         part_id: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pocket: Option<u64>,
     },
     Pick {
         nozzle_id: &'a str,
         feeder_id: &'a str,
         part_id: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        nominal_pose: Option<Pose>,
     },
     Place {
         nozzle_id: &'a str,
@@ -50,6 +57,7 @@ pub fn simulate<'a>(job: &'a JobPlan, config: &'a MachineConfiguration) -> Resul
 
     let mut state = SimulationState {
         config,
+        feeder_cursors: HashMap::new(),
         loaded: config
             .nozzles
             .iter()
@@ -72,6 +80,7 @@ pub fn simulate<'a>(job: &'a JobPlan, config: &'a MachineConfiguration) -> Resul
 
 struct SimulationState<'a> {
     config: &'a MachineConfiguration,
+    feeder_cursors: HashMap<&'a str, Cursor>,
     loaded: Vec<Option<&'a str>>,
     result: Simulation<'a>,
 }
@@ -89,11 +98,7 @@ impl<'a> SimulationState<'a> {
             .packages
             .get(package_id)
             .with_context(|| format!("unknown package {package_id:?} for {part_id:?}"))?;
-        let feeder_id = self
-            .config
-            .feeders
-            .get(part_id)
-            .with_context(|| format!("no enabled feeder for {part_id:?}"))?;
+        let (feeder_id, slot) = self.feed(part_id)?;
 
         let loaded = self
             .loaded
@@ -138,11 +143,16 @@ impl<'a> SimulationState<'a> {
 
         let nozzle_id = &self.config.nozzles[index].id;
         self.result.operations.extend([
-            Operation::Feed { feeder_id, part_id },
+            Operation::Feed {
+                feeder_id,
+                part_id,
+                pocket: slot.pocket,
+            },
             Operation::Pick {
                 nozzle_id,
                 feeder_id,
                 part_id,
+                nominal_pose: slot.pick_pose,
             },
             Operation::Place {
                 nozzle_id,
@@ -153,5 +163,26 @@ impl<'a> SimulationState<'a> {
         ]);
         self.result.placements += 1;
         Ok(())
+    }
+
+    fn feed(&mut self, part: &str) -> Result<(&'a str, FeedSlot)> {
+        let feeders = self
+            .config
+            .feeders
+            .get(part)
+            .with_context(|| format!("no enabled feeder for {part:?}"))?;
+        for feeder in feeders {
+            let cursor = self
+                .feeder_cursors
+                .entry(&feeder.id)
+                .or_insert_with(|| feeder.cursor());
+            if let Some(slot) = feeder
+                .feed(cursor)
+                .with_context(|| format!("feeding {}", feeder.id))?
+            {
+                return Ok((&feeder.id, slot));
+            }
+        }
+        bail!("all enabled feeders for {part:?} are empty")
     }
 }

@@ -60,7 +60,10 @@ cargo run --locked -- simulate \
 The simulator reads `parts.xml`, `packages.xml` and `machine.xml`. It selects
 an enabled feeder, a nozzle on the default head, and a compatible tip, then
 writes the logical feed, pick and place sequence as JSON. It uses saved
-nominal placements and assumes every simulated pick succeeds.
+nominal placements and assumes every simulated pick succeeds. Fixed feeders
+provide their saved pick coordinates. Strip and tray feeders advance their
+pocket counters in memory, and the simulator selects the next enabled feeder
+when a tray or strip reaches its configured capacity.
 
 To inspect a requested nozzle position in controller coordinates, use the saved
 `machine.xml`. The conversion handles controller axes, virtual axes, mapped
@@ -70,6 +73,10 @@ axes, affine transforms, static head offsets and configured soft limits.
 cargo run --locked -- axes src/test/resources/config/SampleJobTest/machine.xml \
   --nozzle N1 --x-mm 150 --y-mm 60 --z-mm -10 --rotation-deg 25
 ```
+
+Add `--gcode-feed-mm-per-min 600` to preview the configured G-code move
+template for each controller. This command displays the generated lines without
+opening a controller connection.
 
 Import a KiCad position file as an OpenPnP board:
 

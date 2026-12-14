@@ -6,6 +6,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand, ValueEnum};
 use openpnp::alignment::{Alignment, read_measurements};
+use openpnp::gcode::GcodeConfiguration;
 use openpnp::geometry::Pose;
 use openpnp::import::{self, BottomX, PartIds};
 use openpnp::job::load_job;
@@ -75,6 +76,9 @@ enum Command {
         z_mm: f64,
         #[arg(long, default_value_t = 0.0, allow_negative_numbers = true)]
         rotation_deg: f64,
+        /// Preview the saved G-code move template at this feed rate in mm/min.
+        #[arg(long)]
+        gcode_feed_mm_per_min: Option<f64>,
     },
     /// Export nominal fiducial coordinates as a measurement CSV template.
     Fiducials { job: PathBuf },
@@ -213,8 +217,9 @@ fn main() -> Result<()> {
             y_mm,
             z_mm,
             rotation_deg,
+            gcode_feed_mm_per_min,
         } => {
-            let kinematics = Kinematics::load(machine)?;
+            let kinematics = Kinematics::load(&machine)?;
             let target = Pose {
                 x_mm,
                 y_mm,
@@ -222,7 +227,14 @@ fn main() -> Result<()> {
                 rotation_deg,
             };
             let coordinates = kinematics.raw_from_nozzle(&nozzle, target)?;
-            serde_json::to_writer_pretty(io::stdout().lock(), &coordinates)?;
+            let writer = io::stdout().lock();
+            if let Some(rate) = gcode_feed_mm_per_min {
+                let config = GcodeConfiguration::load(machine)?;
+                let commands = config.preview_absolute_move(&nozzle, &coordinates, rate)?;
+                serde_json::to_writer_pretty(writer, &commands)?;
+            } else {
+                serde_json::to_writer_pretty(writer, &coordinates)?;
+            }
             println!();
         }
         Command::Fiducials { job } => {

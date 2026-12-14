@@ -26,7 +26,8 @@ fn simulates_all_placements_in_the_reference_machine_fixture() {
             },
             Operation::Feed {
                 feeder_id: "f0805-1k",
-                part_id: "R0805-1K"
+                part_id: "R0805-1K",
+                ..
             },
             Operation::Pick {
                 nozzle_id: "N1",
