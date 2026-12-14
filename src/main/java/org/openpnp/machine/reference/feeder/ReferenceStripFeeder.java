@@ -21,7 +21,12 @@ package org.openpnp.machine.reference.feeder;
 
 
 
+import java.awt.image.BufferedImage;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
 import java.util.List;
+import java.util.stream.Collectors;
 
 import javax.swing.Action;
 
@@ -36,6 +41,7 @@ import org.openpnp.model.Length;
 import org.openpnp.model.LengthUnit;
 import org.openpnp.model.Location;
 import org.openpnp.model.Point;
+import org.openpnp.model.Part;
 import org.openpnp.spi.Camera;
 import org.openpnp.spi.Nozzle;
 import org.openpnp.spi.Head;
@@ -214,52 +220,213 @@ public class ReferenceStripFeeder extends ReferenceFeeder {
         }
         // Find the location of the part linearly along the tape
         Location[] lineLocations = getIdealLineLocations();
-        // 20160608 - ldpgh/lutz_dd
-        // partPichtAdjusted:double ... match prev. partPitch.getValue()
-        // partPitchAdjusted is the euclidian distance of ReferenceHole and NextHole and divided by
-        // the amount of part locations in between. This Part count is derived from the distance
-        // and the given partPitch in GUI and afterwards rounded to the next integer value.
-        // partPitch/partPitchAdjusted limitation
-        // It's the P1 value according to EIA-481-C, October 2003, pg. 9, 11, 13
-        // Accuracy variations as specified in the document are not taken into account!
+        // The second reference can be several transport holes away. Count the nominal
+        // sprocket intervals to measure the actual hole pitch, then scale the configured part pitch.
         double partPitchAdjusted = lineLocations[0].getLinearDistanceTo(lineLocations[1]);
-        double holeCount = (Math.round(partPitchAdjusted / holePitch.getValue()));
+        double holePitchInLocationUnits = holePitch.convertToUnits(lineLocations[0].getUnits()).getValue();
+        double partPitchInLocationUnits = partPitch.convertToUnits(lineLocations[0].getUnits()).getValue();
+        long holeCount = Math.round(partPitchAdjusted / holePitchInLocationUnits);
 
         // if the two points are at least 1 hole apart, we can compute the adjusted pitch. 
         // otherwise use the un-adjusted holePitch (and avoid a divide by zero).  The second 
         // case means the feeder is set up incorrectly but has been tested to behave in a 
         // reasonable way, even if the two points are coincident
         if (holeCount > 0) {
-            partPitchAdjusted = partPitch.getValue() / holePitch.getValue() * partPitchAdjusted / holeCount;
+            partPitchAdjusted = partPitchInLocationUnits / holePitchInLocationUnits * partPitchAdjusted / holeCount;
         } else {
-            partPitchAdjusted = holePitch.getValue();
+            partPitchAdjusted = holePitchInLocationUnits;
         }
         	
         Location l = Utils2D.getPointAlongLine(lineLocations[0], lineLocations[1],
-                new Length((feedCount - 1) * partPitchAdjusted, partPitch.getUnits()));
-        // Create the offsets that are required to go from a reference hole
-        // to the part in the tape
-        Length x = getHoleToPartLateral().convertToUnits(l.getUnits());
-        Length y = referenceHoleToPartLinear.convertToUnits(l.getUnits());
-        Point p = new Point(x.getValue(), y.getValue());
+                new Length((feedCount - 1) * partPitchAdjusted, lineLocations[0].getUnits()));
+        return offsetFromHole(l, lineLocations[1], lineLocations[0], getHoleToPartLateral(),
+                referenceHoleToPartLinear, getLocation().getRotation());
+    }
 
-        // Determine the angle that the tape is at. For historical reasons, our local coordinates are
-        // rotated -90° (vertical tape with sprocket holes left). 
-        double angle = Utils2D.getAngleFromPoint(lineLocations[1], lineLocations[0]) - 90;
-        // Rotate the part offsets by the angle to move it into the right
-        // coordinate space
-        p = Utils2D.rotatePoint(p, angle);
-        // And add the offset to the location we calculated previously
-        l = l.add(new Location(l.getUnits(), p.x, p.y, 0, 0));
-        // Add in the angle of the tape plus the angle of the part in the tape
-        // so that the part is picked at the right angle
-        if (isStandardEia481()) {
-            // Angle with the sprocket holes on top, as per the EIA-481-C industry standard.  
-            angle += 90;
+    private Location offsetFromHole(Location hole, Location forward, Location reference,
+            Length lateral, Length linear, double rotation) {
+        double angle = Utils2D.getAngleFromPoint(forward, reference) - 90;
+        Point offset = Utils2D.rotatePoint(new Point(lateral.convertToUnits(hole.getUnits()).getValue(),
+                linear.convertToUnits(hole.getUnits()).getValue()), angle);
+        Location pick = hole.add(new Location(hole.getUnits(), offset.x, offset.y, 0, 0));
+        return pick.derive(null, null, null, angle + (isStandardEia481() ? 90 : 0) + rotation);
+    }
+
+    private static double mm(Length length) {
+        return length.convertToUnits(LengthUnit.Millimeters).getValue();
+    }
+
+    private StripTapeHoleDetector.Row findHoleRow(BufferedImage image, Location upp, Point expected,
+            double lateral, double tolerance) {
+        return StripTapeHoleDetector.detect(image, upp.getX(), upp.getY(), mm(getHoleDiameter()),
+                mm(getHolePitch()), new org.opencv.core.Point(expected.x, expected.y), lateral, tolerance);
+    }
+
+    private static Location holeLocation(Location center, Location upp, BufferedImage image,
+            org.opencv.core.Point metricPoint) {
+        return center.add(new Location(LengthUnit.Millimeters, metricPoint.x - image.getWidth() / 2 * upp.getX(),
+                image.getHeight() / 2 * upp.getY() - metricPoint.y, 0, 0));
+    }
+
+    public List<Location> findSetupHoles(Camera camera, BufferedImage image, Length width) {
+        double lateral = mm(width) / 2 - 0.5;
+        Location upp = camera.getUnitsPerPixelAtZ().convertToUnits(LengthUnit.Millimeters);
+        StripTapeHoleDetector.Row row = findHoleRow(image, upp,
+                new Point(image.getWidth() / 2.0, image.getHeight() / 2.0), lateral, 1.75);
+        if (row == null) {
+            return Collections.emptyList();
         }
-        l = l.derive(null, null, null, angle + getLocation().getRotation());
+        Location center = camera.getLocation();
+        return row.holes.stream().map(point -> holeLocation(center, upp, image, point))
+                .sorted(Comparator.comparingDouble(center::getLinearDistanceTo)).collect(Collectors.toList());
+    }
 
-        return l;
+    public static final class AutoSetupResult {
+        public final Location reference;
+        public final Location last;
+        public final Length linearOffset;
+
+        private AutoSetupResult(Location reference, Location last, Length linearOffset) {
+            this.reference = reference;
+            this.last = last;
+            this.linearOffset = linearOffset;
+        }
+    }
+
+    public AutoSetupResult probeTapeStart(Camera camera, Nozzle nozzle, Part part, Length width,
+            Length pitch, Length z, double rotation) throws Exception {
+        double pitchMm = mm(pitch);
+        double lateralMm = mm(width) / 2 - 0.5;
+        if (!Double.isFinite(lateralMm) || lateralMm < 1 || !Double.isFinite(mm(z))
+                || !Double.isFinite(rotation)
+                || (pitchMm != 2 && !(pitchMm > 0 && pitchMm % 4 == 0))) {
+            throw new Exception("Set a valid tape width, pick Z, rotation and part pitch (2 mm or a multiple of 4 mm).");
+        }
+        if (!nozzle.getHead().getMachine().isHomed() || nozzle.getPart() != null || nozzle.getNozzleTip() == null
+                || part.getPackage() == null || !part.getPackage().getCompatibleNozzleTips().contains(nozzle.getNozzleTip())
+                || !nozzle.isPartOnEnabled(Nozzle.PartOnStep.AfterPick)) {
+            throw new Exception("Auto Setup needs a homed machine and an empty nozzle with a compatible tip and After Pick vacuum check enabled.");
+        }
+        if (isPartHeightAbovePickLocation() && part.isPartHeightUnknown()) {
+            throw new Exception("Set the part height before probing this tape.");
+        }
+        Location upp = (camera.isUnitsPerPixelAtZCalibrated() ? camera.getUnitsPerPixel(z)
+                : camera.getUnitsPerPixel()).convertToUnits(LengthUnit.Millimeters);
+        BufferedImage image = camera.lightSettleAndCapture();
+        Location center = camera.getLocation();
+        StripTapeHoleDetector.Row row = StripTapeHoleDetector.detectTapeStart(image, upp.getX(), upp.getY(),
+                mm(getHoleDiameter()), mm(getHolePitch()),
+                new org.opencv.core.Point(image.getWidth() / 2.0, image.getHeight() / 2.0), lateralMm, 1.75);
+        if (row == null) {
+            throw new Exception(String.format(java.util.Locale.ROOT,
+                    "No 4 mm sprocket row found at %.4f × %.4f mm/pixel. Aim within the pockets or sprocket row near the tape start.",
+                    upp.getX(), upp.getY()));
+        }
+
+        List<Location> holes = new ArrayList<>();
+        for (int index = 0; index <= row.lastIndex; index++) {
+            holes.add(holeLocation(center, upp, image, row.at(index)).deriveLengths(null, null, z, 0.0));
+        }
+        orientSetupHoles(holes, center, getReferenceHoleLocation(), getLastHoleLocation(), lateralMm);
+
+        double margin = mm(getHoleDiameter());
+        return findOccupiedPocket(holes, new Length(lateralMm, LengthUnit.Millimeters), pitchMm, rotation, pick -> {
+            Location relative = pick.subtract(center).convertToUnits(LengthUnit.Millimeters);
+            if (Math.abs(relative.getX()) >= image.getWidth() / 2 * upp.getX() - margin
+                    || Math.abs(relative.getY()) >= image.getHeight() / 2 * upp.getY() - margin) {
+                return false;
+            }
+            Location nozzleTarget = pick;
+            if (isPartHeightAbovePickLocation()) {
+                Length height = part.getHeight();
+                nozzleTarget = pick.add(new Location(height.getUnits(), 0, 0, height.getValue(), 0));
+            }
+            return testPick(nozzle, part, nozzleTarget);
+        });
+    }
+
+    static void orientSetupHoles(List<Location> holes, Location center, Location savedFirst,
+            Location savedLast, double lateralMm) throws Exception {
+        Location first = holes.get(0).convertToUnits(LengthUnit.Millimeters);
+        Location direction = holes.get(holes.size() - 1).subtract(first).convertToUnits(LengthUnit.Millimeters);
+        double length = Math.hypot(direction.getX(), direction.getY());
+        double dx = direction.getX() / length;
+        double dy = direction.getY() / length;
+        Location relative = center.convertToUnits(LengthUnit.Millimeters).subtract(first);
+        double side = dx * relative.getY() - dy * relative.getX();
+        if (Math.abs(side) < lateralMm / 2) {
+            // Aiming at sprocket holes gives no evidence about the pocket side. Only use
+            // the stored direction if it belongs to this same strip on the machine.
+            Location savedStart = savedFirst.convertToUnits(LengthUnit.Millimeters).subtract(first);
+            Location savedEnd = savedLast.convertToUnits(LengthUnit.Millimeters).subtract(first);
+            Location savedDirection = savedEnd.subtract(savedStart);
+            double along = dx * savedDirection.getX() + dy * savedDirection.getY();
+            double savedStartAlong = dx * savedStart.getX() + dy * savedStart.getY();
+            double savedEndAlong = dx * savedEnd.getX() + dy * savedEnd.getY();
+            if (Math.abs(dx * savedStart.getY() - dy * savedStart.getX()) > 0.75
+                    || Math.abs(dx * savedEnd.getY() - dy * savedEnd.getX()) > 0.75
+                    || Math.abs(along) < 3.5 || Math.min(savedStartAlong, savedEndAlong) > length + 4
+                    || Math.max(savedStartAlong, savedEndAlong) < -4) {
+                throw new Exception("Found the sprocket row. Aim the camera over the pockets to confirm which side of the row is safe to probe.");
+            }
+            side = along;
+        }
+        if (side < 0) {
+            Collections.reverse(holes);
+        }
+    }
+
+    @FunctionalInterface
+    interface PocketProbe {
+        boolean isOccupied(Location pick) throws Exception;
+    }
+
+    AutoSetupResult findOccupiedPocket(List<Location> holes, Length lateral, double pitchMm,
+            double rotation, PocketProbe probe) throws Exception {
+        // Only probe between the first and last visible holes. EIA-481 2 mm pitch tape
+        // also has a pocket alongside each hole. Wider pitches share the 4 mm candidate grid.
+        Location last = holes.get(holes.size() - 1);
+        for (int index = 1; index < holes.size(); index++) {
+            Location previous = holes.get(index - 1);
+            Location reference = holes.get(index);
+            Location forward = index + 1 < holes.size() ? holes.get(index + 1)
+                    : reference.add(reference.subtract(previous));
+            double[] offsets = pitchMm == 2 ? new double[] {2, 0} : new double[] {2};
+            for (double offset : offsets) {
+                Length linear = new Length(offset, LengthUnit.Millimeters);
+                Location pick = offsetFromHole(reference, forward, reference, lateral, linear, rotation);
+                if (probe.isOccupied(pick)) {
+                    return new AutoSetupResult(reference, index + 1 < holes.size() ? last : forward, linear);
+                }
+            }
+        }
+        throw new Exception("No occupied pocket confirmed by vacuum within the visible sprocket row.");
+    }
+
+    private boolean testPick(Nozzle nozzle, Part part, Location pick) throws Exception {
+        MovableUtils.moveToLocationAtSafeZ(nozzle, pick);
+        try {
+            nozzle.pick(part, this);
+            nozzle.moveToSafeZ();
+            boolean present = nozzle.isPartOn();
+            // Return to the same pocket, also release vacuum here when the pick was empty.
+            MovableUtils.moveToLocationAtSafeZ(nozzle, pick);
+            nozzle.place();
+            nozzle.moveToSafeZ();
+            if (nozzle.isPartOffEnabled(Nozzle.PartOffStep.AfterPlace) && !nozzle.isPartOff()) {
+                throw new Exception("The nozzle did not release the test-picked part.");
+            }
+            return present;
+        }
+        catch (Exception failure) {
+            try {
+                nozzle.moveToSafeZ();
+            }
+            catch (Exception recovery) {
+                failure.addSuppressed(recovery);
+            }
+            throw failure;
+        }
     }
 
     public void ensureFeederZ(Camera camera) throws Exception {
@@ -502,6 +669,10 @@ public class ReferenceStripFeeder extends ReferenceFeeder {
                     .getExpectedListModel(CvStage.Result.Circle.class, 
                             new FeederEmptyException("Feeder " + getName() + ": No tape holes found."));
 
+            if (results.isEmpty()) {
+                throw new FeederEmptyException("Feeder " + getName() + ": No tape holes found.");
+            }
+
             // Find the closest result
             results.sort((a, b) -> {
                 Double da = VisionUtils.getPixelLocation(camera, a.x, a.y)
@@ -514,6 +685,25 @@ public class ReferenceStripFeeder extends ReferenceFeeder {
             CvStage.Result.Circle closestResult = results.get(0);
             Location holeLocation = VisionUtils.getPixelLocation(camera, closestResult.x, closestResult.y);
             return holeLocation;
+        }
+        catch (FeederEmptyException miss) {
+            BufferedImage image = camera.lightSettleAndCapture();
+            Point expected = VisionUtils.getLocationPixels(camera, expectedLocation);
+            Location center = camera.getLocation();
+            Location upp = camera.getUnitsPerPixelAtZ().convertToUnits(LengthUnit.Millimeters);
+            StripTapeHoleDetector.Row row = findHoleRow(image, upp, expected, 0, 1.7);
+            Location[] line = getIdealLineLocations();
+            Location direction = line[1].subtract(line[0]).convertToUnits(LengthUnit.Millimeters);
+            // Metric image Y is down, while machine Y is up.
+            if (row != null && Math.abs(direction.getX() * row.step.x - direction.getY() * row.step.y)
+                    >= 0.98 * Math.hypot(direction.getX(), direction.getY())
+                            * Math.hypot(row.step.x, row.step.y)) {
+                return row.holes.stream().map(point -> holeLocation(center, upp, image, point))
+                        .filter(hole -> mm(hole.getLinearLengthTo(expectedLocation)) < 1.7)
+                        .min(Comparator.comparingDouble(expectedLocation::getLinearDistanceTo))
+                        .orElseThrow(() -> miss);
+            }
+            throw miss;
         }
         finally {
             pipeline.setProperty("sprocketHole.center", null);

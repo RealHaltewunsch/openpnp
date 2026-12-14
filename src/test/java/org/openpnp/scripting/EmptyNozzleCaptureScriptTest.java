@@ -34,6 +34,65 @@ class EmptyNozzleCaptureScriptTest {
     }
 
     @Test
+    void datumPairDryRunUsesBothTaughtPlanesAndDoesNotMove() throws Exception {
+        Path home = Files.createTempDirectory("soic8-datum-pair-");
+        Configuration.initialize(home.toFile());
+        Configuration.get().load();
+        var machine = Configuration.get().getMachine();
+        var head = machine.getDefaultHead();
+        var nozzle = (org.openpnp.machine.reference.ReferenceNozzle) head.getDefaultNozzle();
+        nozzle.setName("N1");
+        var second = new org.openpnp.machine.reference.ReferenceNozzle();
+        second.setName("N2");
+        second.setAxisX(nozzle.getAxisX());
+        second.setAxisY(nozzle.getAxisY());
+
+        second.setAxisRotation(nozzle.getAxisRotation());
+        head.addNozzle(second);
+        var mm = org.openpnp.model.LengthUnit.Millimeters;
+        var z = (org.openpnp.machine.reference.axis.ReferenceControllerAxis) nozzle.getAxisZ();
+        z.setSafeZoneLowEnabled(true);
+        z.setSafeZoneHighEnabled(true);
+        z.setSafeZoneLow(new org.openpnp.model.Length(28, mm));
+        z.setSafeZoneHigh(new org.openpnp.model.Length(32, mm));
+        var reverseZ = new org.openpnp.machine.reference.axis.ReferenceMappedAxis();
+        reverseZ.setType(org.openpnp.spi.Axis.Type.Z);
+        reverseZ.setInputAxis(z);
+        reverseZ.setMapInput0(new org.openpnp.model.Length(0, mm));
+        reverseZ.setMapOutput0(new org.openpnp.model.Length(63, mm));
+        reverseZ.setMapInput1(new org.openpnp.model.Length(63, mm));
+        reverseZ.setMapOutput1(new org.openpnp.model.Length(0, mm));
+        machine.addAxis(reverseZ);
+        second.setAxisZ(reverseZ);
+        var referenceHead = (org.openpnp.machine.reference.ReferenceHead) head;
+        referenceHead.setCalibrationPrimaryFiducialLocation(new org.openpnp.model.Location(mm, 100, 150, 5.6, 0));
+        referenceHead.setCalibrationSecondaryFiducialLocation(new org.openpnp.model.Location(mm, 100, 60, 1.6, 0));
+        var camera = (SimulatedUpCamera) VisionUtils.getBottomVisionCamera();
+        camera.setDefaultZ(new org.openpnp.model.Length(6, mm));
+        camera.setUnitsPerPixel(new org.openpnp.model.Location(mm, 0.04, 0.04, 0, 0));
+        var engine = new NashornScriptEngineFactory().getScriptEngine();
+        engine.put("config", Configuration.get());
+        engine.put("machine", machine);
+        engine.put("gui", null);
+        engine.eval("var datumPairTestInput = {variant:'SOIC-8-EP',height:'1,5',size:'10',planOnly:true};");
+        var before = nozzle.getMappedAxes(machine);
+        try (var source = getClass().getResourceAsStream("/scripts/Vision/Bauteile - N1 und N2 Bildserie.js")) {
+            String script = new String(source.readAllBytes(), StandardCharsets.UTF_8);
+            String result = engine.eval(script).toString();
+            assertTrue(result.contains("Primär / N1 · X 100.000 · Y 150.000 · Kontakt-Z 7.100"));
+            assertTrue(result.contains("Sekundär / N2 · X 100.000 · Y 60.000 · Kontakt-Z 3.100"));
+            assertTrue(result.contains("Bottom / N2 · Fokusstart Z 7.500"));
+            assertTrue(result.contains("250 Serienbilder"));
+            engine.eval("datumPairTestInput = {variant:'Freies Muster',height:'2,1',size:'7',planOnly:true};");
+            var blocked = org.junit.jupiter.api.Assertions.assertThrows(javax.script.ScriptException.class,
+                    () -> engine.eval(script));
+            assertTrue(blocked.getMessage().contains("keine gemeinsame Safe-Z-Position"));
+        }
+        assertTrue(before.matches(nozzle.getMappedAxes(machine)));
+        assertFalse(Files.exists(home.resolve("vision-data")));
+    }
+
+    @Test
     void soicPilotCapturesManualEmptyAndHeldStatesInOneCameraSetup() throws Exception {
         Path home = Files.createTempDirectory("soic8-pilot-smoke-");
         Configuration.initialize(home.toFile());
@@ -49,7 +108,7 @@ class EmptyNozzleCaptureScriptTest {
         engine.put("pilotSeries", "smoke-01");
         engine.put("pilotTip", "N045");
         String script;
-        try (var source = getClass().getResourceAsStream("/scripts/Vision/Capture_SOIC8_Pilot.js")) {
+        try (var source = getClass().getResourceAsStream("/scripts/Vision/SOIC-8 - Einzelbild manuell.js")) {
             script = new String(source.readAllBytes(), StandardCharsets.UTF_8);
         }
         try {

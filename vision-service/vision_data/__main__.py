@@ -382,6 +382,7 @@ def main():
     train = options("train", "root", "labels", "splits")
     train.add_argument("--encoder-manifest", type=Path)
     train.add_argument("--output", type=Path)
+    train.add_argument("--predictions", type=Path, help="Write per-image scores for offline review")
     train.add_argument("--check-only", action="store_true")
     args = parser.parse_args()
     if getattr(args, "per_group", 0) < 0:

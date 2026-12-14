@@ -30,7 +30,8 @@ public class ScriptFileWatcher {
         this.scripting = scripting;
 
         copyExampleScripts();
-        copyBundledScript(scripting.getScriptsDirectory(), "Vision/Capture_SOIC8_Pilot.js");
+        copyBundledScript(scripting.getScriptsDirectory(), "Vision/SOIC-8 - Einzelbild manuell.js");
+        copyBundledScript(scripting.getScriptsDirectory(), "Vision/Bauteile - N1 und N2 Bildserie.js");
     }
 
     private void copyBundledScript(File directory, String name) {

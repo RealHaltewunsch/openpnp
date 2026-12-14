@@ -954,6 +954,45 @@ public class AdvancedCalibration extends LensCalibrationParams {
                 savedTestPatternImagePointsList, size, mirrored, apparentMotionDirection);
     }
     
+    private enum DistortionModel {
+        FULL, RADIAL_K1_K2, RADIAL_K1, NONE
+    }
+
+    private DistortionModel bottomDistortionModel;
+
+    public String getBottomDistortionModel() {
+        return bottomDistortionModel == null ? null : bottomDistortionModel.name();
+    }
+
+    public void processBottomCalibrationData(Size size) throws Exception {
+        processBottomCalibrationData(savedTestPattern3dPointsList, savedTestPatternImagePointsList,
+                size, mirrored, apparentMotionDirection);
+    }
+
+    public void processBottomCalibrationData(double[][][] machinePoints, double[][][] imagePoints, Size size,
+            double mirrored, double apparentMotionDirection) throws Exception {
+        bottomDistortionModel = null;
+        Exception lastFailure = null;
+        for (DistortionModel model : DistortionModel.values()) {
+            if (disableDistortionCorrection && model != DistortionModel.NONE) {
+                continue;
+            }
+            try {
+                fitCameraModel(machinePoints, imagePoints, size, mirrored, apparentMotionDirection, model);
+                BottomCalibrationGeometry.verify(cameraMatrix, distortionCoefficients, rectificationMatrix, size,
+                        vectorFromPhyCamToDesiredPrincipalPointInPhyCamRefFrame);
+                bottomDistortionModel = model;
+                Logger.info("Bottom calibration accepted {} lens model (RMS {} px)", model, getRmsError());
+                return;
+            }
+            catch (Exception ex) {
+                lastFailure = ex;
+                Logger.warn("Bottom calibration rejected {} lens model: {}", model, ex.getMessage());
+            }
+        }
+        throw new Exception("No stable Bottom camera calibration could be fitted.", lastFailure);
+    }
+
     /**
      * Processes the raw calibration data to set the advanced calibration parameters
      * 
@@ -968,7 +1007,12 @@ public class AdvancedCalibration extends LensCalibrationParams {
     public void processRawCalibrationData(double[][][] testPattern3dPoints, 
             double[][][] testPatternImagePoints, Size size, double mirrored,
             double apparentMotionDirection) throws Exception {
-        
+        fitCameraModel(testPattern3dPoints, testPatternImagePoints, size, mirrored, apparentMotionDirection,
+                disableDistortionCorrection ? DistortionModel.NONE : DistortionModel.FULL);
+    }
+
+    private void fitCameraModel(double[][][] testPattern3dPoints, double[][][] testPatternImagePoints, Size size,
+            double mirrored, double apparentMotionDirection, DistortionModel model) throws Exception {
         double primaryZ = testPattern3dPoints[0][0][2];
         
         savedTestPattern3dPointsList = testPattern3dPoints;
@@ -1029,14 +1073,20 @@ public class AdvancedCalibration extends LensCalibrationParams {
         //model fit may appear good but parameter estimates may in fact be significantly in
         //error.
         int flags = Calib3d.CALIB_FIX_PRINCIPAL_POINT | Calib3d.CALIB_USE_INTRINSIC_GUESS;
-        if (disableDistortionCorrection) {
+        if (model == DistortionModel.NONE) {
             flags |= Calib3d.CALIB_FIX_K1 | Calib3d.CALIB_FIX_K2 | Calib3d.CALIB_FIX_K3;
             flags |= Calib3d.CALIB_ZERO_TANGENT_DIST;
         }
         else {
-            if (disableTangentialDistortionCorrection) {
+            if (disableTangentialDistortionCorrection || model != DistortionModel.FULL) {
                 flags |= Calib3d.CALIB_ZERO_TANGENT_DIST;
             }
+        }
+        if (model == DistortionModel.RADIAL_K1 || model == DistortionModel.RADIAL_K1_K2) {
+            flags |= Calib3d.CALIB_FIX_K3;
+        }
+        if (model == DistortionModel.RADIAL_K1) {
+            flags |= Calib3d.CALIB_FIX_K2;
         }
         double rms = Calib3d.calibrateCamera(testPattern3dPointsList, 
                 testPatternImagePointsList, size,
@@ -1166,19 +1216,26 @@ public class AdvancedCalibration extends LensCalibrationParams {
         //Compute a new set of camera parameters based on openpnp's more restrictive camera
         //model that avoids the excess degree of freedom problem discussed above
         flags = CameraCalibrationUtils.FIX_PRINCIPAL_POINT;
-        if (disableDistortionCorrection) {
+        if (model == DistortionModel.NONE) {
             flags |= CameraCalibrationUtils.FIX_RADIAL_DISTORTION_COEFFICENTS;
             flags |= CameraCalibrationUtils.FIX_TANGENTIAL_DISTORTION_COEFFICENTS;
         }
         else {
-            if (disableTangentialDistortionCorrection) {
+            if (disableTangentialDistortionCorrection || model != DistortionModel.FULL) {
                 flags |= CameraCalibrationUtils.FIX_TANGENTIAL_DISTORTION_COEFFICENTS;
             }
+        }
+        if (model == DistortionModel.RADIAL_K1 || model == DistortionModel.RADIAL_K1_K2) {
+            flags |= CameraCalibrationUtils.FIX_K3;
+        }
+        if (model == DistortionModel.RADIAL_K1) {
+            flags |= CameraCalibrationUtils.FIX_K2;
         }
         if (disableTiltCorrection) {
             flags |= CameraCalibrationUtils.FIX_TILT;
         }
         modeledTestPatternImagePointsList = new double[numberOfTestPatterns][][];
+        outlierPointList.clear();
         rms = CameraCalibrationUtils.computeBestCameraParameters(
                 testPattern3dPoints, testPatternImagePoints, modeledTestPatternImagePointsList, 
                 outlierPointList, cameraParams, flags);

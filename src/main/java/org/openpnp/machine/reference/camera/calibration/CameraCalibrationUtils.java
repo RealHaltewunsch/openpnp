@@ -65,6 +65,8 @@ public class CameraCalibrationUtils {
     public static final int FIX_RADIAL_DISTORTION_COEFFICENTS = 4;
     public static final int FIX_TILT = 8;
     public static final int FIX_TANGENTIAL_DISTORTION_COEFFICENTS = 16;
+    public static final int FIX_K2 = 32;
+    public static final int FIX_K3 = 64;
 
     // The following threshold is used to decide if a collected data point is a possible outlier.
     // This assumes the residual errors are bivariate normally distributed. Lower values will cause
@@ -336,6 +338,8 @@ public class CameraCalibrationUtils {
         int totalNumberOfPoints;
         double allowCenterToChange;
         double allowRadialDistortionToChange;
+        double allowK2ToChange;
+        double allowK3ToChange;
         double allowTangentialDistortionToChange;
         double allowTiltToChange;
         TreeSet<Integer> outlierPoints;
@@ -382,6 +386,8 @@ public class CameraCalibrationUtils {
             else {
                 allowRadialDistortionToChange = 0;
             }
+            allowK2ToChange = (flags & FIX_K2) == 0 ? allowRadialDistortionToChange : 0;
+            allowK3ToChange = (flags & FIX_K3) == 0 ? allowRadialDistortionToChange : 0;
             if ((flags & FIX_TANGENTIAL_DISTORTION_COEFFICENTS) == 0) {
                 allowTangentialDistortionToChange = 1;
             }
@@ -616,12 +622,12 @@ public class CameraCalibrationUtils {
                         funcJacobian.setEntry(rowIdx, 4,
                                 fx * temp004 * temp040 * temp043 * allowRadialDistortionToChange);
                         funcJacobian.setEntry(rowIdx, 5,
-                                fx * temp004 * temp042 * temp043 * allowRadialDistortionToChange);
+                                fx * temp004 * temp042 * temp043 * allowK2ToChange);
                         funcJacobian.setEntry(rowIdx, 6,
                                 2 * fx * temp004 * temp025 * temp033 * allowTangentialDistortionToChange);
                         funcJacobian.setEntry(rowIdx, 7, fx * temp002 * allowTangentialDistortionToChange);
                         funcJacobian.setEntry(rowIdx, 8,
-                                fx * temp004 * temp039 * temp043 * allowRadialDistortionToChange);
+                                fx * temp004 * temp039 * temp043 * allowK3ToChange);
                         funcJacobian.setEntry(rowIdx, 9,
                                 (4 * p1 * temp004 * temp033 * temp068 * temp076
                                         - 2 * p1 * temp004 * temp025 * temp046
@@ -707,12 +713,12 @@ public class CameraCalibrationUtils {
                         funcJacobian.setEntry(rowIdx, 4,
                                 fy * temp033 * temp040 * temp043 * allowRadialDistortionToChange);
                         funcJacobian.setEntry(rowIdx, 5,
-                                fy * temp033 * temp042 * temp043 * allowRadialDistortionToChange);
+                                fy * temp033 * temp042 * temp043 * allowK2ToChange);
                         funcJacobian.setEntry(rowIdx, 6, fy * temp045 * allowTangentialDistortionToChange);
                         funcJacobian.setEntry(rowIdx, 7,
                                 2 * fy * temp004 * temp025 * temp033 * allowTangentialDistortionToChange);
                         funcJacobian.setEntry(rowIdx, 8,
-                                fy * temp033 * temp039 * temp043 * allowRadialDistortionToChange);
+                                fy * temp033 * temp039 * temp043 * allowK3ToChange);
                         funcJacobian.setEntry(rowIdx, 9,
                                 (4 * p2 * temp004 * temp033 * temp068 * temp076
                                         - 2 * p2 * temp004 * temp025 * temp046

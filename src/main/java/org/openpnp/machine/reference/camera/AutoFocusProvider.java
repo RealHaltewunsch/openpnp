@@ -36,6 +36,8 @@ import org.openpnp.spi.HeadMountable;
 import org.openpnp.util.ImageUtils;
 import org.openpnp.util.MovableUtils;
 import org.openpnp.vision.NozzleBoreFocus;
+import org.openpnp.vision.BottomCalibrationTrace;
+import org.openpnp.spi.Nozzle;
 import org.pmw.tinylog.Logger;
 import org.simpleframework.xml.Attribute;
 import org.simpleframework.xml.Element;
@@ -89,17 +91,33 @@ public class AutoFocusProvider implements FocusProvider {
     public Location autoFocus(Camera camera, HeadMountable movable,
             Length subjectMaxSize,
             Location location0, Location location1) throws Exception {
-        return autoFocus(camera, movable, subjectMaxSize, location0, location1, null);
+        return autoFocus(camera, movable, subjectMaxSize, location0, location1, null, null);
     }
 
     /** Focus the Bottom camera on the measured dark-to-light edge of an empty tip. */
     public Location autoFocusNozzleBore(Camera camera, HeadMountable movable,
             Location location0, Location location1, String tipName) throws Exception {
-        return autoFocus(camera, movable, null, location0, location1, tipName);
+        return autoFocusNozzleBore(camera, movable, location0, location1, tipName, null);
+    }
+
+    public Location autoFocusNozzleBore(Camera camera, HeadMountable movable,
+            Location location0, Location location1, String tipName, BottomCalibrationTrace trace) throws Exception {
+        return autoFocus(camera, movable, null, location0, location1, tipName, trace);
+    }
+
+    private NozzleBoreFocus.Measurement measureBore(Camera camera, HeadMountable movable, BufferedImage image,
+            String tip, BottomCalibrationTrace trace) {
+        if (trace == null) {
+            return NozzleBoreFocus.measure(image, tip);
+        }
+        double x = (image == null ? camera.getWidth() : image.getWidth()) / 2.0;
+        double y = (image == null ? camera.getHeight() : image.getHeight()) / 2.0;
+        return trace.measure("basic-autofocus", (ReferenceCamera) camera, (Nozzle) movable,
+                image, x, y, 60, 0, null);
     }
 
     private Location autoFocus(Camera camera, HeadMountable movable, Length subjectMaxSize,
-            Location location0, Location location1, String tipName) throws Exception {
+            Location location0, Location location1, String tipName, BottomCalibrationTrace trace) throws Exception {
         int diameter = 0;
         if (tipName == null) {
             // Compute the pixel diameter of the subject maximum size.
@@ -140,7 +158,7 @@ public class AutoFocusProvider implements FocusProvider {
                     BufferedImage filteredImage = null;
                     double focusScore;
                     if (tipName != null) {
-                        var bore = NozzleBoreFocus.measure(image, tipName);
+                        var bore = measureBore(camera, movable, image, tipName, trace);
                         focusScore = bore == null ? Double.NaN : bore.sharpness;
                         if (showDiagnostics && bore != null) {
                             filteredImage = NozzleBoreFocus.preview(image, bore);
@@ -156,7 +174,13 @@ public class AutoFocusProvider implements FocusProvider {
                     }
                     for (int i = 1; i < averagedFrames; i++) {
                         image = camera.capture();
-                        focusScore += tipName == null ? focusScore(image, diameter, null) : NozzleBoreFocus.score(image, tipName);
+                        if (tipName == null) {
+                            focusScore += focusScore(image, diameter, null);
+                        }
+                        else {
+                            var bore = measureBore(camera, movable, image, tipName, trace);
+                            focusScore += bore == null ? Double.NaN : bore.sharpness;
+                        }
                     }
                     focusCurve[step] = focusScore;
                     if (Double.isFinite(focusScore) && (bestFocus == null || focusCurve[bestFocus] < focusScore)) {
@@ -177,6 +201,10 @@ public class AutoFocusProvider implements FocusProvider {
                     // We reached focal resolution, just take the best focus location.
                     Location l = location0.add(focalStep.multiply(bestFocus));
                     movable.moveTo(l, focusSpeed*speed);
+                    if (trace != null) {
+                        trace.event("focus-result", "poseMmDeg", BottomCalibrationTrace.pose(l),
+                            "score", BottomCalibrationTrace.finite(focusCurve[bestFocus]));
+                    }
                     return l; 
                 }
 

@@ -20,6 +20,7 @@
 package org.openpnp.util;
 
 import java.util.List;
+import java.util.function.BiConsumer;
 import java.util.function.Function;
 
 import org.apache.commons.math3.linear.LUDecomposition;
@@ -322,6 +323,12 @@ public class CameraWalker {
         return oldLocation;
     }
 
+    private BiConsumer<Integer, Point> savedPointListener;
+
+    public void setSavedPointListener(BiConsumer<Integer, Point> listener) {
+        savedPointListener = listener;
+    }
+
     public boolean step() throws Exception {
         if (walkComplete) {
             return false;
@@ -334,6 +341,9 @@ public class CameraWalker {
             machine3DCoordinates.add(new double[] {oldLocation.getX(), oldLocation.getY(), 
                     oldLocation.getZ()});
             image2DCoordinates.add(new double[] {foundPoint.x, foundPoint.y});
+            if (savedPointListener != null) {
+                savedPointListener.accept(image2DCoordinates.size() - 1, foundPoint);
+            }
         }
         
         RealMatrix errorMat = MatrixUtils.createColumnRealMatrix(new double[] {error.x, error.y});

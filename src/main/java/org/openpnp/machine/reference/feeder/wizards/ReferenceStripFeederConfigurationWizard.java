@@ -35,6 +35,7 @@ import javax.swing.JCheckBox;
 import javax.swing.JComboBox;
 import javax.swing.JDialog;
 import javax.swing.JLabel;
+import javax.swing.JOptionPane;
 import javax.swing.JPanel;
 import javax.swing.JTextField;
 import javax.swing.SwingUtilities;
@@ -71,6 +72,7 @@ import org.openpnp.model.Location;
 import org.openpnp.model.Part;
 import org.openpnp.model.Placement;
 import org.openpnp.spi.Camera;
+import org.openpnp.spi.Nozzle;
 import org.openpnp.util.HslColor;
 import org.openpnp.util.MovableUtils;
 import org.openpnp.util.OpenCvUtils;
@@ -239,7 +241,11 @@ public class ReferenceStripFeederConfigurationWizard extends AbstractConfigurati
                         FormSpecs.RELATED_GAP_ROWSPEC, FormSpecs.DEFAULT_ROWSPEC,}));
 
         btnAutoSetup = new JButton(autoSetup);
-        panelTapeSettings.add(btnAutoSetup, "2, 2, 11, 1");
+        JPanel setupActions = new JPanel(new java.awt.FlowLayout(java.awt.FlowLayout.LEADING, 0, 0));
+        setupActions.add(new JButton(autoSetupWithTestPick));
+        setupActions.add(javax.swing.Box.createHorizontalStrut(8));
+        setupActions.add(btnAutoSetup);
+        panelTapeSettings.add(setupActions, "2, 2, 11, 1");
 
         JLabel lblTapeWidth = new JLabel(Translations.getString(
                 "ReferenceStripFeederConfigurationWizard.TapeWidthLabel.text")); //$NON-NLS-1$
@@ -532,8 +538,70 @@ public class ReferenceStripFeederConfigurationWizard extends AbstractConfigurati
         }
     }
     
-    private Action autoSetup = new AbstractAction(Translations.getString(
-            "ReferenceStripFeederConfigurationWizard.Action.AutoSetup")) { //$NON-NLS-1$
+    private final Action autoSetupWithTestPick = new AbstractAction("Auto Setup with Test Pick") {
+        @Override
+        public void actionPerformed(ActionEvent event) {
+            try {
+                LengthConverter lengths = new LengthConverter();
+                Length width = lengths.convertReverse(textFieldTapeWidth.getText());
+                Length pitch = lengths.convertReverse(textFieldPartPitch.getText());
+                Length z = lengths.convertReverse(textFieldFeedStartZ.getText());
+                double rotation = Double.parseDouble(textFieldLocationRotation.getText());
+                Part part = (Part) comboBoxPart.getSelectedItem();
+                Nozzle nozzle = MainFrame.get().getMachineControls().getSelectedNozzle();
+                Camera camera = Configuration.get().getMachine().getDefaultHead().getDefaultCamera();
+                if (part == null || nozzle == null || !z.isInitialized()) {
+                    throw new Exception("Select the part and nozzle and set Reference Hole Z to the tape pick height.");
+                }
+                int confirmed = JOptionPane.showConfirmDialog(getTopLevelAncestor(),
+                        "Center the top camera over the pockets at the tape start. Leave at least three sprocket holes visible.\n"
+                        + nozzle.getName() + " will lower to the configured pick Z at possible pocket positions,\n"
+                        + "including empty pockets and alternate positions on 8 mm tape. Confirm this Z is clear\n"
+                        + "of the tape and holder throughout the visible strip. The first detected part will be returned.",
+                        "Strip Feeder Auto Setup", JOptionPane.OK_CANCEL_OPTION);
+                if (confirmed != JOptionPane.OK_OPTION) {
+                    return;
+                }
+                setEnabled(false);
+                btnAutoSetup.setEnabled(false);
+                UiUtils.submitUiMachineTask(() -> {
+                    ReferenceStripFeeder.AutoSetupResult result = feeder.probeTapeStart(camera, nozzle,
+                            part, width, pitch, z, rotation);
+                    // Commit only after the nozzle has returned the test-picked part.
+                    feeder.setPart(part);
+                    feeder.setLocation(feeder.getLocation().derive(null, null, null, rotation));
+                    feeder.setTapeWidth(width);
+                    feeder.setPartPitch(pitch);
+                    feeder.setReferenceHoleToPartLinear(result.linearOffset);
+                    feeder.setReferenceHoleLocation(result.reference);
+                    feeder.setLastHoleLocation(result.last);
+                    feeder.setFeedCount(0);
+                    feeder.setVisionEnabled(true);
+                    return result;
+                }, result -> {
+                    Helpers.copyLocationIntoTextFields(result.reference,
+                            textFieldFeedStartX, textFieldFeedStartY, textFieldFeedStartZ);
+                    Helpers.copyLocationIntoTextFields(result.last,
+                            textFieldFeedEndX, textFieldFeedEndY, textFieldFeedEndZ);
+                    textFieldFeedCount.setText("0");
+                    chckbxUseVision.setSelected(true);
+                    JOptionPane.showMessageDialog(getTopLevelAncestor(),
+                            "First occupied pocket confirmed by vacuum. Use Vision is enabled.");
+                    setEnabled(true);
+                    btnAutoSetup.setEnabled(true);
+                }, failure -> {
+                    setEnabled(true);
+                    btnAutoSetup.setEnabled(true);
+                    UiUtils.showError(getTopLevelAncestor(), "Strip Feeder Auto Setup", failure);
+                });
+            }
+            catch (Exception failure) {
+                UiUtils.showError(getTopLevelAncestor(), "Strip Feeder Auto Setup", failure);
+            }
+        }
+    };
+
+    private Action autoSetup = new AbstractAction("Setup from two clicks") {
         @Override
         public void actionPerformed(ActionEvent e) {
             try {
@@ -754,7 +822,12 @@ public class ReferenceStripFeederConfigurationWizard extends AbstractConfigurati
             FindHoles findHolesResults = new FindHoles(camera, pipeline).invoke();
             List<CvStage.Result.Circle> inLine = findHolesResults.getInLine();
             if (inLine.isEmpty()) {
-                throw new Exception("Feeder " + getName() + ": No tape holes found.");
+                BufferedImage image = camera.lightSettleAndCapture();
+                List<Location> geometricHoles = feeder.findSetupHoles(camera, image, feeder.getTapeWidth());
+                if (geometricHoles.isEmpty()) {
+                    throw new Exception("Feeder " + feeder.getName() + ": No tape holes found.");
+                }
+                return geometricHoles;
             }
     
             List<Location> holeLocations = new ArrayList<>();
@@ -789,6 +862,13 @@ public class ReferenceStripFeederConfigurationWizard extends AbstractConfigurati
             FindHoles findHolesResults = new FindHoles(camera, pipeline).invoke();
     
             List<CvStage.Result.Circle> inLine = findHolesResults.getInLine();
+            if (inLine.isEmpty()) {
+                double diameter = VisionUtils.toPixels(feeder.getHoleDiameter(), camera);
+                for (Location hole : feeder.findSetupHoles(camera, image, feeder.getTapeWidth())) {
+                    org.openpnp.model.Point pixel = VisionUtils.getLocationPixels(camera, hole);
+                    inLine.add(new CvStage.Result.Circle(pixel.x, pixel.y, diameter));
+                }
+            }
             List<Ransac.Line> lines = findHolesResults.getLines();
             Ransac.Line bestLine = findHolesResults.getBestLine();
     

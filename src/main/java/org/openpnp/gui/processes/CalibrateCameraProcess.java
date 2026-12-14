@@ -29,6 +29,7 @@ import java.awt.geom.Ellipse2D;
 import java.awt.geom.Line2D;
 import java.awt.geom.Point2D;
 import java.awt.image.BufferedImage;
+import java.util.IdentityHashMap;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
@@ -67,6 +68,7 @@ import org.openpnp.util.UiUtils;
 import org.openpnp.util.UiUtils.Thrunnable;
 import org.openpnp.util.VisionUtils;
 import org.openpnp.vision.NozzleBoreFocus;
+import org.openpnp.vision.BottomCalibrationTrace;
 import org.openpnp.vision.alternative.DatumCalibrationFiducial;
 import org.openpnp.vision.pipeline.CvPipeline;
 import org.pmw.tinylog.Logger;
@@ -88,6 +90,10 @@ public abstract class CalibrateCameraProcess {
     private final boolean useDatumRig;
     private final boolean useNozzleBore;
     private DatumCalibrationFiducial datumDetector;
+    private BottomCalibrationTrace bottomTrace;
+    private final IdentityHashMap<Point, int[]> radialFrames = new IdentityHashMap<>();
+    private int traceRadialLine;
+    private int traceRadialStep;
     private Nozzle nozzle;
     private CvPipeline pipeline;
     private double apparentMotionDirection;
@@ -205,6 +211,15 @@ public abstract class CalibrateCameraProcess {
             useDatumRig = isHeadMountedCamera && camera.getLooking() == Camera.Looking.Down
                     && camera == camera.getHead().getDefaultCamera() && DatumCalibrationFiducial.isEnabled(camera);
             useNozzleBore = !isHeadMountedCamera && camera.getLooking() == Camera.Looking.Up;
+            if (useNozzleBore && camera instanceof ReferenceCamera) {
+                bottomTrace = BottomCalibrationTrace.open("advanced", (ReferenceCamera) camera);
+                if (bottomTrace != null) {
+                    bottomTrace.event("advanced-setup", "width", pixelsX, "height", pixelsY,
+                            "fillFraction", advCal.getTestPatternFillFraction(),
+                            "requestedRadialLines", advCal.getDesiredRadialLinesPerTestPattern(),
+                            "planes", numberOfCalibrationHeights);
+                }
+            }
             apparentMotionDirection = isHeadMountedCamera ? -1.0 : +1.0;
 
             angleIncrement = isHeadMountedCamera ? 360 : 180;
@@ -470,7 +485,7 @@ public abstract class CalibrateCameraProcess {
             @Override
             protected Void doInBackground() throws Exception {
                 while (!isCancelled()) {
-                    captureNozzleBore(imageCenterPoint, 0, this);
+                    captureNozzleBore(imageCenterPoint, 0, this, null);
                     Thread.sleep(100);
                 }
                 return null;
@@ -537,7 +552,7 @@ public abstract class CalibrateCameraProcess {
 
                 try {
                     if (useNozzleBore) {
-                        var bore = captureNozzleBore(imageCenterPoint, 0, this);
+                        var bore = captureNozzleBore(imageCenterPoint, 0, this, "advanced-scale-seed");
                         if (bore == null) {
                             throw new Exception("Bottom camera could not locate the suction bore at this calibration height.");
                         }
@@ -625,12 +640,23 @@ public abstract class CalibrateCameraProcess {
         List<CameraWalker> lineWalkers = new ArrayList<>();
         
         for (int i=0; i<numberOfLines; i++) {
-            CameraWalker lineWalker = new CameraWalker(movable, (Point p)->findAveragedFiducialPoint(p));
+            CameraWalker lineWalker = new CameraWalker(movable,
+                    bottomTrace == null ? this::findAveragedFiducialPoint : this::findTracedRadialPoint);
             lineWalker.setLoopGain(advCal.getWalkingLoopGain());
             lineWalker.setSingleStep(true);
             lineWalker.setScalingMat(cameraWalker.getScalingMat());
             lineWalker.setOnlySafeZMovesAllowed(isHeadMountedCamera);
             lineWalker.setSaveCoordinates(testPattern3dPoints, testPatternImagePoints);
+            if (bottomTrace != null) {
+                lineWalker.setSavedPointListener((index, point) -> {
+                    int[] frames = radialFrames.remove(point);
+                    if (frames != null) {
+                        bottomTrace.event("fit-input", "plane", calibrationHeightIndex, "point", index,
+                                "firstFrame", frames[0], "lastFrame", frames[1],
+                                "radialLine", frames[2], "radialStep", frames[3]);
+                    }
+                });
+            }
             lineWalker.setMaxAllowedPixelStep(props.maxAllowedPixelStepFactor*Math.min(pixelsX, pixelsY));
             lineWalker.setMinAllowedPixelStep(props.minAllowedPixelStepFactor*Math.min(pixelsX, pixelsY));
             
@@ -683,6 +709,8 @@ public abstract class CalibrateCameraProcess {
                     }
                     
                     try {
+                        traceRadialLine = iLine + 1;
+                        traceRadialStep = 0;
                         lineWalkers.get(iLine).walkToPoint(centralLocation.
                                 derive(null, null, null, movable.getLocation().
                                         convertToUnits(centralLocation.getUnits()).getRotation()), imageCenterPoint, 
@@ -717,6 +745,8 @@ public abstract class CalibrateCameraProcess {
                                 loopCount+1,
                                 calibrationHeightIndex+1, numberOfCalibrationHeights));
                         try {
+                            traceRadialLine = randomIdx.get(iLine) + 1;
+                            traceRadialStep = loopCount + 1;
                             if (lineWalkers.get(randomIdx.get(iLine)).step()) {
                                 done = false;
                             }
@@ -819,8 +849,14 @@ public abstract class CalibrateCameraProcess {
                     try {
                         processRawCalibrationData(testPattern3dPointsArray, testPatternImagePointsArray, 
                             new Size(pixelsX, pixelsY), mirrored, apparentMotionDirection);
+                        if (bottomTrace != null) {
+                            recordBottomFit(testPattern3dPointsArray, testPatternImagePointsArray);
+                        }
                     }
                     catch (Exception ex) {
+                        if (bottomTrace != null) {
+                            bottomTrace.event("fit-error", "message", ex.toString());
+                        }
                         UiUtils.showError(ex);
                     }
                     finally {
@@ -1019,6 +1055,51 @@ public abstract class CalibrateCameraProcess {
         return true;
     }
 
+    private Point findTracedRadialPoint(Point expected) {
+        int first = bottomTrace.nextFrame();
+        Point point = findAveragedFiducialPoint(expected, "advanced-radial");
+        int last = bottomTrace.nextFrame() - 1;
+        if (point != null) {
+            radialFrames.put(point, new int[] {first, last, traceRadialLine, traceRadialStep});
+        }
+        bottomTrace.event("radial-observation", "plane", calibrationHeightIndex, "radialLine", traceRadialLine,
+                "radialStep", traceRadialStep, "firstFrame", first, "lastFrame", last, "accepted", point != null);
+        return point;
+    }
+
+    private void recordBottomFit(double[][][] machinePoints, double[][][] imagePoints) {
+        if (!Boolean.TRUE.equals(advCal.isValid())) {
+            bottomTrace.event("fit-error", "message", "The calibration result was not marked valid.");
+            return;
+        }
+        bottomTrace.event("fit-model", "lensModel", advCal.getBottomDistortionModel(), "rmsPx", BottomCalibrationTrace.finite(advCal.getRmsError()),
+                "cameraMatrix", advCal.getCameraMatrixMat().dump(),
+                "distortionCoefficients", advCal.getDistortionCoefficientsMat().dump(),
+                "virtualCameraMatrix", advCal.getVirtualCameraMatrix().dump(),
+                "rectificationMatrix", advCal.getRectificationMatrix().dump(),
+                "physicalFovDeg", new Double[] {BottomCalibrationTrace.finite(advCal.getWidthFov()),
+                        BottomCalibrationTrace.finite(advCal.getHeightFov())},
+                "effectiveFovDeg", new Double[] {BottomCalibrationTrace.finite(advCal.getVirtualWidthFov()),
+                        BottomCalibrationTrace.finite(advCal.getVirtualHeightFov())},
+                "alphaPercent", advCal.getAlphaPercent());
+        var modeled = advCal.getModeledImagePointsList();
+        var outliers = new java.util.HashSet<>(advCal.getOutlierPointList());
+        int flat = 0;
+        for (int plane = 0; plane < imagePoints.length; plane++) {
+            for (int point = 0; point < imagePoints[plane].length; point++, flat++) {
+                double[] observed = imagePoints[plane][point];
+                double[] predicted = modeled[plane][point];
+                bottomTrace.event("fit-point", "plane", plane, "point", point, "xyzMm", machinePoints[plane][point],
+                        "measuredPx", observed, "predictedPx", new Double[] {BottomCalibrationTrace.finite(predicted[0]),
+                                BottomCalibrationTrace.finite(predicted[1])},
+                        "residualPx", BottomCalibrationTrace.finite(Math.hypot(observed[0] - predicted[0],
+                                observed[1] - predicted[1])),
+                        "outlier", outliers.contains(flat));
+            }
+        }
+        bottomTrace.event("fit-complete", "points", flat, "outliers", outliers.size());
+    }
+
     /**
      * Finds the fiducial 2D point averaged over all angles
      * @param expectedPoint - the 2D point, in pixels, where the fiducial is expected to be found
@@ -1026,13 +1107,17 @@ public abstract class CalibrateCameraProcess {
      * null
      */
     private Point findAveragedFiducialPoint(Point expectedPoint) {
+        return findAveragedFiducialPoint(expectedPoint, "advanced-scale");
+    }
+
+    private Point findAveragedFiducialPoint(Point expectedPoint, String phase) {
         int count = 0;
         Point observedPoint = null;
         Point measuredPoint = new Point(0, 0);
         
         do {
             //Find the calibration rig's fiducial
-            observedPoint = findCalibrationRigFiducialPoint(expectedPoint);
+            observedPoint = findCalibrationRigFiducialPoint(expectedPoint, phase);
             
             if (observedPoint == null) {
                 Logger.trace("Couldn't find fiducial/nozzle tip in image");
@@ -1079,7 +1164,7 @@ public abstract class CalibrateCameraProcess {
      * @param expectedPoint - the expected location of the fiducial center
      * @return the location in pixels of the fiducial center
      */
-    private Point findCalibrationRigFiducialPoint(Point expectedPoint) {
+    private Point findCalibrationRigFiducialPoint(Point expectedPoint, String phase) {
         if (useDatumRig && calibrationHeightIndex < 2) {
             return findDatumFiducialPoint(expectedPoint);
         }
@@ -1087,7 +1172,7 @@ public abstract class CalibrateCameraProcess {
             int diameter = detectionDiameters.get(calibrationHeightIndex);
             for (int attempt = 0; attempt < 3 && !swingWorker.isCancelled()
                     && !Thread.currentThread().isInterrupted(); attempt++) {
-                var bore = captureNozzleBore(expectedPoint, diameter, swingWorker);
+                var bore = captureNozzleBore(expectedPoint, diameter, swingWorker, phase);
                 if (bore != null) {
                     return new Point(bore.x, bore.y);
                 }
@@ -1189,7 +1274,7 @@ public abstract class CalibrateCameraProcess {
     }
 
     private synchronized NozzleBoreFocus.Measurement captureNozzleBore(Point expectedPoint,
-            int diameter, SwingWorker<?, ?> worker) {
+            int diameter, SwingWorker<?, ?> worker, String phase) {
         if (worker.isCancelled() || Thread.currentThread().isInterrupted() || nozzle.getNozzleTip() == null) {
             return null;
         }
@@ -1199,10 +1284,16 @@ public abstract class CalibrateCameraProcess {
         }
         catch (Exception e) {
             Logger.debug(e, "Could not capture the Bottom camera image for nozzle calibration");
+            if (bottomTrace != null && phase != null) {
+                bottomTrace.event("capture-error", "plane", calibrationHeightIndex, "phase", phase, "message", e.toString());
+            }
             return null;
         }
-        var bore = NozzleBoreFocus.measure(frame, nozzle.getNozzleTip().getName(), expectedPoint.x, expectedPoint.y,
-                Math.max(60, Math.min(pixelsX, pixelsY) / 12.0), diameter);
+        double search = Math.max(60, Math.min(pixelsX, pixelsY) / 12.0);
+        var bore = bottomTrace == null || phase == null
+                ? NozzleBoreFocus.measure(frame, nozzle.getNozzleTip().getName(), expectedPoint.x, expectedPoint.y, search, diameter)
+                : bottomTrace.measure(phase, (ReferenceCamera) camera, nozzle, frame, expectedPoint.x, expectedPoint.y,
+                        search, diameter, calibrationHeightIndex);
         if (!worker.isCancelled() && !Thread.currentThread().isInterrupted()) {
             if (bore != null) {
                 BufferedImage marked = NozzleBoreFocus.preview(frame, bore);
@@ -1270,6 +1361,9 @@ public abstract class CalibrateCameraProcess {
         
         advCal.setCollectingRawImages(false);
         closeDatumDetector();
+        if (bottomTrace != null) {
+            bottomTrace.event("collection-ended", "completedPlanes", calibrationHeightIndex);
+        }
         cameraView.setCameraViewFilter(null);
         
         if (pipeline != null) {

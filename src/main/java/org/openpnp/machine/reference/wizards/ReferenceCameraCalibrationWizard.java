@@ -70,6 +70,7 @@ import org.openpnp.model.Configuration;
 import org.openpnp.model.Length;
 import org.openpnp.model.LengthUnit;
 import org.openpnp.model.Location;
+import org.openpnp.spi.Camera;
 import org.openpnp.spi.Machine;
 import org.openpnp.util.SimpleGraph;
 import org.openpnp.util.SimpleGraph.DataRow;
@@ -1017,9 +1018,14 @@ public class ReferenceCameraCalibrationWizard extends AbstractConfigurationWizar
                                 chckbxUseSavedData.setEnabled(true);
                                 
                                 try {
-                                    advCal.processRawCalibrationData(
-                                            testPattern3dPointsList, testPatternImagePointsList, 
-                                            size, mirrored, apparentMotionDirection);
+                                    if (referenceCamera.getLooking() == Camera.Looking.Up) {
+                                        advCal.processBottomCalibrationData(testPattern3dPointsList,
+                                                testPatternImagePointsList, size, mirrored, apparentMotionDirection);
+                                    }
+                                    else {
+                                        advCal.processRawCalibrationData(testPattern3dPointsList,
+                                                testPatternImagePointsList, size, mirrored, apparentMotionDirection);
+                                    }
                                     
                                     postCalibrationProcessing();
                                 }
@@ -1057,8 +1063,13 @@ public class ReferenceCameraCalibrationWizard extends AbstractConfigurationWizar
                 }
                 else {
                     try {
-                        referenceCamera.getAdvancedCalibration().processRawCalibrationData(
-                                new Size(advCal.getRawCroppedImageWidth(), advCal.getRawCroppedImageHeight()));
+                        Size size = new Size(advCal.getRawCroppedImageWidth(), advCal.getRawCroppedImageHeight());
+                        if (referenceCamera.getLooking() == Camera.Looking.Up) {
+                            advCal.processBottomCalibrationData(size);
+                        }
+                        else {
+                            advCal.processRawCalibrationData(size);
+                        }
                     
                         postCalibrationProcessing();
                     }

@@ -1268,9 +1268,14 @@ public class CalibrationSolutions implements Solutions.Subject {
                     advCal.setValid(false);
 
                     try {
-                        advCal.processRawCalibrationData(testPattern3dPointsList,
-                                testPatternImagePointsList, size, mirrored,
-                                apparentMotionDirection);
+                        if (camera.getLooking() == Camera.Looking.Up) {
+                            advCal.processBottomCalibrationData(testPattern3dPointsList,
+                                    testPatternImagePointsList, size, mirrored, apparentMotionDirection);
+                        }
+                        else {
+                            advCal.processRawCalibrationData(testPattern3dPointsList,
+                                    testPatternImagePointsList, size, mirrored, apparentMotionDirection);
+                        }
 
                         if (advCal.getPrimaryLocation() != null) {
                             //Do this here rather than in advCal.applyCalibrationToMachine so that

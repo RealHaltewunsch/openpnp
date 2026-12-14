@@ -73,6 +73,7 @@ import org.openpnp.util.OpenCvUtils;
 import org.openpnp.util.UiUtils;
 import org.openpnp.util.VisionUtils;
 import org.openpnp.vision.NozzleBoreFocus;
+import org.openpnp.vision.BottomCalibrationTrace;
 import org.openpnp.vision.alternative.DatumCalibrationFiducial;
 import org.openpnp.vision.pipeline.CvStage.Result.Circle;
 import org.openpnp.vision.pipeline.stages.DetectCircularSymmetry;
@@ -759,6 +760,8 @@ public class VisionSolutions implements Solutions.Subject {
         }
     }
 
+    private final ThreadLocal<BottomCalibrationTrace> basicBottomTrace = new ThreadLocal<>();
+
     private void perUpLookingCameraSolutions(Solutions solutions, ReferenceHead head, 
             Camera defaultCamera, ReferenceNozzle defaultNozzle, ReferenceCamera camera) {
         if (isSolvedPrimaryXY(head) && isSolvedPrimaryZ(head)
@@ -836,18 +839,37 @@ public class VisionSolutions implements Solutions.Subject {
                         final boolean autoFocus = (boolean)getChoice();
                         UiUtils.submitUiMachineTask(
                                 () -> {
-                                    // Perform preliminary camera calibration. 
-                                    Length visionDiameter = autoCalibrateCamera(camera, defaultNozzle, null, "Camera Positional Calibration", false, autoFocus);
-                                    // Get the nozzle location.
-                                    Location nozzleLocation = centerInOnSubjectLocation(camera, defaultNozzle, visionDiameter, "Camera Positional Calibration", false);
-                                    // Determine the camera offsets, the nozzle now shows the true offset.
-                                    Location headOffsets = nozzleLocation;
-                                    camera.setHeadOffsets(nozzleLocation);
-                                    Logger.info("Set camera "+camera.getName()+" offsets to "+headOffsets
-                                            +" (previously "+oldCameraOffsets+")");
-                                    referenceNozzleTip.getCalibration().setCalibrationTipDiameter(visionDiameter);
-                                    Logger.info("Set nozzle tip "+referenceNozzleTip.getName()+" vision diameter to "+visionDiameter+" (previously "+oldVisionDiameter+")");
-                                    return true;
+                                    var trace = BottomCalibrationTrace.open("basic", camera);
+                                    basicBottomTrace.set(trace);
+                                    try {
+                                        // Perform preliminary camera calibration.
+                                        Length visionDiameter = autoCalibrateCamera(camera, defaultNozzle, null, "Camera Positional Calibration", false, autoFocus);
+                                        // Get the nozzle location.
+                                        Location nozzleLocation = centerInOnSubjectLocation(camera, defaultNozzle, visionDiameter, "Camera Positional Calibration", false);
+                                        // Determine the camera offsets, the nozzle now shows the true offset.
+                                        Location headOffsets = nozzleLocation;
+                                        camera.setHeadOffsets(nozzleLocation);
+                                        Logger.info("Set camera "+camera.getName()+" offsets to "+headOffsets
+                                                +" (previously "+oldCameraOffsets+")");
+                                        referenceNozzleTip.getCalibration().setCalibrationTipDiameter(visionDiameter);
+                                        Logger.info("Set nozzle tip "+referenceNozzleTip.getName()+" vision diameter to "+visionDiameter+" (previously "+oldVisionDiameter+")");
+                                        if (trace != null) {
+                                            trace.event("basic-result", "poseMmDeg", BottomCalibrationTrace.pose(nozzleLocation),
+                                                    "unitsPerPixelMm", BottomCalibrationTrace.pose(camera.getUnitsPerPixelPrimary()),
+                                                    "visionDiameterMm", visionDiameter.convertToUnits(LengthUnit.Millimeters).getValue(),
+                                                    "rotationDeg", camera.getRotation(), "flipX", camera.isFlipX(), "flipY", camera.isFlipY());
+                                        }
+                                        return true;
+                                    }
+                                    catch (Exception e) {
+                                        if (trace != null) {
+                                            trace.event("basic-error", "message", e.toString());
+                                        }
+                                        throw e;
+                                    }
+                                    finally {
+                                        basicBottomTrace.remove();
+                                    }
                                 },
                                 (result) -> {
                                     UiUtils.messageBoxOnException(() -> super.setState(state));
@@ -1400,6 +1422,12 @@ public class VisionSolutions implements Solutions.Subject {
                 double dxY = displacedY.x - originY.x;
                 double dyY = -(displacedY.y - originY.y);
 
+                var trace = basicBottomTrace.get();
+                if (trace != null) {
+                    trace.event("basic-motion", "pass", pass, "travelMm", displacementAbsMm,
+                            "xMovePx", new double[] {dxX, dyX}, "yMovePx", new double[] {dxY, dyY},
+                            "throughFrame", trace.nextFrame() - 1);
+                }
                 boolean landscape = Math.abs(dxX) > Math.abs(dyX);
                 Location measuredUnitsPerPixel = calibrationUnitsPerPixel(displacementAbsMm,
                         landscape ? dxX : dyX, landscape ? dyY : dxY);
@@ -1484,7 +1512,7 @@ public class VisionSolutions implements Solutions.Subject {
                     AutoFocusProvider focus = new AutoFocusProvider();
                     initialLocation = nozzleBore
                             ? focus.autoFocusNozzleBore(camera, movable, location0, location1,
-                                    ((Nozzle) movable).getNozzleTip().getName())
+                                    ((Nozzle) movable).getNozzleTip().getName(), basicBottomTrace.get())
                             : focus.autoFocus(camera, movable, featureDiameter.multiply(4), location0, location1);
                     Location cameraHeadOffsetsNew = camera.getHeadOffsets().derive(initialLocation, false, false, true, false);
                     Logger.info("Setting camera "+camera.getName()+" Z to "+cameraHeadOffsetsNew.getLengthZ()+" (previously "+camera.getHeadOffsets().getLengthZ());
@@ -1608,14 +1636,19 @@ public class VisionSolutions implements Solutions.Subject {
             throw new Exception("Load an empty nozzle tip on " + nozzle.getName() + ".");
         }
         String tipName = nozzle.getNozzleTip().getName();
+        var trace = basicBottomTrace.get();
         for (int attempt = 0; attempt < attempts; attempt++) {
             BufferedImage frame = camera.lightSettleAndCapture();
-            if (frame == null) {
+            if (frame == null && trace == null) {
                 continue;
             }
-            double x = frame.getWidth() / 2.0 + (expected == null ? 0 : expected.getX());
-            double y = frame.getHeight() / 2.0 + (expected == null ? 0 : expected.getY());
-            var bore = NozzleBoreFocus.measure(frame, tipName, x, y, search, expected == null ? 0 : expected.getDiameter());
+            double x = (frame == null ? camera.getWidth() : frame.getWidth()) / 2.0
+                    + (expected == null ? 0 : expected.getX());
+            double y = (frame == null ? camera.getHeight() : frame.getHeight()) / 2.0
+                    + (expected == null ? 0 : expected.getY());
+            double diameter = expected == null ? 0 : expected.getDiameter();
+            var bore = trace == null ? NozzleBoreFocus.measure(frame, tipName, x, y, search, diameter)
+                    : trace.measure("basic-observation", camera, nozzle, frame, x, y, search, diameter, null);
             if (bore != null) {
                 if (diagnostics != null) {
                     BufferedImage marked = NozzleBoreFocus.preview(frame, bore);
