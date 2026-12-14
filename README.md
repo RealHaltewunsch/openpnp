@@ -91,6 +91,18 @@ Enter the PCB's actual dimensions for bottom-side job positioning. The default
 part ID is `footprint-value`. Use `--value-only` to match a library that uses
 values as IDs.
 
+Create a job from an existing board and save an updated placement state:
+
+```sh
+cargo run --locked -- create-job example.board.xml --output example.job.xml
+cargo run --locked -- set-placement example.job.xml --board Brd1 --placement C1 \
+  --placed true --output resumed.job.xml
+```
+
+Use `--panel` when creating a job from a panel definition, and supply placement
+coordinates with `--x-mm`, `--y-mm`, `--z-mm` and `--rotation-deg`. Job edits
+write a new file beside the source to preserve relative board and panel paths.
+
 Open the Rust desktop job viewer with a sample job:
 
 ```sh

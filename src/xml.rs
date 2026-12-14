@@ -150,3 +150,23 @@ pub(crate) fn bool_map(parent: Element<'_, '_>, name: &str) -> Result<HashMap<St
     }
     Ok(result)
 }
+
+pub(crate) fn attribute_value(value: &str) -> Result<String> {
+    let mut escaped = String::with_capacity(value.len());
+    for c in value.chars() {
+        match c {
+            '&' => escaped.push_str("&amp;"),
+            '<' => escaped.push_str("&lt;"),
+            '>' => escaped.push_str("&gt;"),
+            '"' => escaped.push_str("&quot;"),
+            '\t' => escaped.push_str("&#9;"),
+            '\n' => escaped.push_str("&#10;"),
+            '\r' => escaped.push_str("&#13;"),
+            '\u{20}'..='\u{d7ff}' | '\u{e000}'..='\u{fffd}' | '\u{10000}'..='\u{10ffff}' => {
+                escaped.push(c)
+            }
+            _ => bail!("invalid XML character U+{:04X}", c as u32),
+        }
+    }
+    Ok(escaped)
+}

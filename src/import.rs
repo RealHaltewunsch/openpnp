@@ -6,7 +6,10 @@ use std::io::{BufRead, Read, Write};
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 
-use crate::geometry::{Pose, Side};
+use crate::{
+    geometry::{Pose, Side},
+    xml,
+};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PartIds {
@@ -301,19 +304,23 @@ pub fn write_board(
     // Build the whole payload first so invalid fields can't emit a partial board.
     let mut xml = String::new();
     use std::fmt::Write as _;
-    writeln!(xml, "<openpnp-board name=\"{}\">", xml_attribute(name)?)?;
+    writeln!(
+        xml,
+        "<openpnp-board name=\"{}\">",
+        xml::attribute_value(name)?
+    )?;
     writeln!(
         xml,
         "   <dimensions units=\"Millimeters\" x=\"{width}\" y=\"{height}\" z=\"0\" rotation=\"0\"/>"
     )?;
     writeln!(xml, "   <placements>")?;
     for placement in placements {
-        let reference = xml_attribute(&placement.reference)?;
+        let reference = xml::attribute_value(&placement.reference)?;
         let part_id = match ids {
             PartIds::FootprintAndValue => format!("{}-{}", placement.footprint, placement.value),
             PartIds::ValueOnly => placement.value.clone(),
         };
-        let part_id = xml_attribute(&part_id)?;
+        let part_id = xml::attribute_value(&part_id)?;
         let side = match placement.side {
             Side::Top => "Top",
             Side::Bottom => "Bottom",
@@ -343,24 +350,4 @@ pub fn write_board(
     writeln!(xml, "   </placements>\n</openpnp-board>")?;
     writer.write_all(xml.as_bytes())?;
     Ok(())
-}
-
-fn xml_attribute(value: &str) -> Result<String> {
-    let mut escaped = String::with_capacity(value.len());
-    for c in value.chars() {
-        match c {
-            '&' => escaped.push_str("&amp;"),
-            '<' => escaped.push_str("&lt;"),
-            '>' => escaped.push_str("&gt;"),
-            '"' => escaped.push_str("&quot;"),
-            '\t' => escaped.push_str("&#9;"),
-            '\n' => escaped.push_str("&#10;"),
-            '\r' => escaped.push_str("&#13;"),
-            '\u{20}'..='\u{d7ff}' | '\u{e000}'..='\u{fffd}' | '\u{10000}'..='\u{10ffff}' => {
-                escaped.push(c)
-            }
-            _ => bail!("invalid XML character U+{:04X}", c as u32),
-        }
-    }
-    Ok(escaped)
 }

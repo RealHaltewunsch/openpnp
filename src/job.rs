@@ -9,6 +9,11 @@ use serde::Serialize;
 use crate::geometry::{Frame, Pose, Side};
 use crate::xml::{self, Element};
 
+mod files;
+pub use files::{
+    JobMount, MountKind, PlacementStateChange, create_job, update_placement_xml, write_edited_job,
+};
+
 pub(crate) const ID_SEPARATOR: &str = "⇒";
 
 #[derive(Clone, Debug, Serialize)]
@@ -67,6 +72,10 @@ impl JobPlan {
 pub fn load_job(path: impl AsRef<Path>) -> Result<JobPlan> {
     let path = path.as_ref();
     let job = xml::read(path, "openpnp-job", JobDefinition::parse)?;
+    build_plan(path, job)
+}
+
+fn build_plan(path: &Path, job: JobDefinition) -> Result<JobPlan> {
     let mut builder = PlanBuilder {
         job_directory: directory(path),
         boards: HashMap::new(),

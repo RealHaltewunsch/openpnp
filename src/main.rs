@@ -8,9 +8,11 @@ use clap::{Parser, Subcommand, ValueEnum};
 use openpnp::alignment::{Alignment, read_measurements};
 use openpnp::camera::CameraCalibration;
 use openpnp::gcode::GcodeConfiguration;
-use openpnp::geometry::Pose;
+use openpnp::geometry::{Pose, Side};
 use openpnp::import::{self, BottomX, PartIds};
-use openpnp::job::load_job;
+use openpnp::job::{
+    JobMount, MountKind, PlacementStateChange, create_job, load_job, write_edited_job,
+};
 use openpnp::machine::MachineConfiguration;
 use openpnp::motion::Kinematics;
 use openpnp::nozzle::{BoreSearch, inspect_file};
@@ -123,6 +125,40 @@ enum Command {
     },
     /// Export nominal fiducial coordinates as a measurement CSV template.
     Fiducials { job: PathBuf },
+    /// Create an OpenPnP job from a board or panel file.
+    CreateJob {
+        source: PathBuf,
+        #[arg(long)]
+        output: PathBuf,
+        #[arg(long)]
+        panel: bool,
+        #[arg(long)]
+        bottom: bool,
+        #[arg(long, default_value_t = 0.0, allow_negative_numbers = true)]
+        x_mm: f64,
+        #[arg(long, default_value_t = 0.0, allow_negative_numbers = true)]
+        y_mm: f64,
+        #[arg(long, default_value_t = 0.0, allow_negative_numbers = true)]
+        z_mm: f64,
+        #[arg(long, default_value_t = 0.0, allow_negative_numbers = true)]
+        rotation_deg: f64,
+        #[arg(long)]
+        check_fiducials: bool,
+    },
+    /// Save a job copy with an updated placement state.
+    SetPlacement {
+        job: PathBuf,
+        #[arg(long)]
+        output: PathBuf,
+        #[arg(long)]
+        board: String,
+        #[arg(long)]
+        placement: String,
+        #[arg(long, action = clap::ArgAction::Set)]
+        enabled: Option<bool>,
+        #[arg(long, action = clap::ArgAction::Set)]
+        placed: Option<bool>,
+    },
     /// Export placement coordinates for an existing OpenPnP job.
     Plan {
         job: PathBuf,
@@ -372,6 +408,59 @@ fn main() -> Result<()> {
                 ))?;
             }
             writer.flush()?;
+        }
+        Command::CreateJob {
+            source,
+            output,
+            panel,
+            bottom,
+            x_mm,
+            y_mm,
+            z_mm,
+            rotation_deg,
+            check_fiducials,
+        } => {
+            let (id, kind) = if panel {
+                ("Pnl1", MountKind::Panel)
+            } else {
+                ("Brd1", MountKind::Board)
+            };
+            create_job(
+                output,
+                &[JobMount {
+                    id: id.into(),
+                    source,
+                    kind,
+                    side: if bottom { Side::Bottom } else { Side::Top },
+                    nominal_pose: Pose {
+                        x_mm,
+                        y_mm,
+                        z_mm,
+                        rotation_deg,
+                    },
+                    enabled: true,
+                    check_fiducials,
+                }],
+            )?;
+        }
+        Command::SetPlacement {
+            job,
+            output,
+            board,
+            placement,
+            enabled,
+            placed,
+        } => {
+            write_edited_job(
+                job,
+                output,
+                &PlacementStateChange {
+                    board_id: board,
+                    placement_id: placement,
+                    enabled,
+                    placed,
+                },
+            )?;
         }
         Command::Plan {
             job,
