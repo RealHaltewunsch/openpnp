@@ -45,6 +45,7 @@ pub enum Operation<'a> {
         nozzle_id: &'a str,
         board_id: &'a str,
         placement_id: &'a str,
+        part_id: &'a str,
         nominal_pose: Pose,
     },
 }
@@ -88,11 +89,12 @@ struct SimulationState<'a> {
 impl<'a> SimulationState<'a> {
     fn place(&mut self, target: &'a PlacementTarget) -> Result<()> {
         let part_id = target.part_id.as_deref().context("missing part ID")?;
-        let package_id = self
+        let part = self
             .config
             .parts
             .get(part_id)
             .with_context(|| format!("unknown part {part_id:?}"))?;
+        let package_id = &part.package_id;
         let package_tips = self
             .config
             .packages
@@ -158,6 +160,7 @@ impl<'a> SimulationState<'a> {
                 nozzle_id,
                 board_id: &target.board_id,
                 placement_id: &target.placement_id,
+                part_id,
                 nominal_pose: target.pose,
             },
         ]);

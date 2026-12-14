@@ -65,6 +65,11 @@ provide their saved pick coordinates. Strip and tray feeders advance their
 pocket counters in memory, and the simulator selects the next enabled feeder
 when a tray or strip reaches its configured capacity.
 
+Add `--motion` to a simulation with configured nozzle axes and Safe Z zones
+to preview approach, contact, and retract waypoints in controller coordinates.
+Supply `--gcode-feed-mm-per-min 600` to include G-code for those waypoints.
+The trace is an offline preview of saved positions and part heights.
+
 To inspect a requested nozzle position in controller coordinates, use the saved
 `machine.xml`. The conversion handles controller axes, virtual axes, mapped
 axes, affine transforms, static head offsets and configured soft limits.

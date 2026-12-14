@@ -10,10 +10,16 @@ use crate::xml::{self, Element};
 
 #[derive(Debug)]
 pub struct MachineConfiguration {
-    pub(crate) parts: HashMap<String, String>,
+    pub(crate) parts: HashMap<String, Part>,
     pub(crate) packages: HashMap<String, HashSet<String>>,
     pub(crate) feeders: HashMap<String, Vec<Feeder>>,
     pub(crate) nozzles: Vec<Nozzle>,
+}
+
+#[derive(Debug)]
+pub(crate) struct Part {
+    pub package_id: String,
+    pub height_mm: Option<f64>,
 }
 
 #[derive(Debug)]
@@ -32,9 +38,17 @@ impl MachineConfiguration {
             let mut parts = HashMap::new();
             for entry in root.children().filter(|node| node.has_tag_name("part")) {
                 let id = xml::required(entry, "id")?;
-                let package = entry.attribute("package-id").unwrap_or_default();
+                let package_id = entry.attribute("package-id").unwrap_or_default().to_owned();
+                let height = xml::number_attr(entry, "height", 0.0)?;
+                let units = entry.attribute("height-units").unwrap_or("Millimeters");
+                let height = height * xml::mm_per_unit(units)?;
+                ensure!(height.is_finite(), "non-finite height for {id}");
+                let part = Part {
+                    package_id,
+                    height_mm: (height > 0.0).then_some(height),
+                };
                 ensure!(
-                    parts.insert(id.to_owned(), package.to_owned()).is_none(),
+                    parts.insert(id.to_owned(), part).is_none(),
                     "duplicate part ID {id:?}"
                 );
             }

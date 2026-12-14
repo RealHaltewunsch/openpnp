@@ -16,6 +16,7 @@ use openpnp::job::{
 use openpnp::machine::MachineConfiguration;
 use openpnp::motion::Kinematics;
 use openpnp::nozzle::{BoreSearch, inspect_file};
+use openpnp::routes::preview_routes;
 use openpnp::simulation::simulate;
 use openpnp::tape_vision::{TapeSearch, detect_file};
 use openpnp::vision::{DEFAULT_PORT, VisionClient, VisionHints, VisionTask};
@@ -37,6 +38,12 @@ enum Command {
         /// Directory containing machine.xml, parts.xml and packages.xml.
         #[arg(long)]
         config: PathBuf,
+        /// Include checked controller coordinates for the pick and place waypoints.
+        #[arg(long)]
+        motion: bool,
+        /// Expand configured G-code moves at this feed rate in mm/min.
+        #[arg(long, requires = "motion")]
+        gcode_feed_mm_per_min: Option<f64>,
     },
     /// Import CAD placements and write an OpenPnP board XML file to stdout.
     Import {
@@ -222,11 +229,35 @@ fn main() -> Result<()> {
             println!("Pending placements: {}", plan.pending().count());
             println!("Active fiducials: {}", plan.fiducials.len());
         }
-        Command::Simulate { job, config } => {
+        Command::Simulate {
+            job,
+            config,
+            motion,
+            gcode_feed_mm_per_min,
+        } => {
             let job = load_job(job)?;
-            let config = MachineConfiguration::load(config)?;
-            let result = simulate(&job, &config)?;
-            serde_json::to_writer_pretty(io::stdout().lock(), &result)?;
+            let machine = MachineConfiguration::load(&config)?;
+            let result = simulate(&job, &machine)?;
+            let stdout = io::stdout().lock();
+            if motion {
+                let path = config.join("machine.xml");
+                let kinematics = Kinematics::load(&path)?;
+                let gcode = gcode_feed_mm_per_min
+                    .map(|rate| Ok::<_, anyhow::Error>((GcodeConfiguration::load(&path)?, rate)))
+                    .transpose()?;
+                let routes = preview_routes(
+                    &result,
+                    &machine,
+                    &kinematics,
+                    gcode.as_ref().map(|(config, rate)| (config, *rate)),
+                )?;
+                serde_json::to_writer_pretty(
+                    stdout,
+                    &serde_json::json!({ "simulation": result, "routes": routes }),
+                )?;
+            } else {
+                serde_json::to_writer_pretty(stdout, &result)?;
+            }
             println!();
         }
         Command::Import {

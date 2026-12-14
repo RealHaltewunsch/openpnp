@@ -11,6 +11,7 @@ pub mod job;
 pub mod machine;
 pub mod motion;
 pub mod nozzle;
+pub mod routes;
 pub mod simulation;
 pub mod tape_vision;
 pub mod vision;

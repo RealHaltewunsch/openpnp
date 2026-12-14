@@ -88,8 +88,12 @@ enum AxisKind {
         letter: String,
         low: Option<f64>,
         high: Option<f64>,
+        safe_low: Option<f64>,
+        safe_high: Option<f64>,
     },
-    Virtual,
+    Virtual {
+        home: f64,
+    },
     Linear {
         terms: Vec<(String, f64)>,
         offset: f64,
@@ -101,6 +105,7 @@ enum AxisKind {
 struct NozzleMount {
     axes: [Option<String>; 4],
     offsets: Pose,
+    dynamic_safe_z: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -133,6 +138,7 @@ impl Kinematics {
                                 .map(str::to_owned)
                         }),
                         offsets: xml::location(node, "head-offsets")?,
+                        dynamic_safe_z: xml::bool_attr(node, "enable-dynamic-safe-z", false)?,
                     };
                     ensure!(
                         nozzles.insert(id.to_owned(), nozzle).is_none(),
@@ -227,6 +233,63 @@ impl Kinematics {
         })
     }
 
+    /// Return the nozzle's configured traverse height, accounting for a carried
+    /// part when dynamic Safe Z is enabled.
+    pub fn traverse_z(&self, nozzle_id: &str, carried_height_mm: f64) -> Result<f64> {
+        ensure!(
+            carried_height_mm.is_finite() && carried_height_mm >= 0.0,
+            "invalid carried part height"
+        );
+        let mount = self
+            .nozzles
+            .get(nozzle_id)
+            .with_context(|| format!("unknown nozzle {nozzle_id:?}"))?;
+        let axis = mount.axes[2]
+            .as_ref()
+            .context("nozzle has no configured Z mapping")?;
+        let expression = self.expand(axis, &mut HashMap::new(), &mut HashSet::new())?;
+        ensure!(
+            expression.terms.len() == 1,
+            "Safe Z requires an independent Z axis"
+        );
+        let (raw_id, factor) = expression.terms.first_key_value().unwrap();
+        let to_nozzle_z = |coordinate| factor * coordinate + expression.offset + mount.offsets.z_mm;
+        let (low, high) = match &self.axes[raw_id].kind {
+            AxisKind::Controller {
+                safe_low,
+                safe_high,
+                ..
+            } => {
+                let low = safe_low
+                    .map(to_nozzle_z)
+                    .context("Z axis has no configured lower Safe Z")?;
+                let high = safe_high.map(to_nozzle_z);
+                if let Some(high) = high {
+                    (low.min(high), Some(low.max(high)))
+                } else {
+                    ensure!(*factor > 0.0, "reversed Z axis requires both Safe Z bounds");
+                    (low, None)
+                }
+            }
+            AxisKind::Virtual { home } => {
+                let coordinate = to_nozzle_z(*home);
+                (coordinate, Some(coordinate))
+            }
+            _ => bail!("unsupported Z axis for Safe Z"),
+        };
+        let target = low
+            + if mount.dynamic_safe_z {
+                carried_height_mm
+            } else {
+                0.0
+            };
+        ensure!(
+            target.is_finite() && high.is_none_or(|bound| target <= bound),
+            "dynamic Safe Z for {nozzle_id} exceeds its configured zone"
+        );
+        Ok(target)
+    }
+
     fn mount_expressions(
         &self,
         nozzle_id: &str,
@@ -265,7 +328,7 @@ impl Kinematics {
             .get(id)
             .with_context(|| format!("unknown mapped axis {id:?}"))?;
         let expression = match &axis.kind {
-            AxisKind::Controller { .. } | AxisKind::Virtual => Expression {
+            AxisKind::Controller { .. } | AxisKind::Virtual { .. } => Expression {
                 terms: BTreeMap::from([(id.to_owned(), 1.0)]),
                 offset: 0.0,
             },
@@ -323,9 +386,13 @@ impl Axis {
                     letter: xml::required(node, "letter")?.into(),
                     low,
                     high,
+                    safe_low: enabled_distance(node, "safe-zone-low-enabled", "safe-zone-low")?,
+                    safe_high: enabled_distance(node, "safe-zone-high-enabled", "safe-zone-high")?,
                 }
             }
-            "ReferenceVirtualAxis" => AxisKind::Virtual,
+            "ReferenceVirtualAxis" => AxisKind::Virtual {
+                home: xml::length_mm(node, "home-coordinate")?,
+            },
             "ReferenceMappedAxis" => {
                 let input_0 = xml::length_mm_or(node, "map-input-0", 0.0)?;
                 let input_1 = xml::length_mm_or(node, "map-input-1", 1.0)?;
@@ -376,6 +443,7 @@ impl Axis {
                 letter,
                 low,
                 high,
+                ..
             } => {
                 ensure!(
                     low.is_none_or(|bound| coordinate >= bound)
