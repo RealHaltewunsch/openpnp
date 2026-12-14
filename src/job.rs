@@ -69,24 +69,33 @@ pub fn load_job(path: impl AsRef<Path>) -> Result<JobPlan> {
     let job = xml::read(path, "openpnp-job", JobDefinition::parse)?;
     let mut builder = PlanBuilder {
         job_directory: directory(path),
-        enabled: job.enabled,
-        placed: job.placed,
         boards: HashMap::new(),
         panels_in_progress: HashSet::new(),
-        plan: JobPlan::default(),
+        targets: Targets {
+            enabled: job.enabled,
+            placed: job.placed,
+            ..Targets::default()
+        },
     };
 
     if let Some(array) = job.legacy_array {
         builder.walk_legacy_array(array, &job.children, path)?;
     } else {
         builder.walk(&job.children, &Scope::ROOT, path)?;
+        if let Some((placements, pseudo)) = job.root_placements {
+            builder
+                .targets
+                .add(&Scope::ROOT, &placements, HolderKind::Panel)?;
+            builder.targets.add_pseudo(&Scope::ROOT, &pseudo);
+        }
     }
-    Ok(builder.plan)
+    Ok(builder.targets.plan)
 }
 
 struct JobDefinition {
     children: Vec<Instance>,
     legacy_array: Option<LegacyArray>,
+    root_placements: Option<(Placements, Vec<String>)>,
     enabled: HashMap<String, bool>,
     placed: HashMap<String, bool>,
 }
@@ -102,7 +111,8 @@ impl JobDefinition {
         let first = xml::elements(root, "board-locations").next();
         let bottom = first.map(xml::side).transpose()? == Some(Side::Bottom);
         let mut placed = xml::bool_map(root, "placed-status-map")?;
-        let children = if let Some(panel) = xml::child(root, "root-panel") {
+        let root_panel = xml::child(root, "root-panel");
+        let children = if let Some(panel) = root_panel {
             ensure!(
                 first.is_none() && legacy_array.is_none(),
                 "job contains both root-panel and legacy board-locations or panels"
@@ -133,10 +143,26 @@ impl JobDefinition {
         Ok(Self {
             children,
             legacy_array,
+            root_placements: root_panel.map(parse_panel_placements).transpose()?,
             enabled: xml::bool_map(root, "enabled-state-map")?,
             placed,
         })
     }
+}
+
+fn parse_panel_placements(root: Element<'_, '_>) -> Result<(Placements, Vec<String>)> {
+    let mut ids = HashSet::new();
+    let pseudo = xml::elements(root, "pseudo-placement-ids")
+        .map(|entry| {
+            let id = entry.text().context("missing pseudo-placement ID")?;
+            ensure!(
+                id.contains(ID_SEPARATOR) && ids.insert(id),
+                "invalid or duplicate pseudo-placement ID {id:?}"
+            );
+            Ok(id.to_owned())
+        })
+        .collect::<Result<_>>()?;
+    Ok((Placements::parse_panel(root)?, pseudo))
 }
 
 struct LegacyArray {
@@ -346,18 +372,16 @@ impl Scope {
 
 struct PlanBuilder<'a> {
     job_directory: &'a Path,
-    enabled: HashMap<String, bool>,
-    placed: HashMap<String, bool>,
     boards: HashMap<PathBuf, Placements>,
     panels_in_progress: HashSet<PathBuf>,
-    plan: JobPlan,
+    targets: Targets,
 }
 
 impl PlanBuilder<'_> {
     fn walk(&mut self, children: &[Instance], parent: &Scope, source: &Path) -> Result<()> {
         for instance in children {
             let id = parent.id_for(&instance.id);
-            let enabled = override_enabled(&self.enabled, &id, instance.enabled);
+            let enabled = self.targets.enabled(&id, instance.enabled);
             let path = self
                 .resolve(&instance.file, source)
                 .with_context(|| format!("resolving {id} from {}", source.display()))?;
@@ -372,24 +396,17 @@ impl PlanBuilder<'_> {
                         }
                     };
                     let scope = parent.child(instance, id, placements.width_mm, enabled);
-                    self.plan.board_count += 1;
+                    self.targets.plan.board_count += 1;
                     let width = placements.width_mm;
                     let height = placements.height_mm;
-                    self.plan.boards.push(BoardInstance {
+                    self.targets.plan.boards.push(BoardInstance {
                         id: scope.id.clone(),
                         side: scope.frame.side,
                         enabled: scope.enabled,
                         corners_mm: [[0.0, 0.0], [width, 0.0], [width, height], [0.0, height]]
                             .map(|[x, y]| scope.frame.point(x, y)),
                     });
-                    add_targets(
-                        &mut self.plan,
-                        &scope,
-                        placements,
-                        true,
-                        &self.enabled,
-                        &self.placed,
-                    )?;
+                    self.targets.add(&scope, placements, HolderKind::Board)?;
                 }
                 HolderKind::Panel => {
                     let canonical = path
@@ -404,20 +421,15 @@ impl PlanBuilder<'_> {
                         self.panels_in_progress.len() <= 128,
                         "panel nesting exceeds 128 levels at {id}"
                     );
-                    let (placements, children) = xml::read(&path, "openpnp-panel", |root| {
-                        Ok((Placements::parse_panel(root)?, parse_children(root)?))
-                    })?;
+                    let ((placements, pseudo), children) =
+                        xml::read(&path, "openpnp-panel", |root| {
+                            Ok((parse_panel_placements(root)?, parse_children(root)?))
+                        })?;
                     let scope = parent.child(instance, id, placements.width_mm, enabled);
-                    self.plan.panel_count += 1;
-                    add_targets(
-                        &mut self.plan,
-                        &scope,
-                        &placements,
-                        false,
-                        &self.enabled,
-                        &self.placed,
-                    )?;
+                    self.targets.plan.panel_count += 1;
+                    self.targets.add(&scope, &placements, HolderKind::Panel)?;
                     self.walk(&children, &scope, &path)?;
+                    self.targets.add_pseudo(&scope, &pseudo);
                     self.panels_in_progress.remove(&canonical);
                 }
             }
@@ -454,17 +466,11 @@ impl PlanBuilder<'_> {
             }
         }
         let id = String::from("Pnl1");
-        let enabled = override_enabled(&self.enabled, &id, true);
+        let enabled = self.targets.enabled(&id, true);
         let scope = Scope::ROOT.child(root, id, panel_width, enabled);
-        self.plan.panel_count += 1;
-        add_targets(
-            &mut self.plan,
-            &scope,
-            &array.placements,
-            false,
-            &self.enabled,
-            &self.placed,
-        )?;
+        self.targets.plan.panel_count += 1;
+        self.targets
+            .add(&scope, &array.placements, HolderKind::Panel)?;
 
         let mut children = Vec::with_capacity(boards.len());
         for (index, board) in boards.iter().enumerate() {
@@ -516,53 +522,81 @@ fn directory(path: &Path) -> &Path {
     path.parent().unwrap_or_else(|| Path::new(""))
 }
 
-fn override_enabled(states: &HashMap<String, bool>, id: &str, default: bool) -> bool {
-    states.get(id).copied().unwrap_or(default)
+#[derive(Default)]
+struct Targets {
+    enabled: HashMap<String, bool>,
+    placed: HashMap<String, bool>,
+    fiducials_by_id: HashMap<String, FiducialTarget>,
+    plan: JobPlan,
 }
 
-fn add_targets(
-    plan: &mut JobPlan,
-    scope: &Scope,
-    placements: &Placements,
-    is_board: bool,
-    enabled_overrides: &HashMap<String, bool>,
-    placed_status: &HashMap<String, bool>,
-) -> Result<()> {
-    for entry in &placements.entries {
-        if entry.side != scope.frame.side {
-            continue;
+impl Targets {
+    fn enabled(&self, id: &str, default: bool) -> bool {
+        self.enabled.get(id).copied().unwrap_or(default)
+    }
+
+    fn add(&mut self, scope: &Scope, placements: &Placements, kind: HolderKind) -> Result<()> {
+        for entry in &placements.entries {
+            if entry.side != scope.frame.side {
+                continue;
+            }
+            let id = scope.id_for(&entry.id);
+            let enabled = scope.enabled && self.enabled(&id, entry.enabled);
+            let pose = scope.frame.placement(entry.pose);
+            ensure!(
+                [pose.x_mm, pose.y_mm, pose.z_mm, pose.rotation_deg]
+                    .iter()
+                    .all(|value| value.is_finite()),
+                "non-finite machine coordinates for {id}"
+            );
+            if entry.fiducial {
+                let target = FiducialTarget {
+                    holder_id: scope.id.clone(),
+                    fiducial_id: entry.id.clone(),
+                    part_id: entry.part_id.clone(),
+                    side: entry.side,
+                    frame_rotation_deg: scope.frame.rotation_deg(),
+                    pose,
+                };
+                if enabled {
+                    self.plan.fiducials.push(target.clone());
+                }
+                self.fiducials_by_id.insert(id, target);
+            } else if matches!(kind, HolderKind::Board) {
+                self.plan.placements.push(PlacementTarget {
+                    board_id: scope.id.clone(),
+                    placement_id: entry.id.clone(),
+                    part_id: entry.part_id.clone(),
+                    side: entry.side,
+                    enabled,
+                    already_placed: self.placed.get(&id).copied().unwrap_or(false),
+                    rank: entry.rank,
+                    frame_rotation_deg: scope.frame.rotation_deg(),
+                    pose,
+                });
+            }
         }
-        let id = scope.id_for(&entry.id);
-        let enabled = scope.enabled && override_enabled(enabled_overrides, &id, entry.enabled);
-        let pose = scope.frame.placement(entry.pose);
-        ensure!(
-            [pose.x_mm, pose.y_mm, pose.z_mm, pose.rotation_deg]
-                .iter()
-                .all(|value| value.is_finite()),
-            "non-finite machine coordinates for {id}"
-        );
-        if entry.fiducial && enabled {
-            plan.fiducials.push(FiducialTarget {
-                holder_id: scope.id.clone(),
-                fiducial_id: entry.id.clone(),
-                part_id: entry.part_id.clone(),
-                side: entry.side,
-                frame_rotation_deg: scope.frame.rotation_deg(),
-                pose,
-            });
-        } else if !entry.fiducial && is_board {
-            plan.placements.push(PlacementTarget {
-                board_id: scope.id.clone(),
-                placement_id: entry.id.clone(),
-                part_id: entry.part_id.clone(),
-                side: entry.side,
-                enabled,
-                already_placed: placed_status.get(&id).copied().unwrap_or(false),
-                rank: entry.rank,
-                frame_rotation_deg: scope.frame.rotation_deg(),
-                pose,
-            });
+        Ok(())
+    }
+
+    fn add_pseudo(&mut self, scope: &Scope, relative_ids: &[String]) {
+        let parent_pose = scope.frame.placement(Pose::default());
+        for relative_id in relative_ids {
+            let id = scope.id_for(relative_id);
+            let Some(source) = self.fiducials_by_id.get(&id) else {
+                // Inactive-side fiducials and references to ordinary placements
+                // have no fiducial geometry on this face.
+                continue;
+            };
+            let mut pseudo = source.clone();
+            pseudo.holder_id = scope.id.clone();
+            pseudo.fiducial_id = relative_id.clone();
+            pseudo.side = scope.frame.side;
+            pseudo.pose.z_mm = parent_pose.z_mm;
+            pseudo.frame_rotation_deg = parent_pose.rotation_deg;
+            if scope.enabled {
+                self.plan.fiducials.push(pseudo);
+            }
         }
     }
-    Ok(())
 }

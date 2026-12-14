@@ -121,7 +121,11 @@ impl Alignment {
             if let Some(correction) = self.corrections.get(holder) {
                 return Some(correction);
             }
-            holder = holder.rsplit_once(crate::job::ID_SEPARATOR)?.0;
+            match holder.rsplit_once(crate::job::ID_SEPARATOR) {
+                Some((parent, _)) => holder = parent,
+                None if !holder.is_empty() => holder = "",
+                None => return None,
+            }
         }
     }
 }

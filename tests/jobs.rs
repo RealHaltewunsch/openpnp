@@ -85,3 +85,23 @@ fn legacy_bottom_array_preserves_mirrored_order_and_placement_status() {
     assert!(right.enabled && right.already_placed);
     assert!((right.pose.x_mm - 38.390786).abs() < 1e-6);
 }
+
+#[test]
+fn derives_panel_fiducials_from_descendants_on_the_active_face() {
+    let path = repository_file("samples/pnp-test/pnp-test-panelized.job.xml");
+    let plan = load_job(path).unwrap();
+    let pseudo = plan
+        .fiducials
+        .iter()
+        .filter(|mark| mark.holder_id == "Pnl2")
+        .collect::<Vec<_>>();
+    assert_eq!(pseudo.len(), 4);
+    let mark = pseudo
+        .iter()
+        .find(|mark| mark.fiducial_id == "Brd3⇒FID2")
+        .unwrap();
+    assert_eq!(mark.side, Side::Bottom);
+    assert!((mark.pose.x_mm - 223.050884).abs() < 1e-6);
+    assert!((mark.pose.y_mm - 149.902692).abs() < 1e-6);
+    assert!((mark.pose.rotation_deg - 66.086816).abs() < 1e-6);
+}
