@@ -354,6 +354,12 @@ pub struct CommandSession<T> {
     usable: bool,
 }
 
+#[derive(Debug)]
+pub struct CommandReply {
+    pub lines: Vec<String>,
+    pub confirmation: String,
+}
+
 #[derive(Clone, Copy)]
 pub enum LineEnding {
     Cr,
@@ -381,8 +387,18 @@ impl<T: Read + Write> CommandSession<T> {
         }
     }
 
+    #[cfg(feature = "controller")]
+    pub(crate) fn receive(&mut self) -> Result<String> {
+        ensure!(
+            self.usable,
+            "command session needs a new connection after a failed exchange"
+        );
+        let line = read_line(&mut self.transport)?;
+        Ok(line.trim().to_owned())
+    }
+
     /// Wait for confirmation and return intermediate lines, for example position reports.
-    pub fn send(&mut self, command: &str) -> Result<Vec<String>> {
+    pub fn send(&mut self, command: &str) -> Result<CommandReply> {
         ensure!(
             self.usable,
             "command session needs a new connection after a failed exchange"
@@ -416,7 +432,10 @@ impl<T: Read + Write> CommandSession<T> {
             );
             if self.patterns.confirmation.is_match(line) {
                 self.usable = true;
-                return Ok(messages);
+                return Ok(CommandReply {
+                    lines: messages,
+                    confirmation: line.to_owned(),
+                });
             }
             messages.push(line.to_owned());
         }

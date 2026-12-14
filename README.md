@@ -83,6 +83,18 @@ Add `--gcode-feed-mm-per-min 600` to preview the configured G-code move
 template for each controller. This command displays the generated lines without
 opening a controller connection.
 
+The optional `controller` feature can query the controller position over the
+serial or TCP connection saved in a machine configuration:
+
+```sh
+cargo run --locked --features controller -- controller-position path/to/machine.xml \
+  --driver DRIVER_ID
+```
+
+This sends the selected driver's configured position query. A serial port
+override is available with `--serial-port`. The output contains each reported
+axis in millimeters or degrees.
+
 Import a KiCad position file as an OpenPnP board:
 
 ```sh

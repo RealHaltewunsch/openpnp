@@ -130,6 +130,15 @@ enum Command {
         #[arg(long)]
         tape_start: bool,
     },
+    /// Query the position reported by a saved G-code controller connection.
+    #[cfg(feature = "controller")]
+    ControllerPosition {
+        machine: PathBuf,
+        #[arg(long)]
+        driver: String,
+        #[arg(long)]
+        serial_port: Option<String>,
+    },
     /// Export nominal fiducial coordinates as a measurement CSV template.
     Fiducials { job: PathBuf },
     /// Create an OpenPnP job from a board or panel file.
@@ -422,6 +431,17 @@ fn main() -> Result<()> {
             };
             let row = detect_file(image, options)?;
             serde_json::to_writer_pretty(io::stdout().lock(), &row)?;
+            println!();
+        }
+        #[cfg(feature = "controller")]
+        Command::ControllerPosition {
+            machine,
+            driver,
+            serial_port,
+        } => {
+            let query = openpnp::controller::ControllerQuery::load(machine, &driver)?;
+            let position = query.read_position(serial_port.as_deref())?;
+            serde_json::to_writer_pretty(io::stdout().lock(), &position)?;
             println!();
         }
         Command::Fiducials { job } => {

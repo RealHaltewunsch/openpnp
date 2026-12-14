@@ -2,6 +2,8 @@
 
 pub mod alignment;
 pub mod camera;
+#[cfg(feature = "controller")]
+pub mod controller;
 mod feeder;
 pub mod gcode;
 pub mod geometry;

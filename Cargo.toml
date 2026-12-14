@@ -18,12 +18,14 @@ roxmltree = "0.21"
 regex = "1.11"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+serialport = { version = "4.7", default-features = false, optional = true }
 tempfile = "3.15"
 ureq = { version = "3.1", default-features = false, features = ["json"] }
 eframe = { version = "0.31.1", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"], optional = true }
 rfd = { version = "0.15.3", optional = true }
 
 [features]
+controller = ["dep:serialport"]
 desktop = ["dep:eframe", "dep:rfd"]
 
 [[bin]]

@@ -72,7 +72,7 @@ fn waits_for_complete_confirmation_and_invalidates_the_session_after_fault() {
     let patterns = ResponsePatterns::new("ok.*", Some("error:.*")).unwrap();
     let mut controller = CommandSession::new(stream, patterns, LineEnding::CrLf);
 
-    assert_eq!(controller.send("M114").unwrap(), ["X:1 Y:2 Z:3"]);
+    assert_eq!(controller.send("M114").unwrap().lines, ["X:1 Y:2 Z:3"]);
     assert!(
         controller
             .send("M400")
