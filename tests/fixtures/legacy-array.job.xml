@@ -1,0 +1,23 @@
+<openpnp-job>
+   <panels>
+      <panel>
+         <id>Array</id>
+         <columns>2</columns>
+         <rows>1</rows>
+         <x-gap units="Millimeters" value="3"/>
+         <y-gap units="Millimeters" value="2"/>
+         <check-fids>false</check-fids>
+      </panel>
+   </panels>
+   <board-locations>
+      <board-location side="Bottom" board-file="../../src/test/resources/config/JobProcessorTest/pnp-test.board.xml" enabled="true">
+         <location units="Millimeters" x="10" y="20" z="-5" rotation="15"/>
+         <placed>
+            <entry><string>R13</string><boolean>true</boolean></entry>
+         </placed>
+      </board-location>
+      <board-location side="Bottom" board-file="../../src/test/resources/config/JobProcessorTest/pnp-test.board.xml" enabled="false">
+         <location units="Millimeters" x="50" y="20" z="-5" rotation="15"/>
+      </board-location>
+   </board-locations>
+</openpnp-job>

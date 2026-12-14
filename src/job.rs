@@ -76,27 +76,36 @@ pub fn load_job(path: impl AsRef<Path>) -> Result<JobPlan> {
         plan: JobPlan::default(),
     };
 
-    builder.walk(&job.children, &Scope::ROOT, path)?;
+    if let Some(array) = job.legacy_array {
+        builder.walk_legacy_array(array, &job.children, path)?;
+    } else {
+        builder.walk(&job.children, &Scope::ROOT, path)?;
+    }
     Ok(builder.plan)
 }
 
 struct JobDefinition {
     children: Vec<Instance>,
+    legacy_array: Option<LegacyArray>,
     enabled: HashMap<String, bool>,
     placed: HashMap<String, bool>,
 }
 
 impl JobDefinition {
     fn parse(root: Element<'_, '_>) -> Result<Self> {
+        let mut arrays = xml::elements(root, "panels");
+        let legacy_array = arrays.next().map(LegacyArray::parse).transpose()?;
         ensure!(
-            xml::elements(root, "panels").next().is_none(),
-            "legacy array panelization needs conversion to an OpenPnP 2.0 job"
+            arrays.next().is_none(),
+            "legacy jobs support one array panel"
         );
+        let first = xml::elements(root, "board-locations").next();
+        let bottom = first.map(xml::side).transpose()? == Some(Side::Bottom);
         let mut placed = xml::bool_map(root, "placed-status-map")?;
         let children = if let Some(panel) = xml::child(root, "root-panel") {
             ensure!(
-                xml::elements(root, "board-locations").next().is_none(),
-                "job contains both root-panel and legacy board-locations"
+                first.is_none() && legacy_array.is_none(),
+                "job contains both root-panel and legacy board-locations or panels"
             );
             parse_children(panel)?
         } else {
@@ -104,9 +113,18 @@ impl JobDefinition {
                 .enumerate()
                 .map(|(index, element)| {
                     let mut instance = Instance::parse(element)?;
-                    instance.id = format!("Brd{}", index + 1);
+                    instance.id = if let Some(array) = &legacy_array {
+                        array.board_id(index, bottom)
+                    } else {
+                        format!("Brd{}", index + 1)
+                    };
+                    let status_holder = if legacy_array.is_some() {
+                        format!("Pnl1{ID_SEPARATOR}{}", instance.id)
+                    } else {
+                        instance.id.clone()
+                    };
                     for (id, value) in xml::bool_map(element, "placed")? {
-                        placed.insert(format!("{}{ID_SEPARATOR}{id}", instance.id), value);
+                        placed.insert(format!("{status_holder}{ID_SEPARATOR}{id}"), value);
                     }
                     Ok(instance)
                 })
@@ -114,9 +132,53 @@ impl JobDefinition {
         };
         Ok(Self {
             children,
+            legacy_array,
             enabled: xml::bool_map(root, "enabled-state-map")?,
             placed,
         })
+    }
+}
+
+struct LegacyArray {
+    rows: usize,
+    columns: usize,
+    x_gap_mm: f64,
+    y_gap_mm: f64,
+    placements: Placements,
+}
+
+impl LegacyArray {
+    fn parse(panel: Element<'_, '_>) -> Result<Self> {
+        ensure!(
+            panel.has_tag_name("panel"),
+            "expected <panel> in legacy <panels>"
+        );
+        let dimension = |name| -> Result<usize> {
+            let count = xml::child(panel, name)
+                .and_then(|node| node.text())
+                .unwrap_or("1")
+                .trim()
+                .parse::<usize>()
+                .with_context(|| format!("invalid legacy panel {name}"))?;
+            ensure!(count > 0, "legacy panel {name} must be positive");
+            Ok(count)
+        };
+        Ok(Self {
+            rows: dimension("rows")?,
+            columns: dimension("columns")?,
+            x_gap_mm: xml::length_mm(panel, "x-gap")?,
+            y_gap_mm: xml::length_mm(panel, "y-gap")?,
+            placements: Placements::parse_panel(panel)?,
+        })
+    }
+
+    fn board_id(&self, index: usize, bottom: bool) -> String {
+        let row = index / self.columns;
+        let mut column = index % self.columns;
+        if bottom {
+            column = self.columns - 1 - column;
+        }
+        format!("Brd[{},{}]", row + 1, column + 1)
     }
 }
 
@@ -189,10 +251,18 @@ struct Placements {
 }
 
 impl Placements {
-    fn parse(root: Element<'_, '_>) -> Result<Self> {
+    fn parse_board(root: Element<'_, '_>) -> Result<Self> {
+        Self::parse(root, &["placements"])
+    }
+
+    fn parse_panel(root: Element<'_, '_>) -> Result<Self> {
+        Self::parse(root, &["placements", "fiducials"])
+    }
+
+    fn parse(root: Element<'_, '_>, lists: &[&str]) -> Result<Self> {
         let mut entries = Vec::new();
         let mut ids = HashSet::new();
-        for element in xml::elements(root, "placements") {
+        for element in lists.iter().flat_map(|list| xml::elements(root, list)) {
             ensure!(element.has_tag_name("placement"), "expected <placement>");
             let id = xml::required(element, "id")?;
             let side = xml::side(element)?;
@@ -296,7 +366,8 @@ impl PlanBuilder<'_> {
                     let placements = match self.boards.entry(path) {
                         std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
                         std::collections::hash_map::Entry::Vacant(entry) => {
-                            let board = xml::read(entry.key(), "openpnp-board", Placements::parse)?;
+                            let board =
+                                xml::read(entry.key(), "openpnp-board", Placements::parse_board)?;
                             entry.insert(board)
                         }
                     };
@@ -334,7 +405,7 @@ impl PlanBuilder<'_> {
                         "panel nesting exceeds 128 levels at {id}"
                     );
                     let (placements, children) = xml::read(&path, "openpnp-panel", |root| {
-                        Ok((Placements::parse(root)?, parse_children(root)?))
+                        Ok((Placements::parse_panel(root)?, parse_children(root)?))
                     })?;
                     let scope = parent.child(instance, id, placements.width_mm, enabled);
                     self.plan.panel_count += 1;
@@ -352,6 +423,77 @@ impl PlanBuilder<'_> {
             }
         }
         Ok(())
+    }
+
+    fn walk_legacy_array(
+        &mut self,
+        mut array: LegacyArray,
+        boards: &[Instance],
+        source: &Path,
+    ) -> Result<()> {
+        ensure!(
+            array.rows.checked_mul(array.columns) == Some(boards.len()),
+            "legacy panel dimensions do not match its saved board locations"
+        );
+        let root = &boards[0];
+        let path = self.resolve(&root.file, source)?;
+        let definition = xml::read(&path, "openpnp-board", Placements::parse_board)?;
+        let step_x = definition.width_mm + array.x_gap_mm;
+        let step_y = definition.height_mm + array.y_gap_mm;
+        let panel_width = step_x * array.columns as f64 - array.x_gap_mm;
+        ensure!(
+            [step_x, step_y, panel_width].iter().all(|n| n.is_finite()),
+            "legacy panel dimensions overflow"
+        );
+
+        self.boards.insert(path, definition);
+        if root.side == Side::Bottom {
+            for mark in &mut array.placements.entries {
+                mark.pose.x_mm = panel_width - mark.pose.x_mm;
+                mark.side = Side::Bottom;
+            }
+        }
+        let id = String::from("Pnl1");
+        let enabled = override_enabled(&self.enabled, &id, true);
+        let scope = Scope::ROOT.child(root, id, panel_width, enabled);
+        self.plan.panel_count += 1;
+        add_targets(
+            &mut self.plan,
+            &scope,
+            &array.placements,
+            false,
+            &self.enabled,
+            &self.placed,
+        )?;
+
+        let mut children = Vec::with_capacity(boards.len());
+        for (index, board) in boards.iter().enumerate() {
+            let row = index / array.columns;
+            let col = index % array.columns;
+            let col = if root.side == Side::Bottom {
+                array.columns - 1 - col
+            } else {
+                col
+            };
+            children.push(Instance {
+                kind: HolderKind::Board,
+                id: board.id.clone(),
+                file: root.file.clone(),
+                pose: Pose {
+                    x_mm: col as f64 * step_x,
+                    y_mm: row as f64 * step_y,
+                    ..Pose::default()
+                },
+                side: Side::Top,
+                enabled: board.enabled,
+            });
+        }
+        if root.side == Side::Bottom {
+            for row in children.chunks_exact_mut(array.columns) {
+                row.reverse();
+            }
+        }
+        self.walk(&children, &scope, source)
     }
 
     fn resolve(&self, file: &Path, source: &Path) -> Result<PathBuf> {

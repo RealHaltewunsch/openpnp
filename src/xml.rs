@@ -85,6 +85,13 @@ pub(crate) fn location(parent: Element<'_, '_>, element: &str) -> Result<Pose> {
     })
 }
 
+pub(crate) fn length_mm(parent: Element<'_, '_>, element: &str) -> Result<f64> {
+    let Some(node) = child(parent, element) else {
+        return Ok(0.0);
+    };
+    coordinate(node, "value", mm_per_unit(required(node, "units")?)?)
+}
+
 pub(crate) fn mm_per_unit(unit: &str) -> Result<f64> {
     match unit {
         "Meters" => Ok(1_000.0),

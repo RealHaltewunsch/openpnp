@@ -66,3 +66,22 @@ fn legacy_board_locations_and_ignored_placements() {
     assert!(!ignored.enabled);
     assert!(plan.pending().any(|row| row.placement_id == "C7"));
 }
+
+#[test]
+fn legacy_bottom_array_preserves_mirrored_order_and_placement_status() {
+    let plan = load_job(repository_file("tests/fixtures/legacy-array.job.xml")).unwrap();
+    assert_eq!((plan.board_count, plan.panel_count), (2, 1));
+    assert_eq!(plan.pending().count(), 11);
+    let mut r13 = plan
+        .placements
+        .iter()
+        .filter(|row| row.placement_id == "R13");
+    let left = r13.next().unwrap();
+    let right = r13.next().unwrap();
+    assert_eq!(left.board_id, "Pnl1⇒Brd[1,1]");
+    assert!(!left.enabled && !left.already_placed);
+    assert!((left.pose.x_mm - 77.027819).abs() < 1e-6);
+    assert_eq!(right.board_id, "Pnl1⇒Brd[1,2]");
+    assert!(right.enabled && right.already_placed);
+    assert!((right.pose.x_mm - 38.390786).abs() < 1e-6);
+}
