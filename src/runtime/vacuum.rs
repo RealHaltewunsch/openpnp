@@ -20,6 +20,7 @@ pub(super) fn attach(
     config: &MachineConfiguration,
     gcode: &GcodeConfiguration,
     routes: &mut [RoutePreview],
+    sensed: bool,
 ) -> Result<()> {
     ensure!(
         plan.tip_changes == 0,
@@ -66,7 +67,7 @@ pub(super) fn attach(
             let nozzle = route.nozzle_id.as_str();
             let pair = match valves.entry(nozzle) {
                 std::collections::hash_map::Entry::Vacant(slot) => slot.insert(
-                    valve(machine, head, nozzle, gcode)
+                    valve(machine, head, nozzle, gcode, sensed)
                         .with_context(|| format!("vacuum preview for {nozzle}"))?,
                 ),
                 std::collections::hash_map::Entry::Occupied(slot) => slot.into_mut(),
@@ -113,7 +114,7 @@ fn pump_transition<'a>(occupied: &mut HashSet<&'a str>, nozzle: &'a str, on: boo
     }
 }
 
-fn shared_pump(
+pub(super) fn shared_pump(
     head: Element<'_, '_>,
     gcode: &GcodeConfiguration,
 ) -> Result<Option<[BooleanActuation; 2]>> {
@@ -155,6 +156,7 @@ fn valve(
     head: Element<'_, '_>,
     nozzle_id: &str,
     gcode: &GcodeConfiguration,
+    sensed: bool,
 ) -> Result<[BooleanActuation; 2]> {
     let nozzle = unique(head, "nozzles", "id", nozzle_id)?;
     ensure!(
@@ -171,10 +173,11 @@ fn valve(
         xml::number_attr(tip, "place-blow-off-level", 0.0)? == 0.0,
         "tip {tip_id} needs blow-off"
     );
+    let expected = if sensed { "Absolute" } else { "None" };
     for method in ["method-part-on", "method-part-off"] {
         ensure!(
-            text(tip, method) == Some("None"),
-            "tip {tip_id} requires explicit {method} None for an unsensed valve"
+            text(tip, method) == Some(expected),
+            "tip {tip_id} requires explicit {method} {expected}"
         );
     }
 

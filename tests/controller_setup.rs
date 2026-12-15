@@ -1,0 +1,206 @@
+#![cfg(feature = "controller")]
+
+use std::{
+    fs,
+    io::{BufRead, BufReader, Write},
+    net::{TcpListener, TcpStream},
+    process::{Command, Output},
+    thread,
+    time::{Duration, Instant},
+};
+
+const MACHINE: &str = r#"<openpnp-machine>
+<machine class="org.openpnp.machine.reference.ReferenceMachine">
+  <axes>
+    <axis class="org.openpnp.machine.reference.axis.ReferenceControllerAxis" id="x" type="X" driver-id="D" letter="X" soft-limit-low-enabled="true" soft-limit-high-enabled="true">
+      <home-coordinate units="Millimeters" value="1"/>
+      <soft-limit-low units="Millimeters" value="-100"/>
+      <soft-limit-high units="Millimeters" value="100"/>
+    </axis>
+    <axis class="org.openpnp.machine.reference.axis.ReferenceControllerAxis" id="y" type="Y" driver-id="D" letter="Y" soft-limit-low-enabled="true" soft-limit-high-enabled="true">
+      <home-coordinate units="Millimeters" value="2"/>
+      <soft-limit-low units="Millimeters" value="-100"/>
+      <soft-limit-high units="Millimeters" value="100"/>
+    </axis>
+    <axis class="org.openpnp.machine.reference.axis.ReferenceControllerAxis" id="z" type="Z" driver-id="D" letter="Z" safe-zone-low-enabled="true" safe-zone-high-enabled="true" soft-limit-low-enabled="true" soft-limit-high-enabled="true">
+      <home-coordinate units="Millimeters" value="1.5"/>
+      <safe-zone-low units="Millimeters" value="1"/>
+      <safe-zone-high units="Millimeters" value="2"/>
+      <soft-limit-low units="Millimeters" value="-10"/>
+      <soft-limit-high units="Millimeters" value="10"/>
+    </axis>
+    <axis class="org.openpnp.machine.reference.axis.ReferenceMappedAxis" id="inverted-z" type="Z" input-axis-id="z">
+      <map-input-0 units="Millimeters" value="0"/>
+      <map-input-1 units="Millimeters" value="1"/>
+      <map-output-0 units="Millimeters" value="0"/>
+      <map-output-1 units="Millimeters" value="-1"/>
+    </axis>
+    <axis class="org.openpnp.machine.reference.axis.ReferenceControllerAxis" id="c" type="Rotation" driver-id="D" letter="C"/>
+  </axes>
+  <heads><head class="org.openpnp.machine.reference.ReferenceHead" id="H">
+    <nozzles>
+      <nozzle class="org.openpnp.machine.reference.ReferenceNozzle" id="N1" axis-X-id="x" axis-Y-id="y" axis-Z-id="z" axis-rotation-id="c"/>
+      <nozzle class="org.openpnp.machine.reference.ReferenceNozzle" id="N2" axis-X-id="x" axis-Y-id="y" axis-Z-id="inverted-z" axis-rotation-id="c"/>
+    </nozzles>
+  </head></heads>
+  <drivers><driver class="org.openpnp.machine.reference.driver.GcodeDriver" id="D" communications="tcp" timeout-milliseconds="2000" units="Millimeters">
+    <tcp ip-address="127.0.0.1" port="@PORT@"/>
+    <command type="CONNECT_COMMAND"><text>G21</text><text>G90</text></command>
+    <command type="COMMAND_CONFIRM_REGEX"><text>ok</text></command>
+    <command type="COMMAND_ERROR_REGEX"><text>error:.*</text></command>
+    <command type="GET_POSITION_COMMAND"><text>M114</text></command>
+    <command type="POSITION_REPORT_REGEX"><text>X:(?&lt;X&gt;-?\d+(?:\.\d+)?) Y:(?&lt;Y&gt;-?\d+(?:\.\d+)?) Z:(?&lt;Z&gt;-?\d+(?:\.\d+)?) C:(?&lt;C&gt;-?\d+(?:\.\d+)?)</text></command>
+    <command type="HOME_COMMAND"><text>G28</text></command>
+    <command type="MOVE_TO_COMPLETE_COMMAND"><text>M400</text></command>
+    <command type="MOVE_TO_COMMAND"><text>G1 {X:X%.4f} {Y:Y%.4f} {Z:Z%.4f} {C:C%.4f} {FeedRate:F%.2f}</text></command>
+  </driver></drivers>
+</machine>
+</openpnp-machine>"#;
+
+fn await_connection(listener: TcpListener) -> TcpStream {
+    listener.set_nonblocking(true).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                stream.set_nonblocking(false).unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(4)))
+                    .unwrap();
+                return stream;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                assert!(Instant::now() < deadline, "CLI did not connect");
+                thread::sleep(Duration::from_millis(5));
+            }
+            Err(error) => panic!("accept: {error}"),
+        }
+    }
+}
+
+fn reply(firmware: &mut BufReader<TcpStream>, expected: &str, response: &str) {
+    let mut line = String::new();
+    firmware.read_line(&mut line).unwrap();
+    assert!(
+        line.split_whitespace().eq(expected.split_whitespace()),
+        "expected {expected:?}, got {line:?}"
+    );
+    firmware.get_mut().write_all(response.as_bytes()).unwrap();
+}
+
+fn run(home: bool, initial_z: f64, after: Option<(f64, f64)>) -> (Output, bool) {
+    let config = tempfile::tempdir().unwrap();
+    let machine = config.path().join("machine.xml");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    fs::write(&machine, MACHINE.replace("@PORT@", &port.to_string())).unwrap();
+
+    let firmware = thread::spawn(move || {
+        let mut firmware = BufReader::new(await_connection(listener));
+        reply(&mut firmware, "G21", "ok\n");
+        reply(&mut firmware, "G90", "ok\n");
+        reply(&mut firmware, "M400", "ok\n");
+        if home {
+            reply(&mut firmware, "G28", "ok\n");
+            reply(&mut firmware, "M400", "ok\n");
+        }
+        reply(
+            &mut firmware,
+            "M114",
+            &format!("ok\nX:1 Y:2 Z:{initial_z} C:12\n"),
+        );
+        if let Some((z, c)) = after {
+            reply(&mut firmware, "G1 X20.0000 Y-3.0000 F120.00", "ok\n");
+            reply(&mut firmware, "M400", "ok\n");
+            reply(
+                &mut firmware,
+                "M114",
+                &format!("ok\nX:20 Y:-3 Z:{z} C:{c}\n"),
+            );
+        }
+        let mut extra = String::new();
+        firmware.read_line(&mut extra).unwrap();
+        assert_eq!(extra, "", "unexpected command");
+    });
+
+    let mut cli = Command::new(env!("CARGO_BIN_EXE_openpnp"));
+    cli.arg("controller-jog-xy").arg(machine).args([
+        "--driver",
+        "D",
+        "--x-mm",
+        "20",
+        "--y-mm",
+        "-3",
+        "--gcode-feed-mm-per-min",
+        "120",
+        "--confirm-prepared",
+    ]);
+    if home {
+        cli.arg("--home");
+    }
+    let cli = cli.output().unwrap();
+    firmware.join().unwrap();
+    let reserved = config.path().join(".openpnp-rust-live.lock").exists();
+    (cli, reserved)
+}
+
+#[test]
+fn jogs_only_xy_when_both_nozzles_share_safe_controller_z() {
+    let (result, reserved) = run(false, 1.5, Some((1.5, 12.0)));
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(!reserved);
+    let report: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    let axes = report["axes"].as_array().unwrap();
+    for (letter, coordinate) in [("X", 20.0), ("Y", -3.0), ("Z", 1.5), ("C", 12.0)] {
+        let reported = axes.iter().find(|axis| axis["letter"] == letter).unwrap();
+        assert_eq!(reported["coordinate"], coordinate);
+    }
+}
+
+#[test]
+fn refuses_jog_when_controller_z_is_outside_the_raw_safe_band() {
+    // The inverted nozzle pose would be +1.5 here. The configured zone is
+    // stored in controller coordinates, so the raw report must still fail.
+    let (result, reserved) = run(false, -1.5, None);
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("outside the configured Safe Z zone"));
+    assert!(!reserved);
+}
+
+#[test]
+fn preserves_the_reservation_if_an_uncommanded_axis_moves() {
+    // Z remains in the configured safe band, but it should not have moved.
+    for (after, letter) in [((1.75, 12.0), "Z"), ((1.5, 15.0), "C")] {
+        let (result, reserved) = run(false, 1.5, Some(after));
+        assert!(!result.status.success());
+        assert!(
+            String::from_utf8_lossy(&result.stderr).contains(&format!("axis {letter} reported"))
+        );
+        assert!(reserved);
+    }
+}
+
+#[test]
+fn checks_configured_home_coordinates_before_jogging() {
+    let (result, reserved) = run(true, 1.5, Some((1.5, 12.0)));
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(!reserved);
+
+    let (result, reserved) = run(true, 1.75, None);
+    assert!(!result.status.success());
+    assert!(
+        String::from_utf8_lossy(&result.stderr)
+            .contains("post-home raw Z reported 1.75, expected 1.5"),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(reserved);
+}

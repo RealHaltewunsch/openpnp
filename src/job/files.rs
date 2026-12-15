@@ -266,7 +266,7 @@ fn canonical_directory(path: &Path) -> Result<PathBuf> {
         .with_context(|| format!("resolving {}", directory.display()))
 }
 
-fn write_new_job(path: &Path, content: &[u8]) -> Result<()> {
+pub(crate) fn write_new_job(path: &Path, content: &[u8]) -> Result<()> {
     let directory = canonical_directory(path)?;
     let mut temp = tempfile::Builder::new()
         .prefix(".openpnp-job-")

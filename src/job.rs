@@ -10,6 +10,8 @@ use crate::geometry::{Frame, Pose, Side};
 use crate::xml::{self, Element};
 
 mod files;
+#[cfg(feature = "controller")]
+pub(crate) use files::write_new_job;
 pub use files::{
     JobMount, MountKind, PlacementStateChange, create_job, update_placement_xml, write_edited_job,
     write_simulated_job,

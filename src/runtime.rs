@@ -3,7 +3,19 @@
 
 mod actuator;
 mod auto_feed;
+#[cfg(feature = "controller")]
+mod live;
+#[cfg(feature = "controller")]
+mod live_plan;
+#[cfg(feature = "controller")]
+mod live_vacuum;
+#[cfg(feature = "controller")]
+mod setup;
 mod vacuum;
+#[cfg(feature = "controller")]
+pub use live::{LiveJobOptions, execute_live_job, recover_confirmed_job};
+#[cfg(feature = "controller")]
+pub use setup::{SafeXyOptions, jog_xy_at_safe_z};
 
 use std::{collections::HashMap, path::Path};
 
@@ -115,7 +127,26 @@ impl JobRun {
         feed_mm_per_min: f64,
         options: PreviewOptions,
     ) -> Result<Self> {
-        let directory = directory.as_ref();
+        Self::preview_with_sensing(job, directory.as_ref(), feed_mm_per_min, options, false)
+    }
+
+    #[cfg(feature = "controller")]
+    fn preview_for_live(
+        job: &JobPlan,
+        directory: &Path,
+        feed_mm_per_min: f64,
+        options: PreviewOptions,
+    ) -> Result<Self> {
+        Self::preview_with_sensing(job, directory, feed_mm_per_min, options, true)
+    }
+
+    fn preview_with_sensing(
+        job: &JobPlan,
+        directory: &Path,
+        feed_mm_per_min: f64,
+        options: PreviewOptions,
+        live: bool,
+    ) -> Result<Self> {
         ensure!(
             feed_mm_per_min.is_finite() && feed_mm_per_min > 0.0,
             "feed rate must be finite and positive"
@@ -132,10 +163,10 @@ impl JobRun {
             Some((&gcode, feed_mm_per_min)),
         )?;
         if options.vacuum {
-            vacuum::attach(directory, &plan, &machine, &gcode, &mut routes)?;
+            vacuum::attach(directory, &plan, &machine, &gcode, &mut routes, live)?;
         }
         let feeders = if options.auto_feed {
-            auto_feed::plan(directory, &plan, &gcode, &kinematics, &routes)?
+            auto_feed::plan(directory, &plan, &gcode, &kinematics, &routes, live)?
         } else {
             HashMap::new()
         };

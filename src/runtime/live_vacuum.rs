@@ -1,0 +1,393 @@
+//! Vacuum confirmation for a productive run with a preloaded reference nozzle tip.
+
+use std::{path::Path, thread, time::Duration};
+
+use anyhow::{Context, Result, ensure};
+
+use crate::{
+    controller::{ActuatorQuery, ConnectedController, validate_live_boolean},
+    gcode::GcodeConfiguration,
+    routes::BooleanActuation,
+    xml::{self, Element},
+};
+
+use super::{
+    actuator::{boolean_actuator, unique},
+    vacuum::shared_pump,
+};
+
+pub(super) struct LiveVacuum {
+    nozzle_id: String,
+    sensor: ActuatorQuery,
+    valve: [BooleanActuation; 2],
+    pump: Option<[BooleanActuation; 2]>,
+    part_on: VacuumRange,
+    part_off: VacuumRange,
+    probe: Duration,
+    decay: Duration,
+}
+
+impl LiveVacuum {
+    pub(super) fn load(machine_xml: &Path, nozzle_id: &str, driver_id: &str) -> Result<Self> {
+        let gcode = GcodeConfiguration::load(machine_xml)?;
+        xml::read(machine_xml, "openpnp-machine", |root| {
+            let machine = xml::child(root, "machine").context("missing <machine> element")?;
+            let head = xml::elements(machine, "heads")
+                .next()
+                .context("machine has no default head")?;
+            let nozzle = unique(head, "nozzles", "id", nozzle_id)?;
+            ensure!(
+                nozzle.attribute("class") == Some("org.openpnp.machine.reference.ReferenceNozzle"),
+                "live vacuum confirmation requires a ReferenceNozzle"
+            );
+            let tip_id = xml::required(nozzle, "current-nozzle-tip-id")?;
+            let tip = unique(machine, "nozzle-tips", "id", tip_id)?;
+            ensure!(
+                tip.attribute("class") == Some("org.openpnp.machine.reference.ReferenceNozzleTip"),
+                "live vacuum confirmation requires a ReferenceNozzleTip"
+            );
+            for name in ["method-part-on", "method-part-off"] {
+                ensure!(
+                    child_value(tip, name)? == Some("Absolute"),
+                    "tip {tip_id} requires {name}=Absolute for live vacuum confirmation"
+                );
+            }
+            for name in [
+                "part-off-check-before-pick",
+                "part-on-check-after-pick",
+                "part-on-check-before-place",
+                "part-off-check-after-place",
+            ] {
+                ensure!(
+                    child_value(tip, name)?
+                        .map(xml::boolean)
+                        .transpose()?
+                        .unwrap_or(true),
+                    "tip {tip_id} must enable {name} for live vacuum confirmation"
+                );
+            }
+            for name in ["establish-part-on-level", "establish-part-off-level"] {
+                ensure!(
+                    !xml::bool_attr(tip, name, false)?,
+                    "tip {tip_id} uses unsupported {name}"
+                );
+            }
+
+            let part_on =
+                VacuumRange::load(tip, "vacuum-level-part-on-low", "vacuum-level-part-on-high")?;
+            let part_off = VacuumRange::load(
+                tip,
+                "vacuum-level-part-off-low",
+                "vacuum-level-part-off-high",
+            )?;
+            ensure!(
+                part_on.high < part_off.low || part_off.high < part_on.low,
+                "tip {tip_id} has overlapping PartOn and PartOff vacuum ranges"
+            );
+
+            let valve_name = child_value(nozzle, "vacuum-actuator-name")?
+                .context("nozzle has no vacuum actuator")?;
+            let sensor_name = child_value(nozzle, "vacuum-sense-actuator-name")?
+                .context("nozzle has no vacuum sensing actuator")?;
+            let sensor = unique(head, "actuators", "name", sensor_name)?;
+            let sensor = ActuatorQuery::load(machine_xml, xml::required(sensor, "id")?)?;
+            sensor.validate_live(driver_id)?;
+            let valve = boolean_actuator(head, valve_name, &gcode)?;
+            let pump = shared_pump(head, &gcode)?;
+            for action in valve.iter().chain(pump.iter().flatten()) {
+                validate_live_boolean(action, driver_id)?;
+            }
+            Ok(Self {
+                nozzle_id: nozzle_id.to_owned(),
+                sensor,
+                valve,
+                pump,
+                part_on,
+                part_off,
+                probe: tip_duration(tip, "part-off-probing-milliseconds")?,
+                decay: tip_duration(tip, "part-off-dwell-milliseconds")?,
+            })
+        })
+    }
+
+    pub(super) fn check_part_on(&self, controller: &mut ConnectedController) -> Result<()> {
+        let reading = self.read(controller).context("reading PartOn vacuum")?;
+        self.part_on.confirm(reading, &self.nozzle_id, "PartOn")
+    }
+
+    /// Probe a retracted nozzle with the valve initially closed.
+    pub(super) fn check_part_off(&self, controller: &mut ConnectedController) -> Result<()> {
+        let probe = (|| {
+            if let Some([_, on]) = &self.pump {
+                controller.execute_boolean(on)?;
+            }
+            controller.execute_boolean(&self.valve[1])?;
+            thread::sleep(self.probe);
+            if self.decay.is_zero() {
+                self.read(controller).map(Some)
+            } else {
+                Ok(None)
+            }
+        })();
+        // Even when the open-state reading fails, try the configured closure once.
+        // An invalidated controller session will refuse dispatch and the caller must
+        // treat the machine as being in an unknown state.
+        let close = (|| {
+            controller.execute_boolean(&self.valve[0])?;
+            if let Some([off, _]) = &self.pump {
+                controller.execute_boolean(off)?;
+            }
+            Ok::<_, anyhow::Error>(())
+        })();
+        if let Err(close) = close {
+            if let Err(probe) = probe {
+                return Err(close).context(format!(
+                    "PartOff probe failed ({probe:#}); vacuum state is unknown"
+                ));
+            }
+            return Err(close).context("closing PartOff probe; vacuum state is unknown");
+        }
+        let reading = match probe.context("reading PartOff vacuum")? {
+            Some(reading) => reading,
+            None => {
+                thread::sleep(self.decay);
+                self.read(controller)
+                    .context("reading PartOff vacuum after decay")?
+            }
+        };
+        self.part_off.confirm(reading, &self.nozzle_id, "PartOff")
+    }
+
+    fn read(&self, controller: &mut ConnectedController) -> Result<f64> {
+        let reading = controller.read_actuator(&self.sensor)?;
+        let value: f64 = reading
+            .value
+            .trim()
+            .parse()
+            .context("invalid vacuum sensor reading")?;
+        ensure!(value.is_finite(), "non-finite vacuum sensor reading");
+        Ok(value)
+    }
+}
+
+struct VacuumRange {
+    low: f64,
+    high: f64,
+}
+
+impl VacuumRange {
+    fn load(tip: Element<'_, '_>, low: &str, high: &str) -> Result<Self> {
+        let parse = |name| -> Result<f64> {
+            let raw = child_value(tip, name)?.with_context(|| format!("tip requires {name}"))?;
+            let value: f64 = raw.parse().with_context(|| format!("invalid {name}"))?;
+            ensure!(value.is_finite(), "non-finite {name}");
+            Ok(value)
+        };
+        let range = Self {
+            low: parse(low)?,
+            high: parse(high)?,
+        };
+        ensure!(range.low <= range.high, "{low} exceeds {high}");
+        Ok(range)
+    }
+
+    fn confirm(&self, reading: f64, nozzle: &str, stage: &str) -> Result<()> {
+        ensure!(
+            (self.low..=self.high).contains(&reading),
+            "nozzle {nozzle}: {stage} vacuum {reading} outside calibrated range {}..={}",
+            self.low,
+            self.high
+        );
+        Ok(())
+    }
+}
+
+fn child_value<'a>(node: Element<'a, '_>, field: &str) -> Result<Option<&'a str>> {
+    let mut fields = node.children().filter(|child| child.has_tag_name(field));
+    let value = fields.next().and_then(|child| child.text()).map(str::trim);
+    ensure!(fields.next().is_none(), "duplicate {field}");
+    Ok(value.filter(|v| !v.is_empty()))
+}
+
+fn tip_duration(node: Element<'_, '_>, field: &str) -> Result<Duration> {
+    let milliseconds = node
+        .attribute(field)
+        .unwrap_or("0")
+        .parse::<i32>()
+        .with_context(|| format!("invalid {field}"))?;
+    let milliseconds = u64::try_from(milliseconds).with_context(|| format!("negative {field}"))?;
+    Ok(Duration::from_millis(milliseconds))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FIXTURE: &str = r#"
+<openpnp-machine>
+  <machine>
+    <heads>
+      <head id="H1">
+        <nozzles>
+          <nozzle class="org.openpnp.machine.reference.ReferenceNozzle" id="N1" current-nozzle-tip-id="T1">
+            <vacuum-actuator-name>Valve</vacuum-actuator-name>
+            <vacuum-sense-actuator-name>Sensor</vacuum-sense-actuator-name>
+          </nozzle>
+        </nozzles>
+        <actuators>
+          <actuator class="org.openpnp.machine.reference.ReferenceActuator" id="A1" name="Valve" driver-id="D1" value-type="Boolean"/>
+          <actuator class="org.openpnp.machine.reference.ReferenceActuator" id="A2" name="Sensor" driver-id="D1"/>
+        </actuators>
+      </head>
+    </heads>
+    <nozzle-tips>
+      <tip class="org.openpnp.machine.reference.ReferenceNozzleTip" id="T1" part-off-probing-milliseconds="30" part-off-dwell-milliseconds="20">
+        <method-part-on>Absolute</method-part-on>
+        <method-part-off>Absolute</method-part-off>
+        <vacuum-level-part-on-low>45</vacuum-level-part-on-low>
+        <vacuum-level-part-on-high>60</vacuum-level-part-on-high>
+        <vacuum-level-part-off-low>5</vacuum-level-part-off-low>
+        <vacuum-level-part-off-high>30</vacuum-level-part-off-high>
+      </tip>
+    </nozzle-tips>
+    <drivers>
+      <driver class="org.openpnp.machine.reference.driver.GcodeDriver" id="D1">
+        <command type="ACTUATE_BOOLEAN_COMMAND" head-mountable-id="A1"><text>M42 P0 {True:S255}{False:S0}</text></command>
+        <command type="ACTUATOR_READ_COMMAND" head-mountable-id="A2"><text>M105 P0</text></command>
+        <command type="ACTUATOR_READ_REGEX" head-mountable-id="A2"><text>vacuum: (?&lt;Value&gt;[\d.]+)</text></command>
+      </driver>
+    </drivers>
+  </machine>
+</openpnp-machine>"#;
+
+    fn load(fixture: &str, driver_id: &str) -> Result<LiveVacuum> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("machine.xml");
+        std::fs::write(&path, fixture)?;
+        LiveVacuum::load(&path, "N1", driver_id)
+    }
+
+    #[test]
+    fn absolute_confirmation_resolves_the_valve_and_uses_inclusive_disjoint_ranges() {
+        let vacuum = load(FIXTURE, "D1").unwrap();
+        assert_eq!(vacuum.valve[0].commands, ["M42 P0 S0"]);
+        assert_eq!(vacuum.valve[1].commands, ["M42 P0 S255"]);
+        assert_eq!(vacuum.probe, Duration::from_millis(30));
+        assert_eq!(vacuum.decay, Duration::from_millis(20));
+        assert!(vacuum.part_on.confirm(45.0, "N1", "PartOn").is_ok());
+        assert!(vacuum.part_on.confirm(60.0, "N1", "PartOn").is_ok());
+        assert!(vacuum.part_off.confirm(30.0, "N1", "PartOff").is_ok());
+        assert!(vacuum.part_off.confirm(45.0, "N1", "PartOff").is_err());
+        assert!(vacuum.part_off.confirm(f64::NAN, "N1", "PartOff").is_err());
+    }
+
+    #[test]
+    fn preflight_rejects_unproven_or_unsupported_vacuum_settings() {
+        for (old, new, expected) in [
+            (
+                "<method-part-off>Absolute",
+                "<method-part-off>Difference",
+                "method-part-off=Absolute",
+            ),
+            (
+                "<vacuum-level-part-off-high>30",
+                "<vacuum-level-part-off-high>45",
+                "overlapping",
+            ),
+            (
+                "<vacuum-level-part-off-high>30",
+                "<vacuum-level-part-off-high>NaN",
+                "non-finite",
+            ),
+            (
+                "part-off-dwell-milliseconds=\"20\"",
+                "part-off-dwell-milliseconds=\"-1\"",
+                "negative part-off-dwell",
+            ),
+            (
+                "<method-part-on>Absolute",
+                "<part-on-check-before-place>false</part-on-check-before-place><method-part-on>Absolute",
+                "part-on-check-before-place",
+            ),
+        ] {
+            let fixture = FIXTURE.replace(old, new);
+            let error = load(&fixture, "D1").err().unwrap();
+            assert!(format!("{error:#}").contains(expected), "{error:#}");
+        }
+        assert!(load(FIXTURE, "unrelated").is_err());
+    }
+
+    #[test]
+    fn part_off_reads_at_the_configured_phase_and_closes_on_bad_vacuum() {
+        use crate::controller::ControllerQuery;
+        use std::{
+            io::{BufRead, BufReader, Write},
+            net::TcpListener,
+        };
+
+        for decay in [0, 20] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let firmware = thread::spawn(move || {
+                let (stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                let mut stream = BufReader::new(stream);
+                let mut commands = vec!["G21", "G90", "M400", "M114", "M42 P0 S255"];
+                if decay == 0 {
+                    commands.extend(["M400", "M105 P0", "M42 P0 S0"]);
+                } else {
+                    commands.extend(["M42 P0 S0", "M400", "M105 P0"]);
+                }
+                for expected in commands {
+                    let mut line = String::new();
+                    stream.read_line(&mut line).unwrap();
+                    assert_eq!(line.trim(), expected);
+                    let reply: &[u8] = match expected {
+                        "M114" => b"ok\nX:0\n",
+                        "M105 P0" => b"ok\nvacuum: 45\n",
+                        _ => b"ok\n",
+                    };
+                    stream.get_mut().write_all(reply).unwrap();
+                }
+            });
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("machine.xml");
+            let fixture = FIXTURE
+                .replace(
+                    "part-off-dwell-milliseconds=\"20\"",
+                    &format!("part-off-dwell-milliseconds=\"{decay}\""),
+                )
+                .replace(
+                    "<drivers>",
+                    "<axes><axis id=\"x\" type=\"X\" driver-id=\"D1\" letter=\"X\"/></axes><drivers>",
+                )
+                .replace(
+                    "GcodeDriver\" id=\"D1\">",
+                    &format!(
+                        r#"GcodeDriver" id="D1" communications="tcp">
+                        <tcp ip-address="127.0.0.1" port="{port}"/>
+                        <command type="CONNECT_COMMAND"><text>G21</text><text>G90</text></command>
+                        <command type="MOVE_TO_COMPLETE_COMMAND"><text>M400</text></command>
+                        <command type="GET_POSITION_COMMAND"><text>M114</text></command>
+                        <command type="COMMAND_CONFIRM_REGEX"><text>ok</text></command>
+                        <command type="POSITION_REPORT_REGEX"><text>X:(?&lt;X&gt;\d+)</text></command>"#
+                    ),
+                );
+            std::fs::write(&path, fixture).unwrap();
+            let vacuum = LiveVacuum::load(&path, "N1", "D1").unwrap();
+            let mut connection = ControllerQuery::load(&path, "D1")
+                .unwrap()
+                .connect(None)
+                .unwrap();
+            connection.begin_live().unwrap();
+            let error = vacuum.check_part_off(&mut connection).unwrap_err();
+            assert!(
+                format!("{error:#}").contains("PartOff vacuum 45"),
+                "{error:#}"
+            );
+            firmware.join().unwrap();
+        }
+    }
+}

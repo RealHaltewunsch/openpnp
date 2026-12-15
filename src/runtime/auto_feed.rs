@@ -183,6 +183,7 @@ pub(super) fn plan(
     gcode: &GcodeConfiguration,
     kinematics: &Kinematics,
     routes: &[RoutePreview],
+    allow_no_auto_feeders: bool,
 ) -> Result<HashMap<usize, Action>> {
     xml::read(&directory.join("machine.xml"), "openpnp-machine", |root| {
         let machine = xml::child(root, "machine").context("missing machine")?;
@@ -242,7 +243,7 @@ pub(super) fn plan(
             }
         }
         ensure!(
-            !feeders.is_empty(),
+            allow_no_auto_feeders || !feeders.is_empty(),
             "no active ReferenceAutoFeeder in this plan"
         );
         Ok(actions)

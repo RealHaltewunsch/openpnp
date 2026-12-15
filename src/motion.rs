@@ -347,6 +347,114 @@ impl Kinematics {
         Ok((coordinates, pose))
     }
 
+    /// Validate a raw XY jog with every nozzle already at its configured Safe Z.
+    #[cfg(feature = "controller")]
+    pub(crate) fn checked_xy_at_safe_z(
+        &self,
+        driver_id: &str,
+        report: &crate::controller::PositionReport,
+        x_mm: f64,
+        y_mm: f64,
+    ) -> Result<(&str, Vec<AxisCoordinate>)> {
+        let (first_id, first) = self
+            .nozzles
+            .iter()
+            .min_by_key(|(id, _)| *id)
+            .context("no configured nozzles")?;
+        let direct_xy = |mount: &NozzleMount| -> Result<[String; 2]> {
+            let mut ids = [String::new(), String::new()];
+            for (index, letter) in ["X", "Y"].into_iter().enumerate() {
+                let id = mount.axes[index]
+                    .as_deref()
+                    .with_context(|| format!("missing {letter} axis mapping"))?;
+                let AxisKind::Controller {
+                    driver,
+                    letter: axis_letter,
+                    low,
+                    high,
+                    ..
+                } = &self.axes.get(id).context("unknown lateral axis")?.kind
+                else {
+                    bail!("setup jog requires a direct {letter} controller axis");
+                };
+                ensure!(
+                    driver == driver_id && axis_letter == letter && low.is_some() && high.is_some(),
+                    "setup jog requires a bounded {letter} axis on {driver_id}"
+                );
+                ids[index] = id.to_owned();
+            }
+            Ok(ids)
+        };
+        let xy = direct_xy(first)?;
+        let get = |id: &str, axis: &Axis| -> Result<f64> {
+            let mut matches = report.axes.iter().filter(|reported| reported.axis_id == id);
+            let value = matches
+                .next()
+                .with_context(|| format!("controller omitted axis {id}"))?;
+            let checked = axis.coordinate(id, value.coordinate)?;
+            ensure!(
+                matches.next().is_none()
+                    && checked.letter.as_deref() == Some(&value.letter)
+                    && checked.unit == value.unit,
+                "invalid report for axis {id}"
+            );
+            Ok(value.coordinate)
+        };
+        for (id, mount) in &self.nozzles {
+            ensure!(
+                direct_xy(mount)? == xy,
+                "nozzle {id} uses a different XY mapping"
+            );
+            let expressions = self.mount_expressions(id, mount)?;
+            let z = expressions[2]
+                .as_ref()
+                .context("missing nozzle Z mapping")?;
+            ensure!(z.terms.len() == 1, "nozzle {id} has a coupled Z mapping");
+            let (z_id, _) = z
+                .terms
+                .first_key_value()
+                .context("missing nozzle Z input")?;
+            if let Some(rotation) = &expressions[3] {
+                ensure!(
+                    !rotation
+                        .terms
+                        .keys()
+                        .any(|key| xy.contains(key) || key == z_id),
+                    "nozzle {id} rotation is coupled to translation"
+                );
+            }
+            let z_axis = &self.axes[z_id];
+            let AxisKind::Controller {
+                driver,
+                safe_low: Some(low),
+                safe_high: Some(high),
+                ..
+            } = &z_axis.kind
+            else {
+                bail!("nozzle {id} needs controller Safe Z lower and upper bounds");
+            };
+            ensure!(
+                driver == driver_id && z_axis.axis_type.variable() == "Z" && !xy.contains(z_id),
+                "nozzle {id} Z is not independent on {driver_id}"
+            );
+            let measured = get(z_id, z_axis)?;
+            ensure!(
+                (*low..=*high).contains(&measured),
+                "nozzle {id} controller Z {measured} lies outside the configured Safe Z zone [{low}, {high}]"
+            );
+        }
+        let coordinates = xy
+            .into_iter()
+            .zip([x_mm, y_mm])
+            .map(|(id, target)| {
+                let axis = &self.axes[&id];
+                get(&id, axis)?;
+                axis.coordinate(&id, target)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok((first_id, coordinates))
+    }
+
     /// Return the nozzle's configured traverse height, accounting for a carried
     /// part when dynamic Safe Z is enabled.
     pub fn traverse_z(&self, nozzle_id: &str, carried_height_mm: f64) -> Result<f64> {

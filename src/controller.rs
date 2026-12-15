@@ -1,11 +1,13 @@
 //! Explicit serial or TCP connections to a configured OpenPnP G-code controller.
 
 use std::{
+    collections::BTreeMap,
     fs,
     io::{self, Read, Write},
     net::{SocketAddr, TcpStream, ToSocketAddrs},
     ops::Range,
     path::Path,
+    sync::LazyLock,
     time::{Duration, Instant},
 };
 
@@ -16,8 +18,9 @@ use serde::Serialize;
 use serialport::{DataBits, FlowControl, Parity, SerialPort, StopBits};
 
 use crate::{
-    gcode::{CommandSession, GcodeConfiguration, LineEnding, ResponsePatterns},
-    motion::AxisUnit,
+    gcode::{CommandSession, DriverMove, GcodeConfiguration, LineEnding, ResponsePatterns},
+    motion::{AxisCoordinate, AxisUnit},
+    routes::BooleanActuation,
     xml::{self, Element},
 };
 
@@ -30,6 +33,7 @@ pub struct ControllerQuery {
     line_ending: LineEnding,
     position: PositionQuery,
     completion: MotionCompletion,
+    live: LiveConfiguration,
 }
 
 struct PositionQuery {
@@ -45,6 +49,29 @@ pub struct ConnectedController {
     session: CommandSession<DeadlineTransport>,
     position: PositionQuery,
     completion: MotionCompletion,
+    live: LiveConfiguration,
+    live_started: bool,
+}
+
+struct LiveConfiguration {
+    startup: Vec<String>,
+    ambiguous_command: Option<&'static str>,
+    setup_home: Result<SetupHome>,
+}
+
+struct SetupHome {
+    completion: Option<Regex>,
+    timeout: Duration,
+    axes: Vec<HomeAxis>,
+}
+
+struct HomeAxis {
+    id: String,
+    letter: char,
+    coordinate: f64,
+    tolerance: f64,
+    min: Option<f64>,
+    max: Option<f64>,
 }
 
 /// A preflighted parameterless read for an existing reference actuator.
@@ -113,6 +140,27 @@ impl ActuatorQuery {
 
     pub fn driver_id(&self) -> &str {
         &self.driver_id
+    }
+
+    /// Validate that this sensor's command is a read on the selected live driver.
+    pub fn validate_live(&self, driver_id: &str) -> Result<()> {
+        ensure!(
+            self.driver_id == driver_id,
+            "actuator {} belongs to driver {}, not {driver_id}",
+            self.actuator_id,
+            self.driver_id
+        );
+        for line in &self.commands {
+            let (opcode, words) = live_words(line)?;
+            ensure!(
+                matches!(opcode, ('M', 105) | ('M', 119))
+                    && (words.is_empty()
+                        || (opcode == ('M', 105) && words.len() == 1 && words.contains_key(&'P'))),
+                "unsupported live sensor query {line:?} for actuator {}",
+                self.actuator_id
+            );
+        }
+        Ok(())
     }
 
     fn read(&self, session: &mut CommandSession<DeadlineTransport>) -> Result<ActuatorReport> {
@@ -355,8 +403,15 @@ impl ControllerQuery {
 
             let confirm = command(driver, "COMMAND_CONFIRM_REGEX")
                 .context("missing controller confirmation pattern")?;
-            let error = command(driver, "COMMAND_ERROR_REGEX");
-            let patterns = ResponsePatterns::new(&confirm, error.as_deref())?;
+            let standard_fault = r"(?i:(?:error|alarm)(?:[: ].*)?|!!.*)";
+            let error = match command(driver, "COMMAND_ERROR_REGEX") {
+                Some(configured) => {
+                    ensure!(!configured.is_empty(), "empty COMMAND_ERROR_REGEX");
+                    format!("(?:{configured})|{standard_fault}")
+                }
+                None => standard_fault.to_owned(),
+            };
+            let patterns = ResponsePatterns::new(&confirm, Some(&error))?;
             let query = command(driver, "GET_POSITION_COMMAND")
                 .context("missing controller position query")?;
             let query = command_lines(&query);
@@ -411,8 +466,42 @@ impl ControllerQuery {
                         .unwrap_or_default(),
                     pattern: command(driver, "MOVE_TO_COMPLETE_REGEX"),
                 },
+                live: LiveConfiguration {
+                    startup: command(driver, "CONNECT_COMMAND")
+                        .map(|value| command_lines(&value))
+                        .unwrap_or_default(),
+                    ambiguous_command: [
+                        "CONNECT_COMMAND",
+                        "GET_POSITION_COMMAND",
+                        "POSITION_REPORT_REGEX",
+                        "MOVE_TO_COMPLETE_COMMAND",
+                        "MOVE_TO_COMPLETE_REGEX",
+                        "COMMAND_CONFIRM_REGEX",
+                        "COMMAND_ERROR_REGEX",
+                    ]
+                    .into_iter()
+                    .find(|kind| {
+                        driver
+                            .children()
+                            .filter(|node| global_command(*node, kind))
+                            .count()
+                            > 1
+                    }),
+                    setup_home: SetupHome::load(machine, driver, driver_id),
+                },
             })
         })
+    }
+
+    /// Preflight the supported homed, millimeter-mode setup without connecting.
+    pub fn validate_live_start(&self) -> Result<()> {
+        self.live.validate(&self.position, &self.completion)
+    }
+
+    /// Validate controller homing and the configured XYZ setup position offline.
+    pub fn validate_home_for_setup(&self) -> Result<()> {
+        self.validate_live_start()?;
+        self.live.setup_home().map(|_| ())
     }
 
     /// Open the configured connection and send only its position query.
@@ -473,28 +562,138 @@ impl ControllerQuery {
             session: CommandSession::new(transport, self.patterns, self.line_ending),
             position: self.position,
             completion: self.completion,
+            live: self.live,
+            live_started: false,
         })
     }
 }
 
 impl ConnectedController {
-    pub fn read_actuator(&mut self, actuator: &ActuatorQuery) -> Result<ActuatorReport> {
-        ensure!(
-            self.driver_id == actuator.driver_id,
-            "actuator {} belongs to driver {}, this connection is for {}",
-            actuator.actuator_id,
-            actuator.driver_id,
-            self.driver_id
-        );
-        if actuator.wait_for_motion {
+    /// Establish absolute millimeter mode, synchronize and report the current axes.
+    /// The caller must establish that the controller is already homed.
+    pub fn begin_live(&mut self) -> Result<PositionReport> {
+        let result = (|| {
+            self.prepare_live_mode()?;
+            let report = self.read_position()?;
+            self.live_started = true;
+            Ok(report)
+        })();
+        self.finish_live(result)
+            .context("establishing live controller mode")
+    }
+
+    /// Run the configured controller home for setup and verify raw XYZ at rest.
+    /// This does not perform vision homing or reset controller coordinates.
+    pub fn home_for_setup(&mut self) -> Result<PositionReport> {
+        let result = (|| {
+            self.live.setup_home()?;
+            self.prepare_live_mode()?;
+            let home = self.live.setup_home()?;
+            let transport = self.session.transport_mut();
+            let regular_timeout = transport.budget;
+            transport.budget = home.timeout;
+            transport.started = Instant::now();
+            let home_result = home.send(&mut self.session);
+            self.session.transport_mut().budget = regular_timeout;
+            home_result?;
             self.wait_for_motion_completion()?;
-        }
+            let report = self.read_position()?;
+            self.live.setup_home()?.verify(&report)?;
+            self.live_started = true;
+            Ok(report)
+        })();
+        self.finish_live(result)
+            .context("homing controller for setup")
+    }
+
+    fn prepare_live_mode(&mut self) -> Result<()> {
+        ensure!(
+            !self.live_started,
+            "live controller mode already established"
+        );
+        self.live.validate(&self.position, &self.completion)?;
         self.session.transport_mut().started = Instant::now();
-        let result = actuator.read(&mut self.session);
+        exchange(&mut self.session, &self.live.startup)?;
+        self.wait_for_motion_completion()
+    }
+
+    /// Execute a checked absolute move and wait for physical motion completion.
+    pub fn execute_move(&mut self, movement: &DriverMove) -> Result<()> {
+        let result = (|| {
+            ensure!(
+                self.live_started,
+                "begin live controller mode before motion"
+            );
+            ensure!(
+                movement.driver_id == self.driver_id,
+                "move belongs to driver {}, not {}",
+                movement.driver_id,
+                self.driver_id
+            );
+            let (command, words) = live_move_words(movement)?;
+            for letter in words.keys() {
+                ensure!(
+                    self.position
+                        .axes
+                        .iter()
+                        .any(|axis| single_letter(&axis.letter) == Some(*letter)),
+                    "move addresses unknown axis {letter} on driver {}",
+                    self.driver_id
+                );
+            }
+            self.session.transport_mut().started = Instant::now();
+            self.session.send(command)?;
+            self.wait_for_motion_completion()
+        })();
+        self.finish_live(result)
+            .context("executing controller move")
+    }
+
+    /// Confirm every command in a configured Boolean output transition, then dwell.
+    pub fn execute_boolean(&mut self, action: &BooleanActuation) -> Result<()> {
+        let result = (|| {
+            ensure!(
+                self.live_started,
+                "begin live controller mode before actuation"
+            );
+            validate_live_boolean(action, &self.driver_id)?;
+            self.session.transport_mut().started = Instant::now();
+            for command in &action.commands {
+                self.session.send(live_command_code(command)?)?;
+            }
+            std::thread::sleep(Duration::from_millis(u64::from(action.dwell_ms)));
+            Ok(())
+        })();
+        self.finish_live(result)
+            .with_context(|| format!("executing Boolean output {}", action.actuator_id))
+    }
+
+    fn finish_live<T>(&mut self, result: Result<T>) -> Result<T> {
         if result.is_err() {
             self.session.invalidate();
         }
         result
+    }
+
+    pub fn read_actuator(&mut self, actuator: &ActuatorQuery) -> Result<ActuatorReport> {
+        let result = (|| {
+            ensure!(
+                self.driver_id == actuator.driver_id,
+                "actuator {} belongs to driver {}, this connection is for {}",
+                actuator.actuator_id,
+                actuator.driver_id,
+                self.driver_id
+            );
+            if self.live_started {
+                actuator.validate_live(&self.driver_id)?;
+            }
+            if actuator.wait_for_motion {
+                self.wait_for_motion_completion()?;
+            }
+            self.session.transport_mut().started = Instant::now();
+            actuator.read(&mut self.session)
+        })();
+        self.finish_live(result)
     }
 
     /// Query the position on the already open stream.
@@ -518,8 +717,223 @@ impl ConnectedController {
     }
 }
 
+impl LiveConfiguration {
+    fn setup_home(&self) -> Result<&SetupHome> {
+        self.setup_home
+            .as_ref()
+            .map_err(|error| anyhow::anyhow!("{error:#}"))
+    }
+
+    fn validate(&self, position: &PositionQuery, completion: &MotionCompletion) -> Result<()> {
+        ensure!(
+            self.ambiguous_command.is_none(),
+            "ambiguous configured command for live execution: {}",
+            self.ambiguous_command.unwrap_or_default()
+        );
+        ensure!(
+            position.unit_mm == 1.0,
+            "live execution requires millimeter units"
+        );
+        ensure!(
+            self.startup.len() == 2
+                && self
+                    .startup
+                    .iter()
+                    .any(|line| line.eq_ignore_ascii_case("G21"))
+                && self
+                    .startup
+                    .iter()
+                    .any(|line| line.eq_ignore_ascii_case("G90")),
+            "live execution requires CONNECT_COMMAND with only standalone G21 and G90"
+        );
+        ensure!(
+            matches!(position.query.as_slice(), [line] if line.eq_ignore_ascii_case("M114")),
+            "live execution requires a standalone M114 position query"
+        );
+        ensure!(
+            matches!(completion.commands.as_slice(), [line] if line.eq_ignore_ascii_case("M400")),
+            "live execution requires a standalone M400 motion barrier"
+        );
+        completion.validate()?;
+        Ok(())
+    }
+}
+
+impl SetupHome {
+    fn load(machine: Element<'_, '_>, driver: Element<'_, '_>, driver_id: &str) -> Result<Self> {
+        for kind in ["HOME_COMMAND", "HOME_COMPLETE_REGEX"] {
+            ensure!(
+                driver
+                    .children()
+                    .filter(|node| global_command(*node, kind))
+                    .count()
+                    <= 1,
+                "ambiguous configured command for controller setup: {kind}"
+            );
+        }
+        let home = command(driver, "HOME_COMMAND").context("missing configured HOME_COMMAND")?;
+        let mut lines = home
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty() && !line.starts_with(';'));
+        let mut first = lines.next().context("empty configured HOME_COMMAND")?;
+        if optional_home_acceleration(first) {
+            first = lines
+                .next()
+                .context("missing configured G28 after acceleration setting")?;
+        }
+        ensure!(
+            live_command_code(first)?.eq_ignore_ascii_case("G28") && lines.next().is_none(),
+            "controller setup requires a standalone configured G28"
+        );
+        let completion = command(driver, "HOME_COMPLETE_REGEX")
+            .map(|pattern| {
+                ensure!(!pattern.is_empty(), "empty HOME_COMPLETE_REGEX");
+                Regex::new(&format!(r"\A(?:{pattern})\z")).context("invalid HOME_COMPLETE_REGEX")
+            })
+            .transpose()?;
+        let timeout = driver
+            .attribute("infinity-timeout-milliseconds")
+            .unwrap_or("60000")
+            .parse::<u64>()
+            .context("invalid configured homing timeout")?;
+        ensure!(timeout > 0, "configured homing timeout must be positive");
+
+        let mut axes = Vec::new();
+        for letter in ['X', 'Y', 'Z'] {
+            let mut matching = xml::elements(machine, "axes").filter(|axis| {
+                axis.attribute("driver-id") == Some(driver_id)
+                    && axis.attribute("letter").and_then(single_letter) == Some(letter)
+            });
+            let axis = matching
+                .next()
+                .with_context(|| format!("missing raw {letter} axis for setup home"))?;
+            ensure!(
+                matching.next().is_none(),
+                "duplicate raw {letter} axis for setup home"
+            );
+            ensure!(
+                axis.attribute("class")
+                    == Some("org.openpnp.machine.reference.axis.ReferenceControllerAxis")
+                    && axis.attribute("type").and_then(single_letter) == Some(letter),
+                "setup home requires a raw Cartesian {letter} axis"
+            );
+            let coordinate = explicit_axis_length(axis, "home-coordinate")?;
+            let tolerance = xml::length_mm_or(axis, "acceptable-tolerance", 0.01)?;
+            ensure!(
+                tolerance > 0.0,
+                "invalid {letter} home coordinate tolerance"
+            );
+            let bound = |flag, name| -> Result<Option<f64>> {
+                xml::bool_attr(axis, flag, false)?
+                    .then(|| explicit_axis_length(axis, name))
+                    .transpose()
+            };
+            let soft_min = bound("soft-limit-low-enabled", "soft-limit-low")?;
+            let soft_max = bound("soft-limit-high-enabled", "soft-limit-high")?;
+            let (mut min, mut max) = (soft_min, soft_max);
+            if letter == 'Z' {
+                let safe_min = bound("safe-zone-low-enabled", "safe-zone-low")?
+                    .context("setup home needs the configured lower raw Z safe-zone bound")?;
+                let safe_max = bound("safe-zone-high-enabled", "safe-zone-high")?
+                    .context("setup home needs the configured upper raw Z safe-zone bound")?;
+                min = Some(soft_min.map_or(safe_min, |value| value.max(safe_min)));
+                max = Some(soft_max.map_or(safe_max, |value| value.min(safe_max)));
+            }
+            let home = HomeAxis {
+                id: xml::required(axis, "id")?.to_owned(),
+                letter,
+                coordinate,
+                tolerance: tolerance.min(0.05),
+                min,
+                max,
+            };
+            ensure!(
+                home.in_bounds(coordinate),
+                "configured home for raw {letter} is outside setup limits"
+            );
+            axes.push(home);
+        }
+        Ok(Self {
+            completion,
+            timeout: Duration::from_millis(timeout),
+            axes,
+        })
+    }
+
+    fn send(&self, session: &mut CommandSession<DeadlineTransport>) -> Result<()> {
+        let reply = session.send("G28")?;
+        if let Some(pattern) = &self.completion {
+            let mut response = reply.lines;
+            response.push(reply.confirmation);
+            matching_response(session, response, pattern)?
+                .context("controller returned no matching home completion message")?;
+        }
+        Ok(())
+    }
+
+    fn verify(&self, report: &PositionReport) -> Result<()> {
+        for axis in &self.axes {
+            let mut matches = report
+                .axes
+                .iter()
+                .filter(|reported| reported.axis_id == axis.id);
+            let reported = matches
+                .next()
+                .with_context(|| format!("post-home report omitted raw {}", axis.letter))?;
+            ensure!(
+                matches.next().is_none()
+                    && single_letter(&reported.letter) == Some(axis.letter)
+                    && reported.unit == AxisUnit::Millimeters,
+                "ambiguous post-home report for raw {}",
+                axis.letter
+            );
+            ensure!(
+                axis.in_bounds(reported.coordinate)
+                    && (reported.coordinate - axis.coordinate).abs() <= axis.tolerance,
+                "post-home raw {} reported {}, expected {} within setup limits",
+                axis.letter,
+                reported.coordinate,
+                axis.coordinate
+            );
+        }
+        Ok(())
+    }
+}
+
+impl HomeAxis {
+    fn in_bounds(&self, value: f64) -> bool {
+        value.is_finite()
+            && self.min.is_none_or(|min| value >= min)
+            && self.max.is_none_or(|max| value <= max)
+    }
+}
+
+fn optional_home_acceleration(line: &str) -> bool {
+    let Some(expression) = line
+        .strip_prefix('{')
+        .and_then(|line| line.strip_suffix('}'))
+    else {
+        return false;
+    };
+    let expression = expression.split(';').next().unwrap_or_default().trim();
+    let Some(precision) = expression
+        .strip_prefix("Acceleration:M204 S%.")
+        .and_then(|expression| expression.strip_suffix('f'))
+    else {
+        return false;
+    };
+    precision.parse::<u8>().is_ok_and(|places| places <= 12)
+}
+
+fn explicit_axis_length(axis: Element<'_, '_>, name: &str) -> Result<f64> {
+    let node = xml::child(axis, name).with_context(|| format!("missing axis {name}"))?;
+    xml::required(node, "value")?;
+    xml::length_mm(axis, name)
+}
+
 impl MotionCompletion {
-    fn wait(&self, session: &mut CommandSession<DeadlineTransport>) -> Result<()> {
+    fn validate(&self) -> Result<Option<Regex>> {
         ensure!(
             !self.commands.is_empty(),
             "missing MOVE_TO_COMPLETE_COMMAND"
@@ -530,14 +944,17 @@ impl MotionCompletion {
                 .all(|line| !line.contains(['{', '}', '\0'])),
             "unresolved MOVE_TO_COMPLETE_COMMAND template"
         );
-        let pattern = self
-            .pattern
+        self.pattern
             .as_ref()
             .map(|pattern| {
                 ensure!(!pattern.is_empty(), "empty MOVE_TO_COMPLETE_REGEX");
                 Regex::new(&format!(r"\A(?:{pattern})\z")).context("invalid MOVE_TO_COMPLETE_REGEX")
             })
-            .transpose()?;
+            .transpose()
+    }
+
+    fn wait(&self, session: &mut CommandSession<DeadlineTransport>) -> Result<()> {
+        let pattern = self.validate()?;
         let response = exchange(session, &self.commands)?;
         if let Some(pattern) = pattern {
             matching_response(session, response, &pattern)?
@@ -545,6 +962,153 @@ impl MotionCompletion {
         }
         Ok(())
     }
+}
+
+fn live_command_code(line: &str) -> Result<&str> {
+    ensure!(
+        !line.contains(['\n', '\r', '\0']),
+        "expected one live controller command"
+    );
+    let code = line.split(';').next().unwrap_or_default().trim();
+    ensure!(!code.is_empty(), "empty live controller command");
+    Ok(code)
+}
+
+type GcodeWords = BTreeMap<char, f64>;
+
+fn live_words(line: &str) -> Result<((char, u16), GcodeWords)> {
+    static WORD: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"([a-zA-Z])([+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+))").unwrap());
+    let code = live_command_code(line)?;
+    let mut end = 0;
+    let mut opcode = None;
+    let mut words = BTreeMap::new();
+    for captures in WORD.captures_iter(code) {
+        let token = captures.get(0).expect("matched G-code word");
+        ensure!(
+            code[end..token.start()]
+                .bytes()
+                .all(|byte| matches!(byte, b' ' | b'\t')),
+            "invalid word in live controller command {line:?}"
+        );
+        end = token.end();
+        let letter = char::from(captures[1].as_bytes()[0].to_ascii_uppercase());
+        let value = &captures[2];
+        if opcode.is_none() {
+            opcode = Some((
+                letter,
+                value.parse::<u16>().context("invalid G-code opcode")?,
+            ));
+        } else {
+            let value = value.parse::<f64>().context("invalid G-code word value")?;
+            ensure!(value.is_finite(), "non-finite G-code word {letter}");
+            ensure!(
+                words.insert(letter, value).is_none(),
+                "duplicate G-code word {letter}"
+            );
+        }
+    }
+    ensure!(
+        end == code.len(),
+        "invalid live controller command {line:?}"
+    );
+    Ok((opcode.context("missing G-code opcode")?, words))
+}
+
+fn single_letter(letter: &str) -> Option<char> {
+    match letter.as_bytes() {
+        [letter] if letter.is_ascii_alphabetic() => Some(char::from(letter.to_ascii_uppercase())),
+        _ => None,
+    }
+}
+
+fn live_move_words(movement: &DriverMove) -> Result<(&str, GcodeWords)> {
+    let [line] = movement.commands.as_slice() else {
+        bail!("live move requires one linear controller command");
+    };
+    let (opcode, mut words) = live_words(line)?;
+    ensure!(
+        matches!(opcode, ('G', 0) | ('G', 1)),
+        "unsupported live move command {line:?}"
+    );
+    ensure!(
+        words.remove(&'F').is_some_and(|feed| feed > 0.0),
+        "live move requires a positive feed rate"
+    );
+    ensure!(
+        !words.is_empty(),
+        "live move must address at least one axis"
+    );
+    ensure!(
+        words.keys().all(|letter| "XYZABCUVWE".contains(*letter)),
+        "live move contains a non-axis address"
+    );
+    Ok((live_command_code(line)?, words))
+}
+
+/// Verify that the rendered move only changes the exact preflighted raw axes.
+pub(crate) fn validate_live_move_axes(
+    movement: &DriverMove,
+    axes: &[AxisCoordinate],
+) -> Result<()> {
+    let (_, mut words) = live_move_words(movement)?;
+    for axis in axes {
+        ensure!(
+            axis.driver_id.as_deref() == Some(movement.driver_id.as_str()),
+            "axis {} is not bound to move driver {}",
+            axis.id,
+            movement.driver_id
+        );
+        let letter = axis
+            .letter
+            .as_deref()
+            .and_then(single_letter)
+            .with_context(|| format!("invalid G-code letter for axis {}", axis.id))?;
+        let value = words
+            .remove(&letter)
+            .with_context(|| format!("live move omits planned axis {letter}"))?;
+        ensure!(
+            (value - axis.coordinate).abs() <= 1e-8,
+            "live move changes planned axis {letter} from {} to {value}",
+            axis.coordinate
+        );
+    }
+    ensure!(
+        words.is_empty(),
+        "live move contains unplanned controller axes {words:?}"
+    );
+    Ok(())
+}
+
+/// Preflight the supported non-motion Boolean output commands.
+pub(crate) fn validate_live_boolean(action: &BooleanActuation, driver_id: &str) -> Result<()> {
+    ensure!(
+        action.driver_id == driver_id,
+        "actuator {} belongs to driver {}, not {driver_id}",
+        action.actuator_id,
+        action.driver_id
+    );
+    ensure!(
+        !action.commands.is_empty(),
+        "actuator {} has no output command",
+        action.actuator_id
+    );
+    for line in &action.commands {
+        let (opcode, words) = live_words(line)?;
+        let valid = match opcode {
+            ('M', 8 | 9) => words.is_empty(),
+            ('M', 42) => words.len() == 2 && words.contains_key(&'P') && words.contains_key(&'S'),
+            ('M', 106) => words.keys().all(|letter| matches!(letter, 'P' | 'S')),
+            ('M', 107) => words.keys().all(|letter| *letter == 'P'),
+            _ => false,
+        };
+        ensure!(
+            valid,
+            "unsupported live Boolean output {line:?} for actuator {}",
+            action.actuator_id
+        );
+    }
+    Ok(())
 }
 
 impl PositionQuery {
@@ -643,11 +1207,7 @@ fn command_lines(value: &str) -> Vec<String> {
 }
 
 fn command(driver: Element<'_, '_>, kind: &str) -> Option<String> {
-    let get = driver.children().find(|node| {
-        node.has_tag_name("command")
-            && node.attribute("type") == Some(kind)
-            && matches!(node.attribute("head-mountable-id"), None | Some("*"))
-    })?;
+    let get = driver.children().find(|node| global_command(*node, kind))?;
     Some(
         get.children()
             .filter(|node| node.has_tag_name("text"))
@@ -655,6 +1215,12 @@ fn command(driver: Element<'_, '_>, kind: &str) -> Option<String> {
             .collect::<Vec<_>>()
             .join("\n"),
     )
+}
+
+fn global_command(node: Element<'_, '_>, kind: &str) -> bool {
+    node.has_tag_name("command")
+        && node.attribute("type") == Some(kind)
+        && matches!(node.attribute("head-mountable-id"), None | Some("*"))
 }
 
 impl SerialSettings {

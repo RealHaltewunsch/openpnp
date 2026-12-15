@@ -67,6 +67,34 @@ enum Command {
         #[arg(long)]
         measurements: Option<PathBuf>,
     },
+    /// Execute a job on a homed and prepared machine using its configured controller.
+    #[cfg(feature = "controller")]
+    Run {
+        job: PathBuf,
+        #[arg(long)]
+        config: Option<PathBuf>,
+        #[arg(long)]
+        driver: String,
+        #[arg(long)]
+        serial_port: Option<String>,
+        #[arg(long)]
+        gcode_feed_mm_per_min: f64,
+        #[arg(long)]
+        measurements: Option<PathBuf>,
+        /// New job file beside the source for confirmed placement state.
+        #[arg(long)]
+        output: PathBuf,
+        /// Confirm homing, board registration, a clear work area and a prepared feeder.
+        #[arg(long)]
+        confirm_prepared: bool,
+    },
+    /// Save a job copy using only operations confirmed in a live run journal.
+    #[cfg(feature = "controller")]
+    RecoverRun {
+        journal: PathBuf,
+        #[arg(long)]
+        output: PathBuf,
+    },
     /// Simulate feeder and nozzle selection with an existing machine configuration.
     Simulate {
         job: PathBuf,
@@ -217,6 +245,27 @@ enum Command {
         actuator: String,
         #[arg(long)]
         serial_port: Option<String>,
+    },
+    /// Jog controller X/Y while leaving every nozzle in its configured Safe Z zone.
+    #[cfg(feature = "controller")]
+    ControllerJogXy {
+        machine: PathBuf,
+        #[arg(long)]
+        driver: String,
+        #[arg(long)]
+        serial_port: Option<String>,
+        #[arg(long, allow_negative_numbers = true)]
+        x_mm: f64,
+        #[arg(long, allow_negative_numbers = true)]
+        y_mm: f64,
+        #[arg(long)]
+        gcode_feed_mm_per_min: f64,
+        /// Home the configured raw controller axes first.
+        #[arg(long)]
+        home: bool,
+        /// Confirm a clear work area and unloaded nozzles, and a homed controller if --home is omitted.
+        #[arg(long)]
+        confirm_prepared: bool,
     },
     /// Save a machine.xml copy with an updated controller connection.
     #[cfg(feature = "controller")]
@@ -463,6 +512,51 @@ fn main() -> Result<()> {
             };
             serde_json::to_writer_pretty(io::stdout().lock(), &report)?;
             println!();
+        }
+        #[cfg(feature = "controller")]
+        Command::Run {
+            job,
+            config,
+            driver,
+            serial_port,
+            gcode_feed_mm_per_min,
+            measurements,
+            output,
+            confirm_prepared,
+        } => {
+            use openpnp::runtime::{LiveJobOptions, execute_live_job};
+            use std::sync::{
+                Arc,
+                atomic::{AtomicBool, Ordering},
+            };
+
+            ensure!(
+                confirm_prepared,
+                "live execution requires --confirm-prepared; home the machine and verify registration, tool and feeder first"
+            );
+            let plan = load_job_with_measurements(job.clone(), measurements)?;
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let signal = Arc::clone(&cancelled);
+            ctrlc::try_set_handler(move || signal.store(true, Ordering::Relaxed))
+                .context("installing live-run interrupt handler")?;
+            let count = execute_live_job(
+                &plan,
+                LiveJobOptions {
+                    source: &job,
+                    configuration: &config_directory(config)?,
+                    output: &output,
+                    driver_id: &driver,
+                    serial_port: serial_port.as_deref(),
+                    feed_mm_per_min: gcode_feed_mm_per_min,
+                },
+                || cancelled.load(Ordering::Relaxed),
+            )?;
+            println!("Confirmed placements: {count}");
+        }
+        #[cfg(feature = "controller")]
+        Command::RecoverRun { journal, output } => {
+            let count = openpnp::runtime::recover_confirmed_job(&journal, &output)?;
+            println!("Recovered confirmed placements: {count}");
         }
         Command::Simulate {
             job,
@@ -761,6 +855,34 @@ fn main() -> Result<()> {
             let mut connection = query.connect(serial_port.as_deref())?;
             let reading = connection.read_actuator(&actuator)?;
             serde_json::to_writer_pretty(io::stdout().lock(), &reading)?;
+            println!();
+        }
+        #[cfg(feature = "controller")]
+        Command::ControllerJogXy {
+            machine,
+            driver,
+            serial_port,
+            x_mm,
+            y_mm,
+            gcode_feed_mm_per_min,
+            home,
+            confirm_prepared,
+        } => {
+            use openpnp::runtime::{SafeXyOptions, jog_xy_at_safe_z};
+            ensure!(
+                confirm_prepared,
+                "controller setup motion requires --confirm-prepared"
+            );
+            let report = jog_xy_at_safe_z(SafeXyOptions {
+                machine: &machine,
+                driver_id: &driver,
+                serial_port: serial_port.as_deref(),
+                x_mm,
+                y_mm,
+                feed_mm_per_min: gcode_feed_mm_per_min,
+                home,
+            })?;
+            serde_json::to_writer_pretty(io::stdout().lock(), &report)?;
             println!();
         }
         #[cfg(feature = "controller")]

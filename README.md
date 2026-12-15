@@ -139,6 +139,17 @@ must provide the named `Value` capture.
 openpnp controller-actuator path/to/machine.xml --actuator ACTUATOR_ID
 ```
 
+For setup, `controller-jog-xy` checks that all configured nozzles are within
+their controller Safe Z zones and moves the X and Y axes only. Provide raw
+controller X/Y coordinates and a feed rate. `--home` runs the configured raw
+homing sequence first and verifies the reported X, Y and Z home coordinates.
+Visual fiducial homing is a separate step.
+
+```sh
+openpnp controller-jog-xy path/to/machine.xml --driver DRIVER_ID \
+  --x-mm 10 --y-mm 10 --gcode-feed-mm-per-min 120 --home --confirm-prepared
+```
+
 Use `configure-controller` to save a machine XML copy with a different endpoint.
 Keep the copy in the configuration folder so associated files remain available.
 
@@ -149,6 +160,24 @@ openpnp configure-controller path/to/machine.xml --driver DRIVER_ID \
 
 For serial, use `serial --port PORT --baud BAUD` in place of `tcp` and its
 options. The source and existing destination files are preserved.
+
+### Live job execution
+
+`openpnp run JOB --config CONFIG --driver DRIVER_ID --gcode-feed-mm-per-min RATE
+--output RESULT --confirm-prepared` executes the supported live job setup.
+Home and register the board before running it. Load the configured nozzle tip,
+clear the work area and prepare the feeder. `--measurements` applies a saved
+fiducial measurement CSV. The live path currently accepts one reference
+nozzle, one millimeter G-code controller, fixed tube or supported Boolean
+auto-feeders, and calibrated absolute PartOn and PartOff vacuum measurements.
+
+The runner waits for motion completion and verifies the vacuum state before
+confirming a placement. It writes the resulting job beside the original and
+syncs a `RESULT.run.jsonl` journal throughout the run. Ctrl+C stops dispatch
+between controller actions. If the run stops after dispatch, the configuration
+retains a `.openpnp-rust-live.lock` file. Inspect the machine, feeder and last
+operation in the journal before removing the reservation. To export a job copy
+with the confirmed placements, run `openpnp recover-run JOURNAL --output RESULT`.
 
 Import a KiCad position file as an OpenPnP board:
 

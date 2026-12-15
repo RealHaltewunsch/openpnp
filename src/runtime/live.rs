@@ -1,0 +1,350 @@
+//! Live execution with a durable record of confirmed operations.
+
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{BufRead, BufReader, Write},
+    path::{Path, PathBuf},
+};
+
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
+
+use super::{
+    RunState,
+    live_plan::{LiveAction, LivePlan},
+    live_vacuum::LiveVacuum,
+};
+use crate::{
+    controller::{ConnectedController, ControllerQuery},
+    job::{JobPlan, PlacementStateChange, update_placement_xml, write_new_job},
+    simulation::OwnedOperation,
+};
+
+pub struct LiveJobOptions<'a> {
+    pub source: &'a Path,
+    pub configuration: &'a Path,
+    pub output: &'a Path,
+    pub driver_id: &'a str,
+    pub serial_port: Option<&'a str>,
+    pub feed_mm_per_min: f64,
+}
+
+/// Execute once against a machine the operator has homed and prepared. A failed
+/// or interrupted command leaves the configuration locked for manual recovery.
+pub fn execute_live_job(
+    job: &JobPlan,
+    options: LiveJobOptions<'_>,
+    cancelled: impl Fn() -> bool,
+) -> Result<usize> {
+    let plan = LivePlan::prepare(
+        job,
+        options.configuration,
+        options.driver_id,
+        options.feed_mm_per_min,
+    )?;
+    if job.pending().next().is_none() {
+        return Ok(0);
+    }
+    let output = new_output(options.source, options.output)?;
+    let source = options
+        .source
+        .canonicalize()
+        .context("resolving source job")?;
+    let source_xml = fs::read_to_string(&source).context("reading source job")?;
+    let placements = job
+        .pending()
+        .map(|target| PlacementStateChange {
+            board_id: target.board_id.clone(),
+            placement_id: target.placement_id.clone(),
+            enabled: None,
+            placed: Some(true),
+        })
+        .collect::<Vec<_>>();
+    let completed_xml = update_placement_xml(&source, &placements)?;
+    let machine = options.configuration.join("machine.xml");
+    let vacuum = LiveVacuum::load(&machine, plan.nozzle_id(), options.driver_id)?;
+    let query = ControllerQuery::load(&machine, options.driver_id)?;
+    query.validate_live_start()?;
+    ensure!(!cancelled(), "job cancelled before connecting");
+    let mut journal_path = output.as_os_str().to_owned();
+    journal_path.push(".run.jsonl");
+    let journal_path = PathBuf::from(journal_path);
+    let mut reservation = Reservation::acquire(options.configuration, &journal_path)?;
+    let mut controller = query.connect(options.serial_port)?;
+    let initial = controller.begin_live()?;
+    let commands = plan.commands(&initial)?;
+    for action in commands.iter().flatten() {
+        if let LiveAction::Move { movement, axes } = action {
+            crate::controller::validate_live_move_axes(movement, axes)?;
+        }
+        if let LiveAction::Actuate(action) = action {
+            crate::controller::validate_live_boolean(action, options.driver_id)?;
+        }
+    }
+    let mut run = plan.into_run();
+    ensure!(
+        commands.len() == run.total_operations(),
+        "live plan operation count changed"
+    );
+    let mut journal = Journal::new(&journal_path)?;
+    journal.write(&Record::Run {
+        source: source.clone(),
+        source_xml: source_xml.clone(),
+        driver: options.driver_id.to_owned(),
+    })?;
+    sync_directory(&journal_path)?;
+    run.start()?;
+    for (index, actions) in commands.iter().enumerate() {
+        ensure!(!cancelled(), "job cancelled before operation {}", index + 1);
+        journal.write(&Record::Started {
+            index,
+            operation: serde_json::to_value(&run.operations()[index])?,
+        })?;
+        // If a process fails here, even an operation with no confirmed reply
+        // may have moved the machine or changed feeder or nozzle state.
+        reservation.retain = true;
+        let result = run.step(|operation| {
+            for action in actions {
+                ensure!(!cancelled(), "job cancelled between controller actions");
+                dispatch(&mut controller, &vacuum, action)?;
+            }
+            let placement = match operation {
+                OwnedOperation::Place {
+                    board_id,
+                    placement_id,
+                    ..
+                } => Some(ConfirmedPlacement {
+                    board_id: board_id.clone(),
+                    placement_id: placement_id.clone(),
+                }),
+                _ => None,
+            };
+            journal.write(&Record::Confirmed { index, placement })
+        });
+        if let Err(error) = result {
+            let _ = journal.write(&Record::Failed {
+                index,
+                message: format!("{error:#}"),
+            });
+            return Err(error).with_context(|| {
+                format!(
+                    "live job stopped; reconcile the machine before clearing {} (journal {})",
+                    reservation.path.display(),
+                    journal_path.display()
+                )
+            });
+        }
+    }
+    ensure!(
+        run.state() == RunState::Completed && run.placement_changes().len() == placements.len(),
+        "live job ended with incomplete placements"
+    );
+    ensure!(
+        fs::read_to_string(&source)? == source_xml,
+        "source job changed during execution; confirmed operations are in {}",
+        journal_path.display()
+    );
+    write_new_job(&output, completed_xml.as_bytes())?;
+    journal.write(&Record::Finished)?;
+    drop(controller);
+    reservation.release()?;
+    Ok(placements.len())
+}
+
+fn dispatch(
+    controller: &mut ConnectedController,
+    vacuum: &LiveVacuum,
+    action: &LiveAction,
+) -> Result<()> {
+    match action {
+        LiveAction::Move { movement, .. } => controller.execute_move(movement),
+        LiveAction::Actuate(action) => controller.execute_boolean(action),
+        LiveAction::CheckVacuum { holding: true } => vacuum.check_part_on(controller),
+        LiveAction::CheckVacuum { holding: false } => vacuum.check_part_off(controller),
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+enum Record {
+    Run {
+        source: PathBuf,
+        source_xml: String,
+        driver: String,
+    },
+    Started {
+        index: usize,
+        operation: serde_json::Value,
+    },
+    Confirmed {
+        index: usize,
+        placement: Option<ConfirmedPlacement>,
+    },
+    Failed {
+        index: usize,
+        message: String,
+    },
+    Finished,
+}
+
+#[derive(Serialize, Deserialize)]
+struct ConfirmedPlacement {
+    board_id: String,
+    placement_id: String,
+}
+
+struct Journal(File);
+
+impl Journal {
+    fn new(path: &Path) -> Result<Self> {
+        OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(path)
+            .map(Self)
+            .with_context(|| format!("creating run journal {}", path.display()))
+    }
+
+    fn write(&mut self, record: &Record) -> Result<()> {
+        let mut bytes = serde_json::to_vec(record)?;
+        bytes.push(b'\n');
+        self.0.write_all(&bytes).context("writing run journal")?;
+        self.0.sync_all().context("syncing run journal")
+    }
+}
+
+pub(super) struct Reservation {
+    path: PathBuf,
+    pub(super) retain: bool,
+}
+
+impl Reservation {
+    pub(super) fn acquire(configuration: &Path, journal: &Path) -> Result<Self> {
+        let path = configuration
+            .canonicalize()?
+            .join(".openpnp-rust-live.lock");
+        let mut file = OpenOptions::new().create_new(true).write(true).open(&path)
+            .with_context(|| format!("reserving machine at {}; an existing reservation requires reconciling the previous run", path.display()))?;
+        let reservation = Self {
+            path,
+            retain: false,
+        };
+        writeln!(file, "{}", journal.display())?;
+        file.sync_all()?;
+        sync_directory(&reservation.path)?;
+        Ok(reservation)
+    }
+
+    pub(super) fn release(mut self) -> Result<()> {
+        fs::remove_file(&self.path)
+            .with_context(|| format!("releasing {}", self.path.display()))?;
+        self.retain = true; // Drop must not remove a new reservation.
+        Ok(())
+    }
+}
+
+fn sync_directory(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    File::open(
+        path.parent()
+            .context("missing journal or reservation directory")?,
+    )?
+    .sync_all()
+    .with_context(|| format!("syncing directory for {}", path.display()))?;
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        if !self.retain {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn new_output(source: &Path, output: &Path) -> Result<PathBuf> {
+    let directory = |path: &Path| -> Result<PathBuf> {
+        let parent = path
+            .parent()
+            .filter(|part| !part.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        parent
+            .canonicalize()
+            .with_context(|| format!("resolving {}", parent.display()))
+    };
+    let parent = directory(output)?;
+    ensure!(
+        parent == directory(source)?,
+        "save the output job next to the source job"
+    );
+    let path = parent.join(output.file_name().context("output needs a file name")?);
+    match path.symlink_metadata() {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(path),
+        Err(error) => Err(error).with_context(|| format!("checking {}", path.display())),
+        Ok(_) => anyhow::bail!("output already exists: {}", path.display()),
+    }
+}
+
+/// Export only confirmed placements from an interrupted run. This does not
+/// connect to a controller or remove the run's machine reservation.
+pub fn recover_confirmed_job(journal: &Path, output: &Path) -> Result<usize> {
+    let mut reader = BufReader::new(File::open(journal)?);
+    let mut buffer = Vec::new();
+    let mut next_record = || -> Result<Option<Record>> {
+        buffer.clear();
+        reader.read_until(b'\n', &mut buffer)?;
+        // A crash can leave an incomplete tail. It is not a confirmation.
+        if buffer.last() != Some(&b'\n') {
+            return Ok(None);
+        }
+        Ok(Some(
+            serde_json::from_slice(&buffer).context("reading run journal record")?,
+        ))
+    };
+    let Some(Record::Run {
+        source, source_xml, ..
+    }) = next_record()?
+    else {
+        anyhow::bail!("missing run journal header");
+    };
+    let output = new_output(&source, output)?;
+    let mut changes = Vec::new();
+    let mut next_index = 0;
+    let mut pending = false;
+    while let Some(record) = next_record()? {
+        match record {
+            Record::Started { index, .. } if !pending && index == next_index => pending = true,
+            Record::Confirmed { index, placement } if pending && index == next_index => {
+                if let Some(placement) = placement {
+                    changes.push(PlacementStateChange {
+                        board_id: placement.board_id,
+                        placement_id: placement.placement_id,
+                        enabled: None,
+                        placed: Some(true),
+                    });
+                }
+                pending = false;
+                next_index += 1;
+            }
+            Record::Failed { index, .. } if pending && index == next_index => break,
+            Record::Finished if !pending => break,
+            _ => anyhow::bail!(
+                "invalid run journal sequence at operation {}",
+                next_index + 1
+            ),
+        }
+    }
+    ensure!(
+        fs::read_to_string(&source)? == source_xml,
+        "source job changed since the recorded run"
+    );
+    let content = if changes.is_empty() {
+        source_xml
+    } else {
+        update_placement_xml(&source, &changes)?
+    };
+    write_new_job(&output, content.as_bytes())?;
+    Ok(changes.len())
+}
