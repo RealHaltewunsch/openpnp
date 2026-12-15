@@ -8,12 +8,14 @@ mod live;
 #[cfg(feature = "controller")]
 mod live_plan;
 #[cfg(feature = "controller")]
+mod live_tray;
+#[cfg(feature = "controller")]
 mod live_vacuum;
 #[cfg(feature = "controller")]
 mod setup;
 mod vacuum;
 #[cfg(feature = "controller")]
-pub use live::{LiveJobOptions, execute_live_job, recover_confirmed_job};
+pub use live::{LiveJobOptions, configured_live_driver, execute_live_job, recover_confirmed_job};
 #[cfg(feature = "controller")]
 pub use setup::{SafeXyOptions, jog_xy_at_safe_z};
 

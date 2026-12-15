@@ -349,4 +349,161 @@ fn live_cli_feeds_each_tray_pocket_for_its_placement() {
     );
     let completed = load_job(&output).unwrap();
     assert_eq!(completed.pending().count(), 0);
+    let machine = fs::read_to_string(directory.path().join("machine.xml")).unwrap();
+    let document = roxmltree::Document::parse(&machine).unwrap();
+    let tray = document
+        .descendants()
+        .find(|node| node.has_tag_name("feeder") && node.attribute("id") == Some("F"))
+        .unwrap();
+    assert_eq!(tray.attribute("feed-count"), Some("2"));
+}
+
+#[test]
+fn live_cli_confirms_both_nozzles_with_opposite_contacts_and_shared_safe_z() {
+    let directory = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let source = fixture(directory.path(), listener.local_addr().unwrap().port());
+    let machine_path = directory.path().join("machine.xml");
+    let machine = fs::read_to_string(&machine_path).unwrap();
+    let machine = machine
+        .replace("value=\"2\"", "value=\"10\"")
+        .replace("</axes>", r#"
+          <axis class="org.openpnp.machine.reference.axis.ReferenceMappedAxis" id="z2" type="Z" input-axis-id="z">
+            <map-input-1 units="Millimeters" value="1"/>
+            <map-output-1 units="Millimeters" value="-1"/>
+          </axis>
+          <axis class="org.openpnp.machine.reference.axis.ReferenceControllerAxis" id="b" type="Rotation" driver-id="D" letter="B"/>
+        </axes>"#)
+        .replace("</nozzles>", r#"
+          <nozzle class="org.openpnp.machine.reference.ReferenceNozzle" id="N2" rotation-mode="PlacementAngle" axis-X-id="x" axis-Y-id="y" axis-Z-id="z2" axis-rotation-id="b" current-nozzle-tip-id="T2">
+            <compatible-nozzle-tip-ids><string>T2</string></compatible-nozzle-tip-ids>
+            <vacuum-actuator-name>Valve2</vacuum-actuator-name>
+            <vacuum-sense-actuator-name>Sensor2</vacuum-sense-actuator-name>
+          </nozzle>
+        </nozzles>"#)
+        .replace("</actuators>", r#"
+          <actuator class="org.openpnp.machine.reference.ReferenceActuator" id="V2" name="Valve2" driver-id="D" value-type="Boolean"/>
+          <actuator class="org.openpnp.machine.reference.ReferenceActuator" id="S2" name="Sensor2" driver-id="D"/>
+        </actuators>"#)
+        .replace(r"C:(?&lt;C&gt;\d+)", r"C:(?&lt;C&gt;\d+) B:(?&lt;B&gt;\d+)")
+        .replace("{C:C%.4f}", "{C:C%.4f} {B:B%.4f}")
+        .replace("</driver>", r#"
+          <command type="ACTUATE_BOOLEAN_COMMAND" head-mountable-id="V2"><text>{True:M42 P2 S1}{False:M42 P2 S0}</text></command>
+          <command type="ACTUATOR_READ_COMMAND" head-mountable-id="S2"><text>M105 P1</text></command>
+          <command type="ACTUATOR_READ_REGEX" head-mountable-id="S2"><text>vacuum2: (?&lt;Value&gt;\d+)</text></command>
+        </driver>"#)
+        .replace("</feeders>", &format!("{}</feeders>", TUBE_FEEDER.replace("id=\"F\"", "id=\"F2\"").replace("part-id=\"P\"", "part-id=\"P2\"").replace("x=\"30\"", "x=\"40\"")))
+        .replace("</nozzle-tips>", &format!("{}</nozzle-tips>", machine.split_once("<nozzle-tips>").unwrap().1.split_once("</nozzle-tips>").unwrap().0.replace("id=\"T\"", "id=\"T2\"")));
+    fs::write(machine_path, machine).unwrap();
+    fs::write(
+        directory.path().join("parts.xml"),
+        r#"<openpnp-parts>
+        <part id="P" package-id="PK" height="1" height-units="Millimeters"/>
+        <part id="P2" package-id="PK2" height="1" height-units="Millimeters"/>
+    </openpnp-parts>"#,
+    )
+    .unwrap();
+    fs::write(directory.path().join("packages.xml"), r#"<openpnp-packages>
+        <package id="PK"><compatible-nozzle-tip-ids><string>T</string></compatible-nozzle-tip-ids></package>
+        <package id="PK2"><compatible-nozzle-tip-ids><string>T2</string></compatible-nozzle-tip-ids></package>
+    </openpnp-packages>"#).unwrap();
+    fs::write(
+        directory.path().join("live.board.xml"),
+        BOARD.replace(
+            "id=\"P2\" side=\"Top\" part-id=\"P\"",
+            "id=\"P2\" side=\"Top\" part-id=\"P2\"",
+        ),
+    )
+    .unwrap();
+    let peer = thread::spawn(move || {
+        listener.set_nonblocking(true).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let stream = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    assert!(Instant::now() < deadline, "CLI never connected");
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(error) => panic!("accept: {error}"),
+            }
+        };
+        stream.set_nonblocking(false).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(4)))
+            .unwrap();
+        let mut stream = BufReader::new(stream);
+        let mut z = -2.0_f64;
+        let mut held = [false; 2];
+        let mut contacts = [Vec::new(), Vec::new()];
+        let mut queries = [0; 2];
+        loop {
+            let mut line = String::new();
+            if stream.read_line(&mut line).unwrap() == 0 {
+                return (contacts, queries);
+            }
+            let line = line.trim();
+            let response = match line {
+                "G21" | "G90" | "M400" => "ok\n",
+                "M114" => "ok\nX:0 Y:0 Z:-2 C:0 B:0\n",
+                "M42 P1 S1" | "M42 P1 S0" | "M42 P2 S1" | "M42 P2 S0" => {
+                    let nozzle = usize::from(line.contains("P2"));
+                    let on = line.ends_with("S1");
+                    if z != 0.0 {
+                        assert_eq!(nozzle, usize::from(z > 0.0), "wrong valve at raw Z {z}");
+                        if on {
+                            assert_eq!(z.abs(), 3.0);
+                            assert!(!held.iter().any(|&part| part));
+                        } else {
+                            assert_eq!(z.abs(), 4.0);
+                            assert!(held[nozzle]);
+                        }
+                        held[nozzle] = on;
+                        contacts[nozzle].push(z);
+                    } else {
+                        assert!(
+                            !held.iter().any(|&part| part),
+                            "PartOff probe while holding a part"
+                        );
+                    }
+                    "ok\n"
+                }
+                "M105" | "M105 P1" => {
+                    assert_eq!(z, 0.0, "sensor read outside shared safe Z");
+                    let nozzle = usize::from(line.contains("P1"));
+                    queries[nozzle] += 1;
+                    match (nozzle, held[nozzle]) {
+                        (0, false) => "ok\nvacuum: 10\n",
+                        (0, true) => "ok\nvacuum: 50\n",
+                        (1, false) => "ok\nvacuum2: 10\n",
+                        (1, true) => "ok\nvacuum2: 50\n",
+                        _ => unreachable!(),
+                    }
+                }
+                motion if motion.starts_with("G1 ") => {
+                    let words: Vec<_> = motion.split_whitespace().skip(1).collect();
+                    if let Some(position) = words.iter().find_map(|word| word.strip_prefix('Z')) {
+                        assert_eq!(words.len(), 2, "mixed-axis vertical move");
+                        z = position.parse().unwrap();
+                    } else {
+                        assert_eq!(z, 0.0, "lateral movement outside shared safe Z");
+                    }
+                    "ok\n"
+                }
+                _ => panic!("unexpected command {line:?}"),
+            };
+            stream.get_mut().write_all(response.as_bytes()).unwrap();
+        }
+    });
+    let output = directory.path().join("paired.job.xml");
+    let result = run(&source, &output);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let (contacts, queries) = peer.join().unwrap();
+    assert_eq!(contacts, [vec![-3.0, -4.0], vec![3.0, 4.0]]);
+    assert!(queries.into_iter().all(|count| count >= 4), "{queries:?}");
+    assert_eq!(load_job(output).unwrap().pending().count(), 0);
 }

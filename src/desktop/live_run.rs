@@ -1,0 +1,208 @@
+use std::{
+    fs::File,
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, TryRecvError},
+    },
+    thread,
+};
+
+use anyhow::{Context, Result};
+use eframe::egui;
+use openpnp::{
+    alignment::{Alignment, read_measurements},
+    job::JobPlan,
+    runtime::{LiveJobOptions, execute_live_job},
+};
+
+pub(super) struct LiveRun {
+    source: PathBuf,
+    config: PathBuf,
+    plan: JobPlan,
+    feed: f64,
+    prepared: bool,
+    measurements: Option<PathBuf>,
+    output: Option<PathBuf>,
+    pending: Option<Pending>,
+    result: Option<Result<usize>>,
+}
+
+struct Pending {
+    cancelled: Arc<AtomicBool>,
+    result: Receiver<Result<usize>>,
+}
+
+impl LiveRun {
+    pub(super) fn new(source: PathBuf, config: PathBuf, plan: JobPlan) -> Self {
+        Self {
+            source,
+            config,
+            plan,
+            feed: 120.0,
+            prepared: false,
+            measurements: None,
+            output: None,
+            pending: None,
+            result: None,
+        }
+    }
+
+    pub(super) fn running(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    pub(super) fn cancel(&self) {
+        if let Some(pending) = &self.pending {
+            pending.cancelled.store(true, Ordering::Relaxed);
+        }
+    }
+
+    pub(super) fn show(&mut self, ctx: &egui::Context) -> bool {
+        if let Some(pending) = &self.pending {
+            match pending.result.try_recv() {
+                Ok(result) => {
+                    self.result = Some(result);
+                    self.pending = None;
+                }
+                Err(TryRecvError::Disconnected) => {
+                    self.result =
+                        Some(Err(anyhow::anyhow!("Live job worker stopped unexpectedly")));
+                    self.pending = None;
+                }
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        let mut open = true;
+        let mut window = egui::Window::new("Run job on machine").collapsible(false);
+        if !self.running() {
+            window = window.open(&mut open);
+        }
+        window.show(ctx, |ui| {
+            ui.label(self.source.display().to_string());
+            ui.small(self.config.display().to_string());
+            if let Some(result) = &self.result {
+                match result {
+                    Ok(count) => {
+                        ui.label(format!("{count} confirmed placements"));
+                        if let Some(output) = &self.output {
+                            ui.label(output.display().to_string());
+                        }
+                    }
+                    Err(error) => {
+                        ui.colored_label(super::AMBER, format!("{error:#}"));
+                    }
+                }
+            } else if let Some(pending) = &self.pending {
+                ui.spinner();
+                let requested = pending.cancelled.load(Ordering::Relaxed);
+                if ui
+                    .add_enabled(
+                        !requested,
+                        egui::Button::new(if requested { "Stopping…" } else { "Stop job" }),
+                    )
+                    .clicked()
+                {
+                    self.cancel();
+                }
+            } else {
+                ui.horizontal(|ui| {
+                    ui.label("Feed rate (mm/min)");
+                    ui.add(egui::DragValue::new(&mut self.feed).range(1.0..=100_000.0));
+                });
+                ui.horizontal(|ui| {
+                    if ui.button("Use fiducial measurements…").clicked() {
+                        self.measurements = rfd::FileDialog::new()
+                            .add_filter("CSV", &["csv"])
+                            .pick_file();
+                    }
+                    if self.measurements.is_some() && ui.button("Clear").clicked() {
+                        self.measurements = None;
+                    }
+                });
+                if let Some(path) = &self.measurements {
+                    ui.small(path.display().to_string());
+                }
+                ui.checkbox(
+                    &mut self.prepared,
+                    "Controller homed, board registered, nozzle and feeder prepared",
+                );
+                if ui
+                    .add_enabled(self.prepared, egui::Button::new("Choose output and run…"))
+                    .clicked()
+                {
+                    if let Some(output) =
+                        super::copy_dialog(&self.source, "Save confirmed placements", "confirmed")
+                    {
+                        self.start(ctx, output);
+                    }
+                }
+            }
+        });
+        open
+    }
+
+    fn start(&mut self, ctx: &egui::Context, output: PathBuf) {
+        let source = self.source.clone();
+        let config = self.config.clone();
+        let plan = self.plan.clone();
+        let measurements = self.measurements.clone();
+        let feed = self.feed;
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&cancelled);
+        let (sender, result) = mpsc::channel();
+        let ctx = ctx.clone();
+        self.output = Some(output.clone());
+        let worker = thread::Builder::new()
+            .name("live-job".into())
+            .spawn(move || {
+                let result = run(
+                    &source,
+                    &config,
+                    &output,
+                    plan,
+                    measurements.as_deref(),
+                    feed,
+                    &stop,
+                );
+                let _ = sender.send(result);
+                ctx.request_repaint();
+            });
+        match worker {
+            Ok(_) => self.pending = Some(Pending { cancelled, result }),
+            Err(error) => self.result = Some(Err(error).context("starting live job worker")),
+        }
+    }
+}
+
+fn run(
+    source: &Path,
+    configuration: &Path,
+    output: &Path,
+    plan: JobPlan,
+    measurements: Option<&Path>,
+    feed_mm_per_min: f64,
+    stop: &AtomicBool,
+) -> Result<usize> {
+    let driver_id = openpnp::runtime::configured_live_driver(configuration)?;
+    let plan = match measurements {
+        Some(path) => {
+            let reader = File::open(path).with_context(|| format!("opening {}", path.display()))?;
+            Alignment::fit(&plan, &read_measurements(reader)?)?.apply(plan)?
+        }
+        None => plan,
+    };
+    execute_live_job(
+        &plan,
+        LiveJobOptions {
+            source,
+            configuration,
+            output,
+            driver_id: &driver_id,
+            serial_port: None,
+            feed_mm_per_min,
+        },
+        || stop.load(Ordering::Relaxed),
+    )
+}

@@ -1,6 +1,7 @@
 //! Live execution with a durable record of confirmed operations.
 
 use std::{
+    collections::HashMap,
     fs::{self, File, OpenOptions},
     io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
@@ -12,12 +13,14 @@ use serde::{Deserialize, Serialize};
 use super::{
     RunState,
     live_plan::{LiveAction, LivePlan},
+    live_tray::TrayCursors,
     live_vacuum::LiveVacuum,
 };
 use crate::{
     controller::{ConnectedController, ControllerQuery},
     job::{JobPlan, PlacementStateChange, update_placement_xml, write_new_job},
     simulation::OwnedOperation,
+    xml,
 };
 
 pub struct LiveJobOptions<'a> {
@@ -29,6 +32,24 @@ pub struct LiveJobOptions<'a> {
     pub feed_mm_per_min: f64,
 }
 
+/// Return the driver ID of a machine with a single configured driver.
+pub fn configured_live_driver(configuration: &Path) -> Result<String> {
+    xml::read(
+        &configuration.join("machine.xml"),
+        "openpnp-machine",
+        |root| {
+            let machine = xml::child(root, "machine").context("missing machine")?;
+            let mut drivers = xml::elements(machine, "drivers");
+            let driver = drivers.next().context("missing machine driver")?;
+            ensure!(
+                drivers.next().is_none(),
+                "live execution requires one controller driver"
+            );
+            Ok(xml::required(driver, "id")?.to_owned())
+        },
+    )
+}
+
 /// Execute once against a machine the operator has homed and prepared. A failed
 /// or interrupted command leaves the configuration locked for manual recovery.
 pub fn execute_live_job(
@@ -36,6 +57,8 @@ pub fn execute_live_job(
     options: LiveJobOptions<'_>,
     cancelled: impl Fn() -> bool,
 ) -> Result<usize> {
+    let machine = options.configuration.join("machine.xml");
+    let mut trays = TrayCursors::load(&machine)?;
     let plan = LivePlan::prepare(
         job,
         options.configuration,
@@ -61,8 +84,7 @@ pub fn execute_live_job(
         })
         .collect::<Vec<_>>();
     let completed_xml = update_placement_xml(&source, &placements)?;
-    let machine = options.configuration.join("machine.xml");
-    let vacuum = LiveVacuum::load(&machine, plan.nozzle_id(), options.driver_id)?;
+    let vacuum = LiveVacuum::load_all(&machine, plan.nozzle_ids(), options.driver_id)?;
     let query = ControllerQuery::load(&machine, options.driver_id)?;
     query.validate_live_start()?;
     ensure!(!cancelled(), "job cancelled before connecting");
@@ -70,6 +92,7 @@ pub fn execute_live_job(
     journal_path.push(".run.jsonl");
     let journal_path = PathBuf::from(journal_path);
     let mut reservation = Reservation::acquire(options.configuration, &journal_path)?;
+    trays.ensure_unchanged()?;
     let mut controller = query.connect(options.serial_port)?;
     let initial = controller.begin_live()?;
     let commands = plan.commands(&initial)?;
@@ -103,10 +126,29 @@ pub fn execute_live_job(
         // If a process fails here, even an operation with no confirmed reply
         // may have moved the machine or changed feeder or nozzle state.
         reservation.retain = true;
+        let tray_pick = match (
+            &run.operations()[index],
+            index
+                .checked_sub(1)
+                .and_then(|previous| run.operations().get(previous)),
+        ) {
+            (
+                OwnedOperation::Pick { feeder_id, .. },
+                Some(OwnedOperation::Feed {
+                    feeder_id: feed,
+                    pocket: Some(pocket),
+                    ..
+                }),
+            ) if feeder_id == feed => Some((feeder_id.clone(), *pocket)),
+            _ => None,
+        };
         let result = run.step(|operation| {
             for action in actions {
                 ensure!(!cancelled(), "job cancelled between controller actions");
                 dispatch(&mut controller, &vacuum, action)?;
+            }
+            if let Some((feeder_id, pocket)) = tray_pick {
+                trays.confirm_pick(&feeder_id, pocket)?;
             }
             let placement = match operation {
                 OwnedOperation::Place {
@@ -153,14 +195,22 @@ pub fn execute_live_job(
 
 fn dispatch(
     controller: &mut ConnectedController,
-    vacuum: &LiveVacuum,
+    vacuum: &HashMap<String, LiveVacuum>,
     action: &LiveAction,
 ) -> Result<()> {
     match action {
         LiveAction::Move { movement, .. } => controller.execute_move(movement),
         LiveAction::Actuate(action) => controller.execute_boolean(action),
-        LiveAction::CheckVacuum { holding: true } => vacuum.check_part_on(controller),
-        LiveAction::CheckVacuum { holding: false } => vacuum.check_part_off(controller),
+        LiveAction::CheckVacuum { nozzle_id, holding } => {
+            let vacuum = vacuum
+                .get(nozzle_id)
+                .context("missing preflighted nozzle vacuum configuration")?;
+            if *holding {
+                vacuum.check_part_on(controller)
+            } else {
+                vacuum.check_part_off(controller)
+            }
+        }
     }
 }
 

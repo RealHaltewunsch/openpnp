@@ -1,6 +1,8 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 mod camera;
+#[cfg(feature = "controller")]
+mod live_run;
 mod playback;
 mod preview;
 
@@ -88,6 +90,8 @@ struct Desktop {
     edits: BTreeMap<usize, StagedPlacement>,
     pending_navigation: Option<Navigation>,
     simulation: Option<Playback>,
+    #[cfg(feature = "controller")]
+    live_run: Option<live_run::LiveRun>,
     config_directory: Option<PathBuf>,
 }
 
@@ -434,6 +438,22 @@ struct StagedPlacement {
 
 impl eframe::App for Desktop {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        #[cfg(feature = "controller")]
+        if let Some(run) = &mut self.live_run {
+            let open = run.show(ctx);
+            if run.running() {
+                if ctx.input(|input| input.viewport().close_requested()) {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                    run.cancel();
+                }
+                return;
+            }
+            if !open {
+                self.live_run = None;
+            } else {
+                return;
+            }
+        }
         if (!self.edits.is_empty() || self.camera.unexported())
             && ctx.input(|input| input.viewport().close_requested())
         {
@@ -495,6 +515,30 @@ impl eframe::App for Desktop {
                         {
                             ui.close_menu();
                             self.simulate_job(false);
+                        }
+                        #[cfg(feature = "controller")]
+                        if let Some((_, plan)) = &self.job {
+                            let enabled = self.edits.is_empty()
+                                && !plan.simulated
+                                && plan.pending().next().is_some();
+                            if ui
+                                .add_enabled(enabled, egui::Button::new("Run on machine…"))
+                                .clicked()
+                            {
+                                ui.close_menu();
+                                if self.config_directory.is_none() {
+                                    self.select_config();
+                                }
+                                if let (Some((source, plan)), Some(config)) =
+                                    (&self.job, &self.config_directory)
+                                {
+                                    self.live_run = Some(live_run::LiveRun::new(
+                                        source.clone(),
+                                        config.clone(),
+                                        plan.clone(),
+                                    ));
+                                }
+                            }
                         }
                         if ui
                             .add_enabled(

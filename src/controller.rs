@@ -142,6 +142,28 @@ impl ActuatorQuery {
         &self.driver_id
     }
 
+    /// Find a shared input between two preflighted live sensor queries.
+    pub(crate) fn shares_live_input(&self, other: &Self) -> Result<bool> {
+        if self.driver_id != other.driver_id {
+            return Ok(false);
+        }
+        let channel = |line: &str| -> Result<_> {
+            let (opcode, words) = live_words(line)?;
+            Ok((opcode, words.get(&'P').copied().unwrap_or_default()))
+        };
+        let channels = self
+            .commands
+            .iter()
+            .map(|line| channel(line))
+            .collect::<Result<Vec<_>>>()?;
+        for line in &other.commands {
+            if channels.contains(&channel(line)?) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Validate that this sensor's command is a read on the selected live driver.
     pub fn validate_live(&self, driver_id: &str) -> Result<()> {
         ensure!(
@@ -1119,6 +1141,36 @@ pub(crate) fn validate_live_boolean(action: &BooleanActuation, driver_id: &str) 
         );
     }
     Ok(())
+}
+
+/// Find common output addresses between two preflighted Boolean valves or pumps.
+pub(crate) fn shares_live_boolean_output(
+    actions: &[BooleanActuation; 2],
+    other: &[BooleanActuation; 2],
+) -> Result<bool> {
+    if actions[0].driver_id != other[0].driver_id {
+        return Ok(false);
+    }
+    let channel = |line: &str| -> Result<_> {
+        let ((_, opcode), words) = live_words(line)?;
+        let group = match opcode {
+            9 => 8,
+            107 => 106,
+            _ => opcode,
+        };
+        Ok((group, words.get(&'P').copied().unwrap_or_default()))
+    };
+    let channels = actions
+        .iter()
+        .flat_map(|action| &action.commands)
+        .map(|line| channel(line))
+        .collect::<Result<Vec<_>>>()?;
+    for line in other.iter().flat_map(|action| &action.commands) {
+        if channels.contains(&channel(line)?) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 impl PositionQuery {
