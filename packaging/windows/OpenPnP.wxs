@@ -1,0 +1,53 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product Id="*" Name="OpenPnP Rust" Manufacturer="OpenPnP" Language="1033"
+           Version="$(var.Version)" UpgradeCode="{6A2A4F15-C45C-4D0D-86B9-41D588A38667}">
+    <Package InstallerVersion="500" Compressed="yes" InstallScope="perUser" />
+    <MajorUpgrade Schedule="afterInstallInitialize"
+                  DowngradeErrorMessage="A newer version of OpenPnP Rust is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+    <Property Id="INSTALLFOLDER" Secure="yes">
+      <RegistrySearch Id="PreviousInstallFolder" Root="HKCU" Key="Software\OpenPnP\Rust\Installer"
+                      Name="InstallDirectory" Type="raw" />
+    </Property>
+    <Property Id="ARPNOMODIFY" Value="1" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/RealHaltewunsch/openpnp" />
+    <Icon Id="OpenPnPIcon" SourceFile="$(var.SourceRoot)\src\main\resources\icons\OpenPnP.ico" />
+    <Property Id="ARPPRODUCTICON" Value="OpenPnPIcon" />
+
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="LocalAppDataFolder">
+        <Directory Id="INSTALLFOLDER" Name="OpenPnP Rust">
+          <Component Id="Desktop" Guid="{3DD6AE55-8E44-401E-BF6E-5C38D727D580}">
+            <File Id="DesktopExe" Source="$(var.Binaries)\openpnp-desktop.exe" />
+            <RegistryValue Root="HKCU" Key="Software\OpenPnP\Rust\Installer" Name="Version"
+                           Type="string" Value="[ProductVersion]" KeyPath="yes" />
+            <RegistryValue Root="HKCU" Key="Software\OpenPnP\Rust\Installer" Name="InstallDirectory"
+                           Type="string" Value="[INSTALLFOLDER]" />
+            <RemoveFolder Id="RemoveInstallFolder" On="uninstall" />
+          </Component>
+          <Component Id="CommandLine" Guid="{CAFAD9EE-5B38-41C8-99CA-DD7F33739843}">
+            <File Id="CommandLineExe" Source="$(var.Binaries)\openpnp.exe" />
+            <File Id="License" Source="$(var.SourceRoot)\LICENSE.txt" />
+            <File Id="FontLicense" Source="$(var.SourceRoot)\src\desktop\fonts\OFL.txt" />
+            <RegistryValue Root="HKCU" Key="Software\OpenPnP\Rust\Installer" Name="CommandLine"
+                           Type="integer" Value="1" KeyPath="yes" />
+          </Component>
+        </Directory>
+      </Directory>
+      <Directory Id="ProgramMenuFolder">
+        <Component Id="StartMenu" Guid="{4883FCBB-5D27-477A-BA5D-DEABCE09F74B}">
+          <Shortcut Id="DesktopShortcut" Name="OpenPnP Rust" Target="[INSTALLFOLDER]openpnp-desktop.exe"
+                    WorkingDirectory="INSTALLFOLDER" Icon="OpenPnPIcon" />
+          <RegistryValue Root="HKCU" Key="Software\OpenPnP\Rust\Installer" Name="StartMenu"
+                         Type="integer" Value="1" KeyPath="yes" />
+        </Component>
+      </Directory>
+    </Directory>
+    <Feature Id="OpenPnP" Title="OpenPnP Rust" Level="1">
+      <ComponentRef Id="Desktop" />
+      <ComponentRef Id="CommandLine" />
+      <ComponentRef Id="StartMenu" />
+    </Feature>
+  </Product>
+</Wix>

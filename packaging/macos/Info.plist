@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>en</string>
+    <key>CFBundleDisplayName</key>
+    <string>OpenPnP</string>
+    <key>CFBundleExecutable</key>
+    <string>openpnp-desktop</string>
+    <key>CFBundleIconFile</key>
+    <string>OpenPnP.icns</string>
+    <key>CFBundleIdentifier</key>
+    <string>org.openpnp.openpnp</string>
+    <key>CFBundleName</key>
+    <string>OpenPnP</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>@VERSION@</string>
+    <key>CFBundleVersion</key>
+    <string>@VERSION@</string>
+    <key>LSApplicationCategoryType</key>
+    <string>public.app-category.utilities</string>
+    <key>NSCameraUsageDescription</key>
+    <string>OpenPnP uses your machine's cameras to view parts, boards, and fiducials.</string>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+</dict>
+</plist>

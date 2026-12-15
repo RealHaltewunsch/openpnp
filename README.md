@@ -22,6 +22,19 @@ or come chat with us on [Discord](https://discord.gg/EmsrFVx).
 
 ## Rust port
 
+The Rust desktop application and CLI have native packages for macOS (DMG),
+Windows (MSI), and Linux (DEB and RPM). The repository builds them with
+`packaging/macos/build.sh`, `packaging/windows/build.ps1`,
+`packaging/linux/build-deb.sh`, and `packaging/linux/build-rpm.sh`.
+
+For `simulate`, `preview`, and `check-config`, `--config` selects a machine
+configuration. Otherwise OpenPnP uses `OPENPNP_CONFIG_DIR` and then the existing
+`~/.openpnp2` directory. The desktop uses the same default and lets you
+choose a configuration in the **Machine** menu. On a new installation,
+`openpnp init-config --config path/to/new-config` creates a starter offline
+machine. It requires a new directory. Keep jobs and machine configuration
+outside the installed application directory so they are retained across upgrades.
+
 The Rust command-line application reads OpenPnP job, board and panel files. It
 lists pending placements and exports their nominal machine coordinates in
 millimeters and degrees.
@@ -113,6 +126,17 @@ This sends the selected driver's configured position query. A serial port
 override is available with `--serial-port`. The output contains each reported
 axis in millimeters or degrees.
 
+Use `configure-controller` to save a machine XML copy with a different endpoint.
+Keep the copy in the configuration folder so associated files remain available.
+
+```sh
+openpnp configure-controller path/to/machine.xml --driver DRIVER_ID \
+  --output path/to/machine-updated.xml tcp --host controller.local --port 23
+```
+
+For serial, use `serial --port PORT --baud BAUD` in place of `tcp` and its
+options. The source and existing destination files are preserved.
+
 Import a KiCad position file as an OpenPnP board:
 
 ```sh
@@ -151,9 +175,10 @@ available fiducials. Scroll to zoom, drag to pan, and click a placement to
 inspect its coordinates and change its enabled or placed state. Use **Job → Save
 copy…** to save those edits.
 
-Choose **Job → Simulate…** and select the configuration folder that belongs
-to the job. For a complete offline example, open the panelized job from
-`src/test/resources/config/JobProcessorTest` and select that same folder.
+Choose **Job → Simulate…** to run with the selected machine configuration.
+For a complete offline example, open the panelized job from
+`src/test/resources/config/JobProcessorTest` and select that same folder in
+the **Machine** menu.
 Choose **Job → Simulate with measured fiducials…** to apply a measurement CSV
 to playback and its G-code preview. The open job retains its saved geometry.
 Use **Step** for one operation or **Run** for automatic playback. **Pause**
@@ -186,8 +211,8 @@ nonzero value means on. `SkipNext` omits one feed command per feeder and
 `Disable` omits all feed commands. Both preserve post-pick commands.
 With `move-before-feed="true"`, the preview moves the pick approach to the
 feed step, before actuator commands. A skipped feed leaves the approach in
-the pick step. This requires a reference nozzle in `AbsolutePartAngle` mode,
-controller X/Y/Z axes and a Safe Z above the saved pick height. The preview
+the pick step. This requires a reference nozzle in `AbsolutePartAngle` or
+`PlacementAngle` mode, controller X/Y/Z axes and a Safe Z above the saved pick height. The preview
 checks the feeder position and rotation against the approach and converts
 the controller coordinates back to a nozzle pose for verification.
 Other feeder classes remain logical.

@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=OpenPnP
+Comment=SMT pick-and-place software
+Exec=/usr/bin/openpnp-desktop %f
+TryExec=/usr/bin/openpnp-desktop
+Icon=org.openpnp.OpenPnP
+Terminal=false
+Categories=Development;Electronics;
