@@ -47,14 +47,19 @@ struct Tray {
     capacity: u64,
 }
 
-#[derive(Debug)]
-struct Strip {
-    reference: Pose,
-    along: [f64; 2],
-    offset: [f64; 2],
-    pitch: f64,
-    angle: f64,
+#[derive(Clone, Debug)]
+pub(crate) struct Strip {
+    pub(crate) reference: Pose,
+    pub(crate) last: Pose,
+    pub(crate) part_pitch: f64,
+    width: f64,
+    rotation: f64,
+    eia: bool,
     capacity: Option<u64>,
+    #[cfg(feature = "controller")]
+    vision_enabled: bool,
+    #[cfg(feature = "controller")]
+    has_saved_hole_coordinates: bool,
 }
 
 #[derive(Default)]
@@ -108,14 +113,36 @@ impl Feeder {
         self.initial
     }
 
-    /// Saved starting pocket and total capacity for feeders that advance pockets.
+    /// Saved starting pocket and cursor limit for feeders that advance pockets in live jobs.
     #[cfg(feature = "controller")]
-    pub fn pockets(&self) -> Option<(u64, u64)> {
-        match &self.geometry {
-            Geometry::Tray(tray) => Some((self.initial.count, tray.capacity)),
-            Geometry::Strip(strip) => Some((self.initial.count, strip.capacity?)),
-            _ => None,
-        }
+    pub fn live_pockets(&self) -> Result<Option<(u64, u64)>> {
+        let capacity = match &self.geometry {
+            Geometry::Tray(tray) => tray.capacity,
+            Geometry::Strip(strip) => {
+                ensure!(
+                    !strip.vision_enabled,
+                    "strip feeder {} requires camera alignment; live jobs require vision-enabled=false for a static strip",
+                    self.id
+                );
+                ensure!(
+                    strip.has_saved_hole_coordinates,
+                    "strip feeder {} requires saved reference hole X/Y/Z and last hole X/Y",
+                    self.id
+                );
+                // Java uses a signed int cursor. A zero max-feed-count leaves the
+                // physical strip length to the operator.
+                let java_limit = i32::MAX as u64;
+                let capacity = strip.capacity.unwrap_or(java_limit);
+                ensure!(
+                    self.initial.count <= java_limit && capacity <= java_limit,
+                    "strip feeder {} feed-count or max-feed-count exceeds the OpenPnP cursor range",
+                    self.id
+                );
+                capacity
+            }
+            _ => return Ok(None),
+        };
+        Ok(Some((self.initial.count, capacity)))
     }
 
     pub fn feed(&self, cursor: &mut Cursor) -> Result<Option<FeedSlot>> {
@@ -242,7 +269,7 @@ impl Tray {
 }
 
 impl Strip {
-    fn parse(node: Element<'_, '_>) -> Result<Self> {
+    pub(crate) fn parse(node: Element<'_, '_>) -> Result<Self> {
         let reference = xml::location(node, "reference-hole-location")?;
         let last = xml::location(node, "last-hole-location")?;
         let dx = last.x_mm - reference.x_mm;
@@ -258,41 +285,88 @@ impl Strip {
             distance.is_finite() && distance > 0.0,
             "strip feeder requires two distinct sprocket hole positions"
         );
-        let holes = (distance / 4.0).round();
-        let pitch = if holes > 0.0 {
-            part_pitch / 4.0 * distance / holes
-        } else {
-            4.0
-        };
-        // The reference hole viewed from the last hole defines the lateral direction.
-        let orientation = (reference.y_mm - last.y_mm)
-            .atan2(reference.x_mm - last.x_mm)
-            .to_degrees()
-            - 90.0;
-        let offset = rotate(width / 2.0 - 0.5, 2.0, orientation);
+        let eia = node
+            .attribute("standard-eia-481")
+            .map(xml::boolean)
+            .transpose()?;
+        let alternate_eia = node
+            .attribute("standard-eia481")
+            .map(xml::boolean)
+            .transpose()?;
+        ensure!(
+            eia.zip(alternate_eia)
+                .is_none_or(|(saved, alternate)| saved == alternate),
+            "strip feeder has conflicting standard-eia-481 and standard-eia481 values"
+        );
+        let eia = eia.or(alternate_eia);
         let mut rotation = xml::location(node, "location")?.rotation_deg;
-        if node.attribute("standard-eia481").is_none() {
+        if eia.is_none() {
             rotation = (rotation + 90.0).rem_euclid(360.0) - 180.0;
         }
-        let eia = xml::bool_attr(node, "standard-eia481", true)?;
+        let eia = eia.unwrap_or(true);
         let maximum = count(node, "max-feed-count", 0)?;
+        #[cfg(feature = "controller")]
+        let has_hole_coordinates = |name, axes: &[&str]| {
+            xml::child(node, name)
+                .is_some_and(|hole| axes.iter().all(|axis| hole.attribute(*axis).is_some()))
+        };
         Ok(Self {
             reference,
-            along: [dx / distance, dy / distance],
-            offset,
-            pitch,
-            angle: orientation + if eia { 90.0 } else { 0.0 } + rotation,
+            last,
+            part_pitch,
+            width,
+            rotation,
+            eia,
             capacity: (maximum > 0).then_some(maximum),
+            #[cfg(feature = "controller")]
+            vision_enabled: xml::bool_attr(node, "vision-enabled", true)?,
+            #[cfg(feature = "controller")]
+            has_saved_hole_coordinates: has_hole_coordinates(
+                "reference-hole-location",
+                &["x", "y", "z"],
+            ) && has_hole_coordinates(
+                "last-hole-location",
+                &["x", "y"],
+            ),
         })
     }
 
-    fn pose(&self, pocket: u64) -> Pose {
-        let distance = (pocket - 1) as f64 * self.pitch;
+    #[cfg(feature = "controller")]
+    pub(crate) fn with_holes(&self, reference: Pose, last: Pose) -> Result<Self> {
+        let span = (last.x_mm - reference.x_mm).hypot(last.y_mm - reference.y_mm);
+        ensure!(
+            span.is_finite() && span > 0.0,
+            "strip vision produced coincident or invalid sprocket references"
+        );
+        Ok(Self {
+            reference,
+            last,
+            ..self.clone()
+        })
+    }
+
+    pub(crate) fn pose(&self, pocket: u64) -> Pose {
+        let dx = self.last.x_mm - self.reference.x_mm;
+        let dy = self.last.y_mm - self.reference.y_mm;
+        let span = dx.hypot(dy);
+        let holes = (span / 4.0).round();
+        let pitch = if holes > 0.0 {
+            self.part_pitch / 4.0 * span / holes
+        } else {
+            4.0
+        };
+        let orientation = (self.reference.y_mm - self.last.y_mm)
+            .atan2(self.reference.x_mm - self.last.x_mm)
+            .to_degrees()
+            - 90.0;
+        // The reference hole viewed from the last hole defines the lateral direction.
+        let offset = rotate(self.width / 2.0 - 0.5, 2.0, orientation);
+        let distance = (pocket - 1) as f64 * pitch;
         Pose {
-            x_mm: self.reference.x_mm + self.offset[0] + distance * self.along[0],
-            y_mm: self.reference.y_mm + self.offset[1] + distance * self.along[1],
+            x_mm: self.reference.x_mm + offset[0] + distance * (dx / span),
+            y_mm: self.reference.y_mm + offset[1] + distance * (dy / span),
             z_mm: self.reference.z_mm,
-            rotation_deg: self.angle,
+            rotation_deg: orientation + if self.eia { 90.0 } else { 0.0 } + self.rotation,
         }
     }
 }
@@ -348,6 +422,41 @@ mod tests {
             assert_eq!(pose.rotation_deg, 135.0);
         }
         assert!(feeder.feed(&mut cursor).unwrap().is_none());
+    }
+
+    #[test]
+    fn strip_preserves_java_eia_flag_and_legacy_rotation() {
+        let first_rotation = |attributes: &str| {
+            let input = format!(
+                r#"<feeder class="ReferenceStripFeeder" {attributes}>
+                    <location units="Millimeters" rotation="25"/>
+                    <reference-hole-location units="Millimeters" x="10" y="10" z="-5"/>
+                    <last-hole-location units="Millimeters" x="18" y="10"/>
+                </feeder>"#
+            );
+            let doc = Document::parse(&input).unwrap();
+            let strip = Strip::parse(doc.root_element())?;
+            Ok::<_, anyhow::Error>(strip.pose(1).rotation_deg)
+        };
+        for attributes in [
+            r#"standard-eia-481="true""#,
+            r#"standard-eia481="true""#,
+            r#"standard-eia-481="true" standard-eia481="true""#,
+        ] {
+            assert_eq!(first_rotation(attributes).unwrap(), 205.0);
+        }
+        assert_eq!(
+            first_rotation(r#"standard-eia-481="false""#).unwrap(),
+            115.0
+        );
+        assert_eq!(first_rotation("").unwrap(), 115.0);
+        let conflict =
+            first_rotation(r#"standard-eia-481="true" standard-eia481="false""#).unwrap_err();
+        assert!(
+            conflict
+                .to_string()
+                .contains("conflicting standard-eia-481")
+        );
     }
 
     #[test]

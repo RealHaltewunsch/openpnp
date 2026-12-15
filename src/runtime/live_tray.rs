@@ -1,4 +1,4 @@
-//! Persist confirmed tray picks in the original machine configuration.
+//! Persist confirmed picks from indexed feeders in the original machine configuration.
 
 use std::{
     fs,
@@ -84,11 +84,11 @@ fn update_cursor(source: &str, feeder_id: &str, pocket: u64) -> Result<String> {
     let feeder = feeders.next().context("missing feeder")?;
     ensure!(feeders.next().is_none(), "duplicate feeder ID");
     let (previous, capacity) = Feeder::parse(feeder, feeder_id)?
-        .pockets()
-        .context("feeder does not have a supported tray cursor")?;
+        .live_pockets()?
+        .context("feeder does not have a supported live cursor")?;
     ensure!(
         previous.checked_add(1) == Some(pocket) && pocket <= capacity,
-        "expected the next tray pocket after {previous} within capacity {capacity}, got {pocket}"
+        "expected the next pocket after {previous} within capacity {capacity}, got {pocket}"
     );
     let mut edits = Vec::new();
     let mut attributes = vec![("feed-count", pocket.to_string())];
@@ -145,7 +145,7 @@ fn edit_attributes(
         let end = node
             .attributes()
             .next_back()
-            .context("missing attributes in tray element")?
+            .context("missing attributes in feeder element")?
             .range()
             .end;
         edits.push((end..end, new_attributes));
@@ -164,6 +164,13 @@ mod tests {
     const ROTATED: &str = r#"<feeder class="org.openpnp.machine.reference.feeder.ReferenceRotatedTrayFeeder" id="R" tray-count-cols="3" tray-count-rows="2" component-rotation-in-tray="45">
   <location units="Millimeters" x="30" y="35" z="-10" rotation="25"/>
   <offsets units="Millimeters" x="2" y="2"/>
+</feeder>"#;
+
+    const STRIP: &str = r#"<feeder class="org.openpnp.machine.reference.feeder.ReferenceStripFeeder" id="S" standard-eia-481="true" vision-enabled="false" max-feed-count="2" feed-count='0'>
+  <location units="Millimeters" x="30" y="35" z="-10" rotation="0"/>
+  <reference-hole-location units="Millimeters" x="30" y="35" z="-10"/>
+  <last-hole-location units="Millimeters" x="38.2" y="35" z="-10"/>
+  <part-pitch units="Millimeters" value="2"/>
 </feeder>"#;
 
     fn machine(feeders: &str) -> String {
@@ -221,6 +228,58 @@ mod tests {
             );
             assert!(update_cursor(&updated, "R", first + 1).is_ok());
         }
+    }
+
+    #[test]
+    fn static_strip_cursor_resumes_at_the_next_pocket_after_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("machine.xml");
+        let source = machine(STRIP);
+        fs::write(&path, &source).unwrap();
+        let pick = |xml: &str| {
+            let doc = Document::parse(xml).unwrap();
+            let node = doc
+                .descendants()
+                .find(|node| node.has_tag_name("feeder"))
+                .unwrap();
+            let strip = Feeder::parse(node, "S").unwrap();
+            strip.feed(&mut strip.cursor()).unwrap().unwrap()
+        };
+        let first = pick(&source);
+        assert_eq!(first.pocket, Some(1));
+        assert_eq!(first.pick_pose.unwrap().rotation_deg, 180.0);
+        TrayCursors::load(&path)
+            .unwrap()
+            .confirm_pick("S", 1)
+            .unwrap();
+        let saved = fs::read_to_string(&path).unwrap();
+        assert_eq!(saved, source.replace("feed-count='0'", "feed-count='1'"));
+        let second = pick(&saved);
+        assert_eq!(second.pocket, Some(2));
+        let shift = second.pick_pose.unwrap().x_mm - first.pick_pose.unwrap().x_mm;
+        assert!((shift - 2.05).abs() < 1e-8);
+        let mut reopened = TrayCursors::load(&path).unwrap();
+        reopened.confirm_pick("S", 2).unwrap();
+        assert!(reopened.confirm_pick("S", 3).is_err());
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            source.replace("feed-count='0'", "feed-count='2'")
+        );
+    }
+
+    #[test]
+    fn only_uses_configured_holes_for_an_explicitly_static_strip() {
+        for vision in ["", "vision-enabled=\"true\""] {
+            let source = machine(&STRIP.replace(r#"vision-enabled="false""#, vision));
+            let error = update_cursor(&source, "S", 1).unwrap_err();
+            assert!(format!("{error:#}").contains("requires camera alignment"));
+        }
+        let missing_reference_z = STRIP.replace(
+            r#"<reference-hole-location units="Millimeters" x="30" y="35" z="-10"/>"#,
+            r#"<reference-hole-location units="Millimeters" x="30" y="35"/>"#,
+        );
+        let error = update_cursor(&machine(&missing_reference_z), "S", 1).unwrap_err();
+        assert!(format!("{error:#}").contains("requires saved reference hole X/Y/Z"));
     }
 
     #[test]

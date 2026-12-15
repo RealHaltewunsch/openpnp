@@ -20,6 +20,7 @@ use crate::{
 
 const AUTO_FEEDER: &str = "org.openpnp.machine.reference.feeder.ReferenceAutoFeeder";
 const TUBE_FEEDER: &str = "org.openpnp.machine.reference.feeder.ReferenceTubeFeeder";
+const STRIP_FEEDER: &str = "org.openpnp.machine.reference.feeder.ReferenceStripFeeder";
 const TRAY_FEEDER: &str = "org.openpnp.machine.reference.feeder.ReferenceTrayFeeder";
 const ROTATED_TRAY_FEEDER: &str = "org.openpnp.machine.reference.feeder.ReferenceRotatedTrayFeeder";
 
@@ -113,13 +114,16 @@ impl LivePlan {
                         feeder.attribute("class"),
                         Some(AUTO_FEEDER)
                             | Some(TUBE_FEEDER)
+                            | Some(STRIP_FEEDER)
                             | Some(TRAY_FEEDER)
                             | Some(ROTATED_TRAY_FEEDER)
                     ),
                     "feeder {feeder_id} requires unsupported live feeder behavior"
                 );
                 // Reuse the saved feeder geometry so live pocket checks match simulation.
-                if let Some(range) = crate::feeder::Feeder::parse(feeder, feeder_id)?.pockets() {
+                if let Some(range) =
+                    crate::feeder::Feeder::parse(feeder, feeder_id)?.live_pockets()?
+                {
                     pockets.insert((*feeder_id).to_owned(), range);
                 }
             }
@@ -1075,6 +1079,6 @@ mod tests {
         let error = LivePlan::prepare(&job, config.path(), "D", 120.0)
             .err()
             .unwrap();
-        assert!(format!("{error:#}").contains("unsupported live feeder behavior"));
+        assert!(format!("{error:#}").contains("camera alignment"));
     }
 }

@@ -507,3 +507,60 @@ fn live_cli_confirms_both_nozzles_with_opposite_contacts_and_shared_safe_z() {
     assert!(queries.into_iter().all(|count| count >= 4), "{queries:?}");
     assert_eq!(load_job(output).unwrap().pending().count(), 0);
 }
+
+#[test]
+fn static_strip_persists_pockets_and_vision_strip_requires_camera_preflight() {
+    const STRIP: &str = r#"<feeder class="org.openpnp.machine.reference.feeder.ReferenceStripFeeder" id="F" enabled="true" part-id="P" vision-enabled="false" standard-eia-481="true" max-feed-count="2">
+        <location units="Millimeters" x="30" y="35" z="-3"/>
+        <reference-hole-location units="Millimeters" x="10" y="10" z="-3"/>
+        <last-hole-location units="Millimeters" x="18.2" y="10" z="-3"/>
+        <part-pitch units="Millimeters" value="2"/>
+    </feeder>"#;
+    let directory = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let source = fixture_with_feeder(
+        directory.path(),
+        listener.local_addr().unwrap().port(),
+        STRIP,
+    );
+    let result_path = directory.path().join("strip-confirmed.job.xml");
+    let machine_path = directory.path().join("machine.xml");
+    let static_machine = fs::read_to_string(&machine_path).unwrap();
+    fs::write(
+        &machine_path,
+        static_machine.replace("vision-enabled=\"false\"", "vision-enabled=\"true\""),
+    )
+    .unwrap();
+    let rejected = run(&source, &result_path);
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("camera alignment"));
+    assert!(!result_path.exists());
+    assert!(!directory.path().join(".openpnp-rust-live.lock").exists());
+    fs::write(&machine_path, static_machine).unwrap();
+
+    let peer = thread::spawn(move || firmware(listener, false));
+    let completed = run(&source, &result_path);
+    assert!(
+        completed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&completed.stderr)
+    );
+    let trace = peer.join().unwrap();
+    assert!(
+        trace
+            .iter()
+            .any(|line| line.starts_with("G1 ") && line.contains("X8.0000"))
+    );
+    assert!(
+        trace
+            .iter()
+            .any(|line| line.starts_with("G1 ") && line.contains("X10.0500"))
+    );
+    let saved = fs::read_to_string(machine_path).unwrap();
+    let document = roxmltree::Document::parse(&saved).unwrap();
+    let feeder = document
+        .descendants()
+        .find(|node| node.has_tag_name("feeder"))
+        .unwrap();
+    assert_eq!(feeder.attribute("feed-count"), Some("2"));
+}

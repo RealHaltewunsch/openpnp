@@ -144,6 +144,7 @@ their controller Safe Z zones and moves the X and Y axes only. Provide raw
 controller X/Y coordinates and a feed rate. `--home` runs the configured raw
 homing sequence first and verifies the reported X, Y and Z home coordinates.
 Visual fiducial homing is a separate step.
+The Rust desktop exposes the same operation under **Machine → Jog at Safe Z…**.
 
 ```sh
 openpnp controller-jog-xy path/to/machine.xml --driver DRIVER_ID \
@@ -171,11 +172,12 @@ fiducial measurement CSV. Choose **Job → Run on machine…** for the same
 execution path in the Rust desktop application. The live path supports one
 reference nozzle or two opposing reference nozzles sharing a bounded Z axis,
 one millimeter G-code controller, fixed tube, supported Boolean auto-feeders and
-tray feeders, and calibrated absolute PartOn and PartOff vacuum measurements.
+tray feeders or strip feeders with vision disabled, and calibrated absolute
+PartOn and PartOff vacuum measurements.
 With two nozzles, the runner completes each pick and place before starting the
-next pair. A tray or rotated tray feeder starts at its saved pocket count,
+next pair. A tray, rotated tray or supported strip feeder starts at its saved pocket count,
 updates `machine.xml` after each confirmed pick and refuses a pocket beyond
-its configured capacity. Strip feeders still need their own live support.
+its configured capacity. A strip feeder with vision enabled requires camera alignment.
 
 The runner waits for motion completion and verifies the vacuum state before
 confirming a placement. It writes the resulting job beside the original and

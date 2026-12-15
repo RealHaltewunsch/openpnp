@@ -5,6 +5,8 @@ mod camera;
 mod live_run;
 mod playback;
 mod preview;
+#[cfg(feature = "controller")]
+mod setup;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -92,6 +94,8 @@ struct Desktop {
     simulation: Option<Playback>,
     #[cfg(feature = "controller")]
     live_run: Option<live_run::LiveRun>,
+    #[cfg(feature = "controller")]
+    setup_jog: Option<setup::SetupJog>,
     config_directory: Option<PathBuf>,
 }
 
@@ -439,6 +443,17 @@ struct StagedPlacement {
 impl eframe::App for Desktop {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         #[cfg(feature = "controller")]
+        if let Some(jog) = &mut self.setup_jog {
+            let open = jog.show(ctx);
+            if jog.running() && ctx.input(|input| input.viewport().close_requested()) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            }
+            if open {
+                return;
+            }
+            self.setup_jog = None;
+        }
+        #[cfg(feature = "controller")]
         if let Some(run) = &mut self.live_run {
             let open = run.show(ctx);
             if run.running() {
@@ -558,6 +573,13 @@ impl eframe::App for Desktop {
                         if ui.button("Select configuration folder…").clicked() {
                             ui.close_menu();
                             self.select_config();
+                        }
+                        #[cfg(feature = "controller")]
+                        if let Some(directory) = &self.config_directory {
+                            if ui.button("Jog at Safe Z…").clicked() {
+                                ui.close_menu();
+                                self.setup_jog = Some(setup::SetupJog::new(directory.clone()));
+                            }
                         }
                     });
                     if ui.button("Camera…").clicked() {

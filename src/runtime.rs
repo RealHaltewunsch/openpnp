@@ -13,6 +13,8 @@ mod live_tray;
 mod live_vacuum;
 #[cfg(feature = "controller")]
 mod setup;
+#[cfg(feature = "controller")]
+pub mod strip_vision;
 mod vacuum;
 #[cfg(feature = "controller")]
 pub use live::{LiveJobOptions, configured_live_driver, execute_live_job, recover_confirmed_job};
