@@ -21,6 +21,7 @@ use crate::{
 const AUTO_FEEDER: &str = "org.openpnp.machine.reference.feeder.ReferenceAutoFeeder";
 const TUBE_FEEDER: &str = "org.openpnp.machine.reference.feeder.ReferenceTubeFeeder";
 const TRAY_FEEDER: &str = "org.openpnp.machine.reference.feeder.ReferenceTrayFeeder";
+const ROTATED_TRAY_FEEDER: &str = "org.openpnp.machine.reference.feeder.ReferenceRotatedTrayFeeder";
 
 #[derive(Debug)]
 pub enum LiveAction {
@@ -154,7 +155,10 @@ impl LivePlan {
                 ensure!(
                     matches!(
                         feeder.attribute("class"),
-                        Some(AUTO_FEEDER) | Some(TUBE_FEEDER) | Some(TRAY_FEEDER)
+                        Some(AUTO_FEEDER)
+                            | Some(TUBE_FEEDER)
+                            | Some(TRAY_FEEDER)
+                            | Some(ROTATED_TRAY_FEEDER)
                     ),
                     "feeder {feeder_id} requires unsupported live feeder behavior"
                 );
@@ -738,15 +742,36 @@ mod tests {
     }
 
     #[test]
-    fn refuses_live_feeders_that_advance_untracked_pockets() {
+    fn advances_a_rotated_tray_across_its_columns() {
         let rotated = feeder(
             MACHINE,
-            r#"<feeder class="org.openpnp.machine.reference.feeder.ReferenceRotatedTrayFeeder" id="F" enabled="true" part-id="P" tray-count-cols="2" tray-count-rows="1">
-                    <location units="Millimeters" x="30" y="35" z="-3"/>
-                    <offsets units="Millimeters" x="10" y="0"/>
+            r#"<feeder class="org.openpnp.machine.reference.feeder.ReferenceRotatedTrayFeeder" id="F" enabled="true" part-id="P" tray-count-cols="2" tray-count-rows="2" component-rotation-in-tray="45">
+                    <location units="Millimeters" x="30" y="35" z="-3" rotation="0"/>
+                    <offsets units="Millimeters" x="10" y="10"/>
                 </feeder>"#,
         );
-        let (config, job) = fixture(&rotated);
+        let (config, job) = two_placements(&rotated);
+        let steps = LivePlan::prepare(&job, config.path(), "D", 120.0)
+            .unwrap()
+            .commands(&reported())
+            .unwrap();
+        // A rotated tray fills one column before the next, so the second pocket keeps Y.
+        check_move(&steps[1][0], &[("C", -45.0), ("X", 30.0), ("Y", 35.0)]);
+        check_move(&steps[4][0], &[("C", -45.0), ("X", 40.0), ("Y", 35.0)]);
+    }
+
+    #[test]
+    fn refuses_live_feeders_that_advance_untracked_pockets() {
+        let strip = feeder(
+            MACHINE,
+            r#"<feeder class="org.openpnp.machine.reference.feeder.ReferenceStripFeeder" id="F" enabled="true" part-id="P" standard-eia481="true" max-feed-count="4">
+                    <location units="Millimeters" x="30" y="35" z="-3"/>
+                    <reference-hole-location units="Millimeters" x="10" y="10" z="-3"/>
+                    <last-hole-location units="Millimeters" x="18.2" y="10" z="-3"/>
+                    <part-pitch units="Millimeters" value="2"/>
+                </feeder>"#,
+        );
+        let (config, job) = fixture(&strip);
         let error = LivePlan::prepare(&job, config.path(), "D", 120.0)
             .err()
             .unwrap();
