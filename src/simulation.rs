@@ -157,7 +157,12 @@ impl<'a> SimulationState<'a> {
         let loaded = self
             .loaded
             .iter()
-            .position(|tip| tip.is_some_and(|id| package_tips.contains(id)));
+            .zip(&self.config.nozzles)
+            .position(|(tip, nozzle)| {
+                tip.is_some_and(|id| {
+                    package_tips.contains(id) && nozzle.compatible_tips.iter().any(|tip| tip == id)
+                })
+            });
         let index = if let Some(index) = loaded {
             index
         } else {

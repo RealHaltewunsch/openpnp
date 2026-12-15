@@ -31,7 +31,18 @@ pub(super) fn boolean_actuator(
 ) -> Result<[BooleanActuation; 2]> {
     let actuator = unique(owner, "actuators", "name", name)?;
     let id = xml::required(actuator, "id")?;
-    unique(owner, "actuators", "id", id)?;
+    // G-code templates address actuators by ID without a head qualifier.
+    let machine =
+        xml::child(owner.document().root_element(), "machine").context("missing machine")?;
+    let count = std::iter::once(machine)
+        .chain(xml::elements(machine, "heads"))
+        .flat_map(|owner| xml::elements(owner, "actuators"))
+        .filter(|node| node.attribute("id") == Some(id))
+        .count();
+    ensure!(
+        count == 1,
+        "ambiguous actuator ID {id:?} across machine and heads"
+    );
     ensure!(
         actuator.attribute("class") == Some("org.openpnp.machine.reference.ReferenceActuator")
             && actuator.attribute("value-type") == Some("Boolean")
@@ -53,4 +64,55 @@ pub(super) fn boolean_actuator(
         dwell_ms: 0,
     };
     Ok([action(false, off), action(true, on)])
+}
+
+/// Catch both direct actuator reuse and different IDs resolving to identical
+/// command sequences on one driver. Feed and post-pick may share a channel.
+pub(super) fn check_roles(run: &super::JobRun) -> Result<()> {
+    use super::PreviewEvent::*;
+    use std::collections::HashMap;
+    let mut ids = HashMap::new();
+    let mut commands = HashMap::new();
+    let mut nozzle_valves = HashMap::new();
+    for index in 0..run.total_operations() {
+        let step = run.step_preview(index).context("missing preview step")?;
+        for event in step.events() {
+            let (action, role) = match event {
+                Pump(a) => (a, "pump"),
+                Vacuum(a) => {
+                    let nozzle = &step.route.context("vacuum without route")?.nozzle_id;
+                    let previous = nozzle_valves.entry(&a.actuator_id).or_insert(nozzle);
+                    ensure!(
+                        *previous == nozzle,
+                        "vacuum actuator {} shared by active nozzles {previous} and {nozzle}",
+                        a.actuator_id
+                    );
+                    (a, "vacuum valve")
+                }
+                Feed(a) | PostPick(a) => (a, "feeder"),
+                _ => continue,
+            };
+            let id = action.actuator_id.as_str();
+            let previous = ids.entry(id).or_insert(role);
+            ensure!(
+                *previous == role,
+                "actuator {id} assigned to both {previous} and {role}"
+            );
+            let key = (action.driver_id.as_str(), action.commands.as_slice());
+            let (previous, previous_id) = commands.entry(key).or_insert((role, id));
+            ensure!(
+                *previous == role,
+                "identical commands for {previous} and {role} on driver {}",
+                action.driver_id
+            );
+            if matches!(event, Vacuum(_)) {
+                ensure!(
+                    *previous_id == id,
+                    "identical vacuum commands for actuators {previous_id} and {id} on driver {}",
+                    action.driver_id
+                );
+            }
+        }
+    }
+    Ok(())
 }

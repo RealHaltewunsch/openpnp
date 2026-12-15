@@ -19,6 +19,8 @@ pub struct RoutePreview {
     pub contact: RoutePoint,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub vacuum: Option<BooleanActuation>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pump: Option<BooleanActuation>,
     pub retract: RoutePoint,
 }
 
@@ -110,6 +112,7 @@ pub fn preview_routes(
                     })?,
                     contact: point(contact)?,
                     vacuum: None,
+                    pump: None,
                     retract: point(Pose {
                         z_mm: retract_z,
                         ..contact

@@ -4,7 +4,9 @@ use std::{collections::HashMap, path::Path};
 use super::actuator::{boolean_actuator, unique};
 use crate::{
     gcode::GcodeConfiguration,
-    routes::BooleanActuation,
+    geometry::Pose,
+    motion::Kinematics,
+    routes::{BooleanActuation, RoutePreview},
     simulation::{Operation, Simulation},
     xml::{self, Element},
 };
@@ -13,13 +15,17 @@ use anyhow::{Context, Result, ensure};
 const CLASS: &str = "org.openpnp.machine.reference.feeder.ReferenceAutoFeeder";
 
 pub(super) enum Action {
-    Feed(BooleanActuation),
+    Feed {
+        command: BooleanActuation,
+        approach_index: Option<usize>,
+    },
     Skip,
     PostPick(BooleanActuation),
 }
 
 struct Feeder {
     feed: BooleanActuation,
+    move_before_feed: Option<Pose>,
     post_pick: Option<BooleanActuation>,
     skip_next: bool,
     disabled: bool,
@@ -32,10 +38,16 @@ impl Feeder {
         head: Element<'_, '_>,
         gcode: &GcodeConfiguration,
     ) -> Result<Self> {
-        ensure!(
-            !xml::bool_attr(node, "move-before-feed", false)?,
-            "move-before-feed is unsupported"
-        );
+        let move_before_feed = if xml::bool_attr(node, "move-before-feed", false)? {
+            let location =
+                xml::child(node, "location").context("move-before-feed needs a location")?;
+            for axis in ["x", "y", "z"] {
+                xml::required(location, axis)?;
+            }
+            Some(xml::location(node, "location")?)
+        } else {
+            None
+        };
         // Old configurations can override the actuator type during Java migration.
         for key in ["actuator-type", "post-pick-actuator-type"] {
             ensure!(
@@ -49,6 +61,28 @@ impl Feeder {
             let on = xml::number_attr(node, value_key, 0.0)? != 0.0;
             let owner =
                 if xml::elements(head, "actuators").any(|a| a.attribute("name") == Some(name)) {
+                    // Feed-only previews must also honor the head's reserved outputs.
+                    let assigned = |node: Element<'_, '_>, field| {
+                        xml::child(node, field)
+                            .and_then(|n| n.text())
+                            .is_some_and(|text| text.trim() == name)
+                    };
+                    ensure!(
+                        !assigned(head, "pump-actuator-name")
+                            || head.attribute("vacuum-pump-control") == Some("None"),
+                        "actuator {name} assigned to both feeder and pump"
+                    );
+                    for nozzle in xml::elements(head, "nozzles") {
+                        ensure!(
+                            !assigned(nozzle, "vacuum-actuator-name"),
+                            "actuator {name} assigned to both feeder and vacuum valve"
+                        );
+                        ensure!(
+                            !assigned(nozzle, "blow-off-actuator-name")
+                                && !assigned(nozzle, "vacuum-sense-actuator-name"),
+                            "actuator {name} assigned to both feeder and nozzle"
+                        );
+                    }
                     head
                 } else {
                     machine
@@ -79,6 +113,7 @@ impl Feeder {
         );
         Ok(Self {
             feed,
+            move_before_feed,
             post_pick,
             skip_next: mode == "SkipNext",
             disabled: mode == "Disable",
@@ -86,10 +121,70 @@ impl Feeder {
     }
 }
 
+// ReferenceAutoFeeder requests its saved X/Y/rotation with Z unspecified.
+// Only reuse the pick approach if the unloaded traverse pose and its controller
+// coordinates actually represent that request.
+fn checked_approach(
+    routes: &[RoutePreview],
+    pick_index: usize,
+    nozzle_id: &str,
+    location: Pose,
+    head: Element<'_, '_>,
+    kinematics: &Kinematics,
+) -> Result<usize> {
+    let nozzle = unique(head, "nozzles", "id", nozzle_id)?;
+    ensure!(
+        nozzle.attribute("class") == Some("org.openpnp.machine.reference.ReferenceNozzle")
+            && matches!(
+                nozzle.attribute("rotation-mode"),
+                None | Some("AbsolutePartAngle")
+            ),
+        "move-before-feed requires a ReferenceNozzle with AbsolutePartAngle"
+    );
+    let index = routes
+        .binary_search_by_key(&pick_index, |route| route.operation_index)
+        .ok()
+        .context("move-before-feed has no matching pick route")?;
+    let route = &routes[index];
+    let expected = Pose {
+        z_mm: kinematics.traverse_z(nozzle_id, 0.0)?,
+        ..location
+    };
+    ensure!(
+        route.nozzle_id == nozzle_id
+            && route.contact.nozzle_pose == location
+            && route.approach.nozzle_pose == expected,
+        "move-before-feed route differs from feeder location"
+    );
+    ensure!(
+        expected.z_mm > location.z_mm,
+        "move-before-feed requires Safe Z above the pick location"
+    );
+    let axes = &route.approach.axes;
+    for axis in ["X", "Y", "Z"] {
+        ensure!(
+            axes.iter()
+                .any(|a| a.driver_id.is_some() && a.axis_type.variable() == axis),
+            "move-before-feed requires a controller {axis} axis"
+        );
+    }
+    let actual = kinematics.nozzle_pose_from_raw(nozzle_id, axes)?;
+    ensure!(
+        (actual.x_mm - expected.x_mm).abs() < 1e-6
+            && (actual.y_mm - expected.y_mm).abs() < 1e-6
+            && (actual.z_mm - expected.z_mm).abs() < 1e-6
+            && (actual.rotation_deg - expected.rotation_deg).abs() < 1e-6,
+        "move-before-feed controller axes do not reproduce the requested pose"
+    );
+    Ok(index)
+}
+
 pub(super) fn plan(
     directory: &Path,
     simulation: &Simulation<'_>,
     gcode: &GcodeConfiguration,
+    kinematics: &Kinematics,
+    routes: &[RoutePreview],
 ) -> Result<HashMap<usize, Action>> {
     xml::read(&directory.join("machine.xml"), "openpnp-machine", |root| {
         let machine = xml::child(root, "machine").context("missing machine")?;
@@ -115,14 +210,32 @@ pub(super) fn plan(
                 }
                 std::collections::hash_map::Entry::Occupied(slot) => slot.into_mut(),
             };
+            let Some(Operation::Pick {
+                feeder_id: id,
+                nozzle_id,
+                ..
+            }) = simulation.operations.get(index + 1)
+            else {
+                anyhow::bail!("auto-feeder {feeder_id} missing matching pick");
+            };
             ensure!(
-                matches!(simulation.operations.get(index + 1), Some(Operation::Pick { feeder_id: id, .. }) if id == feeder_id),
-                "auto-feeder {feeder_id} missing matching pick"
+                id == feeder_id,
+                "auto-feeder {feeder_id} followed by pick from {id}"
             );
             let action = if feeder.disabled || std::mem::take(&mut feeder.skip_next) {
                 Action::Skip
             } else {
-                Action::Feed(feeder.feed.clone())
+                let approach_index = feeder
+                    .move_before_feed
+                    .map(|location| {
+                        checked_approach(routes, index + 1, nozzle_id, location, head, kinematics)
+                    })
+                    .transpose()
+                    .with_context(|| format!("auto-feeder {feeder_id}"))?;
+                Action::Feed {
+                    command: feeder.feed.clone(),
+                    approach_index,
+                }
             };
             actions.insert(index, action);
             // ReferencePnpJobProcessor calls postPick after retract even when feed was skipped.

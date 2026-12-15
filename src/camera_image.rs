@@ -11,6 +11,19 @@ use crate::{
     xml::{self, Element},
 };
 
+/// Read PNG or JPEG under the same dimension limits as captured frames.
+/// Supply transforms only for a raw input, never for a prepared frame.
+pub fn read_frame(
+    path: impl AsRef<Path>,
+    transform: Option<&CameraImageTransform>,
+) -> Result<RgbImage> {
+    let frame = load_rgb(path.as_ref())?;
+    match transform {
+        Some(transform) => transform.transform(frame),
+        None => Ok(frame),
+    }
+}
+
 pub(crate) fn write_png(frame: &RgbImage, writer: impl Write) -> Result<()> {
     PngEncoder::new(writer)
         .write_image(
@@ -130,7 +143,7 @@ impl CameraImageTransform {
     }
 
     pub fn transform_file(&self, image: impl AsRef<Path>, writer: impl Write) -> Result<()> {
-        let frame = self.transform(load_rgb(image.as_ref())?)?;
+        let frame = read_frame(image, Some(self))?;
         write_png(&frame, writer)
     }
 

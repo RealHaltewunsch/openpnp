@@ -170,7 +170,13 @@ the window explains why.
 Under **Mock outputs**, **Boolean vacuum valve** adds valve commands and the combined
 nozzle and tip dwell time between contact and retract. It requires a preloaded
 reference tip, an explicit Boolean actuator and distinct on/off commands.
-Shared pump control, vacuum sensing, analog vacuum and blow-off are unsupported.
+With a head pump in `PartOn` mode (the default), the preview starts the pump
+before opening the first valve and includes the configured startup wait.
+After closing the last valve it switches off the pump, then applies the place
+dwell. A `pump` event carries the wait that follows it in `dwell_ms`. Pump
+mode `None` omits those events. The preview rejects shared actuator IDs or
+identical driver command sequences across pump, valve and feeder roles.
+Deferred pump modes, vacuum sensing, analog vacuum and blow-off are unsupported.
 
 **Boolean auto-feeder** previews `ReferenceAutoFeeder` commands before the
 pick and optional post-pick commands after retract. Select it for a job using
@@ -178,7 +184,13 @@ at least one such feeder with explicit actuator names and numeric values.
 The preview resolves names on the head first and then on the machine. A
 nonzero value means on. `SkipNext` omits one feed command per feeder and
 `Disable` omits all feed commands. Both preserve post-pick commands.
-Move-before-feed is unsupported. Other feeder classes remain logical.
+With `move-before-feed="true"`, the preview moves the pick approach to the
+feed step, before actuator commands. A skipped feed leaves the approach in
+the pick step. This requires a reference nozzle in `AbsolutePartAngle` mode,
+controller X/Y/Z axes and a Safe Z above the saved pick height. The preview
+checks the feeder position and rotation against the approach and converts
+the controller coordinates back to a nozzle pose for verification.
+Other feeder classes remain logical.
 
 Deselect mock outputs to return to logical playback after a failed preview.
 The preview does not verify physical hardware or timing.
@@ -191,9 +203,10 @@ remaining placements from the saved machine configuration. Feeder counters
 and nozzle state are not checkpointed. These copies are for offline review
 only. Third-party XML editors may remove the simulation warning comment.
 
-Open **Camera…** in the desktop toolbar to list video inputs. Select an
-input and click **Capture** for a single raw frame. To apply saved transforms,
-use **Load machine.xml…** and choose a camera profile before capturing.
+Open **Camera…** in the desktop toolbar, then **Find cameras** to list
+video inputs. Select an input and click **Capture** for a single raw frame.
+To apply saved transforms, use **Load machine.xml…** and choose a camera
+profile before capturing.
 Profiles are validated when loaded. Reload the file after edits. An invalid
 transform disables capture for that profile. Missing scale leaves pixel
 measurements available. Hover over the image to read coordinates and, with
@@ -206,6 +219,27 @@ save the current full-resolution frame to a new file, including any applied
 transforms. Discovery and capture run in the background. FFmpeg must be on
 the desktop application's `PATH`. The preview does not move the machine or
 control lights.
+
+To work offline, choose **Open image → Raw image…** for a PNG or JPEG
+that needs the selected profile's transforms. Use **Prepared image…** for
+a frame that already has those transforms, such as a saved preview PNG.
+Opening images requires neither FFmpeg nor a connected camera.
+
+To measure job fiducials for alignment:
+
+1. Open a job and load a calibrated, downward-looking camera profile. Use
+   images taken at the profile's default calibration plane. The transformed
+   image axes must be aligned with the machine.
+2. Open or capture a frame, stop repeated capture, and enable **Measure job
+   fiducials**. Select the holder and mark. Enter the actual machine X and Y
+   in millimeters of the image center at the time of exposure.
+3. Click the fiducial center. Adjust the original pixel coordinates if needed,
+   review the calculated machine position and click **Record measurement**.
+   Repeat for at least two marks on each holder you want to align. Loading
+   a different frame clears its camera position and selected pixel.
+4. **Export CSV…** writes only the recorded marks to a new file after the
+   alignment fit succeeds. Choose **Job → Simulate with measured fiducials…**
+   and select that CSV, or pass it to `plan --measurements`.
 
 To inspect a captured frame in the desktop app, stop repeated capture,
 select **Bottom vision** or **Homing** and click **Analyze**. This sends
@@ -266,7 +300,15 @@ cargo run --locked -- camera-frame raw.png --machine path/to/machine.xml \
   --camera CAMERA_ID > prepared.png
 ```
 
-This supports the camera's crop, white balance, legacy lens calibration,
+In Windows PowerShell 5.1, redirect PNG output from `camera-frame` and
+`camera-capture` inside `cmd.exe`. PowerShell's own `>` converts the binary
+data to text and corrupts the PNG.
+
+```powershell
+cmd.exe /c 'cargo run --locked -- camera-frame raw.png --machine path/to/machine.xml --camera CAMERA_ID > prepared.png'
+```
+
+Both commands support the camera's crop, white balance, legacy lens calibration,
 resize, rotation, offset, and flips. For an advanced calibration profile,
 use a camera frame already processed by OpenPnP.
 

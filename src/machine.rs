@@ -103,40 +103,51 @@ fn feeders(machine: Element<'_, '_>) -> Result<HashMap<String, Vec<Feeder>>> {
 }
 
 fn default_head_nozzles(machine: Element<'_, '_>) -> Result<Vec<Nozzle>> {
-    let tip_ids: HashSet<_> = xml::elements(machine, "nozzle-tips")
-        .map(|tip| xml::required(tip, "id"))
-        .collect::<Result<_>>()?;
-    let Some(head) = xml::elements(machine, "heads").next() else {
-        return Ok(Vec::new());
-    };
+    let mut tip_ids = HashSet::new();
+    for tip in xml::elements(machine, "nozzle-tips") {
+        let id = xml::required(tip, "id")?;
+        ensure!(tip_ids.insert(id), "duplicate nozzle tip ID {id:?}");
+    }
     let mut nozzle_ids = HashSet::new();
     let mut loaded = HashSet::new();
+    let mut reserved = HashSet::new();
     let mut nozzles = Vec::new();
-    for element in xml::elements(head, "nozzles") {
-        let id = xml::required(element, "id")?;
-        ensure!(nozzle_ids.insert(id), "duplicate nozzle ID {id:?}");
-        let loaded_tip = element
-            .attribute("current-nozzle-tip-id")
-            .filter(|tip| !tip.is_empty());
-        if let Some(tip) = loaded_tip {
-            ensure!(
-                tip_ids.contains(tip),
-                "nozzle {id} has unknown loaded tip {tip:?}"
-            );
-            ensure!(
-                loaded.insert(tip),
-                "tip {tip:?} is loaded on multiple nozzles"
-            );
+    // Java plans with the first head. A tip on any other head is unavailable
+    // to its changer for the entire job.
+    for (index, head) in xml::elements(machine, "heads").enumerate() {
+        for element in xml::elements(head, "nozzles") {
+            let id = xml::required(element, "id")?;
+            ensure!(nozzle_ids.insert(id), "duplicate nozzle ID {id:?}");
+            let loaded_tip = element
+                .attribute("current-nozzle-tip-id")
+                .filter(|tip| !tip.is_empty());
+            if let Some(tip) = loaded_tip {
+                ensure!(
+                    tip_ids.contains(tip),
+                    "nozzle {id} has unknown loaded tip {tip:?}"
+                );
+                ensure!(
+                    loaded.insert(tip),
+                    "tip {tip:?} is loaded on multiple nozzles"
+                );
+                if index != 0 {
+                    reserved.insert(tip);
+                }
+            }
+            if index == 0 {
+                nozzles.push(Nozzle {
+                    id: id.into(),
+                    compatible_tips: compatible_tips(element)?,
+                    loaded_tip: loaded_tip.map(str::to_owned),
+                    changer_enabled: xml::bool_attr(element, "changer-enabled", false)?,
+                });
+            }
         }
-        nozzles.push(Nozzle {
-            id: id.into(),
-            compatible_tips: compatible_tips(element)?
-                .into_iter()
-                .filter(|tip| tip_ids.contains(tip.as_str()))
-                .collect(),
-            loaded_tip: loaded_tip.map(str::to_owned),
-            changer_enabled: xml::bool_attr(element, "changer-enabled", false)?,
-        });
+    }
+    for nozzle in &mut nozzles {
+        nozzle
+            .compatible_tips
+            .retain(|tip| tip_ids.contains(tip.as_str()) && !reserved.contains(tip.as_str()));
     }
     Ok(nozzles)
 }

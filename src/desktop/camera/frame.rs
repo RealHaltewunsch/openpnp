@@ -8,7 +8,7 @@ use eframe::egui;
 use image::{ImageFormat, RgbImage, imageops};
 use openpnp::camera::CameraFrame;
 
-use super::super::{BACKGROUND, MUTED};
+use super::super::{AMBER, BACKGROUND, MUTED};
 use super::Update;
 
 // Keep full-resolution pixels for export even when the GPU texture must be smaller.
@@ -16,9 +16,11 @@ pub(super) struct Snapshot {
     pub frame: Arc<RgbImage>,
     pub texture: egui::TextureHandle,
     pub analysis: Option<super::inference::Analysis>,
+    pub mark: super::fiducials::MarkInput,
+    pub source: Option<String>,
 }
 
-pub(super) fn preview(frame: RgbImage, max_side: u32) -> Update {
+pub(super) fn preview(frame: RgbImage, max_side: u32, source: Option<String>) -> Update {
     let (width, height) = frame.dimensions();
     let thumbnail;
     let rgb = if width.max(height) > max_side {
@@ -31,7 +33,7 @@ pub(super) fn preview(frame: RgbImage, max_side: u32) -> Update {
     };
     let size = [rgb.width() as usize, rgb.height() as usize];
     let image = egui::ColorImage::from_rgb(size, rgb.as_raw());
-    Update::Frame(frame, image)
+    Update::Frame(frame, image, source)
 }
 
 pub(super) fn save_png(frame: &RgbImage, mut path: PathBuf) -> Result<PathBuf> {
@@ -59,16 +61,24 @@ pub(super) fn save_png(frame: &RgbImage, mut path: PathBuf) -> Result<PathBuf> {
 
 pub(super) fn show(
     ui: &mut egui::Ui,
-    snapshot: Option<&Snapshot>,
+    snapshot: Option<&mut Snapshot>,
+    marking: bool,
     scale: Option<[f64; 2]>,
     label: &str,
 ) {
-    let (rect, response) = ui.allocate_exact_size(ui.available_size(), egui::Sense::hover());
+    let sense = if marking {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(ui.available_size(), sense);
     ui.painter().rect_filled(rect, 4.0, BACKGROUND);
     let Some(Snapshot {
         frame,
         texture,
         analysis,
+        mark,
+        ..
     }) = snapshot
     else {
         ui.painter().text(
@@ -87,8 +97,26 @@ pub(super) fn show(
         rect.center() - egui::vec2(0.0, 11.0),
         size * (available / size).min_elem(),
     );
-    egui::Image::new(texture).paint_at(ui, image);
-    if let Some(result) = analysis {
+    egui::Image::new(&*texture).paint_at(ui, image);
+    if marking {
+        if response.clicked() {
+            if let Some(point) = response
+                .interact_pointer_pos()
+                .and_then(|pos| image_point(image, size, pos))
+            {
+                mark.point = Some(point);
+            }
+        }
+        if let Some([x, y]) = mark.point {
+            let at = image.min + egui::vec2(x as f32, y as f32) / size * image.size();
+            let stroke = egui::Stroke::new(1.5_f32, AMBER);
+            let painter = ui.painter().with_clip_rect(image.intersect(ui.clip_rect()));
+            painter.circle_stroke(at, 6.0, stroke);
+            for offset in [egui::vec2(11.0, 0.0), egui::vec2(0.0, 11.0)] {
+                painter.line_segment([at - offset, at + offset], stroke);
+            }
+        }
+    } else if let Some(result) = analysis {
         result.overlay(ui.painter(), image, size);
     }
     let mut text = format!("{w} × {h} px");
@@ -109,13 +137,35 @@ pub(super) fn show(
     );
 }
 
+fn image_point(image: egui::Rect, size: egui::Vec2, pos: egui::Pos2) -> Option<[f64; 2]> {
+    let point = (pos - image.min) / image.size() * size;
+    ((0.0..size.x).contains(&point.x) && (0.0..size.y).contains(&point.y))
+        .then_some([f64::from(point.x), f64::from(point.y)])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
+    fn map_click_to_original_image_excluding_letterbox_and_far_edge() {
+        let rect = egui::Rect::from_min_size(egui::pos2(40.0, 80.0), egui::vec2(400.0, 300.0));
+        let size = egui::vec2(3200.0, 2400.0);
+        assert_eq!(
+            image_point(rect, size, rect.center()),
+            Some([1600.0, 1200.0])
+        );
+        assert_eq!(
+            image_point(rect, size, egui::pos2(140.0, 305.0)),
+            Some([800.0, 1800.0])
+        );
+        assert_eq!(image_point(rect, size, egui::pos2(140.0, 79.0)), None);
+        assert_eq!(image_point(rect, size, rect.max), None);
+    }
+
+    #[test]
     fn png_export_preserves_original_resolution_and_never_replaces_files() {
         let frame = RgbImage::from_pixel(120, 80, image::Rgb([14, 53, 76]));
-        let Update::Frame(full, image) = preview(frame, 60) else {
+        let Update::Frame(full, image, _) = preview(frame, 60, None) else {
             unreachable!()
         };
         assert_eq!(image.size, [60, 40]);

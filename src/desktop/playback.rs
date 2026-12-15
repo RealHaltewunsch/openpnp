@@ -240,6 +240,7 @@ fn show_event(ui: &mut egui::Ui, event: PreviewEvent<'_>) {
         }
         Approach(_) => "Approach",
         Contact(_) => "Contact",
+        Pump(_) => "Shared pump",
         Vacuum(_) => "Vacuum",
         Retract(_) => "Retract",
         PostPick(_) => "Post-pick",
@@ -253,7 +254,7 @@ fn show_event(ui: &mut egui::Ui, event: PreviewEvent<'_>) {
                 }
             }
         }
-        Feed(action) | Vacuum(action) | PostPick(action) => {
+        Feed(action) | Pump(action) | Vacuum(action) | PostPick(action) => {
             ui.strong(format!(
                 "{name} {} · {} · {}",
                 if action.on { "on" } else { "off" },

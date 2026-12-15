@@ -88,8 +88,34 @@ struct Desktop {
 
 impl Desktop {
     fn open(&mut self, path: PathBuf) {
+        self.load(path, false);
+    }
+
+    fn load(&mut self, path: PathBuf, saved_copy: bool) {
         match load_job(&path) {
             Ok(job) => {
+                // A placement-only save keeps the same mark identities. If a
+                // referenced board changed separately, do not mix the two jobs.
+                let same_marks = saved_copy
+                    && self.job.as_ref().is_some_and(|(_, source)| {
+                        source.fiducials.len() == job.fiducials.len()
+                            && source.fiducials.iter().zip(&job.fiducials).all(|(a, b)| {
+                                a.holder_id == b.holder_id
+                                    && a.fiducial_id == b.fiducial_id
+                                    && a.pose == b.pose
+                                    && a.side == b.side
+                            })
+                    });
+                if !same_marks {
+                    if saved_copy && self.camera.unexported() {
+                        self.error = Some(format!(
+                            "Saved {}. Its fiducials changed, so the original job remains open for measurement export.",
+                            path.display()
+                        ));
+                        return;
+                    }
+                    self.camera.reset_job();
+                }
                 self.job = Some((path, job));
                 self.error = None;
                 self.selection = None;
@@ -116,7 +142,7 @@ impl Desktop {
     }
 
     fn request_open(&mut self, path: PathBuf) {
-        if self.edits.is_empty() {
+        if self.edits.is_empty() && !self.camera.unexported() {
             self.open(path);
         } else {
             self.pending_navigation = Some(Navigation::Open(path));
@@ -134,7 +160,7 @@ impl Desktop {
         let changes = self.staged_changes(job);
         match write_edited_job(source, &output, &changes) {
             Ok(()) => {
-                self.open(output);
+                self.load(output, true);
                 true
             }
             Err(error) => {
@@ -271,6 +297,31 @@ impl Desktop {
         let Some(navigation) = self.pending_navigation.clone() else {
             return;
         };
+        if self.camera.unexported() {
+            egui::Window::new("Unexported fiducial measurements")
+                .order(egui::Order::Foreground)
+                .collapsible(false)
+                .resizable(false)
+                .show(ctx, |ui| {
+                    ui.label("The current job has measurements that have not been exported.");
+                    ui.horizontal(|ui| {
+                        if ui.button("Review measurements").clicked() {
+                            self.pending_navigation = None;
+                            self.camera.review_measurements();
+                        } else if ui.button("Discard measurements").clicked() {
+                            self.camera.reset_job();
+                            ctx.request_repaint();
+                        } else if ui.button("Cancel").clicked() {
+                            self.pending_navigation = None;
+                        }
+                    });
+                });
+            return;
+        }
+        if self.edits.is_empty() {
+            self.complete_navigation(navigation, ctx);
+            return;
+        }
         egui::Window::new("Unsaved placement changes")
             .collapsible(false)
             .resizable(false)
@@ -283,21 +334,23 @@ impl Desktop {
                     let saved = ui.button("Save copy…").clicked() && self.save_copy();
                     let discarded = ui.button("Discard").clicked();
                     if saved || discarded {
-                        self.pending_navigation = None;
                         if discarded {
                             self.discard_edits();
                         }
-                        match &navigation {
-                            Navigation::Open(path) => self.open(path.clone()),
-                            Navigation::Close => {
-                                ctx.send_viewport_cmd(egui::ViewportCommand::Close)
-                            }
-                        }
+                        self.complete_navigation(navigation, ctx);
                     } else if ui.button("Cancel").clicked() {
                         self.pending_navigation = None;
                     }
                 });
             });
+    }
+
+    fn complete_navigation(&mut self, navigation: Navigation, ctx: &egui::Context) {
+        self.pending_navigation = None;
+        match navigation {
+            Navigation::Open(path) => self.open(path),
+            Navigation::Close => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+        }
     }
 
     fn show_simulation(&mut self, ctx: &egui::Context) {
@@ -360,7 +413,9 @@ struct StagedPlacement {
 
 impl eframe::App for Desktop {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
-        if !self.edits.is_empty() && ctx.input(|input| input.viewport().close_requested()) {
+        if (!self.edits.is_empty() || self.camera.unexported())
+            && ctx.input(|input| input.viewport().close_requested())
+        {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.pending_navigation = Some(Navigation::Close);
         }
@@ -432,7 +487,7 @@ impl eframe::App for Desktop {
                         }
                     });
                     if ui.button("Camera…").clicked() {
-                        self.camera.open(ctx);
+                        self.camera.open();
                     }
                     if let Some((path, job)) = &self.job {
                         ui.separator();
@@ -489,6 +544,7 @@ impl eframe::App for Desktop {
                     }
                 });
             });
+            self.camera.show(ctx, None);
             return;
         };
 
@@ -589,7 +645,7 @@ impl eframe::App for Desktop {
         }
         self.confirm_navigation(ctx);
         self.show_simulation(ctx);
-        self.camera.show(ctx);
+        self.camera.show(ctx, self.job.as_ref().map(|(_, job)| job));
     }
 }
 

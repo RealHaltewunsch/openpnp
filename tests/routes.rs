@@ -382,9 +382,9 @@ fn auto_feed_refuses_undefined_mappings_and_unsupported_motion() {
         (
             xml.replace(
                 "actuator-value=\"2.5\"",
-                "move-before-feed=\"true\" actuator-value=\"2.5\"",
+                "move-before-feed=\"invalid\" actuator-value=\"2.5\"",
             ),
-            "move-before-feed is unsupported",
+            "invalid boolean",
         ),
     ] {
         fs::write(directory.path().join("machine.xml"), input).unwrap();
@@ -526,4 +526,344 @@ fn cli_aligns_placements_and_motion_from_measured_fiducials() {
         &contact(&nominal)["nozzle_pose"],
         &contact(&aligned)["nozzle_pose"],
     );
+}
+
+fn pump_fixture() -> (tempfile::TempDir, JobPlan, String) {
+    let (directory, job, xml) = auto_feed_fixture();
+    let xml = xml.replace("id=\"H1\"", "id=\"H1\" pump-on-wait-milliseconds=\"275\"")
+        .replace("<nozzles>", "<pump-actuator-name>Supply</pump-actuator-name><nozzles>")
+        .replacen("<actuators>", r#"<actuators>
+           <actuator class="org.openpnp.machine.reference.ReferenceActuator" id="AP1" name="Supply" value-type="Boolean" driver-id="DRV165852d288e966d4"/>"#, 1)
+        .replace("pick-dwell-milliseconds=\"0\"", "pick-dwell-milliseconds=\"12\"")
+        .replace("place-dwell-milliseconds=\"0\"", "place-dwell-milliseconds=\"9\"");
+    (directory, job, xml)
+}
+
+#[test]
+fn shared_pump_startup_precedes_valve_and_release_dwell_follows_pump_off() {
+    use openpnp::runtime::PreviewEvent::*;
+    let (directory, job, xml) = pump_fixture();
+    for mode in ["", "PartOn", "None"] {
+        let config = if mode.is_empty() {
+            xml.clone()
+        } else {
+            xml.replace(
+                "id=\"H1\"",
+                &format!("id=\"H1\" vacuum-pump-control=\"{mode}\""),
+            )
+        };
+        fs::write(directory.path().join("machine.xml"), config).unwrap();
+        let mut run = JobRun::preview(&job, directory.path(), 600.0, ALL_OUTPUTS).unwrap();
+        run.start().unwrap();
+        while run.state() == RunState::Running {
+            run.step_with_preview(|step| {
+                let events: Vec<_> = step.events().collect();
+                match (step.operation, mode) {
+                    (OwnedOperation::Pick {..}, "None") => assert!(matches!(events.as_slice(),
+                        [Approach(_), Contact(_), Vacuum(valve), Retract(_), PostPick(_)] if valve.on && valve.dwell_ms == 24)),
+                    (OwnedOperation::Place {..}, "None") => assert!(matches!(events.as_slice(),
+                        [Approach(_), Contact(_), Vacuum(valve), Retract(_)] if !valve.on && valve.dwell_ms == 18)),
+                    (OwnedOperation::Pick {..}, _) => assert!(matches!(events.as_slice(),
+                        [Approach(_), Contact(_), Pump(pump), Vacuum(valve), Retract(_), PostPick(_)]
+                        if pump.on && pump.commands == ["MOCK AP1 true"] && pump.dwell_ms == 275 && valve.on && valve.dwell_ms == 24)),
+                    (OwnedOperation::Place {..}, _) => assert!(matches!(events.as_slice(),
+                        [Approach(_), Contact(_), Vacuum(valve), Pump(pump), Retract(_)]
+                        if !valve.on && valve.dwell_ms == 0 && !pump.on && pump.commands == ["MOCK AP1 false"] && pump.dwell_ms == 18)),
+                    _ => assert!(matches!(events.as_slice(), [Feed(_)])),
+                }
+                Ok(())
+            }).unwrap();
+        }
+        assert_eq!(run.placement_changes().len(), 32);
+    }
+}
+
+#[test]
+fn invalid_pump_or_conflicting_outputs_fail_before_playback() {
+    let (directory, job, xml) = pump_fixture();
+    for (input, message) in [
+        (
+            xml.replace("Supply</pump-actuator-name>", "A1</pump-actuator-name>"),
+            "assigned to both pump and vacuum valve",
+        ),
+        (
+            xml.replace(
+                "Supply</pump-actuator-name>",
+                "Advance</pump-actuator-name>",
+            ),
+            "assigned to both feeder and pump",
+        ),
+        (
+            xml.replace("actuator-name=\"Advance\"", "actuator-name=\"A1\""),
+            "assigned to both feeder and vacuum valve",
+        ),
+        (
+            xml.replace("MOCK {Id}", "MOCK"),
+            "identical commands for feeder and pump",
+        ),
+        (
+            xml.replace(
+                "id=\"H1\"",
+                "id=\"H1\" vacuum-pump-control=\"TaskDuration\"",
+            ),
+            "unsupported vacuum-pump-control",
+        ),
+        (
+            xml.replace("id=\"H1\"", "id=\"H1\" vacuum-pump-control=\"KeepRunning\""),
+            "unsupported vacuum-pump-control",
+        ),
+        (
+            xml.replace(
+                "pump-on-wait-milliseconds=\"275\"",
+                "pump-on-wait-milliseconds=\"-1\"",
+            ),
+            "invalid pump-on-wait-milliseconds",
+        ),
+        (
+            xml.replace(
+                "<nozzles>",
+                "<pump-actuator-name>Supply</pump-actuator-name><nozzles>",
+            ),
+            "ambiguous pump-actuator-name",
+        ),
+    ] {
+        fs::write(directory.path().join("machine.xml"), input).unwrap();
+        let error = JobRun::preview(&job, directory.path(), 600.0, ALL_OUTPUTS)
+            .err()
+            .unwrap();
+        assert!(format!("{error:#}").contains(message), "{error:#}");
+    }
+}
+
+fn pre_feed_fixture() -> (tempfile::TempDir, JobPlan, String) {
+    let (directory, job, xml) = auto_feed_fixture();
+    let xml = xml
+        .replace(
+            "feed-options=\"Normal\"",
+            "move-before-feed=\"true\" feed-options=\"Normal\"",
+        )
+        .replace(
+            "x=\"30.0\" y=\"35.0\" z=\"-10.0\" rotation=\"0.0\"",
+            "x=\"30.0\" y=\"35.0\" z=\"-10.0\" rotation=\"37.5\"",
+        );
+    (directory, job, xml)
+}
+
+#[test]
+fn move_before_feed_transfers_one_checked_approach_only_for_active_feeds() {
+    use openpnp::{geometry::Pose, runtime::PreviewEvent::*};
+    let (directory, job, xml) = pre_feed_fixture();
+    let expected = Pose {
+        x_mm: 30.0,
+        y_mm: 35.0,
+        z_mm: 0.0,
+        rotation_deg: 37.5,
+    };
+    for mode in ["Normal", "SkipNext", "Disable"] {
+        fs::write(
+            directory.path().join("machine.xml"),
+            xml.replace(
+                "feed-options=\"Normal\"",
+                &format!("feed-options=\"{mode}\""),
+            ),
+        )
+        .unwrap();
+        let run = JobRun::preview(&job, directory.path(), 600.0, ALL_OUTPUTS).unwrap();
+        let mut used = std::collections::HashSet::new();
+        let mut count = 0;
+        for (index, op) in run.operations().iter().enumerate() {
+            let OwnedOperation::Feed { feeder_id, .. } = op else {
+                continue;
+            };
+            let feed = run.step_preview(index).unwrap();
+            let pick = run.step_preview(index + 1).unwrap();
+            let mut events = feed.events().chain(pick.events());
+            let skip = mode == "Disable" || (mode == "SkipNext" && used.insert(feeder_id));
+            if skip {
+                assert!(matches!(events.next(), Some(SkipFeed)));
+                assert_eq!(feed.events().count(), 1);
+            } else {
+                assert_eq!(feed.events().count(), 2);
+            }
+            let Some(Approach(point)) = events.next() else {
+                panic!("missing approach")
+            };
+            assert_eq!(point.nozzle_pose, expected);
+            assert!(point.driver_commands[0].commands[0].contains("Z0.0000 C37.5000"));
+            if !skip {
+                assert!(matches!(events.next(), Some(Feed(_))));
+            }
+            assert!(matches!(events.collect::<Vec<_>>().as_slice(),
+                [Contact(c), Vacuum(_), Retract(_), PostPick(_)] if c.nozzle_pose == Pose {z_mm: -10.0, ..expected}));
+            count += 1;
+        }
+        assert_eq!(count, 32);
+    }
+}
+
+#[test]
+fn move_before_feed_rejects_unsupported_or_unverifiable_approaches() {
+    let (directory, job, xml) = pre_feed_fixture();
+    for (input, message) in [
+        (
+            xml.replace(
+                "id=\"N1\"",
+                "id=\"N1\" rotation-mode=\"LimitedArticulation\"",
+            ),
+            "AbsolutePartAngle",
+        ),
+        (
+            xml.replace(
+                "x=\"30.0\" y=\"35.0\" z=\"-10.0\"",
+                "x=\"30.0\" y=\"35.0\" z=\"0.0\"",
+            ),
+            "Safe Z above the pick",
+        ),
+        (
+            xml.replace(
+                "safe-zone-low-enabled=\"true\"",
+                "safe-zone-low-enabled=\"false\"",
+            ),
+            "no configured lower Safe Z",
+        ),
+        (
+            xml.replace("x=\"30.0\" y=\"35.0\" z=\"-10.0\"", "x=\"30.0\" y=\"35.0\""),
+            "requires z",
+        ),
+    ] {
+        fs::write(directory.path().join("machine.xml"), input).unwrap();
+        let error = JobRun::preview(&job, directory.path(), 600.0, ALL_OUTPUTS)
+            .err()
+            .unwrap();
+        assert!(format!("{error:#}").contains(message), "{error:#}");
+    }
+}
+
+#[test]
+fn mixed_feeders_route_vacuum_to_the_assigned_nozzle_only() {
+    let (directory, job, xml) = auto_feed_fixture();
+    let path = directory.path().join("machine.xml");
+    let packages = directory.path().join("packages.xml");
+    let original = fs::read_to_string(&packages).unwrap();
+    let (before, after) = original.split_once("<package id=\"R0603\">").unwrap();
+    fs::write(
+        packages,
+        format!(
+            "{before}<package id=\"R0603\">{}",
+            after.replacen("NT1", "NT2", 1)
+        ),
+    )
+    .unwrap();
+    let doc = roxmltree::Document::parse(&xml).unwrap();
+    let by_id = |id: &str| {
+        doc.descendants()
+            .find(|node| node.attribute("id") == Some(id))
+            .unwrap()
+            .range()
+    };
+    let nozzle = xml[by_id("N1")]
+        .replace("N1", "N2")
+        .replace("NT1", "NT2")
+        .replace(">A1<", ">A2<");
+    let tip = xml[by_id("NT1")].replace("NT1", "NT2");
+    let valve = xml[by_id("A1")].replace("A1", "A2");
+    let source = fs::read_to_string("src/test/resources/config/SampleJobTest/machine.xml").unwrap();
+    let source_doc = roxmltree::Document::parse(&source).unwrap();
+    let strip = source_doc
+        .descendants()
+        .find(|node| node.attribute("id") == Some("F2"))
+        .unwrap();
+    let xml = xml
+        .replace(&xml[by_id("F2")], &source[strip.range()])
+        .replace("</nozzles>", &format!("{nozzle}</nozzles>"))
+        .replace("</nozzle-tips>", &format!("{tip}</nozzle-tips>"))
+        .replacen("</actuators>", &format!("{valve}</actuators>"), 1);
+    fs::write(&path, &xml).unwrap();
+    let run = JobRun::preview(&job, directory.path(), 600.0, ALL_OUTPUTS).unwrap();
+    let mut nozzles = std::collections::HashSet::new();
+    for (index, operation) in run.operations().iter().enumerate() {
+        let step = run.step_preview(index).unwrap();
+        match operation {
+            OwnedOperation::Feed { feeder_id, .. } => {
+                assert_eq!(step.events().count(), usize::from(feeder_id != "F2"))
+            }
+            OwnedOperation::Pick {
+                nozzle_id, part_id, ..
+            }
+            | OwnedOperation::Place {
+                nozzle_id, part_id, ..
+            } => {
+                let (nozzle, valve) = if part_id == "R0603-1K" {
+                    ("N2", "A2")
+                } else {
+                    ("N1", "A1")
+                };
+                assert_eq!(nozzle_id, nozzle);
+                assert_eq!(
+                    step.route.unwrap().vacuum.as_ref().unwrap().actuator_id,
+                    valve
+                );
+                nozzles.insert(nozzle);
+            }
+            _ => panic!("unexpected tip change"),
+        }
+    }
+    assert_eq!(nozzles.len(), 2);
+
+    // Distinct IDs can still target the same valve through the same local Index.
+    let alias = VALVE.replace("head-mountable-id=\"A1\"", "head-mountable-id=\"A2\"");
+    fs::write(
+        &path,
+        xml.replace("</driver>", &format!("{alias}</driver>")),
+    )
+    .unwrap();
+    let error = JobRun::preview(&job, directory.path(), 600.0, ALL_OUTPUTS)
+        .err()
+        .expect("two nozzles use the same physical valve command");
+    assert!(
+        format!("{error:#}").contains("identical vacuum commands"),
+        "{error:#}"
+    );
+
+    fs::write(&path, xml.replace(">A2<", ">A1<")).unwrap();
+    let error = JobRun::preview(&job, directory.path(), 600.0, ALL_OUTPUTS)
+        .err()
+        .unwrap();
+    assert!(
+        format!("{error:#}").contains("shared by active nozzles"),
+        "{error:#}"
+    );
+}
+
+#[test]
+fn feeder_only_preflight_reserves_nozzle_outputs_and_rejects_duplicate_ids() {
+    let (directory, job, xml) = pump_fixture();
+    for (input, message) in [
+        (
+            xml.replace("actuator-name=\"Advance\"", "actuator-name=\"A1\""),
+            "both feeder and vacuum valve",
+        ),
+        (
+            xml.replace("actuator-name=\"Advance\"", "actuator-name=\"Supply\""),
+            "both feeder and pump",
+        ),
+        (
+            xml.replace("id=\"IGNORED\"", "id=\"AF1\""),
+            "ambiguous actuator ID",
+        ),
+    ] {
+        fs::write(directory.path().join("machine.xml"), input).unwrap();
+        let error = JobRun::preview(
+            &job,
+            directory.path(),
+            600.0,
+            PreviewOptions {
+                vacuum: false,
+                auto_feed: true,
+            },
+        )
+        .err()
+        .unwrap();
+        assert!(format!("{error:#}").contains(message), "{error:#}");
+    }
 }

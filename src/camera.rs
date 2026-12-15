@@ -1,5 +1,7 @@
 //! Map coordinates from already transformed OpenPnP camera frames into machine units.
 
+pub mod fiducials;
+
 use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
@@ -203,6 +205,7 @@ impl CameraFrame {
 pub struct CameraProfile {
     pub id: String,
     pub name: String,
+    pub looking_down: bool,
     pub transform: Result<crate::camera_image::CameraImageTransform>,
     pub calibration: Result<CameraCalibration>,
 }
@@ -219,6 +222,8 @@ pub fn camera_profiles(machine_xml: impl AsRef<Path>) -> Result<Vec<CameraProfil
                 Ok(CameraProfile {
                     id: id.to_owned(),
                     name: camera.attribute("name").unwrap_or(id).to_owned(),
+                    // AbstractCamera defaults to Down when the attribute is absent.
+                    looking_down: camera.attribute("looking").unwrap_or("Down") == "Down",
                     transform: crate::camera_image::CameraImageTransform::parse(camera),
                     calibration: CameraCalibration::parse(machine, camera),
                 })

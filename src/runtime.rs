@@ -42,6 +42,7 @@ pub enum PreviewEvent<'a> {
     SkipFeed,
     Approach(&'a RoutePoint),
     Contact(&'a RoutePoint),
+    Pump(&'a BooleanActuation),
     Vacuum(&'a BooleanActuation),
     Retract(&'a RoutePoint),
     PostPick(&'a BooleanActuation),
@@ -50,24 +51,30 @@ pub enum PreviewEvent<'a> {
 /// One logical operation with optional preflighted actions in execution order.
 pub struct StepPreview<'a> {
     pub operation: &'a OwnedOperation,
+    /// Complete pick/place geometry. Use events() for the actual preview order:
+    /// a configured feeder may already have performed the pick approach.
     pub route: Option<&'a RoutePreview>,
+    approach: Option<&'a RoutePoint>,
     feeder: Option<&'a auto_feed::Action>,
 }
 
 impl<'a> StepPreview<'a> {
     pub fn events(&self) -> impl Iterator<Item = PreviewEvent<'a>> {
         use auto_feed::Action;
+        let pump = self.route.and_then(|route| route.pump.as_ref());
         [
+            self.approach.map(PreviewEvent::Approach),
             match self.feeder {
-                Some(Action::Feed(action)) => Some(PreviewEvent::Feed(action)),
+                Some(Action::Feed { command, .. }) => Some(PreviewEvent::Feed(command)),
                 Some(Action::Skip) => Some(PreviewEvent::SkipFeed),
                 _ => None,
             },
-            self.route.map(|r| PreviewEvent::Approach(&r.approach)),
             self.route.map(|r| PreviewEvent::Contact(&r.contact)),
+            pump.filter(|action| action.on).map(PreviewEvent::Pump),
             self.route
                 .and_then(|r| r.vacuum.as_ref())
                 .map(PreviewEvent::Vacuum),
+            pump.filter(|action| !action.on).map(PreviewEvent::Pump),
             self.route.map(|r| PreviewEvent::Retract(&r.retract)),
             match self.feeder {
                 Some(Action::PostPick(action)) => Some(PreviewEvent::PostPick(action)),
@@ -128,11 +135,15 @@ impl JobRun {
             vacuum::attach(directory, &plan, &machine, &gcode, &mut routes)?;
         }
         let feeders = if options.auto_feed {
-            auto_feed::plan(directory, &plan, &gcode)?
+            auto_feed::plan(directory, &plan, &gcode, &kinematics, &routes)?
         } else {
             HashMap::new()
         };
-        Ok(Self::from_plan(plan, routes, feeders))
+        let run = Self::from_plan(plan, routes, feeders);
+        if options.vacuum {
+            actuator::check_roles(&run)?;
+        }
+        Ok(run)
     }
 
     fn from_plan(
@@ -185,10 +196,25 @@ impl JobRun {
     }
 
     pub fn step_preview(&self, index: usize) -> Option<StepPreview<'_>> {
+        let operation = self.steps.get(index)?;
+        let route = self.route(index);
+        let feeder = self.feeders.get(&index);
+        let moved = |action: Option<&auto_feed::Action>| match action {
+            Some(auto_feed::Action::Feed { approach_index, .. }) => *approach_index,
+            _ => None,
+        };
+        let approach = if let Some(i) = moved(feeder) {
+            Some(&self.routes[i].approach)
+        } else if index > 0 && moved(self.feeders.get(&(index - 1))).is_some() {
+            None
+        } else {
+            route.map(|point| &point.approach)
+        };
         Some(StepPreview {
-            operation: self.steps.get(index)?,
-            route: self.route(index),
-            feeder: self.feeders.get(&index),
+            operation,
+            route,
+            approach,
+            feeder,
         })
     }
 

@@ -1,4 +1,5 @@
 //! Camera input and processing are serialized on background workers.
+mod fiducials;
 mod frame;
 mod inference;
 
@@ -18,7 +19,9 @@ use frame::{Snapshot, preview, save_png};
 use image::RgbImage;
 use openpnp::{
     camera::{CameraProfile, camera_profiles},
+    camera_image::read_frame,
     capture::{self, CameraDevices},
+    job::JobPlan,
 };
 
 use super::{AMBER, MUTED, TEAL};
@@ -35,6 +38,7 @@ pub(super) struct CameraWindow {
     error: Option<String>,
     preview: Option<Snapshot>,
     vision: inference::Settings,
+    measurements: fiducials::Measurements,
     saved: Option<PathBuf>,
     repeat_at: Option<Instant>,
     interval: Option<u64>,
@@ -48,17 +52,29 @@ struct Pending {
 enum Update {
     Devices(CameraDevices),
     Profiles(PathBuf, Vec<CameraProfile>),
-    Frame(RgbImage, egui::ColorImage),
+    Frame(RgbImage, egui::ColorImage, Option<String>),
     Saved(PathBuf),
     Analysis(inference::Analysis),
 }
 
 impl CameraWindow {
-    pub(super) fn open(&mut self, ctx: &egui::Context) {
+    pub(super) fn open(&mut self) {
         self.visible = true;
-        if self.devices.is_none() && self.pending.is_none() {
-            self.refresh(ctx);
-        }
+    }
+
+    pub(super) fn unexported(&self) -> bool {
+        self.measurements.unexported()
+    }
+
+    pub(super) fn review_measurements(&mut self) {
+        self.repeat_at = None;
+        self.measurements.active = true;
+        self.open();
+    }
+
+    pub(super) fn reset_job(&mut self) {
+        self.close_preview();
+        self.measurements = fiducials::Measurements::default();
     }
 
     fn refresh(&mut self, ctx: &egui::Context) {
@@ -117,7 +133,7 @@ impl CameraWindow {
                 self.profile = Some(0);
                 self.profiles = Some((path, profiles.into_iter().map(Arc::new).collect()));
             }
-            Ok(Update::Frame(frame, image)) => {
+            Ok(Update::Frame(frame, image, source)) => {
                 if self.visible && !discard_frame {
                     let texture =
                         ctx.load_texture("Camera preview", image, egui::TextureOptions::LINEAR);
@@ -125,6 +141,8 @@ impl CameraWindow {
                         frame: Arc::new(frame),
                         texture,
                         analysis: None,
+                        mark: fiducials::MarkInput::default(),
+                        source,
                     });
                 }
                 // Wait after completion, so a slow camera never builds up a backlog.
@@ -176,7 +194,41 @@ impl CameraWindow {
             } else {
                 capture::capture_raw_rgb(&device)?
             };
-            Ok(preview(frame, max_side))
+            Ok(preview(frame, max_side, None))
+        });
+    }
+
+    fn open_image(&mut self, ctx: &egui::Context, raw: bool) {
+        let Some(path) = rfd::FileDialog::new()
+            .set_title(if raw {
+                "Open raw camera image"
+            } else {
+                "Open prepared camera image"
+            })
+            .add_filter("Camera image", &["png", "jpg", "jpeg"])
+            .pick_file()
+        else {
+            return;
+        };
+        let profile = self.selected().cloned();
+        let max_side = ctx.input(|i| i.max_texture_side.min(1600) as u32);
+        self.preview = None;
+        self.start(ctx, "Opening image…", move || {
+            let transform = if raw {
+                profile
+                    .as_ref()
+                    .map(|p| p.transform.as_ref().map_err(|e| anyhow::anyhow!("{e:#}")))
+                    .transpose()?
+            } else {
+                None
+            };
+            let frame = read_frame(&path, transform)?;
+            let kind = if raw { "Raw input" } else { "Prepared input" };
+            Ok(preview(
+                frame,
+                max_side,
+                Some(format!("{kind} · {}", path.display())),
+            ))
         });
     }
 
@@ -200,7 +252,32 @@ impl CameraWindow {
 
     fn inputs(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            if ui.button("Refresh").clicked() {
+            ui.menu_button("Open image", |ui| {
+                if ui
+                    .button("Raw image…")
+                    .on_hover_text("Apply the selected camera transforms")
+                    .clicked()
+                {
+                    ui.close_menu();
+                    self.open_image(ui.ctx(), true);
+                }
+                if ui
+                    .button("Prepared image…")
+                    .on_hover_text("Read pixels as saved without applying transforms")
+                    .clicked()
+                {
+                    ui.close_menu();
+                    self.open_image(ui.ctx(), false);
+                }
+            });
+            if ui
+                .button(if self.devices.is_some() {
+                    "Refresh"
+                } else {
+                    "Find cameras"
+                })
+                .clicked()
+            {
                 self.refresh(ui.ctx());
             }
             if let Some(list) = &self.devices {
@@ -399,7 +476,7 @@ impl CameraWindow {
         }
     }
 
-    pub(super) fn show(&mut self, ctx: &egui::Context) {
+    pub(super) fn show(&mut self, ctx: &egui::Context, job: Option<&JobPlan>) {
         self.poll(ctx);
         if !self.visible {
             return;
@@ -407,7 +484,7 @@ impl CameraWindow {
         let mut open = true;
         let result = egui::Window::new("Camera preview")
             .open(&mut open)
-            .default_size([600.0, 480.0])
+            .default_size([680.0, 580.0])
             .min_size([440.0, 340.0])
             .show(ctx, |ui| {
                 ui.add_enabled_ui(self.pending.is_none() && self.repeat_at.is_none(), |ui| {
@@ -415,8 +492,34 @@ impl CameraWindow {
                 });
                 let scale = self.scale(ui);
                 self.actions(ui);
+                if let Some(source) = self.preview.as_ref().and_then(|p| p.source.as_ref()) {
+                    ui.add(egui::Label::new(source).truncate())
+                        .on_hover_text(source);
+                }
+                let down = self.selected().is_some_and(|p| p.looking_down);
+                let mut marking = false;
                 if self.repeat_at.is_none() {
-                    self.vision(ui, scale);
+                    if let Some(job) = job {
+                        ui.add_enabled_ui(self.pending.is_none(), |ui| {
+                            ui.checkbox(&mut self.measurements.active, "Measure job fiducials");
+                            if self.measurements.active {
+                                self.measurements.controls(
+                                    ui,
+                                    job,
+                                    self.preview.as_mut(),
+                                    scale,
+                                    down,
+                                );
+                                marking = down
+                                    && scale.is_some()
+                                    && self.pending.is_none()
+                                    && !job.fiducials.is_empty();
+                            }
+                        });
+                    }
+                    if !self.measurements.active {
+                        self.vision(ui, scale);
+                    }
                 }
                 if let Some(error) = &self.error {
                     egui::ScrollArea::vertical()
@@ -436,11 +539,11 @@ impl CameraWindow {
                     .pending
                     .as_ref()
                     .map(|p| p.label)
-                    .unwrap_or("Select a video input and click Capture");
+                    .unwrap_or("Open an image or find a camera and click Capture");
                 if self.preview.is_some() && self.pending.is_some() {
                     ui.colored_label(MUTED, label);
                 }
-                frame::show(ui, self.preview.as_ref(), scale, label);
+                frame::show(ui, self.preview.as_mut(), marking, scale, label);
             });
         self.visible = open;
         if !open
@@ -483,8 +586,10 @@ mod tests {
             ..Default::default()
         };
         window.close_preview();
-        window.open(&ctx);
-        sender.send(Ok(preview(RgbImage::new(1, 1), 10))).unwrap();
+        window.open();
+        sender
+            .send(Ok(preview(RgbImage::new(1, 1), 10, None)))
+            .unwrap();
         window.poll(&ctx);
         assert!(window.pending.is_none());
         assert!(window.preview.is_none());
@@ -507,8 +612,10 @@ mod tests {
         };
         window.repeat(&ctx);
         assert_eq!(window.pending.as_ref().unwrap().label, "Test");
-        sender.send(Ok(preview(RgbImage::new(1, 1), 10))).unwrap();
-        let _ = ctx.run(Default::default(), |ctx| window.show(ctx));
+        sender
+            .send(Ok(preview(RgbImage::new(1, 1), 10, None)))
+            .unwrap();
+        let _ = ctx.run(Default::default(), |ctx| window.show(ctx, None));
         assert!(window.pending.is_none());
         assert!(window.repeat_at.unwrap() >= now + Duration::from_secs(5));
         let mut input = egui::RawInput::default();
@@ -517,7 +624,7 @@ mod tests {
             .get_mut(&egui::ViewportId::ROOT)
             .unwrap()
             .minimized = Some(true);
-        let _ = ctx.run(input, |ctx| window.show(ctx));
+        let _ = ctx.run(input, |ctx| window.show(ctx, None));
         assert!(window.repeat_at.is_none());
     }
 
@@ -568,7 +675,7 @@ mod tests {
                 }],
             }))
         });
-        let _ = ctx.run(Default::default(), |ctx| window.show(ctx));
+        let _ = ctx.run(Default::default(), |ctx| window.show(ctx, None));
         assert!(window.pending.is_some());
         go.send(()).unwrap();
         let finish = |window: &mut CameraWindow| {
@@ -576,13 +683,13 @@ mod tests {
             while window.pending.is_some() {
                 assert!(start.elapsed() < Duration::from_secs(3));
                 thread::sleep(Duration::from_millis(5));
-                let _ = ctx.run(Default::default(), |ctx| window.show(ctx));
+                let _ = ctx.run(Default::default(), |ctx| window.show(ctx, None));
             }
         };
         finish(&mut window);
         assert_eq!(window.device, "/dev/video0");
         window.start(&ctx, "Test preview", || {
-            Ok(preview(RgbImage::new(40, 20), 100))
+            Ok(preview(RgbImage::new(40, 20), 100, None))
         });
         finish(&mut window);
         assert_eq!(window.preview.as_ref().unwrap().texture.size(), [40, 20]);

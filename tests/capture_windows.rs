@@ -25,19 +25,25 @@ fn main() -> anyhow::Result<()> {
                 .any(|p| p == ["-i", "video=USB Camera (Top)"])
         );
         assert!(args.windows(2).any(|p| p == ["-frames:v", "1"]));
-        RgbImage::from_pixel(8, 6, Rgb([80, 40, 20])).save(args.last().unwrap())?;
+        fs::copy(
+            env::var_os("MOCK_CAPTURE_FRAME").unwrap(),
+            args.last().unwrap(),
+        )?;
         return Ok(());
     }
 
     // Windows searches the application directory before PATH. Keep both
     // executables together so the test cannot open an installed FFmpeg.
     let dir = tempfile::tempdir()?;
+    let raw = dir.path().join("Prüfbild oben.png");
+    RgbImage::from_pixel(8, 6, Rgb([80, 40, 20])).save(&raw)?;
     let cli = dir.path().join("openpnp.exe");
     fs::copy(env!("CARGO_BIN_EXE_openpnp"), &cli)?;
     fs::copy(exe, dir.path().join("ffmpeg.exe"))?;
     let run = |args: &[&str]| {
         Command::new(&cli)
             .env("PATH", dir.path())
+            .env("MOCK_CAPTURE_FRAME", &raw)
             .args(args)
             .output()
     };
@@ -74,5 +80,29 @@ fn main() -> anyhow::Result<()> {
     assert!(!failed.status.success());
     assert!(failed.stdout.is_empty());
     assert!(String::from_utf8_lossy(&failed.stderr).contains("Camera in use"));
+
+    // Redirect stdout to a native file handle, bypassing shell text conversion.
+    let prepared = dir.path().join("prepared.png");
+    let transform = || {
+        Command::new(&cli)
+            .arg("camera-frame")
+            .arg(&raw)
+            .args([
+                "--machine",
+                "tests/fixtures/image-camera.xml",
+                "--camera",
+                "crop",
+            ])
+            .stdout(fs::File::create(&prepared)?)
+            .output()
+    };
+    success(transform()?)?;
+    assert_eq!(fs::read(&prepared)?, png);
+
+    fs::write(&raw, b"invalid image")?;
+    let failed = transform()?;
+    assert!(!failed.status.success());
+    assert_eq!(fs::metadata(&prepared)?.len(), 0);
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("Prüfbild oben.png"));
     Ok(())
 }

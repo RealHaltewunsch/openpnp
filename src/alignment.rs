@@ -19,11 +19,30 @@ pub struct FiducialMeasurement {
 }
 
 pub fn read_measurements(reader: impl Read) -> Result<Vec<FiducialMeasurement>> {
+    // IDs come from XML attributes and may contain meaningful spaces. Only
+    // trim headers and coordinates until the job's actual IDs are available.
+    #[derive(Deserialize)]
+    struct Row {
+        holder_id: String,
+        fiducial_id: String,
+        x_mm: String,
+        y_mm: String,
+    }
+
     csv::ReaderBuilder::new()
-        .trim(csv::Trim::All)
+        .trim(csv::Trim::Headers)
         .from_reader(reader)
-        .deserialize()
-        .collect::<Result<Vec<_>, _>>()
+        .deserialize::<Row>()
+        .map(|row| {
+            let row = row?;
+            Ok(FiducialMeasurement {
+                holder_id: row.holder_id,
+                fiducial_id: row.fiducial_id,
+                x_mm: row.x_mm.trim().parse().context("invalid x_mm")?,
+                y_mm: row.y_mm.trim().parse().context("invalid y_mm")?,
+            })
+        })
+        .collect::<Result<Vec<_>>>()
         .context("reading fiducial measurements")
 }
 
@@ -54,7 +73,14 @@ impl Alignment {
         let mut measured_ids = HashSet::new();
         let mut by_holder: BTreeMap<_, Vec<_>> = BTreeMap::new();
         for measured in measurements {
-            let id = (measured.holder_id.as_str(), measured.fiducial_id.as_str());
+            let raw = (measured.holder_id.as_str(), measured.fiducial_id.as_str());
+            // Prefer a literal match. Retain the previous tolerance for padded
+            // values in hand-edited files, including duplicate detection.
+            let id = if nominal.contains_key(&raw) {
+                raw
+            } else {
+                (raw.0.trim(), raw.1.trim())
+            };
             ensure!(
                 measured_ids.insert(id),
                 "duplicate measurement {} on {}",
