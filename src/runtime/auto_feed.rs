@@ -134,12 +134,8 @@ fn checked_approach(
 ) -> Result<usize> {
     let nozzle = unique(head, "nozzles", "id", nozzle_id)?;
     ensure!(
-        nozzle.attribute("class") == Some("org.openpnp.machine.reference.ReferenceNozzle")
-            && matches!(
-                nozzle.attribute("rotation-mode"),
-                None | Some("AbsolutePartAngle")
-            ),
-        "move-before-feed requires a ReferenceNozzle with AbsolutePartAngle"
+        nozzle.attribute("class") == Some("org.openpnp.machine.reference.ReferenceNozzle"),
+        "move-before-feed requires a ReferenceNozzle"
     );
     let index = routes
         .binary_search_by_key(&pick_index, |route| route.operation_index)
@@ -169,11 +165,13 @@ fn checked_approach(
         );
     }
     let actual = kinematics.nozzle_pose_from_raw(nozzle_id, axes)?;
+    // The job processor prepares the rotation mode before calling feed.
+    let expected_rotation = expected.rotation_deg - route.rotation_offset_deg;
     ensure!(
         (actual.x_mm - expected.x_mm).abs() < 1e-6
             && (actual.y_mm - expected.y_mm).abs() < 1e-6
             && (actual.z_mm - expected.z_mm).abs() < 1e-6
-            && (actual.rotation_deg - expected.rotation_deg).abs() < 1e-6,
+            && (actual.rotation_deg - expected_rotation).abs() < 1e-6,
         "move-before-feed controller axes do not reproduce the requested pose"
     );
     Ok(index)

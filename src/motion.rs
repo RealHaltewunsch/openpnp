@@ -113,6 +113,7 @@ struct NozzleMount {
     axes: [Option<String>; 4],
     offsets: Pose,
     dynamic_safe_z: bool,
+    rotation_mode: String,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -160,6 +161,10 @@ impl Kinematics {
                         }),
                         offsets: xml::location(node, "head-offsets")?,
                         dynamic_safe_z: xml::bool_attr(node, "enable-dynamic-safe-z", false)?,
+                        rotation_mode: node
+                            .attribute("rotation-mode")
+                            .unwrap_or("AbsolutePartAngle")
+                            .to_owned(),
                     };
                     ensure!(
                         nozzles.insert(id.to_owned(), nozzle).is_none(),
@@ -169,6 +174,20 @@ impl Kinematics {
             }
             Ok(Self { axes, nozzles })
         })
+    }
+
+    pub(crate) fn uses_placement_angle(&self, nozzle_id: &str) -> Result<bool> {
+        let mount = self
+            .nozzles
+            .get(nozzle_id)
+            .with_context(|| format!("unknown nozzle {nozzle_id:?}"))?;
+        match mount.rotation_mode.as_str() {
+            "AbsolutePartAngle" => Ok(false),
+            "PlacementAngle" => Ok(true),
+            mode => bail!(
+                "unsupported nozzle rotation mode {mode:?} for {nozzle_id} in offline motion preview"
+            ),
+        }
     }
 
     /// Convert a nozzle pose using saved static head offsets and check configured

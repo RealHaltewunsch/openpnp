@@ -649,6 +649,209 @@ fn pre_feed_fixture() -> (tempfile::TempDir, JobPlan, String) {
     (directory, job, xml)
 }
 
+fn rotation_fixture() -> (tempfile::TempDir, JobPlan, String) {
+    use openpnp::alignment::{Alignment, FiducialMeasurement};
+
+    let (directory, mut job, xml) = pre_feed_fixture();
+    let holder = job.pending().next().unwrap().board_id.clone();
+    job.placements.retain(|placement| {
+        placement.board_id == holder && placement.enabled && !placement.already_placed
+    });
+    job.placements.sort_by_key(|placement| placement.rank);
+    job.placements.truncate(2);
+    job.placements[0].pose.rotation_deg = 0.0;
+    job.placements[1].pose.rotation_deg = 30.0;
+    let measurements: Vec<_> = job
+        .fiducials
+        .iter()
+        .filter(|mark| mark.holder_id == holder)
+        .map(|mark| FiducialMeasurement {
+            holder_id: mark.holder_id.clone(),
+            fiducial_id: mark.fiducial_id.clone(),
+            x_mm: 100.0 - mark.pose.y_mm,
+            y_mm: mark.pose.x_mm,
+        })
+        .collect();
+    let aligned = Alignment::fit(&job, &measurements)
+        .unwrap()
+        .apply(job)
+        .unwrap();
+    assert_angle(aligned.placements[0].pose.rotation_deg, 90.0);
+    assert_angle(aligned.placements[1].pose.rotation_deg, 120.0);
+    (directory, aligned, xml)
+}
+
+fn assert_angle(angle: f64, expected: f64) {
+    assert!(
+        (angle - expected).abs() < 1e-8,
+        "expected {expected}°, got {angle}°"
+    );
+}
+
+fn assert_gcode_angle(point: &openpnp::routes::RoutePoint, expected: f64) {
+    let command = &point.driver_commands[0].commands[0];
+    let angle = command
+        .split_whitespace()
+        .find_map(|word| word.strip_prefix('C'))
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_angle(angle, expected);
+}
+
+#[test]
+fn placement_angle_uses_each_aligned_place_angle_until_release() {
+    use openpnp::{geometry::Pose, runtime::PreviewEvent::*};
+
+    let (directory, job, xml) = rotation_fixture();
+    let xml = xml.replace("move-before-feed=\"true\" ", "");
+    let machine_path = directory.path().join("machine.xml");
+    for mode in ["PlacementAngle", "AbsolutePartAngle"] {
+        fs::write(
+            &machine_path,
+            xml.replace("id=\"N1\"", &format!("id=\"N1\" rotation-mode=\"{mode}\"")),
+        )
+        .unwrap();
+        let run = JobRun::preview(&job, directory.path(), 600.0, ALL_OUTPUTS).unwrap();
+        let mut places = 0;
+        for (index, operation) in run.operations().iter().enumerate() {
+            let OwnedOperation::Place { nominal_pose, .. } = operation else {
+                continue;
+            };
+            assert_eq!(*nominal_pose, job.placements[places].pose);
+            let pick = run.step_preview(index - 1).unwrap();
+            let pick_pose = Pose {
+                x_mm: 30.0,
+                y_mm: 35.0,
+                z_mm: -10.0,
+                rotation_deg: 37.5,
+            };
+            assert!(
+                matches!(pick.operation, OwnedOperation::Pick { nominal_pose: Some(pose), .. } if *pose == pick_pose)
+            );
+            let pick_events: Vec<_> = pick.events().collect();
+            let [
+                Approach(pick_approach),
+                Contact(pick_contact),
+                Vacuum(on),
+                Retract(pick_retract),
+                PostPick(_),
+            ] = pick_events.as_slice()
+            else {
+                panic!("unexpected pick events {pick_events:?}");
+            };
+            assert!(on.on);
+            assert_eq!(pick_contact.nozzle_pose, pick_pose);
+            let release_angle = if mode == "PlacementAngle" {
+                0.0
+            } else {
+                nominal_pose.rotation_deg
+            };
+            let pick_angle = 37.5 - (nominal_pose.rotation_deg - release_angle);
+            for point in [pick_approach, pick_contact, pick_retract] {
+                assert_gcode_angle(point, pick_angle);
+            }
+
+            let place = run.step_preview(index).unwrap();
+            let place_events: Vec<_> = place.events().collect();
+            let [
+                Approach(place_approach),
+                Contact(place_contact),
+                Vacuum(off),
+                Retract(place_retract),
+            ] = place_events.as_slice()
+            else {
+                panic!("unexpected place events {place_events:?}");
+            };
+            assert!(!off.on);
+            assert_angle(
+                place_contact.nozzle_pose.rotation_deg,
+                nominal_pose.rotation_deg,
+            );
+            assert_angle(place_retract.nozzle_pose.rotation_deg, release_angle);
+            for point in [place_approach, place_contact, place_retract] {
+                assert_gcode_angle(point, release_angle);
+            }
+            places += 1;
+        }
+        assert_eq!(places, 2);
+    }
+}
+
+#[test]
+fn move_before_feed_keeps_the_placement_angle_pick_compensation() {
+    use openpnp::runtime::PreviewEvent::*;
+
+    let (directory, job, xml) = rotation_fixture();
+    let xml = xml.replace("id=\"N1\"", "id=\"N1\" rotation-mode=\"PlacementAngle\"");
+    for mode in ["Normal", "SkipNext", "Disable"] {
+        fs::write(
+            directory.path().join("machine.xml"),
+            xml.replace(
+                "feed-options=\"Normal\"",
+                &format!("feed-options=\"{mode}\""),
+            ),
+        )
+        .unwrap();
+        let run = JobRun::preview(&job, directory.path(), 600.0, ALL_OUTPUTS).unwrap();
+        let mut used = std::collections::HashSet::new();
+        let mut count = 0;
+        for (index, operation) in run.operations().iter().enumerate() {
+            let OwnedOperation::Feed { feeder_id, .. } = operation else {
+                continue;
+            };
+            let feed = run.step_preview(index).unwrap();
+            let pick = run.step_preview(index + 1).unwrap();
+            let feed_events: Vec<_> = feed.events().collect();
+            let pick_events: Vec<_> = pick.events().collect();
+            let skip = mode == "Disable" || (mode == "SkipNext" && used.insert(feeder_id));
+            let (approach, contact) = match (skip, feed_events.as_slice(), pick_events.as_slice()) {
+                (
+                    false,
+                    [Approach(a), Feed(_)],
+                    [Contact(c), Vacuum(_), Retract(_), PostPick(_)],
+                )
+                | (
+                    true,
+                    [SkipFeed],
+                    [Approach(a), Contact(c), Vacuum(_), Retract(_), PostPick(_)],
+                ) => (a, c),
+                _ => panic!("unexpected feed {feed_events:?} or pick {pick_events:?}"),
+            };
+            assert_eq!(approach.nozzle_pose.rotation_deg, 37.5);
+            assert_eq!(approach.nozzle_pose.z_mm, 0.0);
+            assert_eq!(contact.nozzle_pose.z_mm, -10.0);
+            let pick_angle = 37.5 - job.placements[count].pose.rotation_deg;
+            assert_gcode_angle(approach, pick_angle);
+            assert_gcode_angle(contact, pick_angle);
+            count += 1;
+        }
+        assert_eq!(count, 2);
+    }
+}
+
+#[test]
+fn preview_rejects_unimplemented_nozzle_rotation_modes() {
+    let (directory, job, xml) = pre_feed_fixture();
+    for mode in ["MinimalRotation", "LimitedArticulation"] {
+        fs::write(
+            directory.path().join("machine.xml"),
+            xml.replace("id=\"N1\"", &format!("id=\"N1\" rotation-mode=\"{mode}\"")),
+        )
+        .unwrap();
+        let error = JobRun::preview(&job, directory.path(), 600.0, PreviewOptions::default())
+            .err()
+            .expect("an unimplemented nozzle rotation mode was accepted");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("unsupported nozzle rotation mode"),
+            "{message}"
+        );
+        assert!(message.contains(mode), "{message}");
+        assert!(message.contains("N1"), "{message}");
+    }
+}
+
 #[test]
 fn move_before_feed_transfers_one_checked_approach_only_for_active_feeds() {
     use openpnp::{geometry::Pose, runtime::PreviewEvent::*};
@@ -707,13 +910,6 @@ fn move_before_feed_rejects_unsupported_or_unverifiable_approaches() {
     for (input, message) in [
         (
             xml.replace(
-                "id=\"N1\"",
-                "id=\"N1\" rotation-mode=\"LimitedArticulation\"",
-            ),
-            "AbsolutePartAngle",
-        ),
-        (
-            xml.replace(
                 "x=\"30.0\" y=\"35.0\" z=\"-10.0\"",
                 "x=\"30.0\" y=\"35.0\" z=\"0.0\"",
             ),
@@ -739,10 +935,8 @@ fn move_before_feed_rejects_unsupported_or_unverifiable_approaches() {
     }
 }
 
-#[test]
-fn mixed_feeders_route_vacuum_to_the_assigned_nozzle_only() {
+fn two_nozzle_fixture() -> (tempfile::TempDir, JobPlan, String) {
     let (directory, job, xml) = auto_feed_fixture();
-    let path = directory.path().join("machine.xml");
     let packages = directory.path().join("packages.xml");
     let original = fs::read_to_string(&packages).unwrap();
     let (before, after) = original.split_once("<package id=\"R0603\">").unwrap();
@@ -778,6 +972,72 @@ fn mixed_feeders_route_vacuum_to_the_assigned_nozzle_only() {
         .replace("</nozzles>", &format!("{nozzle}</nozzles>"))
         .replace("</nozzle-tips>", &format!("{tip}</nozzle-tips>"))
         .replacen("</actuators>", &format!("{valve}</actuators>"), 1);
+    (directory, job, xml)
+}
+
+#[test]
+fn placement_angle_pairs_interleaved_picks_by_nozzle() {
+    use openpnp::{geometry::Pose, simulation::Simulation};
+
+    let (directory, _, xml) = two_nozzle_fixture();
+    let path = directory.path().join("machine.xml");
+    let xml = xml.replace(
+        "class=\"org.openpnp.machine.reference.ReferenceNozzle\"",
+        "class=\"org.openpnp.machine.reference.ReferenceNozzle\" rotation-mode=\"PlacementAngle\"",
+    );
+    fs::write(&path, xml).unwrap();
+    let machine = MachineConfiguration::load(directory.path()).unwrap();
+    let kinematics = Kinematics::load(&path).unwrap();
+    let gcode = GcodeConfiguration::load(&path).unwrap();
+    let pose = Pose {
+        x_mm: 30.0,
+        y_mm: 35.0,
+        z_mm: -10.0,
+        rotation_deg: 37.5,
+    };
+    let pick = |nozzle_id, feeder_id, part_id| Operation::Pick {
+        nozzle_id,
+        feeder_id,
+        part_id,
+        nominal_pose: Some(pose),
+    };
+    let place = |nozzle_id, placement_id, part_id, rotation_deg| Operation::Place {
+        nozzle_id,
+        board_id: "board",
+        placement_id,
+        part_id,
+        nominal_pose: Pose {
+            rotation_deg,
+            ..pose
+        },
+    };
+    let simulation = Simulation {
+        placements: 2,
+        tip_changes: 0,
+        operations: vec![
+            pick("N1", "F5", "R0805-1K"),
+            pick("N2", "F2", "R0603-1K"),
+            place("N2", "R2", "R0603-1K", -30.0),
+            place("N1", "R1", "R0805-1K", 90.0),
+        ],
+    };
+    let routes = preview_routes(&simulation, &machine, &kinematics, Some((&gcode, 600.0))).unwrap();
+    assert_eq!(routes.len(), 4);
+    for (route, (nozzle, expected)) in
+        routes
+            .iter()
+            .zip([("N1", -52.5), ("N2", 67.5), ("N2", 0.0), ("N1", 0.0)])
+    {
+        assert_eq!(route.nozzle_id, nozzle);
+        assert_gcode_angle(&route.contact, expected);
+        assert_gcode_angle(&route.retract, expected);
+    }
+}
+
+#[test]
+fn mixed_feeders_route_vacuum_to_the_assigned_nozzle_only() {
+    let (directory, job, xml) = two_nozzle_fixture();
+    let path = directory.path().join("machine.xml");
     fs::write(&path, &xml).unwrap();
     let run = JobRun::preview(&job, directory.path(), 600.0, ALL_OUTPUTS).unwrap();
     let mut nozzles = std::collections::HashSet::new();

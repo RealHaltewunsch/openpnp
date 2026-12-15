@@ -1,6 +1,8 @@
 //! Offline motion verification for the pick and place points in a simulated job.
 
-use anyhow::{Context, Result};
+use std::collections::HashMap;
+
+use anyhow::{Context, Result, ensure};
 use serde::Serialize;
 
 use crate::{
@@ -22,6 +24,8 @@ pub struct RoutePreview {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pump: Option<BooleanActuation>,
     pub retract: RoutePoint,
+    #[serde(skip)]
+    pub(crate) rotation_offset_deg: f64,
 }
 
 /// A mock-only actuator transition followed by an optional dwell.
@@ -36,6 +40,7 @@ pub struct BooleanActuation {
 
 #[derive(Debug, Serialize)]
 pub struct RoutePoint {
+    /// Nozzle pose in the rotation frame active at this point in the route.
     pub nozzle_pose: Pose,
     pub axes: Vec<AxisCoordinate>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -50,6 +55,7 @@ pub fn preview_routes(
     kinematics: &Kinematics,
     gcode: Option<(&GcodeConfiguration, f64)>,
 ) -> Result<Vec<RoutePreview>> {
+    let offsets = placement_angle_offsets(simulation, kinematics)?;
     simulation
         .operations
         .iter()
@@ -91,8 +97,24 @@ pub fn preview_routes(
                     kinematics.traverse_z(nozzle, if placing { height } else { 0.0 })?;
                 let retract_z =
                     kinematics.traverse_z(nozzle, if placing { 0.0 } else { height })?;
-                let point = |nozzle_pose| -> Result<_> {
-                    let axes = kinematics.raw_from_nozzle(nozzle, nozzle_pose)?;
+                let rotation_offset_deg = offsets.get(&index).copied().unwrap_or_default();
+                let mut retract = Pose {
+                    z_mm: retract_z,
+                    ..contact
+                };
+                let mut retract_offset = rotation_offset_deg;
+                if placing {
+                    // Release clears the offset. The Safe Z move starts at the
+                    // current physical angle in the newly unloaded frame.
+                    retract.rotation_deg -= rotation_offset_deg;
+                    retract_offset = 0.0;
+                }
+                let point = |nozzle_pose: Pose, offset| -> Result<_> {
+                    let physical_pose = Pose {
+                        rotation_deg: nozzle_pose.rotation_deg - offset,
+                        ..nozzle_pose
+                    };
+                    let axes = kinematics.raw_from_nozzle(nozzle, physical_pose)?;
                     let driver_commands = gcode
                         .map(|(config, rate)| config.preview_absolute_move(nozzle, &axes, rate))
                         .transpose()?
@@ -106,17 +128,18 @@ pub fn preview_routes(
                 Ok(RoutePreview {
                     operation_index: index,
                     nozzle_id: nozzle.to_owned(),
-                    approach: point(Pose {
-                        z_mm: approach_z,
-                        ..contact
-                    })?,
-                    contact: point(contact)?,
+                    approach: point(
+                        Pose {
+                            z_mm: approach_z,
+                            ..contact
+                        },
+                        rotation_offset_deg,
+                    )?,
+                    contact: point(contact, rotation_offset_deg)?,
                     vacuum: None,
                     pump: None,
-                    retract: point(Pose {
-                        z_mm: retract_z,
-                        ..contact
-                    })?,
+                    retract: point(retract, retract_offset)?,
+                    rotation_offset_deg,
                 })
             };
             preview().with_context(|| {
@@ -127,4 +150,46 @@ pub fn preview_routes(
             })
         })
         .collect()
+}
+
+fn placement_angle_offsets(
+    simulation: &Simulation<'_>,
+    kinematics: &Kinematics,
+) -> Result<HashMap<usize, f64>> {
+    let mut pending = HashMap::new();
+    let mut offsets = HashMap::new();
+    for (index, operation) in simulation.operations.iter().enumerate() {
+        match operation {
+            Operation::Pick {
+                nozzle_id, part_id, ..
+            } if kinematics.uses_placement_angle(nozzle_id)? => {
+                ensure!(
+                    pending.insert(*nozzle_id, (index, *part_id)).is_none(),
+                    "PlacementAngle nozzle {nozzle_id} picked again before placing"
+                );
+            }
+            Operation::Place {
+                nozzle_id,
+                part_id,
+                nominal_pose,
+                ..
+            } if kinematics.uses_placement_angle(nozzle_id)? => {
+                let (pick, picked_part) = pending.remove(nozzle_id).with_context(|| {
+                    format!("PlacementAngle nozzle {nozzle_id} placed without a pick")
+                })?;
+                ensure!(
+                    picked_part == *part_id,
+                    "PlacementAngle part mismatch on {nozzle_id}: picked {picked_part}, placing {part_id}"
+                );
+                // The simulated placement already incorporates board alignment.
+                offsets.insert(pick, nominal_pose.rotation_deg);
+                offsets.insert(index, nominal_pose.rotation_deg);
+            }
+            _ => {}
+        }
+    }
+    if let Some(nozzle_id) = pending.keys().next() {
+        anyhow::bail!("PlacementAngle nozzle {nozzle_id} picked without a matching place");
+    }
+    Ok(offsets)
 }
