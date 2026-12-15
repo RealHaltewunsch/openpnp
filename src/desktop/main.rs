@@ -8,15 +8,15 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use anyhow::Context;
 use eframe::egui::{self, Color32, RichText};
 use openpnp::{
+    alignment::{Alignment, read_measurements},
     geometry::Side,
     job::{
         JobPlan, PlacementStateChange, PlacementTarget, load_job, write_edited_job,
         write_simulated_job,
     },
-    machine::MachineConfiguration,
-    runtime::JobRun,
 };
 
 use playback::Playback;
@@ -191,7 +191,7 @@ impl Desktop {
             .map(|error| format!("Exporting {}\n{error:#}", output.display()));
     }
 
-    fn simulate_job(&mut self) {
+    fn simulate_job(&mut self, with_measurements: bool) {
         let Some((_, job)) = &self.job else { return };
         let Some(directory) = rfd::FileDialog::new()
             .set_title("Select an OpenPnP configuration folder")
@@ -199,9 +199,30 @@ impl Desktop {
         else {
             return;
         };
-        let result = MachineConfiguration::load(&directory)
-            .and_then(|config| JobRun::new(job, &config))
-            .map(|run| Playback::new(run, directory));
+        let measurements = if with_measurements {
+            let Some(path) = rfd::FileDialog::new()
+                .set_title("Select the fiducial measurements CSV")
+                .add_filter("CSV", &["csv"])
+                .pick_file()
+            else {
+                return;
+            };
+            Some(path)
+        } else {
+            None
+        };
+        let result = (|| {
+            let job = if let Some(path) = &measurements {
+                let reader = std::fs::File::open(path)
+                    .with_context(|| format!("opening {}", path.display()))?;
+                Alignment::fit(job, &read_measurements(reader)?)
+                    .with_context(|| format!("fitting fiducials from {}", path.display()))?
+                    .apply(job.clone())?
+            } else {
+                job.clone()
+            };
+            Playback::new(job, directory, measurements)
+        })();
         match result {
             Ok(report) => {
                 self.simulation = Some(report);
@@ -280,7 +301,7 @@ impl Desktop {
     }
 
     fn show_simulation(&mut self, ctx: &egui::Context) {
-        let (Some(report), Some((_, job))) = (&mut self.simulation, &self.job) else {
+        let Some(report) = &mut self.simulation else {
             return;
         };
         let mut open = true;
@@ -293,7 +314,7 @@ impl Desktop {
                     .on_disabled_hover_text("Pause after at least one completed placement.")
                     .on_hover_text("Save staged edits and simulated placements in a new job. Feeder and nozzle state are excluded.")
                     .clicked();
-                if let Err(error) = report.show(ui, job) {
+                if let Err(error) = report.show(ui) {
                     self.error = Some(format!("Offline simulation\n{error:#}"));
                 }
             });
@@ -397,7 +418,17 @@ impl eframe::App for Desktop {
                             .clicked()
                         {
                             ui.close_menu();
-                            self.simulate_job();
+                            self.simulate_job(false);
+                        }
+                        if ui
+                            .add_enabled(
+                                self.job.is_some(),
+                                egui::Button::new("Simulate with measured fiducials…"),
+                            )
+                            .clicked()
+                        {
+                            ui.close_menu();
+                            self.simulate_job(true);
                         }
                     });
                     if ui.button("Camera…").clicked() {
@@ -617,6 +648,7 @@ fn placement_color(row: &PlacementTarget) -> Color32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use openpnp::{machine::MachineConfiguration, runtime::JobRun};
 
     #[test]
     fn simulated_copy_restarts_with_remaining_placements_and_preserves_source() {
@@ -637,14 +669,10 @@ mod tests {
                 placed: false,
             },
         );
-        let config = MachineConfiguration::load(fixtures).unwrap();
         let job = &desktop.job.as_ref().unwrap().1;
         assert!(!job.simulated);
         assert_eq!(job.pending().count(), 95);
-        desktop.simulation = Some(Playback::new(
-            JobRun::new(job, &config).unwrap(),
-            fixtures.to_owned(),
-        ));
+        desktop.simulation = Some(Playback::new(job.clone(), fixtures.to_owned(), None).unwrap());
         let output = dir.path().join("offline-simulated.job.xml");
         assert!(desktop.export_simulation(&output).is_err());
         let playback = desktop.simulation.as_mut().unwrap();
@@ -662,6 +690,7 @@ mod tests {
         let copy = load_job(output).unwrap();
         assert!(copy.simulated);
         assert!(!copy.placements[0].enabled);
+        let config = MachineConfiguration::load(fixtures).unwrap();
         let restarted = JobRun::new(&copy, &config).unwrap();
         assert_eq!(restarted.total_placements(), 94);
     }

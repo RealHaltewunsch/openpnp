@@ -452,3 +452,78 @@ fn cli_reports_ordered_offline_events_and_no_partial_plan_on_error() {
     assert!(failed.stdout.is_empty());
     assert!(String::from_utf8_lossy(&failed.stderr).contains("Missing"));
 }
+
+#[test]
+fn cli_aligns_placements_and_motion_from_measured_fiducials() {
+    let (directory, job) = fixture();
+    let holder = &job.pending().next().unwrap().board_id;
+    let measurements = directory.path().join("measurements.csv");
+    let mut csv = csv::Writer::from_path(&measurements).unwrap();
+    csv.write_record(["holder_id", "fiducial_id", "x_mm", "y_mm"])
+        .unwrap();
+    for mark in job
+        .fiducials
+        .iter()
+        .filter(|mark| &mark.holder_id == holder)
+    {
+        csv.write_record([
+            holder,
+            &mark.fiducial_id,
+            &(mark.pose.x_mm + 1.0).to_string(),
+            &(mark.pose.y_mm + 2.0).to_string(),
+        ])
+        .unwrap();
+    }
+    csv.flush().unwrap();
+
+    let run = |subcommand, options: &[&str], align| {
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_openpnp"));
+        command
+            .args([subcommand, "samples/pnp-test/pnp-test.job.xml", "--config"])
+            .arg(directory.path())
+            .args(options);
+        if align {
+            command.arg("--measurements").arg(&measurements);
+        }
+        let output = command.output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()
+    };
+
+    let check_shift = |nominal: &serde_json::Value, aligned: &serde_json::Value| {
+        for (axis, delta) in [("x_mm", 1.0), ("y_mm", 2.0)] {
+            let shift = aligned[axis].as_f64().unwrap() - nominal[axis].as_f64().unwrap();
+            assert!((shift - delta).abs() < 1e-8, "{axis} shifted by {shift}");
+        }
+    };
+    let nominal = run("simulate", &[], false);
+    let aligned = run("simulate", &[], true);
+    let nominal_operations = nominal["operations"].as_array().unwrap();
+    let aligned_operations = aligned["operations"].as_array().unwrap();
+    let index = nominal_operations
+        .iter()
+        .position(|operation| {
+            operation["operation"] == "place" && operation["board_id"] == holder.as_str()
+        })
+        .unwrap();
+    assert_eq!(&nominal_operations[..index], &aligned_operations[..index]);
+    check_shift(
+        &nominal_operations[index]["nominal_pose"],
+        &aligned_operations[index]["nominal_pose"],
+    );
+
+    let options = ["--gcode-feed-mm-per-min", "600"];
+    let nominal = run("preview", &options, false);
+    let aligned = run("preview", &options, true);
+    assert_eq!(nominal["steps"][index - 1], aligned["steps"][index - 1]);
+    let contact = |report: &serde_json::Value| report["steps"][index]["events"][1].clone();
+    assert_eq!(contact(&aligned)["event"], "contact");
+    check_shift(
+        &contact(&nominal)["nozzle_pose"],
+        &contact(&aligned)["nozzle_pose"],
+    );
+}

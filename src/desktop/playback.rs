@@ -6,6 +6,7 @@ use anyhow::Result;
 use eframe::egui;
 use openpnp::{
     job::JobPlan,
+    machine::MachineConfiguration,
     runtime::{JobRun, PreviewEvent, PreviewOptions, RunState},
     simulation::OwnedOperation,
 };
@@ -14,6 +15,8 @@ const INTERVAL: Duration = Duration::from_millis(250);
 
 pub(super) struct Playback {
     run: JobRun,
+    job: JobPlan,
+    measurements: Option<PathBuf>,
     directory: PathBuf,
     feed_rate: f64,
     options: PreviewOptions,
@@ -22,15 +25,23 @@ pub(super) struct Playback {
 }
 
 impl Playback {
-    pub(super) fn new(run: JobRun, directory: PathBuf) -> Self {
-        Self {
+    pub(super) fn new(
+        job: JobPlan,
+        directory: PathBuf,
+        measurements: Option<PathBuf>,
+    ) -> Result<Self> {
+        let config = MachineConfiguration::load(&directory)?;
+        let run = JobRun::new(&job, &config)?;
+        Ok(Self {
             run,
+            job,
+            measurements,
             directory,
             feed_rate: 600.0,
             options: PreviewOptions::default(),
             preview_error: None,
             next_tick: Instant::now(),
-        }
+        })
     }
 
     pub(super) fn completed_placements(&self) -> &[openpnp::job::PlacementStateChange] {
@@ -58,8 +69,8 @@ impl Playback {
         Ok(())
     }
 
-    fn preview_motion(&mut self, job: &JobPlan) {
-        let preview = JobRun::preview(job, &self.directory, self.feed_rate, self.options);
+    fn preview_motion(&mut self) {
+        let preview = JobRun::preview(&self.job, &self.directory, self.feed_rate, self.options);
         match preview {
             Ok(run) => {
                 self.run = run;
@@ -71,7 +82,16 @@ impl Playback {
         }
     }
 
-    pub(super) fn show(&mut self, ui: &mut egui::Ui, job: &JobPlan) -> Result<()> {
+    pub(super) fn show(&mut self, ui: &mut egui::Ui) -> Result<()> {
+        if let Some(path) = &self.measurements {
+            ui.label(format!(
+                "Measured fiducials · {}",
+                path.file_name()
+                    .unwrap_or(path.as_os_str())
+                    .to_string_lossy()
+            ))
+            .on_hover_text(path.display().to_string());
+        }
         if self.run.state() == RunState::Ready && !self.run.has_routes() {
             ui.horizontal_wrapped(|ui| {
                 ui.label("Mock outputs");
@@ -82,7 +102,7 @@ impl Playback {
                 ui.label("Feed rate");
                 ui.add(egui::DragValue::new(&mut self.feed_rate).suffix(" mm/min"));
                 if ui.button("Preview G-code").clicked() {
-                    self.preview_motion(job);
+                    self.preview_motion();
                 }
             });
         }
@@ -287,22 +307,20 @@ fn describe(operation: &OwnedOperation) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use openpnp::{job::load_job, machine::MachineConfiguration};
+    use openpnp::job::load_job;
     use std::path::Path;
 
     fn fixture() -> Playback {
         let dir = Path::new("src/test/resources/config/JobProcessorTest");
         let job = load_job(dir.join("pnp-test-panelized.job.xml")).unwrap();
-        let config = MachineConfiguration::load(dir).unwrap();
-        Playback::new(JobRun::new(&job, &config).unwrap(), dir.to_owned())
+        Playback::new(job, dir.to_owned(), None).unwrap()
     }
 
     #[test]
     fn failed_motion_preflight_preserves_logical_playback() {
         let mut playback = fixture();
-        let job = load_job(playback.directory.join("pnp-test-panelized.job.xml")).unwrap();
         playback.feed_rate = 0.0;
-        playback.preview_motion(&job);
+        playback.preview_motion();
         assert!(playback.preview_error.is_some());
         assert!(!playback.run.has_routes());
         playback.single_step().unwrap();

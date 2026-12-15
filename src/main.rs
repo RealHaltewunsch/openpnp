@@ -12,7 +12,7 @@ use openpnp::gcode::GcodeConfiguration;
 use openpnp::geometry::{Pose, Side};
 use openpnp::import::{self, BottomX, PartIds};
 use openpnp::job::{
-    JobMount, MountKind, PlacementStateChange, create_job, load_job, write_edited_job,
+    JobMount, JobPlan, MountKind, PlacementStateChange, create_job, load_job, write_edited_job,
 };
 use openpnp::machine::MachineConfiguration;
 use openpnp::motion::Kinematics;
@@ -49,6 +49,9 @@ enum Command {
         /// Require mock Boolean commands for selected ReferenceAutoFeeders.
         #[arg(long)]
         auto_feed: bool,
+        /// Align placement coordinates to measured fiducials in this CSV.
+        #[arg(long)]
+        measurements: Option<PathBuf>,
     },
     /// Simulate feeder and nozzle selection with an existing machine configuration.
     Simulate {
@@ -62,6 +65,9 @@ enum Command {
         /// Expand configured G-code moves at this feed rate in mm/min.
         #[arg(long, requires = "motion")]
         gcode_feed_mm_per_min: Option<f64>,
+        /// Align placement coordinates to measured fiducials in this CSV.
+        #[arg(long)]
+        measurements: Option<PathBuf>,
     },
     /// Import CAD placements and write an OpenPnP board XML file to stdout.
     Import {
@@ -320,6 +326,21 @@ struct ReportStep<'a> {
     events: Vec<PreviewEvent<'a>>,
 }
 
+fn load_job_with_measurements(job: PathBuf, measurements: Option<PathBuf>) -> Result<JobPlan> {
+    let plan = load_job(job)?;
+    let Some(path) = measurements else {
+        return Ok(plan);
+    };
+    let reader = File::open(&path).with_context(|| format!("opening {}", path.display()))?;
+    let alignment = Alignment::fit(&plan, &read_measurements(reader)?)
+        .with_context(|| format!("fitting fiducials from {}", path.display()))?;
+    let plan = alignment.apply(plan)?;
+    for (id, rms) in alignment.residuals() {
+        eprintln!("{id}: fiducial fit RMS {rms:.4} mm");
+    }
+    Ok(plan)
+}
+
 fn main() -> Result<()> {
     match Cli::parse().command {
         Command::Inspect { job } => {
@@ -338,8 +359,9 @@ fn main() -> Result<()> {
             gcode_feed_mm_per_min,
             vacuum,
             auto_feed,
+            measurements,
         } => {
-            let job = load_job(job)?;
+            let job = load_job_with_measurements(job, measurements)?;
             let mock_outputs = PreviewOptions { vacuum, auto_feed };
             let run = JobRun::preview(&job, config, gcode_feed_mm_per_min, mock_outputs)?;
             let mut steps = Vec::with_capacity(run.total_operations());
@@ -370,8 +392,9 @@ fn main() -> Result<()> {
             config,
             motion,
             gcode_feed_mm_per_min,
+            measurements,
         } => {
-            let job = load_job(job)?;
+            let job = load_job_with_measurements(job, measurements)?;
             let machine = MachineConfiguration::load(&config)?;
             let result = simulate(&job, &machine)?;
             let stdout = io::stdout().lock();
@@ -696,16 +719,7 @@ fn main() -> Result<()> {
             all,
             measurements,
         } => {
-            let mut plan = load_job(job)?;
-            if let Some(path) = measurements {
-                let reader =
-                    File::open(&path).with_context(|| format!("opening {}", path.display()))?;
-                let alignment = Alignment::fit(&plan, &read_measurements(reader)?)?;
-                plan = alignment.apply(plan)?;
-                for (id, rms) in alignment.residuals() {
-                    eprintln!("{id}: fiducial fit RMS {rms:.4} mm");
-                }
-            }
+            let plan = load_job_with_measurements(job, measurements)?;
             let rows = plan
                 .placements
                 .iter()

@@ -60,7 +60,10 @@ cargo run --locked -- simulate \
 The simulator reads `parts.xml`, `packages.xml` and `machine.xml`. It selects
 an enabled feeder, a nozzle on the default head, and a compatible tip, then
 writes the logical feed, pick and place sequence as JSON. It uses saved
-nominal placements and assumes every simulated pick succeeds. Fixed feeders
+nominal placements by default and assumes every simulated pick succeeds.
+Pass `--measurements measurements.csv` to `simulate` or `preview` to apply
+measured fiducial alignment before calculating placement positions and motion.
+Feeder pick positions still come from the machine configuration. Fixed feeders
 provide their saved pick coordinates. Strip and tray feeders advance their
 pocket counters in memory, and the simulator selects the next enabled feeder
 when a tray or strip reaches its configured capacity.
@@ -151,6 +154,8 @@ copy…** to save those edits.
 Choose **Job → Simulate…** and select the configuration folder that belongs
 to the job. For a complete offline example, open the panelized job from
 `src/test/resources/config/JobProcessorTest` and select that same folder.
+Choose **Job → Simulate with measured fiducials…** to apply a measurement CSV
+to playback and its G-code preview. The open job retains its saved geometry.
 Use **Step** for one operation or **Run** for automatic playback. **Pause**
 and **Resume** preserve progress. **Abort** ends this run. No commands are
 sent to hardware.
