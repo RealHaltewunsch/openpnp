@@ -108,6 +108,16 @@ impl Feeder {
         self.initial
     }
 
+    /// Saved starting pocket and total capacity for feeders that advance pockets.
+    #[cfg(feature = "controller")]
+    pub fn pockets(&self) -> Option<(u64, u64)> {
+        match &self.geometry {
+            Geometry::Tray(tray) => Some((self.initial.count, tray.capacity)),
+            Geometry::Strip(strip) => Some((self.initial.count, strip.capacity?)),
+            _ => None,
+        }
+    }
+
     pub fn feed(&self, cursor: &mut Cursor) -> Result<Option<FeedSlot>> {
         let (pocket, pick_pose) = match &self.geometry {
             Geometry::Unmodeled => return Ok(Some(FeedSlot::default())),

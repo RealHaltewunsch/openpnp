@@ -52,9 +52,7 @@ const MACHINE: &str = r#"<openpnp-machine>
     <command type="ACTUATOR_READ_COMMAND" head-mountable-id="S"><text>M105</text></command>
     <command type="ACTUATOR_READ_REGEX" head-mountable-id="S"><text>vacuum: (?&lt;Value&gt;\d+)</text></command>
   </driver></drivers>
-  <feeders><feeder class="org.openpnp.machine.reference.feeder.ReferenceTubeFeeder" id="F" enabled="true" part-id="P">
-    <location units="Millimeters" x="30" y="35" z="-3" rotation="37.5"/>
-  </feeder></feeders>
+  <feeders>@FEEDER@</feeders>
   <nozzle-tips><nozzle-tip class="org.openpnp.machine.reference.ReferenceNozzleTip" id="T">
     <method-part-on>Absolute</method-part-on>
     <method-part-off>Absolute</method-part-off>
@@ -74,10 +72,20 @@ const BOARD: &str = r#"<openpnp-board name="live test">
     </placements>
 </openpnp-board>"#;
 
+const TUBE_FEEDER: &str = r#"<feeder class="org.openpnp.machine.reference.feeder.ReferenceTubeFeeder" id="F" enabled="true" part-id="P">
+    <location units="Millimeters" x="30" y="35" z="-3" rotation="37.5"/>
+  </feeder>"#;
+
 fn fixture(directory: &Path, port: u16) -> PathBuf {
+    fixture_with_feeder(directory, port, TUBE_FEEDER)
+}
+
+fn fixture_with_feeder(directory: &Path, port: u16, feeder: &str) -> PathBuf {
     fs::write(
         directory.join("machine.xml"),
-        MACHINE.replace("@PORT@", &port.to_string()),
+        MACHINE
+            .replace("@FEEDER@", feeder)
+            .replace("@PORT@", &port.to_string()),
     )
     .unwrap();
     fs::write(
@@ -292,4 +300,53 @@ fn live_cli_stops_on_second_retract_and_recovers_only_the_confirmed_placement() 
         "recovery cannot clear the reservation"
     );
     assert_eq!(fs::read(source).unwrap(), original);
+}
+
+#[test]
+fn live_cli_feeds_each_tray_pocket_for_its_placement() {
+    let directory = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let tray = r#"<feeder class="org.openpnp.machine.reference.feeder.ReferenceTrayFeeder" id="F" enabled="true" part-id="P" tray-count-x="2" tray-count-y="1">
+    <location units="Millimeters" x="30" y="35" z="-3" rotation="37.5"/>
+    <offsets units="Millimeters" x="10" y="0"/>
+  </feeder>"#;
+    let source = fixture_with_feeder(
+        directory.path(),
+        listener.local_addr().unwrap().port(),
+        tray,
+    );
+    let output = directory.path().join("placed.job.xml");
+    let peer = thread::spawn(move || firmware(listener, false));
+
+    let result = run(&source, &output);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&result.stdout).trim(),
+        "Confirmed placements: 2"
+    );
+    let trace = peer.join().unwrap();
+    let lateral = |coordinate: &str| {
+        trace
+            .iter()
+            .filter(|line| {
+                line.starts_with("G1 ") && line.contains(coordinate) && !line.contains('Z')
+            })
+            .count()
+    };
+    assert_eq!(
+        lateral("X30.0000"),
+        1,
+        "first pocket approached once: {trace:?}"
+    );
+    assert_eq!(
+        lateral("X40.0000"),
+        1,
+        "second pocket approached once: {trace:?}"
+    );
+    let completed = load_job(&output).unwrap();
+    assert_eq!(completed.pending().count(), 0);
 }

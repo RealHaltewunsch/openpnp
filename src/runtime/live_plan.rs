@@ -1,6 +1,9 @@
 //! Compile the supported live pick/place operations before dispatching any movement.
 
-use std::{collections::HashSet, path::Path};
+use std::{
+    collections::{HashMap, HashSet},
+    path::Path,
+};
 
 use anyhow::{Context, Result, bail, ensure};
 
@@ -14,6 +17,10 @@ use crate::{
     simulation::OwnedOperation,
     xml::{self, Element},
 };
+
+const AUTO_FEEDER: &str = "org.openpnp.machine.reference.feeder.ReferenceAutoFeeder";
+const TUBE_FEEDER: &str = "org.openpnp.machine.reference.feeder.ReferenceTubeFeeder";
+const TRAY_FEEDER: &str = "org.openpnp.machine.reference.feeder.ReferenceTrayFeeder";
 
 #[derive(Debug)]
 pub enum LiveAction {
@@ -34,6 +41,8 @@ pub struct LivePlan {
     kinematics: Kinematics,
     gcode: GcodeConfiguration,
     feed_mm_per_min: f64,
+    /// Saved starting pocket and capacity of every feeder that advances pockets.
+    pockets: HashMap<String, (u64, u64)>,
 }
 
 impl LivePlan {
@@ -63,7 +72,7 @@ impl LivePlan {
             })
             .collect::<HashSet<_>>();
 
-        let nozzle_id = xml::read(&path, "openpnp-machine", |root| {
+        let (nozzle_id, pockets) = xml::read(&path, "openpnp-machine", |root| {
             let machine = xml::child(root, "machine").context("missing machine")?;
             require_class(machine, "org.openpnp.machine.reference.ReferenceMachine")?;
             let head = single(machine, "heads")?;
@@ -130,6 +139,7 @@ impl LivePlan {
                 "manual-feed nozzle tip changes are unsupported for live jobs"
             );
 
+            let mut pockets = HashMap::new();
             for feeder_id in &active_feeders {
                 let feeder = unique(machine, "feeders", "id", feeder_id)?;
                 ensure!(
@@ -144,15 +154,16 @@ impl LivePlan {
                 ensure!(
                     matches!(
                         feeder.attribute("class"),
-                        Some(
-                            "org.openpnp.machine.reference.feeder.ReferenceAutoFeeder"
-                                | "org.openpnp.machine.reference.feeder.ReferenceTubeFeeder"
-                        )
+                        Some(AUTO_FEEDER) | Some(TUBE_FEEDER) | Some(TRAY_FEEDER)
                     ),
                     "feeder {feeder_id} requires unsupported live feeder behavior"
                 );
+                // Reuse the saved feeder geometry so live pocket checks match simulation.
+                if let Some(range) = crate::feeder::Feeder::parse(feeder, feeder_id)?.pockets() {
+                    pockets.insert((*feeder_id).to_owned(), range);
+                }
             }
-            Ok(nozzle_id)
+            Ok((nozzle_id, pockets))
         })?;
         let plan = Self {
             run,
@@ -161,6 +172,7 @@ impl LivePlan {
             kinematics: Kinematics::load(&path)?,
             gcode: GcodeConfiguration::load(&path)?,
             feed_mm_per_min,
+            pockets,
         };
         // Prove all saved geometry, templates and operation projections without a transport.
         if let Some(first) = plan.run.routes.first() {
@@ -198,6 +210,7 @@ impl LivePlan {
     }
 
     fn compile(&self, mut current: Vec<AxisCoordinate>) -> Result<Vec<Vec<LiveAction>>> {
+        let mut fed: HashMap<&str, u64> = HashMap::new();
         let start = self
             .kinematics
             .nozzle_pose_from_raw(&self.nozzle_id, &current)?;
@@ -244,11 +257,23 @@ impl LivePlan {
                         actions.push(LiveAction::CheckVacuum { holding: true });
                     }
                 }
-                OwnedOperation::Feed { pocket, .. } => {
-                    ensure!(
-                        pocket.is_none(),
-                        "mutable feeder counts are unsupported for live jobs"
-                    );
+                OwnedOperation::Feed {
+                    feeder_id, pocket, ..
+                } => {
+                    if let Some(pocket) = pocket {
+                        let (initial, capacity) =
+                            self.pockets.get(feeder_id.as_str()).with_context(|| {
+                                format!(
+                                    "feeder {feeder_id} advances pockets the live job cannot track"
+                                )
+                            })?;
+                        let advanced = fed.get(feeder_id.as_str()).copied().unwrap_or(0);
+                        ensure!(
+                            *pocket == initial + advanced + 1 && *pocket <= *capacity,
+                            "feeder {feeder_id} cannot feed pocket {pocket} of {capacity}"
+                        );
+                        fed.insert(feeder_id.as_str(), advanced + 1);
+                    }
                 }
                 _ => bail!("live jobs cannot change nozzle tips"),
             }
@@ -646,5 +671,85 @@ mod tests {
                 .to_string()
                 .contains("missing mapped axis z")
         );
+    }
+
+    const TUBE_FEEDER: &str = r#"<feeder class="org.openpnp.machine.reference.feeder.ReferenceTubeFeeder" id="F" enabled="true" part-id="P">
+                    <location units="Millimeters" x="30" y="35" z="-3" rotation="37.5"/>
+                </feeder>"#;
+
+    fn feeder(machine: &str, replacement: &str) -> String {
+        machine.replace(TUBE_FEEDER, replacement)
+    }
+
+    fn tray(attributes: &str) -> String {
+        format!(
+            r#"<feeder class="org.openpnp.machine.reference.feeder.ReferenceTrayFeeder" id="F" enabled="true" part-id="P" {attributes}>
+                    <location units="Millimeters" x="30" y="35" z="-3" rotation="37.5"/>
+                    <offsets units="Millimeters" x="10" y="0"/>
+                </feeder>"#
+        )
+    }
+
+    fn two_placements(machine: &str) -> (tempfile::TempDir, JobPlan) {
+        let (config, mut job) = fixture(machine);
+        let first = job.placements[0].clone();
+        job.placements.push(PlacementTarget {
+            placement_id: "P2".into(),
+            pose: Pose {
+                x_mm: 110.0,
+                ..first.pose
+            },
+            ..first
+        });
+        (config, job)
+    }
+
+    #[test]
+    fn feeds_each_tray_pocket_in_order() {
+        let (config, job) = two_placements(&feeder(
+            MACHINE,
+            &tray(r#"tray-count-x="2" tray-count-y="1""#),
+        ));
+        let steps = LivePlan::prepare(&job, config.path(), "D", 120.0)
+            .unwrap()
+            .commands(&reported())
+            .unwrap();
+        assert_eq!(steps.len(), 6);
+        // Advancing a tray is bookkeeping, so only the first operation moves.
+        assert_eq!(steps[0].len(), 2);
+        assert!(steps[3].is_empty());
+        check_move(&steps[1][0], &[("C", -52.5), ("X", 30.0), ("Y", 35.0)]);
+        check_move(&steps[4][0], &[("C", -52.5), ("X", 40.0), ("Y", 35.0)]);
+    }
+
+    #[test]
+    fn resumes_a_tray_at_its_saved_feed_count() {
+        let machine = feeder(
+            MACHINE,
+            &tray(r#"tray-count-x="3" tray-count-y="1" feed-count="1""#),
+        );
+        let (config, job) = two_placements(&machine);
+        let steps = LivePlan::prepare(&job, config.path(), "D", 120.0)
+            .unwrap()
+            .commands(&reported())
+            .unwrap();
+        check_move(&steps[1][0], &[("C", -52.5), ("X", 40.0), ("Y", 35.0)]);
+        check_move(&steps[4][0], &[("C", -52.5), ("X", 50.0), ("Y", 35.0)]);
+    }
+
+    #[test]
+    fn refuses_live_feeders_that_advance_untracked_pockets() {
+        let rotated = feeder(
+            MACHINE,
+            r#"<feeder class="org.openpnp.machine.reference.feeder.ReferenceRotatedTrayFeeder" id="F" enabled="true" part-id="P" tray-count-cols="2" tray-count-rows="1">
+                    <location units="Millimeters" x="30" y="35" z="-3"/>
+                    <offsets units="Millimeters" x="10" y="0"/>
+                </feeder>"#,
+        );
+        let (config, job) = fixture(&rotated);
+        let error = LivePlan::prepare(&job, config.path(), "D", 120.0)
+            .err()
+            .unwrap();
+        assert!(format!("{error:#}").contains("unsupported live feeder behavior"));
     }
 }

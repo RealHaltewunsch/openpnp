@@ -168,8 +168,11 @@ options. The source and existing destination files are preserved.
 Home and register the board before running it. Load the configured nozzle tip,
 clear the work area and prepare the feeder. `--measurements` applies a saved
 fiducial measurement CSV. The live path currently accepts one reference
-nozzle, one millimeter G-code controller, fixed tube or supported Boolean
-auto-feeders, and calibrated absolute PartOn and PartOff vacuum measurements.
+nozzle, one millimeter G-code controller, fixed tube, supported Boolean
+auto-feeders and tray feeders, and calibrated absolute PartOn and PartOff
+vacuum measurements. A tray feeder advances its saved pocket count in memory,
+approaches each pocket in order and refuses a pocket beyond its configured
+capacity. Rotated trays and strip feeders still need their own live support.
 
 The runner waits for motion completion and verifies the vacuum state before
 confirming a placement. It writes the resulting job beside the original and
