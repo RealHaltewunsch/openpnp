@@ -202,6 +202,9 @@ enum Command {
         driver: String,
         #[arg(long)]
         serial_port: Option<String>,
+        /// Wait for the configured motion-completion response before reading position.
+        #[arg(long)]
+        wait_for_idle: bool,
     },
     /// Save a machine.xml copy with an updated controller connection.
     #[cfg(feature = "controller")]
@@ -701,9 +704,14 @@ fn main() -> Result<()> {
             machine,
             driver,
             serial_port,
+            wait_for_idle,
         } => {
             let query = openpnp::controller::ControllerQuery::load(machine, &driver)?;
-            let position = query.read_position(serial_port.as_deref())?;
+            let mut connection = query.connect(serial_port.as_deref())?;
+            if wait_for_idle {
+                connection.wait_for_motion_completion()?;
+            }
+            let position = connection.read_position()?;
             serde_json::to_writer_pretty(io::stdout().lock(), &position)?;
             println!();
         }

@@ -27,10 +27,27 @@ pub struct ControllerQuery {
     serial_startup_delay: Duration,
     patterns: ResponsePatterns,
     line_ending: LineEnding,
+    position: PositionQuery,
+    completion: MotionCompletion,
+}
+
+struct PositionQuery {
     query: Vec<String>,
     parser: Regex,
     axes: Vec<ReportAxis>,
     unit_mm: f64,
+}
+
+/// A persistent controller stream. Each request has a bounded exchange budget.
+pub struct ConnectedController {
+    session: CommandSession<DeadlineTransport>,
+    position: PositionQuery,
+    completion: MotionCompletion,
+}
+
+struct MotionCompletion {
+    commands: Vec<String>,
+    pattern: Option<String>,
 }
 
 enum ConnectionSettings {
@@ -245,12 +262,7 @@ impl ControllerQuery {
             let patterns = ResponsePatterns::new(&confirm, error.as_deref())?;
             let query = command(driver, "GET_POSITION_COMMAND")
                 .context("missing controller position query")?;
-            let query = query
-                .lines()
-                .map(|line| line.split(';').next().unwrap_or(line).trim())
-                .filter(|line| !line.is_empty())
-                .map(str::to_owned)
-                .collect::<Vec<_>>();
+            let query = command_lines(&query);
             ensure!(!query.is_empty(), "controller position query is empty");
             let pattern = command(driver, "POSITION_REPORT_REGEX")
                 .context("missing controller position report pattern")?;
@@ -289,16 +301,29 @@ impl ControllerQuery {
                 ),
                 line_ending,
                 patterns,
-                query,
-                parser,
-                axes,
-                unit_mm: xml::mm_per_unit(driver.attribute("units").unwrap_or("Millimeters"))?,
+                position: PositionQuery {
+                    query,
+                    parser,
+                    axes,
+                    unit_mm: xml::mm_per_unit(driver.attribute("units").unwrap_or("Millimeters"))?,
+                },
+                completion: MotionCompletion {
+                    commands: command(driver, "MOVE_TO_COMPLETE_COMMAND")
+                        .map(|value| command_lines(&value))
+                        .unwrap_or_default(),
+                    pattern: command(driver, "MOVE_TO_COMPLETE_REGEX"),
+                },
             })
         })
     }
 
     /// Open the configured connection and send only its position query.
     pub fn read_position(self, serial_override: Option<&str>) -> Result<PositionReport> {
+        self.connect(serial_override)?.read_position()
+    }
+
+    /// Open the configured connection without sending any G-code.
+    pub fn connect(self, serial_override: Option<&str>) -> Result<ConnectedController> {
         let wire = match &self.connection {
             ConnectionSettings::Serial(settings) => {
                 let serial = settings.open(serial_override, self.timeout)?;
@@ -340,35 +365,75 @@ impl ControllerQuery {
                 })?)
             }
         };
-        // Apply the configured budget to the entire query, including all replies.
         let transport = DeadlineTransport {
             wire,
             started: Instant::now(),
             budget: self.timeout,
         };
-        let mut session = CommandSession::new(transport, self.patterns, self.line_ending);
-        let mut response = Vec::new();
-        for line in self.query {
-            let reply = session.send(&line)?;
-            response.extend(reply.lines);
-            response.push(reply.confirmation);
+        Ok(ConnectedController {
+            session: CommandSession::new(transport, self.patterns, self.line_ending),
+            position: self.position,
+            completion: self.completion,
+        })
+    }
+}
+
+impl ConnectedController {
+    /// Query the position on the already open stream.
+    pub fn read_position(&mut self) -> Result<PositionReport> {
+        self.session.transport_mut().started = Instant::now();
+        let result = self.position.read(&mut self.session);
+        if result.is_err() {
+            self.session.invalidate();
         }
-        let mut controller_line = response
-            .into_iter()
-            .rev()
-            .find(|line| self.parser.is_match(line));
-        // Some firmwares report position after the acknowledgement.
-        if controller_line.is_none() {
-            for _ in 0..1024 {
-                let line = session.receive()?;
-                if self.parser.is_match(&line) {
-                    controller_line = Some(line);
-                    break;
-                }
-            }
+        result
+    }
+
+    /// Wait for confirmation of the controller's configured motion barrier.
+    pub fn wait_for_motion_completion(&mut self) -> Result<()> {
+        self.session.transport_mut().started = Instant::now();
+        let result = self.completion.wait(&mut self.session);
+        if result.is_err() {
+            self.session.invalidate();
         }
-        let controller_line =
-            controller_line.context("controller returned no matching position report")?;
+        result.context("waiting for controller motion completion")
+    }
+}
+
+impl MotionCompletion {
+    fn wait(&self, session: &mut CommandSession<DeadlineTransport>) -> Result<()> {
+        ensure!(
+            !self.commands.is_empty(),
+            "missing MOVE_TO_COMPLETE_COMMAND"
+        );
+        ensure!(
+            self.commands
+                .iter()
+                .all(|line| !line.contains(['{', '}', '\0'])),
+            "unresolved MOVE_TO_COMPLETE_COMMAND template"
+        );
+        let pattern = self
+            .pattern
+            .as_ref()
+            .map(|pattern| {
+                ensure!(!pattern.is_empty(), "empty MOVE_TO_COMPLETE_REGEX");
+                Regex::new(&format!(r"\A(?:{pattern})\z")).context("invalid MOVE_TO_COMPLETE_REGEX")
+            })
+            .transpose()?;
+        let response = exchange(session, &self.commands)?;
+        if let Some(pattern) = pattern {
+            matching_response(session, response, &pattern)?
+                .context("controller returned no matching motion completion message")?;
+        }
+        Ok(())
+    }
+}
+
+impl PositionQuery {
+    fn read(&self, session: &mut CommandSession<DeadlineTransport>) -> Result<PositionReport> {
+        let response = exchange(session, &self.query)?;
+        let controller_line = matching_response(session, response, &self.parser)?
+            .context("controller returned no matching position report")?;
         let capture = self
             .parser
             .captures(&controller_line)
@@ -380,7 +445,7 @@ impl ControllerQuery {
             .collect::<Vec<_>>();
         let axes = self
             .axes
-            .into_iter()
+            .iter()
             .zip(matches)
             .filter_map(|(axis, value)| value.map(|value| (axis, value)))
             .map(|(axis, value)| {
@@ -397,8 +462,8 @@ impl ControllerQuery {
                     axis.letter
                 );
                 Ok(ReportedAxis {
-                    axis_id: axis.id,
-                    letter: axis.letter,
+                    axis_id: axis.id.clone(),
+                    letter: axis.letter.clone(),
                     unit: axis.unit,
                     coordinate,
                 })
@@ -413,6 +478,50 @@ impl ControllerQuery {
             controller_line,
         })
     }
+}
+
+fn exchange(
+    session: &mut CommandSession<DeadlineTransport>,
+    commands: &[String],
+) -> Result<Vec<String>> {
+    let mut response = Vec::new();
+    for line in commands {
+        let reply = session.send(line)?;
+        response.extend(reply.lines);
+        response.push(reply.confirmation);
+    }
+    Ok(response)
+}
+
+fn matching_response(
+    session: &mut CommandSession<DeadlineTransport>,
+    response: Vec<String>,
+    pattern: &Regex,
+) -> Result<Option<String>> {
+    if let Some(line) = response
+        .into_iter()
+        .rev()
+        .find(|line| pattern.is_match(line))
+    {
+        return Ok(Some(line));
+    }
+    // Position and completion messages may follow the command acknowledgment.
+    for _ in 0..1024 {
+        let line = session.receive()?;
+        if pattern.is_match(&line) {
+            return Ok(Some(line));
+        }
+    }
+    Ok(None)
+}
+
+fn command_lines(value: &str) -> Vec<String> {
+    value
+        .lines()
+        .map(|line| line.split(';').next().unwrap_or(line).trim())
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect()
 }
 
 fn command(driver: Element<'_, '_>, kind: &str) -> Option<String> {

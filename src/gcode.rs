@@ -501,8 +501,34 @@ impl<T: Read + Write> CommandSession<T> {
             self.usable,
             "command session needs a new connection after a failed exchange"
         );
+        self.usable = false;
         let line = read_line(&mut self.transport)?;
-        Ok(line.trim().to_owned())
+        let line = line.trim();
+        self.check_error(line)?;
+        self.usable = true;
+        Ok(line.to_owned())
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn transport_mut(&mut self) -> &mut T {
+        self.transport.get_mut()
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn invalidate(&mut self) {
+        self.usable = false;
+    }
+
+    fn check_error(&self, line: &str) -> Result<()> {
+        ensure!(
+            !self
+                .patterns
+                .error
+                .as_ref()
+                .is_some_and(|pattern| pattern.is_match(line)),
+            "controller reported {line:?}"
+        );
+        Ok(())
     }
 
     /// Wait for confirmation and return intermediate lines, for example position reports.
@@ -530,14 +556,7 @@ impl<T: Read + Write> CommandSession<T> {
             if line.is_empty() {
                 continue;
             }
-            ensure!(
-                !self
-                    .patterns
-                    .error
-                    .as_ref()
-                    .is_some_and(|pattern| pattern.is_match(line)),
-                "controller reported {line:?}"
-            );
+            self.check_error(line)?;
             if self.patterns.confirmation.is_match(line) {
                 self.usable = true;
                 return Ok(CommandReply {

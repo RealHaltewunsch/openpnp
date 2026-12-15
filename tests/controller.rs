@@ -105,3 +105,77 @@ fn serial_setup_escapes_attributes_adds_defaults_and_refuses_to_replace_files() 
     assert_eq!(fs::read_to_string(&source).unwrap(), original);
     assert_eq!(fs::read_to_string(&output).unwrap(), expected);
 }
+
+#[test]
+fn waits_for_a_late_motion_completion_and_invalidates_the_stream_after_an_error() {
+    for (response, success) in [("idle\n", true), ("firmware fault\n", false)] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let firmware = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut command = String::new();
+            reader.read_line(&mut command).unwrap();
+            assert_eq!(command, "M400\n");
+            reader.get_mut().write_all(b"ok\n").unwrap();
+            reader
+                .get_ref()
+                .set_read_timeout(Some(Duration::from_millis(150)))
+                .unwrap();
+            command.clear();
+            let error = reader.read_line(&mut command).unwrap_err();
+            assert!(matches!(
+                error.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+            ));
+            reader.get_mut().write_all(response.as_bytes()).unwrap();
+            reader
+                .get_ref()
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            if success {
+                for x in [101, 102] {
+                    reader.read_line(&mut command).unwrap();
+                    assert_eq!(command, "M114\n");
+                    command.clear();
+                    writeln!(
+                        reader.get_mut(),
+                        "ok X:{x}.0000 Y:42.0000 Z:0.0000 C:-90.0000"
+                    )
+                    .unwrap();
+                }
+            } else {
+                assert_eq!(reader.read_line(&mut command).unwrap(), 0);
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("machine.xml");
+        let machine = MACHINE.replace(
+            "ip-address=\"GcodeServer\" port=\"23\"",
+            &format!("ip-address=\"127.0.0.1\" port=\"{port}\""),
+        );
+        let machine = machine.replace("<command type=\"POSITION_REPORT_REGEX\">", "<command type=\"MOVE_TO_COMPLETE_REGEX\"><text>idle</text></command>\n<command type=\"COMMAND_ERROR_REGEX\"><text>firmware fault</text></command>\n<command type=\"POSITION_REPORT_REGEX\">");
+        fs::write(&path, machine).unwrap();
+        let mut connection = ControllerQuery::load(path, "DRV165852d288e966d4")
+            .unwrap()
+            .connect(None)
+            .unwrap();
+        let result = connection.wait_for_motion_completion();
+        if success {
+            result.unwrap();
+            for x in [101.0, 102.0] {
+                assert_eq!(connection.read_position().unwrap().axes[0].coordinate, x);
+            }
+        } else {
+            assert!(format!("{:#}", result.unwrap_err()).contains("firmware fault"));
+            assert!(
+                format!("{:#}", connection.read_position().unwrap_err()).contains("new connection")
+            );
+        }
+        drop(connection);
+        firmware.join().unwrap();
+    }
+}
