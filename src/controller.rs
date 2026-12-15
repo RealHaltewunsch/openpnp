@@ -1,14 +1,17 @@
 //! Explicit serial or TCP connections to a configured OpenPnP G-code controller.
 
 use std::{
+    fs,
     io::{self, Read, Write},
     net::{SocketAddr, TcpStream, ToSocketAddrs},
+    ops::Range,
     path::Path,
     time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, bail, ensure};
 use regex::Regex;
+use roxmltree::Document;
 use serde::Serialize;
 use serialport::{DataBits, FlowControl, Parity, SerialPort, StopBits};
 
@@ -67,41 +70,168 @@ pub struct ReportedAxis {
     pub coordinate: f64,
 }
 
+pub enum ControllerEndpoint<'a> {
+    Serial { port: &'a str, baud: u32 },
+    Tcp { host: &'a str, port: u16 },
+}
+
+/// Save a new machine XML with the selected driver's connection settings.
+/// Untouched XML, including declarations the Rust port does not yet load, is preserved.
+pub fn write_controller_configuration(
+    source: &Path,
+    output: &Path,
+    driver_id: &str,
+    endpoint: ControllerEndpoint<'_>,
+) -> Result<()> {
+    let input =
+        fs::read_to_string(source).with_context(|| format!("reading {}", source.display()))?;
+    let document =
+        Document::parse(&input).with_context(|| format!("parsing {}", source.display()))?;
+    let (_, driver) = gcode_driver(document.root_element(), driver_id)?;
+    let (section, first, second) = match endpoint {
+        ControllerEndpoint::Serial { port, baud } => {
+            validate_endpoint_text(port)?;
+            ensure!(baud > 0, "baud rate must be positive");
+            ("serial", ("port-name", port), ("baud", baud.to_string()))
+        }
+        ControllerEndpoint::Tcp { host, port } => {
+            validate_endpoint_text(host)?;
+            ensure!(port > 0, "TCP port must be positive");
+            ("tcp", ("ip-address", host), ("port", port.to_string()))
+        }
+    };
+    let mut connections = driver.children().filter(|node| node.has_tag_name(section));
+    let connection = connections
+        .next()
+        .with_context(|| format!("driver {driver_id:?} has no <{section}> settings"))?;
+    ensure!(
+        connections.next().is_none(),
+        "driver {driver_id:?} has multiple <{section}> settings"
+    );
+    let mut edits = Vec::new();
+    update_attributes(&input, driver, &[("communications", section)], &mut edits)?;
+    update_attributes(
+        &input,
+        connection,
+        &[first, (second.0, &second.1)],
+        &mut edits,
+    )?;
+    edits.sort_unstable_by_key(|(range, _)| range.start);
+    let mut content = input;
+    for (range, value) in edits.into_iter().rev() {
+        content.replace_range(range, &value);
+    }
+    let document = Document::parse(&content).context("validating updated machine XML")?;
+    let (_, driver) = gcode_driver(document.root_element(), driver_id)?;
+    validate_connection(driver)?;
+
+    let directory = output
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut file = tempfile::NamedTempFile::new_in(directory)?;
+    file.write_all(content.as_bytes())
+        .context("writing machine XML")?;
+    file.as_file().sync_all().context("syncing machine XML")?;
+    file.persist_noclobber(output)
+        .with_context(|| format!("creating {}", output.display()))?;
+    Ok(())
+}
+
+fn validate_endpoint_text(value: &str) -> Result<()> {
+    ensure!(
+        !value.is_empty() && value.trim() == value && !value.chars().any(char::is_control),
+        "invalid controller endpoint"
+    );
+    Ok(())
+}
+
+fn update_attributes(
+    source: &str,
+    node: Element<'_, '_>,
+    attributes: &[(&str, &str)],
+    edits: &mut Vec<(Range<usize>, String)>,
+) -> Result<()> {
+    let mut added = String::new();
+    for (name, value) in attributes {
+        let value = value
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('"', "&quot;")
+            .replace('\'', "&apos;");
+        if let Some(attribute) = node.attribute_node(*name) {
+            edits.push((attribute.range_value(), value));
+        } else {
+            added.push_str(&format!(" {name}=\"{value}\""));
+        }
+    }
+    if !added.is_empty() {
+        let tag = format!("<{}", node.tag_name().name());
+        let start = node.range().start;
+        ensure!(
+            source[start..].starts_with(&tag),
+            "unsupported qualified connection XML tag"
+        );
+        let position = start + tag.len();
+        edits.push((position..position, added));
+    }
+    Ok(())
+}
+
+fn gcode_driver<'a, 'input>(
+    root: Element<'a, 'input>,
+    driver_id: &str,
+) -> Result<(Element<'a, 'input>, Element<'a, 'input>)> {
+    ensure!(
+        root.has_tag_name("openpnp-machine"),
+        "expected <openpnp-machine>"
+    );
+    let machine = xml::child(root, "machine").context("missing <machine> element")?;
+    let mut drivers = xml::elements(machine, "drivers")
+        .filter(|driver| driver.attribute("id") == Some(driver_id));
+    let driver = drivers
+        .next()
+        .with_context(|| format!("unknown driver {driver_id:?}"))?;
+    ensure!(drivers.next().is_none(), "duplicate driver {driver_id:?}");
+    let class = driver
+        .attribute("class")
+        .and_then(|name| name.rsplit('.').next());
+    ensure!(
+        matches!(class, Some("GcodeDriver" | "GcodeAsyncDriver")),
+        "unsupported controller class {class:?}"
+    );
+    Ok((machine, driver))
+}
+
+fn validate_connection(driver: Element<'_, '_>) -> Result<(ConnectionSettings, LineEnding)> {
+    let section = xml::required(driver, "communications")?;
+    let connection =
+        xml::child(driver, section).context("missing configured controller connection")?;
+    let settings = match section {
+        "serial" => ConnectionSettings::Serial(SerialSettings::parse(connection)?),
+        "tcp" => ConnectionSettings::Tcp {
+            host: xml::required(connection, "ip-address")?.into(),
+            port: xml::required(connection, "port")?
+                .parse()
+                .context("invalid controller TCP port")?,
+        },
+        kind => bail!("unsupported controller connection {kind:?}"),
+    };
+    let ending = match connection.attribute("line-ending-type").unwrap_or("LF") {
+        "LF" => LineEnding::Lf,
+        "CR" => LineEnding::Cr,
+        "CRLF" => LineEnding::CrLf,
+        kind => bail!("unsupported controller line ending {kind:?}"),
+    };
+    Ok((settings, ending))
+}
+
 impl ControllerQuery {
     /// Load the saved connection and position query for a specific G-code driver.
     pub fn load(machine_xml: impl AsRef<Path>, driver_id: &str) -> Result<Self> {
         xml::read(machine_xml.as_ref(), "openpnp-machine", |root| {
-            let machine = xml::child(root, "machine").context("missing <machine> element")?;
-            let driver = xml::elements(machine, "drivers")
-                .find(|driver| driver.attribute("id") == Some(driver_id))
-                .with_context(|| format!("unknown driver {driver_id:?}"))?;
-            let class = driver
-                .attribute("class")
-                .and_then(|name| name.rsplit('.').next());
-            ensure!(
-                matches!(class, Some("GcodeDriver" | "GcodeAsyncDriver")),
-                "unsupported controller class {:?}",
-                class
-            );
-            let section = xml::required(driver, "communications")?;
-            let connection =
-                xml::child(driver, section).context("missing configured controller connection")?;
-            let settings = match section {
-                "serial" => ConnectionSettings::Serial(SerialSettings::parse(connection)?),
-                "tcp" => ConnectionSettings::Tcp {
-                    host: xml::required(connection, "ip-address")?.into(),
-                    port: xml::required(connection, "port")?
-                        .parse()
-                        .context("invalid controller TCP port")?,
-                },
-                kind => bail!("unsupported controller connection {kind:?}"),
-            };
-            let line_ending = match connection.attribute("line-ending-type").unwrap_or("LF") {
-                "LF" => LineEnding::Lf,
-                "CR" => LineEnding::Cr,
-                "CRLF" => LineEnding::CrLf,
-                kind => bail!("unsupported controller line ending {kind:?}"),
-            };
+            let (machine, driver) = gcode_driver(root, driver_id)?;
+            let (settings, line_ending) = validate_connection(driver)?;
             let milliseconds = driver
                 .attribute("timeout-milliseconds")
                 .unwrap_or("5000")

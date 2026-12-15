@@ -2,14 +2,14 @@ use std::{
     fs,
     io::{Read, Seek},
     path::Path,
-    process::{Command, Stdio},
+    process::Stdio,
     time::Duration,
 };
 
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
 
-use super::{backend, run};
+use super::{backend, ffmpeg_command, run};
 
 #[derive(Debug, Serialize)]
 pub struct CameraDevices {
@@ -71,7 +71,7 @@ fn ffmpeg_devices(backend: &str) -> Result<Vec<CameraDevice>> {
     // Listing writes diagnostics to stderr and normally exits nonzero. A file
     // avoids blocking on a full pipe while the parent enforces the timeout.
     let mut log = tempfile::tempfile()?;
-    let mut ffmpeg = Command::new("ffmpeg");
+    let mut ffmpeg = ffmpeg_command();
     ffmpeg
         .args([
             "-nostdin",

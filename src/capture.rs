@@ -56,7 +56,7 @@ pub fn capture_raw_rgb(device: &str) -> Result<RgbImage> {
     let dir = tempfile::tempdir()?;
     let frame = dir.path().join("frame.png");
     let mut log = tempfile::tempfile()?;
-    let mut ffmpeg = Command::new("ffmpeg");
+    let mut ffmpeg = ffmpeg_command();
     ffmpeg.args(["-nostdin", "-loglevel", "error", "-f", backend]);
     if backend == "avfoundation" {
         ffmpeg.args(["-framerate", "30"]);
@@ -84,6 +84,24 @@ pub fn capture_raw_rgb(device: &str) -> Result<RgbImage> {
         );
     }
     load_rgb(&frame)
+}
+
+fn ffmpeg_command() -> Command {
+    let mut command = Command::new("ffmpeg");
+    if cfg!(target_os = "macos") {
+        use std::{env, path::PathBuf};
+        // Finder-launched applications may lack Homebrew's binary directories.
+        // Preserve PATH priority, including custom tools used from a shell.
+        let path = env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into());
+        let additions = [
+            PathBuf::from("/opt/homebrew/bin"),
+            PathBuf::from("/usr/local/bin"),
+        ];
+        if let Ok(path) = env::join_paths(env::split_paths(&path).chain(additions)) {
+            command.env("PATH", path);
+        }
+    }
+    command
 }
 
 fn run(command: &mut Command, timeout: Duration) -> Result<ExitStatus> {

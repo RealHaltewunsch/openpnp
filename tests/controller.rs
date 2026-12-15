@@ -4,6 +4,7 @@ use std::{
     fs,
     io::{BufRead, BufReader, Write},
     net::TcpListener,
+    process::Command,
     thread,
     time::Duration,
 };
@@ -33,13 +34,31 @@ fn queries_a_controller_with_inline_and_delayed_position_reports() {
         });
 
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("machine.xml");
-        let config = MACHINE.replace(
-            "ip-address=\"GcodeServer\" port=\"23\"",
-            &format!("ip-address=\"127.0.0.1\" port=\"{port}\""),
+        let source = dir.path().join("machine.xml");
+        let output = dir.path().join("configured.xml");
+        fs::write(&source, MACHINE).unwrap();
+        let edit = Command::new(env!("CARGO_BIN_EXE_openpnp"))
+            .arg("configure-controller")
+            .arg(&source)
+            .args(["--driver", "DRV165852d288e966d4", "--output"])
+            .arg(&output)
+            .args(["tcp", "--host", "127.0.0.1", "--port", &port.to_string()])
+            .output()
+            .unwrap();
+        assert!(
+            edit.status.success(),
+            "{}",
+            String::from_utf8_lossy(&edit.stderr)
         );
-        fs::write(&path, config).unwrap();
-        let status = ControllerQuery::load(path, "DRV165852d288e966d4")
+        assert_eq!(fs::read_to_string(source).unwrap(), MACHINE);
+        assert_eq!(
+            fs::read_to_string(&output).unwrap(),
+            MACHINE.replace(
+                "ip-address=\"GcodeServer\" port=\"23\"",
+                &format!("ip-address=\"127.0.0.1\" port=\"{port}\"")
+            )
+        );
+        let status = ControllerQuery::load(output, "DRV165852d288e966d4")
             .unwrap()
             .read_position(None)
             .unwrap();
@@ -54,4 +73,35 @@ fn queries_a_controller_with_inline_and_delayed_position_reports() {
         );
         firmware.join().unwrap();
     }
+}
+
+#[test]
+fn serial_setup_escapes_attributes_adds_defaults_and_refuses_to_replace_files() {
+    use openpnp::controller::{ControllerEndpoint, write_controller_configuration};
+
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("machine.xml");
+    let output = dir.path().join("configured.xml");
+    let original = MACHINE.replace(" port-name=\"\" baud=\"115200\"", "");
+    fs::write(&source, &original).unwrap();
+    let edit = |path| {
+        write_controller_configuration(
+            &source,
+            path,
+            "DRV165852d288e966d4",
+            ControllerEndpoint::Serial {
+                port: "fixture & 'port'",
+                baud: 57600,
+            },
+        )
+    };
+    edit(&output).unwrap();
+    let expected = original.replace("communications=\"tcp\"", "communications=\"serial\"").replace(
+        "<serial line-ending-type=\"LF\"", "<serial port-name=\"fixture &amp; &apos;port&apos;\" baud=\"57600\" line-ending-type=\"LF\"",
+    );
+    assert_eq!(fs::read_to_string(&output).unwrap(), expected);
+    assert!(edit(&output).is_err());
+    assert!(edit(&source).is_err());
+    assert_eq!(fs::read_to_string(&source).unwrap(), original);
+    assert_eq!(fs::read_to_string(&output).unwrap(), expected);
 }

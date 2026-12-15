@@ -1,10 +1,51 @@
-use std::path::Path;
+use std::{fs, path::Path, process::Command};
 
 use openpnp::{
     job::load_job,
     machine::MachineConfiguration,
     simulation::{Operation, simulate},
 };
+
+#[test]
+fn cli_uses_the_legacy_config_directory_and_never_replaces_it() {
+    let home = tempfile::tempdir().unwrap();
+    let legacy = home.path().join(".openpnp2");
+    let other = home.path().join("other-config");
+    let execute = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_openpnp"))
+            .args(args)
+            .env(
+                if cfg!(windows) { "USERPROFILE" } else { "HOME" },
+                home.path(),
+            )
+            .env_remove("OPENPNP_CONFIG_DIR")
+            .output()
+            .unwrap()
+    };
+    let created = execute(&["init-config"]);
+    assert!(
+        created.status.success(),
+        "{}",
+        String::from_utf8_lossy(&created.stderr)
+    );
+    assert!(execute(&["check-config"]).status.success());
+
+    let custom_file = legacy.join("machine.xml");
+    let mut custom_machine = fs::read(&custom_file).unwrap();
+    custom_machine.extend_from_slice(b"\n<!-- saved user customization -->\n");
+    fs::write(&custom_file, &custom_machine).unwrap();
+    assert!(!execute(&["init-config"]).status.success());
+    assert_eq!(fs::read(custom_file).unwrap(), custom_machine);
+
+    let checked = Command::new(env!("CARGO_BIN_EXE_openpnp"))
+        .args(["check-config", "--config"])
+        .arg(&legacy)
+        .env("OPENPNP_CONFIG_DIR", &other)
+        .output()
+        .unwrap();
+    assert!(checked.status.success());
+    assert!(!other.exists());
+}
 
 #[test]
 fn simulates_all_placements_in_the_reference_machine_fixture() {

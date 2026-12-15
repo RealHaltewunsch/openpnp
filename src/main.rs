@@ -14,7 +14,9 @@ use openpnp::import::{self, BottomX, PartIds};
 use openpnp::job::{
     JobMount, JobPlan, MountKind, PlacementStateChange, create_job, load_job, write_edited_job,
 };
-use openpnp::machine::MachineConfiguration;
+use openpnp::machine::{
+    MachineConfiguration, default_config_directory, initialize_config_directory,
+};
 use openpnp::motion::Kinematics;
 use openpnp::nozzle::{BoreSearch, inspect_bore, inspect_file};
 use openpnp::routes::preview_routes;
@@ -34,12 +36,24 @@ struct Cli {
 enum Command {
     /// Summarize an existing OpenPnP job.
     Inspect { job: PathBuf },
+    /// Create an offline starter machine, parts and packages in a new directory.
+    InitConfig {
+        /// Defaults to OPENPNP_CONFIG_DIR or ~/.openpnp2.
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
+    /// Load and validate the machine, parts and packages used for job planning.
+    CheckConfig {
+        /// Defaults to OPENPNP_CONFIG_DIR or ~/.openpnp2.
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
     /// Print ordered offline steps and driver commands as JSON without connecting.
     Preview {
         job: PathBuf,
-        /// Folder containing machine.xml, parts.xml and packages.xml.
+        /// Configuration folder. Defaults to OPENPNP_CONFIG_DIR or ~/.openpnp2.
         #[arg(long)]
-        config: PathBuf,
+        config: Option<PathBuf>,
         /// Requested feed rate for G-code template expansion in mm/min.
         #[arg(long)]
         gcode_feed_mm_per_min: f64,
@@ -56,9 +70,9 @@ enum Command {
     /// Simulate feeder and nozzle selection with an existing machine configuration.
     Simulate {
         job: PathBuf,
-        /// Directory containing machine.xml, parts.xml and packages.xml.
+        /// Configuration folder. Defaults to OPENPNP_CONFIG_DIR or ~/.openpnp2.
         #[arg(long)]
-        config: PathBuf,
+        config: Option<PathBuf>,
         /// Include checked controller coordinates for the pick and place waypoints.
         #[arg(long)]
         motion: bool,
@@ -189,6 +203,17 @@ enum Command {
         #[arg(long)]
         serial_port: Option<String>,
     },
+    /// Save a machine.xml copy with an updated controller connection.
+    #[cfg(feature = "controller")]
+    ConfigureController {
+        machine: PathBuf,
+        #[arg(long)]
+        driver: String,
+        #[arg(long)]
+        output: PathBuf,
+        #[command(subcommand)]
+        connection: ControllerConnection,
+    },
     /// Export nominal fiducial coordinates as a measurement CSV template.
     Fiducials { job: PathBuf },
     /// Create an OpenPnP job from a board or panel file.
@@ -239,10 +264,32 @@ enum Command {
     },
 }
 
+#[cfg(feature = "controller")]
+#[derive(Subcommand)]
+enum ControllerConnection {
+    Serial {
+        #[arg(long)]
+        port: String,
+        #[arg(long)]
+        baud: u32,
+    },
+    Tcp {
+        #[arg(long)]
+        host: String,
+        #[arg(long)]
+        port: u16,
+    },
+}
+
 #[derive(Clone, Copy, ValueEnum)]
 enum Format {
     Csv,
     Json,
+}
+
+fn config_directory(path: Option<PathBuf>) -> Result<PathBuf> {
+    path.or_else(default_config_directory)
+        .context("no configuration directory; supply --config or set OPENPNP_CONFIG_DIR")
 }
 
 #[derive(Clone, Copy, PartialEq, ValueEnum)]
@@ -353,6 +400,16 @@ fn main() -> Result<()> {
             println!("Pending placements: {}", plan.pending().count());
             println!("Active fiducials: {}", plan.fiducials.len());
         }
+        Command::InitConfig { config } => {
+            let directory = config_directory(config)?;
+            initialize_config_directory(&directory)?;
+            println!("{}", directory.display());
+        }
+        Command::CheckConfig { config } => {
+            let directory = config_directory(config)?;
+            MachineConfiguration::load(&directory)?;
+            println!("{}", directory.display());
+        }
         Command::Preview {
             job,
             config,
@@ -363,7 +420,12 @@ fn main() -> Result<()> {
         } => {
             let job = load_job_with_measurements(job, measurements)?;
             let mock_outputs = PreviewOptions { vacuum, auto_feed };
-            let run = JobRun::preview(&job, config, gcode_feed_mm_per_min, mock_outputs)?;
+            let run = JobRun::preview(
+                &job,
+                config_directory(config)?,
+                gcode_feed_mm_per_min,
+                mock_outputs,
+            )?;
             let mut steps = Vec::with_capacity(run.total_operations());
             for operation_index in 0..run.total_operations() {
                 let step = run
@@ -395,6 +457,7 @@ fn main() -> Result<()> {
             measurements,
         } => {
             let job = load_job_with_measurements(job, measurements)?;
+            let config = config_directory(config)?;
             let machine = MachineConfiguration::load(&config)?;
             let result = simulate(&job, &machine)?;
             let stdout = io::stdout().lock();
@@ -643,6 +706,25 @@ fn main() -> Result<()> {
             let position = query.read_position(serial_port.as_deref())?;
             serde_json::to_writer_pretty(io::stdout().lock(), &position)?;
             println!();
+        }
+        #[cfg(feature = "controller")]
+        Command::ConfigureController {
+            machine,
+            driver,
+            output,
+            connection,
+        } => {
+            use openpnp::controller::{ControllerEndpoint, write_controller_configuration};
+            let endpoint = match &connection {
+                ControllerConnection::Serial { port, baud } => {
+                    ControllerEndpoint::Serial { port, baud: *baud }
+                }
+                ControllerConnection::Tcp { host, port } => {
+                    ControllerEndpoint::Tcp { host, port: *port }
+                }
+            };
+            write_controller_configuration(&machine, &output, &driver, endpoint)?;
+            println!("{}", output.display());
         }
         Command::Fiducials { job } => {
             let plan = load_job(job)?;

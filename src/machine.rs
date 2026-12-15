@@ -1,12 +1,76 @@
 //! Resource declarations loaded from the OpenPnP configuration directory.
 
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
 
 use crate::feeder::Feeder;
 use crate::xml::{self, Element};
+
+const STARTER_FILES: [(&str, &[u8]); 3] = [
+    (
+        "machine.xml",
+        include_bytes!("main/resources/config/machine.xml"),
+    ),
+    (
+        "parts.xml",
+        include_bytes!("main/resources/config/parts.xml"),
+    ),
+    (
+        "packages.xml",
+        include_bytes!("main/resources/config/packages.xml"),
+    ),
+];
+
+/// Locate the configuration used by existing OpenPnP installations.
+pub fn default_config_directory() -> Option<PathBuf> {
+    let home_variable = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+    std::env::var_os("OPENPNP_CONFIG_DIR")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os(home_variable)
+                .filter(|value| !value.is_empty())
+                .map(|home| PathBuf::from(home).join(".openpnp2"))
+        })
+}
+
+/// Create a starter configuration backed by the reference offline machine.
+/// A pre-existing directory is left untouched, even if it is empty.
+pub fn initialize_config_directory(directory: &Path) -> Result<()> {
+    fs::create_dir(directory).with_context(|| {
+        format!(
+            "creating new configuration directory {}",
+            directory.display()
+        )
+    })?;
+    let mut created = Vec::new();
+    let result = (|| {
+        for (name, contents) in STARTER_FILES {
+            let path = directory.join(name);
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+                .with_context(|| format!("creating {}", path.display()))?;
+            created.push(path.clone());
+            file.write_all(contents)
+                .with_context(|| format!("writing {}", path.display()))?;
+        }
+        MachineConfiguration::load(directory)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        for path in created {
+            let _ = fs::remove_file(path);
+        }
+        let _ = fs::remove_dir(directory);
+    }
+    result
+}
 
 #[derive(Debug)]
 pub struct MachineConfiguration {

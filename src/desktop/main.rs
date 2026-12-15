@@ -17,6 +17,7 @@ use openpnp::{
         JobPlan, PlacementStateChange, PlacementTarget, load_job, write_edited_job,
         write_simulated_job,
     },
+    machine::{MachineConfiguration, default_config_directory},
 };
 
 use playback::Playback;
@@ -62,7 +63,10 @@ fn main() -> eframe::Result<()> {
             visuals.hyperlink_color = TEAL;
             context.egui_ctx.set_visuals(visuals);
 
-            let mut app = Desktop::default();
+            let mut app = Desktop {
+                config_directory: default_config_directory().filter(|path| path.is_dir()),
+                ..Desktop::default()
+            };
             if let Some(path) = path {
                 app.open(path);
             }
@@ -84,6 +88,7 @@ struct Desktop {
     edits: BTreeMap<usize, StagedPlacement>,
     pending_navigation: Option<Navigation>,
     simulation: Option<Playback>,
+    config_directory: Option<PathBuf>,
 }
 
 impl Desktop {
@@ -217,12 +222,28 @@ impl Desktop {
             .map(|error| format!("Exporting {}\n{error:#}", output.display()));
     }
 
+    fn select_config(&mut self) {
+        let dialog = rfd::FileDialog::new().set_title("Select an OpenPnP configuration folder");
+        let dialog = match &self.config_directory {
+            Some(directory) => dialog.set_directory(directory),
+            None => dialog,
+        };
+        if let Some(directory) = dialog.pick_folder() {
+            match MachineConfiguration::load(&directory) {
+                Ok(_) => {
+                    self.config_directory = Some(directory);
+                    self.error = None;
+                }
+                Err(error) => self.error = Some(format!("{}\n{error:#}", directory.display())),
+            }
+        }
+    }
+
     fn simulate_job(&mut self, with_measurements: bool) {
-        let Some((_, job)) = &self.job else { return };
-        let Some(directory) = rfd::FileDialog::new()
-            .set_title("Select an OpenPnP configuration folder")
-            .pick_folder()
-        else {
+        if self.config_directory.is_none() {
+            self.select_config();
+        }
+        let (Some((_, job)), Some(directory)) = (&self.job, self.config_directory.clone()) else {
             return;
         };
         let measurements = if with_measurements {
@@ -486,8 +507,21 @@ impl eframe::App for Desktop {
                             self.simulate_job(true);
                         }
                     });
+                    ui.menu_button("Machine", |ui| {
+                        if let Some(directory) = &self.config_directory {
+                            ui.label(directory.display().to_string());
+                        }
+                        if ui.button("Select configuration folder…").clicked() {
+                            ui.close_menu();
+                            self.select_config();
+                        }
+                    });
                     if ui.button("Camera…").clicked() {
                         self.camera.open();
+                        if let Some(directory) = &self.config_directory {
+                            self.camera
+                                .load_default_profiles(ui.ctx(), directory.join("machine.xml"));
+                        }
                     }
                     if let Some((path, job)) = &self.job {
                         ui.separator();

@@ -62,6 +62,27 @@ impl CameraWindow {
         self.visible = true;
     }
 
+    pub(super) fn load_default_profiles(&mut self, ctx: &egui::Context, path: PathBuf) {
+        if self.profiles.is_none() && self.pending.is_none() && path.is_file() {
+            self.load_profiles(ctx, path);
+        }
+    }
+
+    fn load_profiles(&mut self, ctx: &egui::Context, path: PathBuf) {
+        self.preview = None;
+        self.profiles = None;
+        self.profile = None;
+        self.start(ctx, "Reading camera profiles…", move || {
+            let profiles = camera_profiles(&path)?;
+            ensure!(
+                !profiles.is_empty(),
+                "No camera profiles in {}",
+                path.display()
+            );
+            Ok(Update::Profiles(path, profiles))
+        });
+    }
+
     pub(super) fn unexported(&self) -> bool {
         self.measurements.unexported()
     }
@@ -328,18 +349,7 @@ impl CameraWindow {
                     .add_filter("OpenPnP machine", &["xml"])
                     .pick_file()
                 {
-                    self.preview = None;
-                    self.profiles = None;
-                    self.profile = None;
-                    self.start(ui.ctx(), "Reading camera profiles…", move || {
-                        let profiles = camera_profiles(&path)?;
-                        ensure!(
-                            !profiles.is_empty(),
-                            "No camera profiles in {}",
-                            path.display()
-                        );
-                        Ok(Update::Profiles(path, profiles))
-                    });
+                    self.load_profiles(ui.ctx(), path);
                 }
             }
             if let Some((path, profiles)) = &self.profiles {
