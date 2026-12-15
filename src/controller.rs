@@ -1051,7 +1051,16 @@ pub(crate) fn validate_live_move_axes(
     movement: &DriverMove,
     axes: &[AxisCoordinate],
 ) -> Result<()> {
+    rendered_live_axis_values(movement, axes, 1e-8).map(|_| ())
+}
+
+pub(crate) fn rendered_live_axis_values(
+    movement: &DriverMove,
+    axes: &[AxisCoordinate],
+    tolerance: f64,
+) -> Result<Vec<f64>> {
     let (_, mut words) = live_move_words(movement)?;
+    let mut rendered = Vec::with_capacity(axes.len());
     for axis in axes {
         ensure!(
             axis.driver_id.as_deref() == Some(movement.driver_id.as_str()),
@@ -1068,16 +1077,17 @@ pub(crate) fn validate_live_move_axes(
             .remove(&letter)
             .with_context(|| format!("live move omits planned axis {letter}"))?;
         ensure!(
-            (value - axis.coordinate).abs() <= 1e-8,
+            (value - axis.coordinate).abs() <= tolerance,
             "live move changes planned axis {letter} from {} to {value}",
             axis.coordinate
         );
+        rendered.push(value);
     }
     ensure!(
         words.is_empty(),
         "live move contains unplanned controller axes {words:?}"
     );
-    Ok(())
+    Ok(rendered)
 }
 
 /// Preflight the supported non-motion Boolean output commands.

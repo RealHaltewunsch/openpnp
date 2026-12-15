@@ -137,6 +137,14 @@ struct Cam {
 }
 
 impl Kinematics {
+    #[cfg(feature = "controller")]
+    pub(crate) fn checked_raw_coordinate(&self, id: &str, value: f64) -> Result<AxisCoordinate> {
+        self.axes
+            .get(id)
+            .with_context(|| format!("unknown axis {id}"))?
+            .coordinate(id, value)
+    }
+
     pub fn load(machine_xml: impl AsRef<Path>) -> Result<Self> {
         xml::read(machine_xml.as_ref(), "openpnp-machine", |root| {
             let machine = xml::child(root, "machine").context("missing <machine> element")?;

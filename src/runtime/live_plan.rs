@@ -6,7 +6,7 @@ use anyhow::{Context, Result, bail, ensure};
 
 use super::{JobRun, PreviewEvent, PreviewOptions, actuator::unique};
 use crate::{
-    controller::{PositionReport, validate_live_move_axes},
+    controller::{PositionReport, rendered_live_axis_values},
     gcode::{DriverMove, GcodeConfiguration},
     job::JobPlan,
     motion::{AxisCoordinate, AxisType, Kinematics},
@@ -324,14 +324,18 @@ impl LivePlan {
             "live move changed axis mappings"
         );
         let mut requested = Vec::new();
+        // Half of the last digit of the standard four-decimal G-code template.
+        // Clearance and contact heights remain exact.
+        const HORIZONTAL_ROUNDING: f64 = 0.000050001;
         for (start, end) in current.iter().zip(target) {
             ensure!(start.id == end.id, "live move changed axis mappings");
             let selected = matches!(end.axis_type, AxisType::Z) == vertical;
             if selected {
                 requested.push(end.clone());
             } else {
+                let tolerance = if vertical { HORIZONTAL_ROUNDING } else { 1e-8 };
                 ensure!(
-                    (start.coordinate - end.coordinate).abs() <= 1e-8,
+                    (start.coordinate - end.coordinate).abs() <= tolerance,
                     "live move would change an unrelated axis {}",
                     end.id
                 );
@@ -349,12 +353,20 @@ impl LivePlan {
             movement.driver_id == self.driver_id,
             "live move addresses another driver"
         );
-        validate_live_move_axes(&movement, &requested)?;
+        let tolerance = if vertical { 1e-8 } else { HORIZONTAL_ROUNDING };
+        let coordinates = rendered_live_axis_values(&movement, &requested, tolerance)?;
+        for (axis, coordinate) in requested.iter_mut().zip(coordinates) {
+            *axis = self
+                .kinematics
+                .checked_raw_coordinate(&axis.id, coordinate)?;
+        }
         // Preserve the actual last commanded coordinate for unaddressed axes.
-        for (start, end) in current.iter_mut().zip(target) {
-            if matches!(end.axis_type, AxisType::Z) == vertical {
-                start.coordinate = end.coordinate;
-            }
+        for (start, end) in current
+            .iter_mut()
+            .filter(|axis| matches!(axis.axis_type, AxisType::Z) == vertical)
+            .zip(&requested)
+        {
+            start.coordinate = end.coordinate;
         }
         actions.push(LiveAction::Move {
             movement,
@@ -567,6 +579,24 @@ mod tests {
             place[5],
             LiveAction::CheckVacuum { holding: false }
         ));
+    }
+
+    #[test]
+    fn verifies_rounded_horizontal_coordinates_against_controller_limits() {
+        let x_axis = r#"id="x" type="X" driver-id="D" letter="X""#;
+        let limited = MACHINE.replacen(&format!("{x_axis}/>"), &format!("{x_axis} soft-limit-high-enabled=\"true\"><soft-limit-high units=\"Millimeters\" value=\"100.00008\"/></axis>"), 1);
+        let (config, mut job) = fixture(&limited);
+        job.placements[0].pose.x_mm = 99.123456;
+        let plan = LivePlan::prepare(&job, config.path(), "D", 120.0).unwrap();
+        let steps = plan.commands(&reported()).unwrap();
+        check_move(&steps[2][1], &[("C", 0.0), ("X", 99.1235), ("Y", 90.0)]);
+        check_move(&steps[2][2], &[("Z", -4.0)]);
+
+        job.placements[0].pose.x_mm = 100.00008;
+        let error = LivePlan::prepare(&job, config.path(), "D", 120.0)
+            .err()
+            .unwrap();
+        assert!(format!("{error:#}").contains("target 100.0001 exceeds soft limits"));
     }
 
     #[test]
