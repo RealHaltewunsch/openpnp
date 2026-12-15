@@ -1,23 +1,12 @@
-#!/bin/bash
+#!/usr/bin/env bash
+set -euo pipefail
 
-platform='unknown'
-unamestr=`uname`
-case "$unamestr" in
-	Linux)
-		platform='linux'
-		rootdir="$(dirname $(readlink -f $0))"
-	;;
-	Darwin)
-		platform='mac'
-		rootdir="$(cd $(dirname $0); pwd -P)"
-	;;
-esac
-
-case "$platform" in
-	mac)
-		java -Xdock:name=OpenPnP --add-opens=java.base/java.lang=ALL-UNNAMED --add-opens=java.desktop/java.awt=ALL-UNNAMED --add-opens=java.desktop/java.awt.color=ALL-UNNAMED -jar $rootdir/target/openpnp-gui-0.0.1-alpha-SNAPSHOT.jar
-	;;
-	linux)
-		java $1 --add-opens=java.base/java.lang=ALL-UNNAMED --add-opens=java.desktop/java.awt=ALL-UNNAMED --add-opens=java.desktop/java.awt.color=ALL-UNNAMED -jar $rootdir/target/openpnp-gui-0.0.1-alpha-SNAPSHOT.jar
-	;;
-esac
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+for desktop in "${CARGO_TARGET_DIR:-$repo/target}"/{release,debug}/openpnp-desktop \
+    /Applications/OpenPnP.app/Contents/MacOS/openpnp-desktop /usr/bin/openpnp-desktop; do
+    if [[ -x "$desktop" ]]; then
+        exec "$desktop" "$@"
+    fi
+done
+printf '%s\n' 'Install an OpenPnP Rust package or build with cargo build --locked --release --all-features.' >&2
+exit 1

@@ -69,7 +69,11 @@ if [[ "$identity" != - ]]; then
     codesign --verify --strict "$image"
 fi
 if [[ -n "$notary_profile" ]]; then
-    xcrun notarytool submit "$image" --keychain-profile "$notary_profile" --wait
+    notary_arguments=(--keychain-profile "$notary_profile")
+    if [[ -n ${OPENPNP_MACOS_NOTARY_KEYCHAIN:-} ]]; then
+        notary_arguments+=(--keychain "$OPENPNP_MACOS_NOTARY_KEYCHAIN")
+    fi
+    xcrun notarytool submit "$image" "${notary_arguments[@]}" --wait
     xcrun stapler staple "$image"
     xcrun stapler validate "$image"
 fi

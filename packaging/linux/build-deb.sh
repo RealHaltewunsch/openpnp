@@ -47,7 +47,7 @@ Architecture: $architecture
 Section: electronics
 Priority: optional
 Maintainer: OpenPnP Contributors <openpnp@googlegroups.com>
-Depends: ${linked_libraries#shlibs:Depends=}, ffmpeg, libegl1, libgl1, libx11-6, libxcursor1, libxi6, libxkbcommon0, libxkbcommon-x11-0, libxrandr2, libwayland-client0
+Depends: ${linked_libraries#shlibs:Depends=}, ffmpeg, libegl1, libgl1, libx11-6, libxcursor1, libxi6, libxkbcommon0, libxkbcommon-x11-0, libxrandr2, libwayland-client0, libwayland-egl1
 Recommends: xdg-desktop-portal-gtk | xdg-desktop-portal-backend
 Homepage: https://openpnp.org/
 Description: OpenPnP pick-and-place software

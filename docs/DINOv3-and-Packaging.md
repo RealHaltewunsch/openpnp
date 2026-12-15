@@ -1,5 +1,8 @@
 # Bottom Vision (DINOv3) Integration & Build/Packaging — Learnings and Plan
 
+The Java packaging commands below describe earlier releases. Current native
+package build and verification commands are in the [Rust port guide](../README.md#rust-port).
+
 **Status:** living document. Private, non-commercial learning use.
 **Scope:** this fork. No code changes were made to the
 application itself; the packaging tooling and pipeline below are the deliverable.

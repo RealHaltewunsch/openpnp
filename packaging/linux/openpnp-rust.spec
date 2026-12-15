@@ -15,6 +15,7 @@ Requires:       libXrandr.so.2()(64bit)
 Requires:       libxkbcommon.so.0()(64bit)
 Requires:       libxkbcommon-x11.so.0()(64bit)
 Requires:       libwayland-client.so.0()(64bit)
+Requires:       libwayland-egl.so.1()(64bit)
 Recommends:     xdg-desktop-portal-gtk
 
 %description

@@ -1,8 +1,19 @@
 @echo off
-
-set archi=%PROCESSOR_ARCHITECTURE%
-
-if not x%archi:86=%==x%archi% java --add-opens=java.base/java.lang=ALL-UNNAMED --add-opens=java.desktop/java.awt=ALL-UNNAMED --add-opens=java.desktop/java.awt.color=ALL-UNNAMED -jar target\openpnp-gui-0.0.1-alpha-SNAPSHOT.jar
-if not x%archi:64=%==x%archi% java --add-opens=java.base/java.lang=ALL-UNNAMED --add-opens=java.desktop/java.awt=ALL-UNNAMED --add-opens=java.desktop/java.awt.color=ALL-UNNAMED -jar target\openpnp-gui-0.0.1-alpha-SNAPSHOT.jar
-
-
+setlocal
+set "TARGETDIR=%CARGO_TARGET_DIR%"
+if not defined TARGETDIR set "TARGETDIR=%~dp0target"
+if exist "%TARGETDIR%\release\openpnp-desktop.exe" (
+  "%TARGETDIR%\release\openpnp-desktop.exe" %*
+  goto :eof
+)
+if exist "%TARGETDIR%\debug\openpnp-desktop.exe" (
+  "%TARGETDIR%\debug\openpnp-desktop.exe" %*
+  goto :eof
+)
+for /f "tokens=2,*" %%A in ('reg query "HKCU\Software\OpenPnP\Rust\Installer" /v InstallDirectory /reg:64 2^>nul') do set "INSTALLDIR=%%B"
+if defined INSTALLDIR if exist "%INSTALLDIR%\openpnp-desktop.exe" (
+  "%INSTALLDIR%\openpnp-desktop.exe" %*
+  goto :eof
+)
+>&2 echo Install an OpenPnP Rust package or build with cargo build --locked --release --all-features.
+exit /b 1

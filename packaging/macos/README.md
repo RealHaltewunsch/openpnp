@@ -28,6 +28,12 @@ Local builds use ad hoc signing. For download distribution, set
 The script signs the application and image, submits the image for notarization,
 and staples and validates the ticket. [Apple distribution documentation](https://developer.apple.com/documentation/xcode/packaging-mac-software-for-distribution)
 
+GitHub release builds use the repository secrets `MACOS_DISTRIBUTION_P12_BASE64`,
+`MACOS_DISTRIBUTION_P12_PASSWORD`, `MACOS_DISTRIBUTION_IDENTITY`,
+`MACOS_NOTARY_KEY_BASE64`, `MACOS_NOTARY_KEY_ID`, and `MACOS_NOTARY_ISSUER`.
+The identity must be a Developer ID Application certificate. The notarization
+credentials are an App Store Connect team API private key, its key ID, and its issuer ID.
+
 Run the install, startup, upgrade, and uninstall smoke test from a graphical
 macOS login session. It stages the app in a temporary directory, opens a desktop
 window through Launch Services, runs the CLI against a legacy XML job and machine

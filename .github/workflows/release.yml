@@ -1,102 +1,42 @@
-name: Release — build .app and .msi
-
-# Draft pipeline for the fork's private, non-commercial learning builds.
-# Produces an unsigned macOS .app (app-image) and a Windows MSI installer
-# (requires WiX 3.x on the runner).
-#
-# Not tested here — it only runs on a GitHub release. install4j (upstream)
-# remains the production path for openpnp/openpnp; this workflow is for this
-# fork and does NOT deploy anything.
+name: Publish OpenPnP Rust packages
 
 on:
   release:
     types: [published]
-  workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  macos:
-    name: macOS .app
-    runs-on: macos-latest
+  rust:
+    uses: ./.github/workflows/rust.yml
+
+  packages:
+    needs: rust
+    uses: ./.github/workflows/rust-packages.yml
+    with:
+      distribution: true
+    secrets: inherit
+
+  publish:
+    needs: packages
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
-      - uses: actions/checkout@v4
-
-      - name: Setup Temurin JDK 21
-        uses: actions/setup-java@v4
+      - uses: actions/download-artifact@v4
         with:
-          distribution: temurin
-          java-version: '21'
-
-      - name: Build
-        run: mvn -q -B package -DskipTests
-
-      - name: Stage
-        run: |
-          mkdir -p staging
-          cp target/openpnp-gui-0.0.1-alpha-SNAPSHOT.jar staging/
-          cp -r target/lib staging/lib
-
-      - name: Package .app
-        run: |
-          VERSION="$(cat VERSION.txt)"
-          jpackage --type app-image --name OpenPnP --app-version "$VERSION" \
-            --description "OpenPnP - Open Source SMT Pick and Place" \
-            --vendor "OpenPnP" \
-            --input staging \
-            --main-jar openpnp-gui-0.0.1-alpha-SNAPSHOT.jar \
-            --main-class org.openpnp.Main \
-            --dest dist \
-            --icon src/main/resources/icons/OpenPnP-logo.icns \
-            --java-options "--add-opens=java.base/java.lang=ALL-UNNAMED" \
-            --java-options "--add-opens=java.desktop/java.awt=ALL-UNNAMED" \
-            --java-options "--add-opens=java.desktop/java.awt.color=ALL-UNNAMED"
-
-      - name: Smoke test
-        run: ./dist/OpenPnP.app/Contents/MacOS/OpenPnP --version
-
-      - name: Zip .app (release assets need a single file)
-        run: cd dist && zip -r OpenPnP.app.zip OpenPnP.app
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: OpenPnP-macos-app
-          path: dist/OpenPnP.app.zip
-          retention-days: 30
-
-      - name: Attach to GitHub release
-        if: github.event_name == 'release'
-        uses: softprops/action-gh-release@v2
-        with:
-          files: dist/OpenPnP.app.zip
-
-  windows:
-    name: Windows MSI
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Setup Temurin JDK 21
-        uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: '21'
-
-      - name: Install WiX 3 (required by jpackage for MSI)
-        run: choco install wixtoolset --yes
-
-      - name: Build and test Windows installer
-        run: ./scripts/build-windows.ps1 -SkipPull
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: OpenPnP-windows-msi
-          path: dist/*.msi
-          retention-days: 30
-
-      - name: Attach to GitHub release
-        if: github.event_name == 'release'
-        uses: softprops/action-gh-release@v2
-        with:
-          files: dist/*.msi
+          pattern: OpenPnP-Rust-*
+          path: installers
+          merge-multiple: true
+      - run: |
+          shopt -s nullglob
+          deb=(installers/*.deb)
+          rpm=(installers/*.rpm)
+          dmg=(installers/*.dmg)
+          msi=(installers/*.msi)
+          [[ ${#deb[@]} -eq 2 && ${#rpm[@]} -eq 2 && ${#dmg[@]} -eq 2 && ${#msi[@]} -eq 1 ]]
+          gh release upload "$RELEASE_TAG" "${deb[@]}" "${rpm[@]}" "${dmg[@]}" "${msi[@]}" --repo "$GITHUB_REPOSITORY" --clobber
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
