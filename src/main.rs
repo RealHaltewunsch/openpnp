@@ -205,6 +205,18 @@ enum Command {
         /// Wait for the configured motion-completion response before reading position.
         #[arg(long)]
         wait_for_idle: bool,
+        /// Calculate this nozzle's pose from the checked controller axes.
+        #[arg(long)]
+        nozzle: Option<String>,
+    },
+    /// Read a configured actuator, such as a nozzle vacuum sensor.
+    #[cfg(feature = "controller")]
+    ControllerActuator {
+        machine: PathBuf,
+        #[arg(long)]
+        actuator: String,
+        #[arg(long)]
+        serial_port: Option<String>,
     },
     /// Save a machine.xml copy with an updated controller connection.
     #[cfg(feature = "controller")]
@@ -705,14 +717,50 @@ fn main() -> Result<()> {
             driver,
             serial_port,
             wait_for_idle,
+            nozzle,
         } => {
+            let kinematics = nozzle
+                .as_ref()
+                .map(|_| Kinematics::load(&machine))
+                .transpose()?;
             let query = openpnp::controller::ControllerQuery::load(machine, &driver)?;
             let mut connection = query.connect(serial_port.as_deref())?;
             if wait_for_idle {
                 connection.wait_for_motion_completion()?;
             }
             let position = connection.read_position()?;
-            serde_json::to_writer_pretty(io::stdout().lock(), &position)?;
+            if let Some((nozzle, kinematics)) = nozzle.as_deref().zip(kinematics) {
+                let (_, pose) = kinematics.checked_nozzle_position(nozzle, &driver, &position)?;
+                #[derive(serde::Serialize)]
+                struct NozzleReport {
+                    #[serde(flatten)]
+                    position: openpnp::controller::PositionReport,
+                    nozzle_pose: Pose,
+                }
+                serde_json::to_writer_pretty(
+                    io::stdout().lock(),
+                    &NozzleReport {
+                        position,
+                        nozzle_pose: pose,
+                    },
+                )?;
+            } else {
+                serde_json::to_writer_pretty(io::stdout().lock(), &position)?;
+            }
+            println!();
+        }
+        #[cfg(feature = "controller")]
+        Command::ControllerActuator {
+            machine,
+            actuator,
+            serial_port,
+        } => {
+            use openpnp::controller::{ActuatorQuery, ControllerQuery};
+            let actuator = ActuatorQuery::load(&machine, &actuator)?;
+            let query = ControllerQuery::load(&machine, actuator.driver_id())?;
+            let mut connection = query.connect(serial_port.as_deref())?;
+            let reading = connection.read_actuator(&actuator)?;
+            serde_json::to_writer_pretty(io::stdout().lock(), &reading)?;
             println!();
         }
         #[cfg(feature = "controller")]

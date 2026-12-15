@@ -41,7 +41,7 @@ pub struct AxisCoordinate {
     pub coordinate: f64,
 }
 
-#[derive(Clone, Copy, Debug, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AxisUnit {
     Millimeters,
@@ -275,6 +275,76 @@ impl Kinematics {
             z_mm: pose[2],
             rotation_deg: pose[3],
         })
+    }
+
+    /// Validate coordinates reported by a single controller against this nozzle's
+    /// raw axis mappings and reconstruct its pose with saved static offsets.
+    /// The caller supplies the identity of the driver that produced the report.
+    #[cfg(feature = "controller")]
+    pub fn checked_nozzle_position(
+        &self,
+        nozzle_id: &str,
+        driver_id: &str,
+        report: &crate::controller::PositionReport,
+    ) -> Result<(Vec<AxisCoordinate>, Pose)> {
+        let mount = self
+            .nozzles
+            .get(nozzle_id)
+            .with_context(|| format!("unknown nozzle {nozzle_id:?}"))?;
+        let expressions = self.mount_expressions(nozzle_id, mount)?;
+        let mapped: BTreeSet<_> = expressions
+            .iter()
+            .flatten()
+            .flat_map(|expression| expression.terms.keys().map(String::as_str))
+            .collect();
+        ensure!(
+            !mapped.is_empty(),
+            "nozzle {nozzle_id} has no raw axis mappings"
+        );
+        let mut reported = HashMap::new();
+        for axis in &report.axes {
+            ensure!(
+                reported.insert(axis.axis_id.as_str(), axis).is_none(),
+                "duplicate reported coordinate for {}",
+                axis.axis_id
+            );
+        }
+
+        let mut letters = HashSet::new();
+        let coordinates = mapped
+            .into_iter()
+            .map(|id| {
+                let axis = &self.axes[id];
+                let AxisKind::Controller { driver, letter, .. } = &axis.kind else {
+                    bail!("mapped axis {id} is not backed by a controller");
+                };
+                ensure!(
+                    driver == driver_id,
+                    "mapped axis {id} belongs to driver {driver}, expected {driver_id}"
+                );
+                ensure!(
+                    letters.insert(letter.as_str()),
+                    "driver {driver} has duplicate mapped axis letter {letter}"
+                );
+                let measured = reported
+                    .get(id)
+                    .with_context(|| format!("controller report is missing mapped axis {id}"))?;
+                ensure!(
+                    &measured.letter == letter,
+                    "reported axis {id} has letter {:?}, expected {letter:?}",
+                    measured.letter
+                );
+                let unit = axis.axis_type.unit();
+                ensure!(
+                    measured.unit == unit,
+                    "reported axis {id} has unit {:?}, expected {unit:?}",
+                    measured.unit
+                );
+                axis.coordinate(id, measured.coordinate)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let pose = self.nozzle_pose_from_raw(nozzle_id, &coordinates)?;
+        Ok((coordinates, pose))
     }
 
     /// Return the nozzle's configured traverse height, accounting for a carried

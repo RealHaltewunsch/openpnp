@@ -185,6 +185,55 @@ impl GcodeConfiguration {
             .map(|command| command.lines.join("\n"));
         ResponsePatterns::new(&confirm, error.as_deref())
     }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn actuator_read(
+        &self,
+        driver_id: &str,
+        actuator_id: &str,
+        name: &str,
+        index: i32,
+    ) -> Result<(Vec<String>, Regex)> {
+        let driver = self
+            .drivers
+            .get(driver_id)
+            .with_context(|| format!("unknown G-code driver {driver_id:?}"))?;
+        let command = driver
+            .command("ACTUATOR_READ_COMMAND", actuator_id)
+            .context("missing ACTUATOR_READ_COMMAND")?;
+        let pattern = driver
+            .command("ACTUATOR_READ_REGEX", actuator_id)
+            .context("missing ACTUATOR_READ_REGEX")?
+            .lines
+            .join("\n");
+        let pattern =
+            Regex::new(&format!(r"\A(?:{pattern})\z")).context("invalid ACTUATOR_READ_REGEX")?;
+        ensure!(
+            pattern.capture_names().any(|name| name == Some("Value")),
+            "ACTUATOR_READ_REGEX needs a named Value capture"
+        );
+        let variables = HashMap::from([
+            ("Id".into(), Value::Text(actuator_id)),
+            ("Name".into(), Value::Text(name)),
+            ("Index".into(), Value::Number(f64::from(index))),
+        ]);
+        let mut lines = Vec::new();
+        for line in command.lines.iter().flat_map(|text| text.lines()) {
+            let line = line.split(';').next().unwrap_or_default().trim();
+            if line.is_empty() {
+                continue;
+            }
+            let rendered = expand(line, &variables, &mut HashSet::new())?;
+            let rendered = rendered.trim();
+            ensure!(
+                !rendered.is_empty() && !rendered.contains(['\n', '\r', '\0', '{', '}', ';']),
+                "invalid rendered actuator read command"
+            );
+            lines.push(rendered.to_owned());
+        }
+        ensure!(!lines.is_empty(), "empty ACTUATOR_READ_COMMAND");
+        Ok((lines, pattern))
+    }
 }
 
 impl Driver {
@@ -405,7 +454,7 @@ fn format_value(value: Value<'_>, format: &str) -> Result<String> {
     let (prefix, specifier) = format.split_once('%').unwrap();
     let (kind, end) = specifier
         .char_indices()
-        .find(|(_, ch)| matches!(ch, 's' | 'f'))
+        .find(|(_, ch)| matches!(ch, 's' | 'f' | 'd'))
         .map(|(index, ch)| (&specifier[..=index], ch))
         .context("unsupported G-code format specifier")?;
     let suffix = &specifier[kind.len()..];
@@ -416,6 +465,7 @@ fn format_value(value: Value<'_>, format: &str) -> Result<String> {
     let formatted = match (value, kind, end) {
         (Value::Text(text), "s", _) => text.to_owned(),
         (Value::Number(number), "s", _) => number.to_string(),
+        (Value::Number(number), "d", _) if number.fract() == 0.0 => format!("{number:.0}"),
         (Value::Number(number), "f", _) => format!("{number:.6}"),
         (Value::Number(number), precision, 'f') => {
             let decimals = precision

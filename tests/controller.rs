@@ -9,7 +9,7 @@ use std::{
     time::Duration,
 };
 
-use openpnp::controller::ControllerQuery;
+use openpnp::controller::{ActuatorQuery, ControllerQuery};
 
 const MACHINE: &str = include_str!("../src/test/resources/config/SampleJobTest/machine.xml");
 
@@ -147,6 +147,13 @@ fn waits_for_a_late_motion_completion_and_invalidates_the_stream_after_an_error(
                     )
                     .unwrap();
                 }
+                reader.read_line(&mut command).unwrap();
+                assert_eq!(command, "M400\n");
+                command.clear();
+                reader.get_mut().write_all(b"idle\nok\n").unwrap();
+                reader.read_line(&mut command).unwrap();
+                assert_eq!(command, "M105 P0\n");
+                reader.get_mut().write_all(b"ok\nvacuum: 27.5\n").unwrap();
             } else {
                 assert_eq!(reader.read_line(&mut command).unwrap(), 0);
             }
@@ -158,8 +165,18 @@ fn waits_for_a_late_motion_completion_and_invalidates_the_stream_after_an_error(
             &format!("ip-address=\"127.0.0.1\" port=\"{port}\""),
         );
         let machine = machine.replace("<command type=\"POSITION_REPORT_REGEX\">", "<command type=\"MOVE_TO_COMPLETE_REGEX\"><text>idle</text></command>\n<command type=\"COMMAND_ERROR_REGEX\"><text>firmware fault</text></command>\n<command type=\"POSITION_REPORT_REGEX\">");
-        fs::write(&path, machine).unwrap();
-        let mut connection = ControllerQuery::load(path, "DRV165852d288e966d4")
+        let actuator_commands = r#"<command type="ACTUATOR_READ_COMMAND" head-mountable-id="A1"><text>M105 {Index:P%d}</text></command>
+<command type="ACTUATOR_READ_REGEX" head-mountable-id="A1"><text>vacuum: (?&lt;Value&gt;[\d.]+)</text></command>"#;
+        fs::write(
+            &path,
+            machine.replace(
+                "<command type=\"GET_POSITION_COMMAND\">",
+                &format!("{actuator_commands}\n<command type=\"GET_POSITION_COMMAND\">"),
+            ),
+        )
+        .unwrap();
+        let actuator = ActuatorQuery::load(&path, "A1").unwrap();
+        let mut connection = ControllerQuery::load(&path, "DRV165852d288e966d4")
             .unwrap()
             .connect(None)
             .unwrap();
@@ -169,6 +186,9 @@ fn waits_for_a_late_motion_completion_and_invalidates_the_stream_after_an_error(
             for x in [101.0, 102.0] {
                 assert_eq!(connection.read_position().unwrap().axes[0].coordinate, x);
             }
+            let reading = connection.read_actuator(&actuator).unwrap();
+            assert_eq!(reading.actuator_id, "A1");
+            assert_eq!(reading.value, "27.5");
         } else {
             assert!(format!("{:#}", result.unwrap_err()).contains("firmware fault"));
             assert!(

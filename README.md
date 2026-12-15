@@ -128,7 +128,16 @@ cargo run --locked --features controller -- controller-position path/to/machine.
 
 This sends the selected driver's configured position query. A serial port
 override is available with `--serial-port`. The output contains each reported
-axis in millimeters or degrees.
+axis in millimeters or degrees. `--wait-for-idle` waits for the configured
+motion completion response before querying position. `--nozzle NOZZLE_ID`
+adds its nozzle pose when all mapped axes are reported by the selected driver.
+
+Read a configured sensor using its actuator ID. The driver read pattern
+must provide the named `Value` capture.
+
+```sh
+openpnp controller-actuator path/to/machine.xml --actuator ACTUATOR_ID
+```
 
 Use `configure-controller` to save a machine XML copy with a different endpoint.
 Keep the copy in the configuration folder so associated files remain available.

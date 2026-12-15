@@ -16,12 +16,13 @@ use serde::Serialize;
 use serialport::{DataBits, FlowControl, Parity, SerialPort, StopBits};
 
 use crate::{
-    gcode::{CommandSession, LineEnding, ResponsePatterns},
+    gcode::{CommandSession, GcodeConfiguration, LineEnding, ResponsePatterns},
     motion::AxisUnit,
     xml::{self, Element},
 };
 
 pub struct ControllerQuery {
+    driver_id: String,
     connection: ConnectionSettings,
     timeout: Duration,
     serial_startup_delay: Duration,
@@ -40,9 +41,105 @@ struct PositionQuery {
 
 /// A persistent controller stream. Each request has a bounded exchange budget.
 pub struct ConnectedController {
+    driver_id: String,
     session: CommandSession<DeadlineTransport>,
     position: PositionQuery,
     completion: MotionCompletion,
+}
+
+/// A preflighted parameterless read for an existing reference actuator.
+pub struct ActuatorQuery {
+    driver_id: String,
+    actuator_id: String,
+    commands: Vec<String>,
+    pattern: Regex,
+    wait_for_motion: bool,
+}
+
+impl ActuatorQuery {
+    pub fn load(machine_xml: &Path, actuator_id: &str) -> Result<Self> {
+        let (driver_id, name, index, wait_for_motion) = xml::read(
+            machine_xml,
+            "openpnp-machine",
+            |root| {
+                let machine = xml::child(root, "machine").context("missing <machine> element")?;
+                let mut candidates = std::iter::once(machine)
+                    .chain(xml::elements(machine, "heads"))
+                    .flat_map(|owner| xml::elements(owner, "actuators"))
+                    .filter(|actuator| actuator.attribute("id") == Some(actuator_id));
+                let actuator = candidates
+                    .next()
+                    .with_context(|| format!("unknown actuator {actuator_id:?}"))?;
+                ensure!(
+                    candidates.next().is_none(),
+                    "duplicate actuator {actuator_id:?}"
+                );
+                ensure!(
+                    actuator.attribute("class")
+                        == Some("org.openpnp.machine.reference.ReferenceActuator"),
+                    "unsupported actuator class for {actuator_id:?}"
+                );
+                let driver_id = xml::required(actuator, "driver-id")?.to_owned();
+                let wait_for_motion = xml::bool_attr(actuator, "coordinated-before-read", true)?;
+                if wait_for_motion {
+                    ensure!(
+                        xml::elements(machine, "axes")
+                            .filter_map(|axis| axis.attribute("driver-id"))
+                            .all(|id| id == driver_id),
+                        "actuator {actuator_id:?} requires motion coordination across multiple drivers"
+                    );
+                }
+                let name = actuator.attribute("name").unwrap_or(actuator_id).to_owned();
+                let index = actuator
+                    .attribute("index")
+                    .unwrap_or("0")
+                    .parse()
+                    .context("invalid actuator index")?;
+                Ok((driver_id, name, index, wait_for_motion))
+            },
+        )?;
+        let gcode = GcodeConfiguration::load(machine_xml)?;
+        let (commands, pattern) = gcode
+            .actuator_read(&driver_id, actuator_id, &name, index)
+            .with_context(|| format!("actuator {actuator_id:?} on driver {driver_id:?}"))?;
+        Ok(Self {
+            driver_id,
+            actuator_id: actuator_id.to_owned(),
+            commands,
+            pattern,
+            wait_for_motion,
+        })
+    }
+
+    pub fn driver_id(&self) -> &str {
+        &self.driver_id
+    }
+
+    fn read(&self, session: &mut CommandSession<DeadlineTransport>) -> Result<ActuatorReport> {
+        let response = exchange(session, &self.commands)?;
+        let controller_line = matching_response(session, response, &self.pattern)?
+            .context("controller returned no matching actuator response")?;
+        let value = self
+            .pattern
+            .captures(&controller_line)
+            .and_then(|capture| capture.name("Value"))
+            .context("actuator response did not contain a Value")?
+            .as_str()
+            .to_owned();
+        ensure!(!value.is_empty(), "empty Value in actuator response");
+        Ok(ActuatorReport {
+            actuator_id: self.actuator_id.clone(),
+            value,
+            controller_line,
+        })
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct ActuatorReport {
+    pub actuator_id: String,
+    pub value: String,
+    pub controller_line: String,
 }
 
 struct MotionCompletion {
@@ -290,6 +387,7 @@ impl ControllerQuery {
                 .collect::<Result<Vec<_>>>()?;
             ensure!(!axes.is_empty(), "driver has no configured controller axes");
             Ok(Self {
+                driver_id: driver_id.to_owned(),
                 connection: settings,
                 timeout: Duration::from_millis(milliseconds),
                 serial_startup_delay: Duration::from_millis(
@@ -371,6 +469,7 @@ impl ControllerQuery {
             budget: self.timeout,
         };
         Ok(ConnectedController {
+            driver_id: self.driver_id,
             session: CommandSession::new(transport, self.patterns, self.line_ending),
             position: self.position,
             completion: self.completion,
@@ -379,6 +478,25 @@ impl ControllerQuery {
 }
 
 impl ConnectedController {
+    pub fn read_actuator(&mut self, actuator: &ActuatorQuery) -> Result<ActuatorReport> {
+        ensure!(
+            self.driver_id == actuator.driver_id,
+            "actuator {} belongs to driver {}, this connection is for {}",
+            actuator.actuator_id,
+            actuator.driver_id,
+            self.driver_id
+        );
+        if actuator.wait_for_motion {
+            self.wait_for_motion_completion()?;
+        }
+        self.session.transport_mut().started = Instant::now();
+        let result = actuator.read(&mut self.session);
+        if result.is_err() {
+            self.session.invalidate();
+        }
+        result
+    }
+
     /// Query the position on the already open stream.
     pub fn read_position(&mut self) -> Result<PositionReport> {
         self.session.transport_mut().started = Instant::now();
