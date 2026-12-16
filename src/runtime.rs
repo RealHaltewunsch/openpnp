@@ -24,7 +24,10 @@ mod vacuum;
 #[cfg(feature = "controller")]
 pub use live::{LiveJobOptions, configured_live_driver, execute_live_job, recover_confirmed_job};
 #[cfg(feature = "controller")]
-pub use setup::{SafeXyOptions, jog_xy_at_safe_z, rebase_rotation_at_safe_z};
+pub use setup::{
+    SafeXyOptions, VisualHomeOptions, VisualHomeReport, jog_xy_at_safe_z,
+    rebase_rotation_at_safe_z, visual_home_at_safe_z,
+};
 
 use std::{collections::HashMap, path::Path};
 
@@ -36,7 +39,7 @@ use crate::{
     job::{JobPlan, PlacementStateChange},
     machine::MachineConfiguration,
     motion::Kinematics,
-    routes::{BooleanActuation, RoutePoint, RoutePreview, preview_routes},
+    routes::{BooleanActuation, RoutePoint, RoutePreview, preview_routes_with_mode},
     simulation::{Operation, OwnedOperation, Simulation, simulate},
 };
 
@@ -164,22 +167,13 @@ impl JobRun {
         let plan = simulate(job, &machine)?;
         let path = directory.join("machine.xml");
         let kinematics = Kinematics::load(&path)?;
-        if live {
-            for operation in &plan.operations {
-                if let Operation::Pick { nozzle_id, .. } = operation {
-                    ensure!(
-                        !kinematics.uses_minimal_rotation(nozzle_id),
-                        "live MinimalRotation for nozzle {nozzle_id} requires measured rotational state"
-                    );
-                }
-            }
-        }
         let gcode = GcodeConfiguration::load(&path)?;
-        let mut routes = preview_routes(
+        let mut routes = preview_routes_with_mode(
             &plan,
             &machine,
             &kinematics,
             Some((&gcode, feed_mm_per_min)),
+            live,
         )?;
         if options.vacuum {
             vacuum::attach(directory, &plan, &machine, &gcode, &mut routes, live)?;

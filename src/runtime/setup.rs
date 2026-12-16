@@ -1,14 +1,19 @@
 //! Setup-only motion in the controller frame, with all nozzle heights held fixed.
 
-use std::path::Path;
+use std::{path::Path, time::Duration};
 
 use anyhow::{Context, Result, ensure};
 
 use super::live::Reservation;
 use crate::{
+    camera::homing::{HomeMeasurement, VisualHome},
+    camera_image::CameraImageTransform,
+    capture::capture_rgb,
     controller::{ControllerQuery, PositionReport, validate_live_move_axes},
     gcode::GcodeConfiguration,
-    motion::{AxisCoordinate, Kinematics},
+    motion::{AxisCoordinate, AxisUnit, Kinematics},
+    vision::{VisionClient, VisionHints, VisionTask},
+    xml,
 };
 
 pub struct SafeXyOptions<'a> {
@@ -19,6 +24,145 @@ pub struct SafeXyOptions<'a> {
     pub y_mm: f64,
     pub feed_mm_per_min: f64,
     pub home: bool,
+}
+
+pub struct VisualHomeOptions<'a> {
+    pub machine: &'a Path,
+    pub driver_id: &'a str,
+    pub serial_port: Option<&'a str>,
+    pub device: &'a str,
+    pub vision: &'a VisionClient,
+    pub max_correction_mm: f64,
+}
+
+#[derive(serde::Serialize)]
+pub struct VisualHomeReport {
+    pub measurement: HomeMeasurement,
+    pub position: PositionReport,
+}
+
+/// Rebase a homed controller from an exposure taken at a stationary Safe Z pose.
+pub fn visual_home_at_safe_z(options: VisualHomeOptions<'_>) -> Result<VisualHomeReport> {
+    let VisualHomeOptions {
+        machine,
+        driver_id,
+        serial_port,
+        device,
+        vision,
+        max_correction_mm,
+    } = options;
+    ensure!(
+        max_correction_mm.is_finite() && max_correction_mm > 0.0,
+        "visual homing correction limit must be finite and positive"
+    );
+    let home = VisualHome::load(machine)?;
+    let transform = CameraImageTransform::load(machine, home.camera_id())?;
+    let camera = homing_camera_mount(machine, home.camera_id())?;
+    let kinematics = Kinematics::load(machine)?;
+    let gcode = GcodeConfiguration::load(machine)?;
+    let query = ControllerQuery::load(machine, driver_id)?;
+    query.validate_live_start()?;
+    let configuration = machine
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut reservation = Reservation::acquire(configuration, Path::new("controller visual home"))?;
+    let mut controller = query.connect(serial_port)?;
+    let exposure = controller.begin_live()?;
+    let axis_position = |letter| -> Result<_> {
+        exposure
+            .axes
+            .iter()
+            .find(|axis| axis.letter == letter && axis.unit == AxisUnit::Millimeters)
+            .with_context(|| format!("visual homing position is missing {letter}"))
+    };
+    let x = axis_position("X")?.coordinate;
+    let y = axis_position("Y")?.coordinate;
+    let (_, current) = kinematics.checked_xy_at_safe_z(driver_id, &exposure, x, y)?;
+    ensure!(
+        current
+            .iter()
+            .map(|axis| axis.id.as_str())
+            .eq(camera.xy_ids.iter().map(String::as_str)),
+        "homing camera must use the nozzles' direct X/Y controller axes"
+    );
+    let xy = [x + camera.offset.x_mm, y + camera.offset.y_mm];
+    let [nominal_x, nominal_y] = home.nominal_xy_mm();
+    ensure!(
+        (xy[0] - nominal_x).hypot(xy[1] - nominal_y) <= max_correction_mm,
+        "position the camera within {max_correction_mm} mm of the configured homing fiducial"
+    );
+    std::thread::sleep(camera.settle);
+    let frame = capture_rgb(device, &transform)?;
+    let detection = vision.infer_rgb(VisionTask::Homing, &frame, &VisionHints::default())?;
+    let measurement = home.measure(&detection, xy, Some(camera.offset.z_mm))?;
+    let [dx, dy] = measurement.coordinate_shift_mm;
+    ensure!(
+        dx.hypot(dy) <= max_correction_mm,
+        "visual homing correction exceeds {max_correction_mm} mm"
+    );
+    let (_, target) = kinematics.checked_xy_at_safe_z(driver_id, &exposure, x + dx, y + dy)?;
+    let command = gcode.preview_xy_rebase(driver_id, &target)?;
+    reservation.retain = true;
+    let position = controller.rebase_xy(&command, &target, &exposure)?;
+    drop(controller);
+    reservation.release()?;
+    Ok(VisualHomeReport {
+        measurement,
+        position,
+    })
+}
+
+struct HomingCameraMount {
+    xy_ids: [String; 2],
+    offset: crate::geometry::Pose,
+    settle: Duration,
+}
+
+fn homing_camera_mount(machine: &Path, camera_id: &str) -> Result<HomingCameraMount> {
+    xml::read(machine, "openpnp-machine", |root| {
+        let machine = xml::child(root, "machine").context("missing machine")?;
+        let head = xml::elements(machine, "heads")
+            .next()
+            .context("missing default head")?;
+        let camera = super::actuator::unique(head, "cameras", "id", camera_id)?;
+        let xy_ids = [
+            xml::required(camera, "axis-X-id")?.to_owned(),
+            xml::required(camera, "axis-Y-id")?.to_owned(),
+        ];
+        let mut offset = xml::location(camera, "head-offsets")?;
+        if let Some(id) = camera.attribute("axis-Z-id").filter(|id| !id.is_empty()) {
+            let axis = super::actuator::unique(machine, "axes", "id", id)?;
+            ensure!(
+                axis.attribute("class")
+                    == Some("org.openpnp.machine.reference.axis.ReferenceVirtualAxis"),
+                "visual homing requires fixed camera Z"
+            );
+            offset.z_mm += xml::length_mm(axis, "home-coordinate")?;
+        }
+        ensure!(offset.z_mm.is_finite(), "invalid homing camera Z");
+        let settle = camera
+            .attribute("settle-time-ms")
+            .unwrap_or("250")
+            .parse::<u64>()
+            .context("invalid homing camera settle time")?;
+        let settle = if matches!(camera.attribute("settle-method"), None | Some("FixedTime")) {
+            settle
+        } else {
+            settle.max(
+                camera
+                    .attribute("settle-timeout-ms")
+                    .unwrap_or("500")
+                    .parse()
+                    .context("invalid homing camera settle timeout")?,
+            )
+        };
+        Ok(HomingCameraMount {
+            xy_ids,
+            offset,
+            settle: Duration::from_millis(settle),
+        })
+    })
 }
 
 /// Traverse X/Y at the existing, configured Safe Z for every nozzle. The

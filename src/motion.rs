@@ -211,12 +211,7 @@ impl Kinematics {
             .is_some_and(|mount| mount.rotation_mode == "MinimalRotation")
     }
 
-    pub(crate) fn minimal_pick_offset(
-        &self,
-        nozzle_id: &str,
-        pick_deg: f64,
-        raw_positions: &HashMap<String, f64>,
-    ) -> Result<f64> {
+    fn minimal_rotation_axis(&self, nozzle_id: &str) -> Result<(Expression, f64)> {
         let mount = &self.nozzles[nozzle_id];
         let mapped = mount.axes[3]
             .as_deref()
@@ -226,12 +221,49 @@ impl Kinematics {
             expression.terms.len() == 1,
             "MinimalRotation needs an independent rotation axis"
         );
-        let (id, factor) = expression.terms.first_key_value().unwrap();
+        let (id, _) = expression.terms.first_key_value().unwrap();
         let axis = &self.axes[id];
         ensure!(
             matches!(axis.axis_type, AxisType::Rotation),
             "MinimalRotation needs a raw rotation axis"
         );
+        Ok((expression, mount.offsets.rotation_deg))
+    }
+
+    pub(crate) fn minimal_placeholder_rotation(&self, nozzle_id: &str) -> Result<f64> {
+        let (expression, offset) = self.minimal_rotation_axis(nozzle_id)?;
+        let (id, factor) = expression.terms.first_key_value().unwrap();
+        let raw = match &self.axes[id].kind {
+            AxisKind::Controller { low, high, .. } => {
+                let mut raw = 0.0_f64;
+                if let Some(low) = low {
+                    raw = raw.max(*low);
+                }
+                if let Some(high) = high {
+                    raw = raw.min(*high);
+                }
+                raw
+            }
+            AxisKind::Virtual { home } => *home,
+            _ => bail!("MinimalRotation needs a raw rotation axis"),
+        };
+        let rotation = expression.apply_stages(raw * factor + expression.offset) + offset;
+        ensure!(
+            rotation.is_finite(),
+            "invalid MinimalRotation placeholder for {nozzle_id}"
+        );
+        Ok(rotation)
+    }
+
+    pub(crate) fn minimal_pick_offset(
+        &self,
+        nozzle_id: &str,
+        pick_deg: f64,
+        raw_positions: &HashMap<String, f64>,
+    ) -> Result<f64> {
+        let (expression, offset) = self.minimal_rotation_axis(nozzle_id)?;
+        let (id, factor) = expression.terms.first_key_value().unwrap();
+        let axis = &self.axes[id];
         let raw = match raw_positions.get(id) {
             Some(raw) => *raw,
             None => {
@@ -248,22 +280,15 @@ impl Kinematics {
                 axis.coordinate(id, home)?.coordinate
             }
         };
-        let current =
-            expression.apply_stages(raw * factor + expression.offset) + mount.offsets.rotation_deg;
+        let current = expression.apply_stages(raw * factor + expression.offset) + offset;
         let delta = pick_deg - current;
         ensure!(
             delta.is_finite(),
             "invalid MinimalRotation angle for {nozzle_id}"
         );
-        // Java angleNorm preserves the sign of exact half turns.
-        let offset = delta % 360.0;
-        Ok(if offset > 180.0 {
-            offset - 360.0
-        } else if offset < -180.0 {
-            offset + 360.0
-        } else {
-            offset
-        })
+        // Equivalent to Java angleNorm modulo one turn, with the physical
+        // winding carried from home or the prior move for absolute G-code.
+        Ok(delta)
     }
 
     pub(crate) fn pair_rotation_offsets(

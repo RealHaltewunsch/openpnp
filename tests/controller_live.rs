@@ -264,3 +264,73 @@ fn live_rebase_requires_equivalent_reported_rotation_and_sends_only_g92() {
         peer.join().unwrap();
     }
 }
+
+#[test]
+fn live_xy_rebase_checks_exposure_and_preserves_z_and_rotation() {
+    use openpnp::{
+        gcode::GcodeConfiguration,
+        motion::{AxisCoordinate, AxisType, AxisUnit},
+    };
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("machine.xml");
+    fs::write(&path, MACHINE).unwrap();
+    let gcode = GcodeConfiguration::load(&path).unwrap();
+
+    for (fresh_x, final_z, valid) in [(1.0, 0.0, true), (1.1, 0.0, false), (1.0, 0.1, false)] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let peer = thread::spawn(move || {
+            let mut firmware = start_firmware(listener);
+            acknowledge(&mut firmware, "M400", "ok\nidle\n");
+            acknowledge(
+                &mut firmware,
+                "M114",
+                &format!("ok X:{fresh_x:.4} Y:2.0000 Z:0.0000 C:0.0000\n"),
+            );
+            if fresh_x == 1.0 {
+                acknowledge(&mut firmware, "G92 X1.2500 Y1.5000", "ok\n");
+                acknowledge(&mut firmware, "M400", "ok\nidle\n");
+                acknowledge(
+                    &mut firmware,
+                    "M114",
+                    &format!("ok X:1.2500 Y:1.5000 Z:{final_z:.4} C:0.0000\n"),
+                );
+            }
+            assert_eq!(firmware.read_line(&mut String::new()).unwrap(), 0);
+        });
+        let mut controller = query(port, MACHINE).connect(None).unwrap();
+        let before = controller.begin_live().unwrap();
+        let axes = before.axes[..2]
+            .iter()
+            .zip([(AxisType::X, 1.25), (AxisType::Y, 1.5)])
+            .map(|(reported, (axis_type, coordinate))| AxisCoordinate {
+                id: reported.axis_id.clone(),
+                name: reported.letter.clone(),
+                driver_id: Some(DRIVER.to_owned()),
+                letter: Some(reported.letter.clone()),
+                unit: AxisUnit::Millimeters,
+                axis_type,
+                coordinate,
+            })
+            .collect::<Vec<_>>();
+        let mut command = gcode.preview_xy_rebase(DRIVER, &axes).unwrap();
+        let code = command.commands[0]
+            .split(';')
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .collect::<Vec<_>>();
+        assert_eq!(code, ["G92", "X1.2500", "Y1.5000"]);
+        command.commands[0] = code.join(" ");
+        assert_eq!(
+            controller.rebase_xy(&command, &axes, &before).is_ok(),
+            valid
+        );
+        if !valid {
+            assert!(controller.read_position().is_err());
+        }
+        drop(controller);
+        peer.join().unwrap();
+    }
+}

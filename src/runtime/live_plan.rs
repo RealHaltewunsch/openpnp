@@ -57,6 +57,7 @@ pub(super) struct LiveMotion {
     backlash: HashMap<String, BacklashPosition>,
     fed: HashMap<String, u64>,
     holding: Option<String>,
+    minimal_offsets: HashMap<String, f64>,
 }
 
 pub(super) struct BottomMotion {
@@ -225,7 +226,14 @@ impl LivePlan {
                         .checked_raw_coordinate(id, compensation.home)?,
                 );
             }
-            plan.compile(axes.into_values().collect())?;
+            if !plan
+                .run
+                .routes
+                .iter()
+                .any(|route| plan.kinematics.uses_minimal_rotation(&route.nozzle_id))
+            {
+                plan.compile(axes.into_values().collect())?;
+            }
         }
         Ok(plan)
     }
@@ -297,6 +305,7 @@ impl LivePlan {
             backlash,
             fed: HashMap::new(),
             holding: None,
+            minimal_offsets: HashMap::new(),
         }
     }
 
@@ -326,6 +335,7 @@ impl LivePlan {
             backlash,
             fed,
             holding,
+            minimal_offsets,
         } = motion;
         let mut actions = Vec::new();
         if index == 0 {
@@ -390,6 +400,29 @@ impl LivePlan {
             self.nozzle_ids.iter().any(|id| id == nozzle),
             "unqualified live nozzle {nozzle}"
         );
+        let minimal_offset = if self.kinematics.uses_minimal_rotation(nozzle) {
+            match step.operation {
+                OwnedOperation::Pick { nominal_pose, .. } => {
+                    let pick = correction
+                        .or(*nominal_pose)
+                        .context("missing MinimalRotation pick pose")?;
+                    let offset = self.live_minimal_offset(nozzle, current, pick.rotation_deg)?;
+                    ensure!(
+                        minimal_offsets.insert(nozzle.to_owned(), offset).is_none(),
+                        "MinimalRotation nozzle {nozzle} picked again before placing"
+                    );
+                    Some(offset)
+                }
+                OwnedOperation::Place { .. } => Some(
+                    minimal_offsets
+                        .remove(nozzle)
+                        .context("MinimalRotation place is missing its pick offset")?,
+                ),
+                _ => None,
+            }
+        } else {
+            None
+        };
         match step.operation {
             OwnedOperation::Pick { .. } | OwnedOperation::Place { .. } => {
                 let route = step.route.context("live operation has no motion route")?;
@@ -441,32 +474,55 @@ impl LivePlan {
             _ => bail!("live jobs cannot change nozzle tips"),
         }
 
+        let current_at_step = if matches!(step.operation, OwnedOperation::Feed { .. })
+            && self.kinematics.uses_minimal_rotation(nozzle)
+        {
+            current.clone()
+        } else {
+            Vec::new()
+        };
         let point_axes = |point: &crate::routes::RoutePoint| -> Result<Vec<AxisCoordinate>> {
-            if let Some(pose) = correction {
+            let mut pose = correction.unwrap_or(point.nozzle_pose);
+            if let Some(corrected) = correction {
                 let route = step.route.context("missing corrected motion route")?;
                 ensure!(
                     matches!(
                         step.operation,
                         OwnedOperation::Pick { .. } | OwnedOperation::Place { .. }
-                    ) && (pose.z_mm - route.contact.nozzle_pose.z_mm).abs() <= 1e-8,
+                    ) && (corrected.z_mm - route.contact.nozzle_pose.z_mm).abs() <= 1e-8,
                     "vision correction must preserve contact depth"
                 );
-                let physical_rotation = if matches!(step.operation, OwnedOperation::Pick { .. }) {
-                    pose.rotation_deg - route.rotation_offset_deg
-                } else {
-                    pose.rotation_deg
-                };
-                self.kinematics.raw_from_nozzle(
-                    nozzle,
-                    crate::geometry::Pose {
-                        z_mm: point.nozzle_pose.z_mm,
-                        rotation_deg: physical_rotation,
-                        ..pose
-                    },
-                )
-            } else {
-                Ok(point.axes.clone())
+                pose.z_mm = point.nozzle_pose.z_mm;
             }
+
+            if let Some(offset) = minimal_offset {
+                if matches!(step.operation, OwnedOperation::Place { .. }) {
+                    let route = step.route.context("missing MinimalRotation place route")?;
+                    let physical = route.contact.nozzle_pose.rotation_deg - offset;
+                    pose.rotation_deg = if let Some(corrected) = correction {
+                        nearest_equivalent_angle(corrected.rotation_deg, physical)
+                    } else {
+                        physical
+                    };
+                } else {
+                    pose.rotation_deg -= offset;
+                }
+            } else if matches!(step.operation, OwnedOperation::Feed { .. })
+                && self.kinematics.uses_minimal_rotation(nozzle)
+            {
+                pose.rotation_deg -=
+                    self.live_minimal_offset(nozzle, &current_at_step, pose.rotation_deg)?;
+            } else if correction.is_some() {
+                if matches!(step.operation, OwnedOperation::Pick { .. }) {
+                    pose.rotation_deg -= step
+                        .route
+                        .context("missing corrected pick route")?
+                        .rotation_offset_deg;
+                }
+            } else {
+                return Ok(point.axes.clone());
+            }
+            self.kinematics.raw_from_nozzle(nozzle, pose)
         };
         for event in step.events() {
             match event {
@@ -524,6 +580,74 @@ impl LivePlan {
             }
         }
         Ok(actions)
+    }
+
+    pub(super) fn pick_needs_rotation_report(&self, index: usize) -> bool {
+        matches!(self.run.operations().get(index), Some(OwnedOperation::Pick { nozzle_id, .. })
+            if self.kinematics.uses_minimal_rotation(nozzle_id))
+    }
+
+    pub(super) fn refresh_pick_rotation(
+        &self,
+        index: usize,
+        motion: &mut LiveMotion,
+        report: &PositionReport,
+    ) -> Result<()> {
+        let Some(OwnedOperation::Pick { nozzle_id, .. }) = self.run.operations().get(index) else {
+            bail!("rotation position report requires a pick operation");
+        };
+        let (measured, _) =
+            self.kinematics
+                .checked_nozzle_position(nozzle_id, &self.driver_id, report)?;
+        let rotation = measured
+            .iter()
+            .find(|axis| matches!(axis.axis_type, AxisType::Rotation))
+            .context("controller omitted MinimalRotation pick axis")?;
+        ensure!(
+            report.axes.len() == motion.current.len(),
+            "unexpected controller axes in pre-pick report"
+        );
+        for expected in &mut motion.current {
+            let actual = report
+                .axes
+                .iter()
+                .find(|axis| axis.axis_id == expected.id)
+                .context("missing controller axis in pre-pick report")?;
+            ensure!(
+                expected.letter.as_deref() == Some(actual.letter.as_str())
+                    && expected.unit == actual.unit,
+                "unexpected controller axis metadata in pre-pick report"
+            );
+            self.kinematics
+                .checked_raw_coordinate(&expected.id, actual.coordinate)?;
+            if expected.id == rotation.id {
+                expected.coordinate = rotation.coordinate;
+            } else {
+                ensure!(
+                    (expected.coordinate - actual.coordinate).abs() <= 0.02,
+                    "axis {} moved unexpectedly before MinimalRotation pick",
+                    expected.id
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn live_minimal_offset(
+        &self,
+        nozzle: &str,
+        current: &[AxisCoordinate],
+        pick: f64,
+    ) -> Result<f64> {
+        let physical = self
+            .kinematics
+            .nozzle_pose_from_raw(nozzle, current)?
+            .rotation_deg;
+        let offset = pick - physical;
+        // The Java offset is equivalent modulo one turn. Keep the unwrapped
+        // physical controller state so the absolute pick cannot add full turns.
+        ensure!(offset.is_finite(), "invalid live MinimalRotation offset");
+        Ok(offset)
     }
 
     pub(super) fn bottom_inspection(
@@ -924,6 +1048,18 @@ impl DirectionalSneakUp {
         // Java Math.round compares controller coordinates at the configured axis resolution.
         (first / self.resolution + 0.5).floor() == (second / self.resolution + 0.5).floor()
     }
+}
+
+fn nearest_equivalent_angle(angle: f64, anchor: f64) -> f64 {
+    let delta = (angle - anchor) % 360.0;
+    anchor
+        + if delta > 180.0 {
+            delta - 360.0
+        } else if delta < -180.0 {
+            delta + 360.0
+        } else {
+            delta
+        }
 }
 
 fn direction(value: f64) -> f64 {
@@ -1564,6 +1700,75 @@ mod tests {
                 .expect("unsafe paired-nozzle configuration was accepted");
             assert!(format!("{error:#}").contains(reason), "{error:#}");
         }
+    }
+
+    #[test]
+    fn minimal_rotation_reloads_post_feed_angle_and_keeps_winding_through_bottom_place() {
+        let machine = MACHINE
+            .replace("PlacementAngle", "MinimalRotation")
+            .replace(
+                r#"ReferenceTubeFeeder" id="F""#,
+                r#"ReferenceAutoFeeder" id="F" move-before-feed="true" actuator-name="Advance" actuator-value="1""#,
+            );
+        let (config, job) = fixture(&machine);
+        let plan = LivePlan::prepare(&job, config.path(), "D", 120.0).unwrap();
+        let mut initial = reported();
+        initial
+            .axes
+            .iter_mut()
+            .find(|axis| axis.letter == "C")
+            .unwrap()
+            .coordinate = 725.0;
+        let mut motion = plan.start(&initial).unwrap();
+        let feed = plan.compile_step(0, &mut motion, None).unwrap();
+        check_move(&feed[2], &[("C", 725.0), ("X", 30.0), ("Y", 35.0)]);
+        assert!(plan.pick_needs_rotation_report(1));
+
+        let mut after_feed = initial;
+        for axis in &mut after_feed.axes {
+            axis.coordinate = match axis.letter.as_str() {
+                "X" => 30.0,
+                "Y" => 35.0,
+                "Z" => 0.0,
+                "C" => 730.0,
+                _ => unreachable!(),
+            };
+        }
+        after_feed.axes[0].coordinate += 1.0;
+        assert!(
+            plan.refresh_pick_rotation(1, &mut motion, &after_feed)
+                .is_err()
+        );
+        after_feed.axes[0].coordinate -= 1.0;
+        plan.refresh_pick_rotation(1, &mut motion, &after_feed)
+            .unwrap();
+        let pick = plan.compile_step(1, &mut motion, None).unwrap();
+        check_move(&pick[1], &[("Z", -3.0)]);
+
+        let inspection = plan
+            .bottom_inspection(
+                2,
+                &mut motion,
+                Pose {
+                    x_mm: 80.0,
+                    y_mm: 80.0,
+                    z_mm: -2.0,
+                    ..Pose::default()
+                },
+            )
+            .unwrap();
+        check_move(
+            &inspection.approach[0],
+            &[("C", 730.0), ("X", 80.0), ("Y", 80.0)],
+        );
+        assert_eq!(inspection.desired.rotation_deg, 90.0);
+        let correction = Pose {
+            rotation_deg: 63.0,
+            ..inspection.desired
+        };
+        let place = plan.compile_step(2, &mut motion, Some(correction)).unwrap();
+        check_move(&place[1], &[("C", 783.0), ("X", 100.0), ("Y", 90.0)]);
+        check_move(&place[4], &[("Z", 0.0)]);
     }
 
     #[test]

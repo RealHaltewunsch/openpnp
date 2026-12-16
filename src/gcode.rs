@@ -136,6 +136,38 @@ impl GcodeConfiguration {
                     && axis.coordinate.is_finite()),
             "rotation rebase requires finite rotation axes from the selected driver"
         );
+        self.preview_global_offsets(driver_id, axes)
+    }
+
+    /// Render the configured global offset template for the two Cartesian XY axes.
+    pub fn preview_xy_rebase(
+        &self,
+        driver_id: &str,
+        axes: &[AxisCoordinate],
+    ) -> Result<DriverMove> {
+        ensure!(
+            axes.len() == 2
+                && axes.iter().all(|axis| {
+                    axis.driver_id.as_deref() == Some(driver_id)
+                        && axis.unit == AxisUnit::Millimeters
+                        && axis.coordinate.is_finite()
+                        && matches!(
+                            (axis.axis_type, axis.letter.as_deref()),
+                            (crate::motion::AxisType::X, Some("X"))
+                                | (crate::motion::AxisType::Y, Some("Y"))
+                        )
+                })
+                && axes[0].letter != axes[1].letter,
+            "XY rebase requires finite X and Y coordinates from the selected driver"
+        );
+        self.preview_global_offsets(driver_id, axes)
+    }
+
+    fn preview_global_offsets(
+        &self,
+        driver_id: &str,
+        axes: &[AxisCoordinate],
+    ) -> Result<DriverMove> {
         let driver = self
             .drivers
             .get(driver_id)

@@ -75,6 +75,11 @@ impl VisualHome {
         &self.camera_id
     }
 
+    #[cfg(feature = "controller")]
+    pub(crate) fn nominal_xy_mm(&self) -> [f64; 2] {
+        self.nominal_xy_mm
+    }
+
     /// The exposure must use this head's prepared camera profile. Supply the
     /// actual XY of its image center and, when required, its physical Z.
     pub fn measure(

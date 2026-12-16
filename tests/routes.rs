@@ -971,10 +971,10 @@ fn minimal_rotation_starts_at_home_and_carries_actual_place_angle_to_next_feed()
 }
 
 #[test]
-fn minimal_rotation_preserves_the_sign_of_exact_half_turns() {
+fn minimal_rotation_preserves_half_turn_ties_and_multi_turn_home_winding() {
     let (directory, mut job, xml) = rotation_fixture();
     job.placements.truncate(1);
-    for home in [-142.5, 217.5] {
+    for home in [-142.5, 217.5, 720.0, -720.0] {
         fs::write(
             directory.path().join("machine.xml"),
             minimal_rotation_machine(&xml, home),

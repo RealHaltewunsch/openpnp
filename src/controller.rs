@@ -736,6 +736,107 @@ impl ConnectedController {
             .context("rebasing controller rotation coordinates")
     }
 
+    /// Relabel only X and Y, contingent on the complete report at exposure.
+    pub fn rebase_xy(
+        &mut self,
+        movement: &DriverMove,
+        axes: &[AxisCoordinate],
+        exposure_position: &PositionReport,
+    ) -> Result<PositionReport> {
+        let result = (|| {
+            ensure!(
+                self.live_started,
+                "begin live controller mode before XY rebase"
+            );
+            ensure!(
+                movement.driver_id == self.driver_id,
+                "XY rebase is for a different driver"
+            );
+            let [line] = movement.commands.as_slice() else {
+                bail!("XY rebase requires one configured G92");
+            };
+            let (opcode, words) = live_words(line)?;
+            ensure!(
+                opcode == ('G', 92)
+                    && words.len() == 2
+                    && words.contains_key(&'X')
+                    && words.contains_key(&'Y'),
+                "XY rebase requires G92 with exactly X and Y addresses"
+            );
+            ensure!(
+                axes.len() == 2
+                    && axes.iter().all(|axis| {
+                        axis.unit == AxisUnit::Millimeters
+                            && matches!(
+                                (axis.axis_type, axis.letter.as_deref()),
+                                (AxisType::X, Some("X")) | (AxisType::Y, Some("Y"))
+                            )
+                            && self.position.axes.iter().any(|known| {
+                                known.id == axis.id
+                                    && Some(known.letter.as_str()) == axis.letter.as_deref()
+                                    && known.unit == axis.unit
+                            })
+                    }),
+                "XY rebase contains unknown or non-Cartesian axes"
+            );
+            // The configured X/Y template may round to four decimal places.
+            verify_axis_words(movement, axes, 0.000_050_001, words)?;
+
+            self.wait_for_motion_completion()?;
+            let before = self.read_position()?;
+            self.verify_rebase_report(exposure_position, &before, &[])?;
+            self.session.transport_mut().started = Instant::now();
+            self.session.send(live_command_code(line)?)?;
+            self.wait_for_motion_completion()?;
+            let after = self.read_position()?;
+            self.verify_rebase_report(&before, &after, axes)
+                .context("G92 was sent but the new coordinate report could not be verified")?;
+            Ok(after)
+        })();
+        self.finish_live(result)
+            .context("rebasing controller XY coordinates")
+    }
+
+    fn verify_rebase_report(
+        &self,
+        expected: &PositionReport,
+        actual: &PositionReport,
+        changed: &[AxisCoordinate],
+    ) -> Result<()> {
+        fn coordinate(report: &PositionReport, axis: &ReportAxis) -> Result<f64> {
+            let mut matching = report
+                .axes
+                .iter()
+                .filter(|reported| reported.axis_id == axis.id);
+            let found = matching
+                .next()
+                .with_context(|| format!("position report omitted axis {}", axis.letter))?;
+            ensure!(
+                matching.next().is_none()
+                    && found.unit == axis.unit
+                    && found.letter == axis.letter
+                    && found.coordinate.is_finite(),
+                "invalid reported axis {}",
+                axis.letter
+            );
+            Ok(found.coordinate)
+        }
+
+        for axis in &self.position.axes {
+            let old = coordinate(expected, axis)?;
+            let new = coordinate(actual, axis)?;
+            let target = changed.iter().find(|candidate| candidate.id == axis.id);
+            let (expected, tolerance) =
+                target.map_or((old, 0.0), |value| (value.coordinate, 0.010000000001));
+            ensure!(
+                (new - expected).abs() <= tolerance,
+                "axis {} reported {new}, expected {expected}",
+                axis.letter
+            );
+        }
+        Ok(())
+    }
+
     /// Confirm every command in a configured Boolean output transition, then dwell.
     pub fn execute_boolean(&mut self, action: &BooleanActuation) -> Result<()> {
         let result = (|| {

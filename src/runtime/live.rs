@@ -266,6 +266,14 @@ pub fn execute_live_job(
             } else {
                 corrected_pick
             };
+            if plan.pick_needs_rotation_report(index) {
+                ensure!(
+                    !cancelled(),
+                    "job cancelled before MinimalRotation position report"
+                );
+                let reported = controller.read_position()?;
+                plan.refresh_pick_rotation(index, &mut motion, &reported)?;
+            }
             let actions = plan.compile_step(index, &mut motion, correction)?;
             plan.run_mut().step(|operation| {
                 for action in &actions {

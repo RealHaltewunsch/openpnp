@@ -287,6 +287,27 @@ enum Command {
         #[arg(long)]
         confirm_prepared: bool,
     },
+    /// Apply visual homing with the camera already above the fiducial at Safe Z.
+    #[cfg(feature = "controller")]
+    ControllerVisualHome {
+        machine: PathBuf,
+        #[arg(long)]
+        driver: String,
+        #[arg(long)]
+        serial_port: Option<String>,
+        #[arg(long)]
+        device: String,
+        #[arg(long, default_value_t = DEFAULT_PORT)]
+        vision_port: u16,
+        #[arg(long, default_value_t = 15)]
+        vision_timeout_seconds: u64,
+        /// Maximum XY discrepancy and correction in millimeters.
+        #[arg(long)]
+        max_correction_mm: f64,
+        /// Confirm a homed and unloaded machine at rest above the fiducial.
+        #[arg(long)]
+        confirm_prepared: bool,
+    },
     /// Save a machine.xml copy with an updated controller connection.
     #[cfg(feature = "controller")]
     ConfigureController {
@@ -968,6 +989,35 @@ fn main() -> Result<()> {
                 &driver,
                 serial_port.as_deref(),
             )?;
+            serde_json::to_writer_pretty(io::stdout().lock(), &report)?;
+            println!();
+        }
+        #[cfg(feature = "controller")]
+        Command::ControllerVisualHome {
+            machine,
+            driver,
+            serial_port,
+            device,
+            vision_port,
+            vision_timeout_seconds,
+            max_correction_mm,
+            confirm_prepared,
+        } => {
+            ensure!(
+                confirm_prepared,
+                "confirm the machine is homed, unloaded and stationary above the fiducial with --confirm-prepared"
+            );
+            let vision =
+                VisionClient::new(vision_port, Duration::from_secs(vision_timeout_seconds))?;
+            let report =
+                openpnp::runtime::visual_home_at_safe_z(openpnp::runtime::VisualHomeOptions {
+                    machine: &machine,
+                    driver_id: &driver,
+                    serial_port: serial_port.as_deref(),
+                    device: &device,
+                    vision: &vision,
+                    max_correction_mm,
+                })?;
             serde_json::to_writer_pretty(io::stdout().lock(), &report)?;
             println!();
         }

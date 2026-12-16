@@ -55,6 +55,16 @@ pub fn preview_routes(
     kinematics: &Kinematics,
     gcode: Option<(&GcodeConfiguration, f64)>,
 ) -> Result<Vec<RoutePreview>> {
+    preview_routes_with_mode(simulation, machine, kinematics, gcode, false)
+}
+
+pub(crate) fn preview_routes_with_mode(
+    simulation: &Simulation<'_>,
+    machine: &MachineConfiguration,
+    kinematics: &Kinematics,
+    gcode: Option<(&GcodeConfiguration, f64)>,
+    live: bool,
+) -> Result<Vec<RoutePreview>> {
     let offsets = pair_rotation_offsets(simulation, kinematics)?;
     let mut raw_rotations = HashMap::new();
     let mut minimal_offsets = HashMap::new();
@@ -99,7 +109,11 @@ pub fn preview_routes(
                     kinematics.traverse_z(nozzle, if placing { height } else { 0.0 })?;
                 let retract_z =
                     kinematics.traverse_z(nozzle, if placing { 0.0 } else { height })?;
-                let rotation_offset_deg = if kinematics.uses_minimal_rotation(nozzle) {
+                let rotation_offset_deg = if live && kinematics.uses_minimal_rotation(nozzle) {
+                    // Preflight XY/Z and output bindings independently of the C
+                    // that the live controller will report before each pick.
+                    contact.rotation_deg - kinematics.minimal_placeholder_rotation(nozzle)?
+                } else if kinematics.uses_minimal_rotation(nozzle) {
                     if placing {
                         let (picked_part, offset) =
                             minimal_offsets.remove(nozzle).with_context(|| {

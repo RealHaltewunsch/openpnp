@@ -264,3 +264,114 @@ fn rebases_rotation_without_a_move_and_rejects_unsafe_z() {
         }
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn visual_home_applies_a_measured_xy_shift_at_safe_z() {
+    use std::{io::Read, os::unix::fs::PermissionsExt};
+
+    let config = tempfile::tempdir().unwrap();
+    let machine = config.path().join("machine.xml");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let xml = MACHINE
+        .replace("@PORT@", &port.to_string())
+        .replace(
+            "id=\"H\">",
+            r#"id="H" visual-homing-method="ResetToFiducialLocation">
+        <homing-fiducial-location units="Millimeters" x="1" y="2"/>
+        <cameras><camera id="C1" axis-X-id="x" axis-Y-id="y" settle-time-ms="0">
+            <units-per-pixel units="Millimeters" x="0.1" y="0.2"/>
+        </camera></cameras>"#,
+        )
+        .replace(
+            "</driver>",
+            r#"<command type="SET_GLOBAL_OFFSETS_COMMAND">
+        <text>G92 {X:X%.4f} {Y:Y%.4f} {Z:Z%.4f} {C:C%.4f}</text>
+    </command></driver>"#,
+        );
+    fs::write(&machine, xml).unwrap();
+    let stub = config.path().join("ffmpeg");
+    fs::write(&stub, "#!/bin/sh\nfor dest do :; done\n/bin/cp vision-service/tests/images/fixture.png \"$dest\"\n").unwrap();
+    fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let listener_vision = TcpListener::bind("127.0.0.1:0").unwrap();
+    let vision_port = listener_vision.local_addr().unwrap().port();
+    let vision = thread::spawn(move || {
+        let mut stream = BufReader::new(await_connection(listener_vision));
+        let mut line = String::new();
+        stream.read_line(&mut line).unwrap();
+        assert!(line.starts_with("POST /v1/infer "));
+        let mut length = 0;
+        loop {
+            line.clear();
+            assert!(stream.read_line(&mut line).unwrap() > 0);
+            if line == "\r\n" {
+                break;
+            }
+            if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                length = value.trim().parse().unwrap();
+            }
+        }
+        let mut request = vec![0; length];
+        stream.read_exact(&mut request).unwrap();
+        let request: serde_json::Value = serde_json::from_slice(&request).unwrap();
+        assert_eq!(request["task"], "homing");
+        let body = r#"{"task":"homing","status":"DETECTED","confidence":0.95,"model_version":"mock-1","visibility":0.95,"center_px":[169.9996,125]}"#;
+        write!(stream.get_mut(), "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+    });
+    let firmware = thread::spawn(move || {
+        let mut firmware = BufReader::new(await_connection(listener));
+        let before = "ok\nX:1 Y:2 Z:1.5 C:12\n";
+        for (request, response) in [
+            ("G21", "ok\n"),
+            ("G90", "ok\n"),
+            ("M400", "ok\n"),
+            ("M114", before),
+            ("M400", "ok\n"),
+            ("M114", before),
+            ("G92 X0.0000 Y3.0000", "ok\n"),
+            ("M400", "ok\n"),
+            ("M114", "ok\nX:0 Y:3 Z:1.5 C:12\n"),
+        ] {
+            reply(&mut firmware, request, response);
+        }
+        let mut extra = String::new();
+        firmware.read_line(&mut extra).unwrap();
+        assert!(extra.is_empty(), "unexpected command {extra:?}");
+    });
+
+    let output = Command::new(env!("CARGO_BIN_EXE_openpnp"))
+        .env("PATH", config.path())
+        .arg("controller-visual-home")
+        .arg(machine)
+        .args([
+            "--driver",
+            "D",
+            "--device",
+            if cfg!(target_os = "linux") {
+                "/dev/video0"
+            } else {
+                "0"
+            },
+            "--vision-port",
+            &vision_port.to_string(),
+            "--max-correction-mm",
+            "2",
+            "--confirm-prepared",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    firmware.join().unwrap();
+    vision.join().unwrap();
+    assert!(!config.path().join(".openpnp-rust-live.lock").exists());
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let shift = &report["measurement"]["coordinate_shift_mm"];
+    assert!((shift[0].as_f64().unwrap() + 0.99996).abs() < 1e-10);
+    assert_eq!(shift[1], 1.0);
+}

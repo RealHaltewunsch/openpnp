@@ -91,7 +91,8 @@ Supply `--gcode-feed-mm-per-min 600` to include G-code for those waypoints.
 The trace is an offline preview of saved positions and part heights.
 For `MinimalRotation`, the first pick starts from the configured rotary home
 coordinate. Each subsequent pick uses the last planned position of its rotary
-axis. Live execution requires measured rotary state and currently rejects this mode.
+axis. Live execution reads the controller angle again after feeding and uses
+the measured angle to prepare the pick and place.
 
 To inspect every step and its ordered events in one JSON report, use a job
 and configuration with calibrated part heights and modeled pick positions.
@@ -152,6 +153,16 @@ The Rust desktop exposes the same operation under **Machine → Jog at Safe Z…
 ```sh
 openpnp controller-jog-xy path/to/machine.xml --driver DRIVER_ID \
   --x-mm 10 --y-mm 10 --gcode-feed-mm-per-min 120 --home --confirm-prepared
+```
+
+After raw homing, position the head camera above the homing fiducial at Safe Z.
+`controller-visual-home` captures and measures the fiducial using the local
+vision service. The command applies the measured X/Y shift within the supplied
+distance limit and verifies the updated controller coordinates.
+
+```sh
+openpnp controller-visual-home path/to/machine.xml --driver DRIVER_ID \
+  --device 0 --max-correction-mm 2 --confirm-prepared
 ```
 
 After homing, use `controller-rebase-rotation` if rotary coordinates are outside

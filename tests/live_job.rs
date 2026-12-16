@@ -45,7 +45,7 @@ const MACHINE: &str = r#"<openpnp-machine>
     <command type="COMMAND_CONFIRM_REGEX"><text>ok</text></command>
     <command type="COMMAND_ERROR_REGEX"><text>error:.*</text></command>
     <command type="GET_POSITION_COMMAND"><text>M114</text></command>
-    <command type="POSITION_REPORT_REGEX"><text>X:(?&lt;X&gt;\d+) Y:(?&lt;Y&gt;\d+) Z:(?&lt;Z&gt;-?\d+) C:(?&lt;C&gt;\d+)</text></command>
+    <command type="POSITION_REPORT_REGEX"><text>X:(?&lt;X&gt;\d+) Y:(?&lt;Y&gt;\d+) Z:(?&lt;Z&gt;-?\d+) C:(?&lt;C&gt;-?\d+(?:\.\d+)?)</text></command>
     <command type="MOVE_TO_COMPLETE_COMMAND"><text>M400</text></command>
     <command type="MOVE_TO_COMMAND"><text>G1 {X:X%.4f} {Y:Y%.4f} {Z:Z%.4f} {C:C%.4f} {FeedRate:F%.2f}</text></command>
     <command type="ACTUATE_BOOLEAN_COMMAND" head-mountable-id="V"><text>{True:M42 P1 S1}{False:M42 P1 S0}</text></command>
@@ -140,13 +140,14 @@ fn run(source: &Path, output: &Path) -> Output {
 }
 
 fn firmware(listener: TcpListener, fail_second_retract: bool) -> Vec<String> {
-    firmware_with_position(listener, fail_second_retract, None)
+    firmware_with_position(listener, fail_second_retract, None, None)
 }
 
 fn firmware_with_position(
     listener: TcpListener,
     fail_second_retract: bool,
     camera_report_error: Option<i32>,
+    initial_rotation: Option<f64>,
 ) -> Vec<String> {
     listener.set_nonblocking(true).unwrap();
     let deadline = Instant::now() + Duration::from_secs(8);
@@ -171,7 +172,7 @@ fn firmware_with_position(
     let mut commands = Vec::new();
     let mut released = 0;
     let mut z = -2.0;
-    let (mut x, mut y, mut c) = (0.0, 0.0, 0.0);
+    let (mut x, mut y, mut c) = (0.0, 0.0, initial_rotation.unwrap_or(0.0));
     let mut holding = false;
     let mut failed = false;
     loop {
@@ -185,13 +186,19 @@ fn firmware_with_position(
             !failed,
             "command dispatched after unconfirmed retract: {line}"
         );
-        let report = camera_report_error.map(|error| {
-            let error = if z == 0.0 { f64::from(error) } else { 0.0 };
-            format!("ok\nX:{} Y:{y} Z:{z} C:{c}\n", x + error)
-        });
+        let report = camera_report_error
+            .or_else(|| initial_rotation.map(|_| 0))
+            .map(|error| {
+                let error = if z == 0.0 { f64::from(error) } else { 0.0 };
+                format!("ok\nX:{} Y:{y} Z:{z} C:{c}\n", x + error)
+            });
         let response = match line {
             "G21" | "G90" | "M400" => "ok\n",
             "M114" => report.as_deref().unwrap_or("ok\nX:0 Y:0 Z:-2 C:0\n"),
+            "M42 P3 S1" if initial_rotation.is_some() => {
+                c += 5.0;
+                "ok\n"
+            }
             "M42 P1 S1" => {
                 if z == -3.0 {
                     holding = true;
@@ -237,6 +244,61 @@ fn firmware_with_position(
             _ => panic!("unexpected controller command {line:?}"),
         };
         stream.get_mut().write_all(response.as_bytes()).unwrap();
+    }
+}
+
+#[test]
+fn live_minimal_rotation_uses_loopback_reports_before_each_pick() {
+    let directory = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let source = fixture_with_feeder(
+        directory.path(),
+        listener.local_addr().unwrap().port(),
+        r#"<feeder class="org.openpnp.machine.reference.feeder.ReferenceAutoFeeder" id="F"
+            enabled="true" part-id="P" move-before-feed="true" actuator-name="Advance" actuator-value="1">
+          <location units="Millimeters" x="30" y="35" z="-3" rotation="37.5"/>
+        </feeder>"#,
+    );
+    let machine = directory.path().join("machine.xml");
+    let xml = fs::read_to_string(&machine)
+        .unwrap()
+        .replace("PlacementAngle", "MinimalRotation")
+        .replace(
+            "</actuators>",
+            r#"<actuator class="org.openpnp.machine.reference.ReferenceActuator"
+            id="A" name="Advance" driver-id="D" value-type="Boolean"/></actuators>"#,
+        )
+        .replace(
+            "</driver>",
+            r#"<command type="ACTUATE_BOOLEAN_COMMAND" head-mountable-id="A">
+            <text>{True:M42 P3 S1}{False:M42 P3 S0}</text></command></driver>"#,
+        );
+    fs::write(machine, xml).unwrap();
+    let output = directory.path().join("minimal-placed.job.xml");
+    let peer = thread::spawn(move || firmware_with_position(listener, false, None, Some(720.0)));
+    let result = run(&source, &output);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert_eq!(load_job(&output).unwrap().pending().count(), 0);
+    let trace = peer.join().unwrap();
+    let rotations: Vec<_> = trace
+        .iter()
+        .filter(|line| line.starts_with("G1 "))
+        .filter_map(|line| {
+            line.split_whitespace()
+                .find_map(|word| word.strip_prefix('C'))
+        })
+        .collect();
+    assert_eq!(rotations, ["720.0000", "777.5000", "777.5000", "835.0000"]);
+    for (feed, _) in trace
+        .iter()
+        .enumerate()
+        .filter(|(_, line)| line.as_str() == "M42 P3 S1")
+    {
+        assert_eq!(trace[feed + 1], "M114");
     }
 }
 
@@ -403,7 +465,7 @@ fn live_cli_confirms_both_nozzles_with_opposite_contacts_and_shared_safe_z() {
           <actuator class="org.openpnp.machine.reference.ReferenceActuator" id="V2" name="Valve2" driver-id="D" value-type="Boolean"/>
           <actuator class="org.openpnp.machine.reference.ReferenceActuator" id="S2" name="Sensor2" driver-id="D"/>
         </actuators>"#)
-        .replace(r"C:(?&lt;C&gt;\d+)", r"C:(?&lt;C&gt;\d+) B:(?&lt;B&gt;\d+)")
+        .replace(r"C:(?&lt;C&gt;-?\d+(?:\.\d+)?)", r"C:(?&lt;C&gt;-?\d+(?:\.\d+)?) B:(?&lt;B&gt;\d+)")
         .replace("{C:C%.4f}", "{C:C%.4f} {B:B%.4f}")
         .replace("</driver>", r#"
           <command type="ACTUATE_BOOLEAN_COMMAND" head-mountable-id="V2"><text>{True:M42 P2 S1}{False:M42 P2 S0}</text></command>
@@ -644,8 +706,9 @@ fn live_strip_camera_checks_position_and_image_before_pick() {
         fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
         let marker = dir.join("captured");
         let output = dir.join("confirmed.job.xml");
-        let peer =
-            thread::spawn(move || firmware_with_position(listener, false, Some(report_error)));
+        let peer = thread::spawn(move || {
+            firmware_with_position(listener, false, Some(report_error), None)
+        });
         let device = if cfg!(target_os = "linux") {
             "/dev/video0"
         } else {
@@ -820,7 +883,7 @@ fn live_bottom_camera_corrects_placement_and_stops_on_inference_failure() {
         });
 
         let controller_thread =
-            thread::spawn(move || firmware_with_position(controller, false, Some(0)));
+            thread::spawn(move || firmware_with_position(controller, false, Some(0), None));
         let output = dir.join("confirmed.job.xml");
         let device = if cfg!(target_os = "linux") {
             "/dev/video0"
