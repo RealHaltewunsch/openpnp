@@ -88,6 +88,7 @@ enum AxisKind {
         letter: String,
         low: Option<f64>,
         high: Option<f64>,
+        limit_rotation: bool,
         safe_low: Option<f64>,
         safe_high: Option<f64>,
     },
@@ -114,6 +115,7 @@ struct NozzleMount {
     offsets: Pose,
     dynamic_safe_z: bool,
     rotation_mode: String,
+    articulation_tolerance: [f64; 2],
 }
 
 #[derive(Clone, Debug, Default)]
@@ -173,6 +175,10 @@ impl Kinematics {
                             .attribute("rotation-mode")
                             .unwrap_or("AbsolutePartAngle")
                             .to_owned(),
+                        articulation_tolerance: [
+                            xml::number_attr(node, "max-pick-articulation-angle", 15.0)?,
+                            xml::number_attr(node, "max-alignment-articulation-angle", 30.0)?,
+                        ],
                     };
                     ensure!(
                         nozzles.insert(id.to_owned(), nozzle).is_none(),
@@ -184,18 +190,120 @@ impl Kinematics {
         })
     }
 
-    pub(crate) fn uses_placement_angle(&self, nozzle_id: &str) -> Result<bool> {
+    pub(crate) fn uses_rotation_offset(&self, nozzle_id: &str) -> Result<bool> {
         let mount = self
             .nozzles
             .get(nozzle_id)
             .with_context(|| format!("unknown nozzle {nozzle_id:?}"))?;
         match mount.rotation_mode.as_str() {
             "AbsolutePartAngle" => Ok(false),
-            "PlacementAngle" => Ok(true),
+            "PlacementAngle" | "LimitedArticulation" => Ok(true),
             mode => bail!(
                 "unsupported nozzle rotation mode {mode:?} for {nozzle_id} in offline motion preview"
             ),
         }
+    }
+
+    pub(crate) fn pair_rotation_offsets(
+        &self,
+        nozzle_id: &str,
+        pick: f64,
+        place: f64,
+    ) -> Result<[f64; 2]> {
+        let mount = &self.nozzles[nozzle_id];
+        if mount.rotation_mode == "PlacementAngle" {
+            return Ok([place; 2]);
+        }
+
+        let axis = mount.axes[3]
+            .as_deref()
+            .context("LimitedArticulation needs a rotation axis")?;
+        let expression = self.expand(axis, &mut HashMap::new(), &mut HashSet::new())?;
+        ensure!(
+            expression.terms.len() == 1,
+            "LimitedArticulation needs an independent rotation axis"
+        );
+        let (axis_id, factor) = expression.terms.first_key_value().unwrap();
+        let axis = &self.axes[axis_id];
+        let configured_limits = match &axis.kind {
+            AxisKind::Controller {
+                low,
+                high,
+                limit_rotation: true,
+                ..
+            } if matches!(axis.axis_type, AxisType::Rotation) => {
+                let transform = |raw| {
+                    expression.apply_stages(factor * raw + expression.offset)
+                        + mount.offsets.rotation_deg
+                };
+                let low = transform(low.unwrap_or(-180.0));
+                let high = transform(high.unwrap_or(180.0));
+                Some((low.min(high), low.max(high)))
+            }
+            _ => None,
+        };
+        let (low, high) = configured_limits.unwrap_or((-180.0, 180.0));
+        let span = high - low;
+        let [pick_tolerance, alignment_tolerance] = mount.articulation_tolerance;
+        let tolerance = pick_tolerance + alignment_tolerance;
+        ensure!(
+            span.is_finite()
+                && span > 0.0
+                && tolerance.is_finite()
+                && pick_tolerance >= 0.0
+                && alignment_tolerance >= 0.0,
+            "invalid LimitedArticulation range or tolerance for {nozzle_id}"
+        );
+        let normalize = |angle: f64| {
+            let angle = angle % 360.0;
+            if angle > 180.0 {
+                angle - 360.0
+            } else if angle < -180.0 {
+                angle + 360.0
+            } else {
+                angle
+            }
+        };
+        let delta = normalize(place - pick);
+        let maximum = delta
+            + if delta == 0.0 {
+                0.0
+            } else {
+                delta.signum() * tolerance
+            };
+        let start = if maximum.abs() < span {
+            (low + high) / 2.0 - maximum / 2.0
+        } else {
+            let reserve = if tolerance == 0.0 {
+                0.0
+            } else {
+                (span - delta.abs()) * pick_tolerance / tolerance
+            };
+            if delta > 0.0 {
+                low + reserve
+            } else {
+                high - reserve
+            }
+        };
+        let offset = normalize(pick - start);
+        let fit = |nominal: f64| -> Result<f64> {
+            let target = nominal - offset;
+            if let Some((low, high)) = configured_limits {
+                let wrapped = if (low..=high).contains(&target) {
+                    target
+                } else {
+                    low + (target - low).rem_euclid(360.0)
+                };
+                ensure!(
+                    wrapped <= high + 1e-8,
+                    "LimitedArticulation nozzle {nozzle_id} cannot reach {target}° within {low}°..{high}°"
+                );
+                Ok(nominal - wrapped.min(high))
+            } else {
+                Ok(offset)
+            }
+        };
+        Ok([fit(pick)?, fit(place)?])
     }
 
     /// Convert a nozzle pose using saved static head offsets and check configured
@@ -660,6 +768,7 @@ impl Axis {
                     letter: xml::required(node, "letter")?.into(),
                     low,
                     high,
+                    limit_rotation: xml::bool_attr(node, "limit-rotation", false)?,
                     safe_low: enabled_distance(node, "safe-zone-low-enabled", "safe-zone-low")?,
                     safe_high: enabled_distance(node, "safe-zone-high-enabled", "safe-zone-high")?,
                 }

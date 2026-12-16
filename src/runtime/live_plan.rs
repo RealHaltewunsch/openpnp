@@ -59,6 +59,13 @@ pub(super) struct LiveMotion {
     holding: Option<String>,
 }
 
+pub(super) struct BottomMotion {
+    pub approach: Vec<LiveAction>,
+    pub retract: Vec<LiveAction>,
+    pub inspection_axes: Vec<AxisCoordinate>,
+    pub desired: crate::geometry::Pose,
+}
+
 const HORIZONTAL_ROUNDING: f64 = 0.000050001;
 
 #[derive(Clone, Copy)]
@@ -436,17 +443,24 @@ impl LivePlan {
 
         let point_axes = |point: &crate::routes::RoutePoint| -> Result<Vec<AxisCoordinate>> {
             if let Some(pose) = correction {
-                let route = step.route.context("missing strip pick route")?;
+                let route = step.route.context("missing corrected motion route")?;
                 ensure!(
-                    matches!(step.operation, OwnedOperation::Pick { .. })
-                        && (pose.z_mm - route.contact.nozzle_pose.z_mm).abs() <= 1e-8,
-                    "strip correction must preserve pick depth"
+                    matches!(
+                        step.operation,
+                        OwnedOperation::Pick { .. } | OwnedOperation::Place { .. }
+                    ) && (pose.z_mm - route.contact.nozzle_pose.z_mm).abs() <= 1e-8,
+                    "vision correction must preserve contact depth"
                 );
+                let physical_rotation = if matches!(step.operation, OwnedOperation::Pick { .. }) {
+                    pose.rotation_deg - route.rotation_offset_deg
+                } else {
+                    pose.rotation_deg
+                };
                 self.kinematics.raw_from_nozzle(
                     nozzle,
                     crate::geometry::Pose {
                         z_mm: point.nozzle_pose.z_mm,
-                        rotation_deg: pose.rotation_deg - route.rotation_offset_deg,
+                        rotation_deg: physical_rotation,
                         ..pose
                     },
                 )
@@ -510,6 +524,102 @@ impl LivePlan {
             }
         }
         Ok(actions)
+    }
+
+    pub(super) fn bottom_inspection(
+        &self,
+        index: usize,
+        motion: &mut LiveMotion,
+        mut pose: crate::geometry::Pose,
+    ) -> Result<BottomMotion> {
+        let route = self
+            .run
+            .route(index)
+            .context("missing bottom vision place route")?;
+        let nozzle = route.nozzle_id.as_str();
+        ensure!(
+            motion.holding.as_deref() == Some(nozzle),
+            "bottom inspection requires the active nozzle to hold the part"
+        );
+        let current_pose = self
+            .kinematics
+            .nozzle_pose_from_raw(nozzle, &motion.current)?;
+        ensure!(
+            pose.z_mm < route.approach.nozzle_pose.z_mm,
+            "bottom inspection must be below traverse clearance"
+        );
+        pose.rotation_deg = current_pose.rotation_deg;
+        let focus = self.kinematics.raw_from_nozzle(nozzle, pose)?;
+        let clearance = self.kinematics.raw_from_nozzle(
+            nozzle,
+            crate::geometry::Pose {
+                z_mm: route.approach.nozzle_pose.z_mm,
+                ..pose
+            },
+        )?;
+        let clearance_z = clearance[z_index(&clearance)?].coordinate;
+        let mut approach = Vec::new();
+        self.move_to_clearance(
+            nozzle,
+            &mut motion.current,
+            clearance_z,
+            false,
+            &mut approach,
+        )?;
+        self.plan_move(
+            nozzle,
+            &mut motion.current,
+            &clearance,
+            &mut approach,
+            false,
+            &mut motion.backlash,
+        )?;
+        self.plan_move(
+            nozzle,
+            &mut motion.current,
+            &focus,
+            &mut approach,
+            true,
+            &mut motion.backlash,
+        )?;
+        let inspection_axes = motion.current.clone();
+        let mut retract = Vec::new();
+        self.move_to_clearance(nozzle, &mut motion.current, clearance_z, true, &mut retract)?;
+        Ok(BottomMotion {
+            approach,
+            retract,
+            inspection_axes,
+            desired: route.contact.nozzle_pose,
+        })
+    }
+
+    pub(super) fn checked_bottom_pose(
+        &self,
+        motion: &LiveMotion,
+        nozzle: &str,
+        expected: &[AxisCoordinate],
+        reported: &PositionReport,
+    ) -> Result<crate::geometry::Pose> {
+        let (mut measured, _) =
+            self.kinematics
+                .checked_nozzle_position(nozzle, &self.driver_id, reported)?;
+        for axis in &mut measured {
+            let expected = expected
+                .iter()
+                .find(|value| axis.id == value.id)
+                .context("missing planned inspection coordinate")?;
+            ensure!(
+                (axis.coordinate - expected.coordinate).abs() <= 0.02,
+                "axis {} reported {}, expected {} at bottom camera",
+                axis.id,
+                axis.coordinate,
+                expected.coordinate
+            );
+            if let Some(compensation) = motion.backlash.get(&axis.id) {
+                axis.coordinate -= compensation.applied_offset;
+            }
+        }
+        self.kinematics.nozzle_pose_from_raw(nozzle, &measured)
     }
 
     pub(super) fn camera_xy(
@@ -953,18 +1063,22 @@ fn checked_nozzles(
                 "live job requires a dedicated {axis_type} controller axis for nozzle {}",
                 xml::required(nozzle, "id")?
             );
+            let method = axis.attribute("backlash-compensation-method");
+            let no_directional_correction = method == Some("DirectionalCompensation")
+                && xml::length_mm(axis, "backlash-offset")? == 0.0;
             ensure!(
-                matches!(
-                    axis.attribute("backlash-compensation-method"),
-                    None | Some("None")
-                ) || (matches!(axis_type, "X" | "Y")
-                    && axis.attribute("backlash-compensation-method")
-                        == Some("DirectionalSneakUp")),
-                "axis {id} needs backlash compensation"
+                matches!(method, None | Some("None"))
+                    || no_directional_correction
+                    || (matches!(axis_type, "X" | "Y") && method == Some("DirectionalSneakUp")),
+                "axis {id} needs unsupported backlash compensation"
             );
+            // ReferenceControllerAxis::isRotationalOnController uses this flag to
+            // classify feed-rate contributions. Pure absolute C coordinates keep
+            // the declared rotational unit and sign on millimeter-mode drivers.
+            let inverted_classification = xml::bool_attr(axis, "invert-linear-rotational", false)?;
             ensure!(
-                !xml::bool_attr(axis, "invert-linear-rotational", false)?,
-                "axis {id} inverts the configured linear or rotational coordinate"
+                !inverted_classification || axis_type == "Rotation",
+                "axis {id} classifies a linear coordinate as controller rotation"
             );
             if axis_type == "Rotation" {
                 ensure!(
@@ -1331,6 +1445,55 @@ mod tests {
                 .unwrap();
             assert!(format!("{error:#}").contains(reason), "{error:#}");
         }
+    }
+
+    #[test]
+    fn uses_raw_rotational_reports_and_accepts_zero_effect_z_backlash() {
+        let machine = MACHINE
+            .replace(
+                r#"letter="C"/>"#,
+                r#"letter="C" invert-linear-rotational="true"/>"#,
+            )
+            .replace(
+                r#"letter="Z" safe-zone"#,
+                r#"letter="Z" backlash-compensation-method="DirectionalCompensation" safe-zone"#,
+            )
+            .replace(
+                "<safe-zone-low",
+                r#"<backlash-offset units="Millimeters" value="0"/><safe-zone-low"#,
+            );
+        let (config, job) = fixture(&machine);
+        let plan = LivePlan::prepare(&job, config.path(), "D", 120.0).unwrap();
+        let mut position = reported();
+        position
+            .axes
+            .iter_mut()
+            .find(|axis| axis.letter == "C")
+            .unwrap()
+            .coordinate = -725.0;
+        let motion = plan.start(&position).unwrap();
+        assert_eq!(
+            motion
+                .current
+                .iter()
+                .find(|axis| axis.letter.as_deref() == Some("C"))
+                .unwrap()
+                .coordinate,
+            -725.0
+        );
+        let steps = plan.commands(&position).unwrap();
+        check_move(&steps[0][0], &[("Z", 0.0)]);
+        check_move(&steps[1][0], &[("C", -52.5), ("X", 30.0), ("Y", 35.0)]);
+
+        let machine = machine.replace(
+            r#"<backlash-offset units="Millimeters" value="0"/>"#,
+            r#"<backlash-offset units="Millimeters" value="0.05"/>"#,
+        );
+        let (config, job) = fixture(&machine);
+        let error = LivePlan::prepare(&job, config.path(), "D", 120.0)
+            .err()
+            .unwrap();
+        assert!(format!("{error:#}").contains("axis z needs unsupported backlash compensation"));
     }
 
     #[test]

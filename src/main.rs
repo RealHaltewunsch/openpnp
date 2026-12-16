@@ -84,6 +84,11 @@ enum Command {
         /// Video device for the configured down-looking strip feeder camera.
         #[arg(long)]
         strip_camera_device: Option<String>,
+        /// Video device for the configured upward-looking bottom camera.
+        #[arg(long)]
+        bottom_camera_device: Option<String>,
+        #[arg(long, default_value_t = DEFAULT_PORT)]
+        vision_port: u16,
         /// New job file beside the source for confirmed placement state.
         #[arg(long)]
         output: PathBuf,
@@ -525,6 +530,8 @@ fn main() -> Result<()> {
             gcode_feed_mm_per_min,
             measurements,
             strip_camera_device,
+            bottom_camera_device,
+            vision_port,
             output,
             confirm_prepared,
         } => {
@@ -552,6 +559,8 @@ fn main() -> Result<()> {
                     driver_id: &driver,
                     serial_port: serial_port.as_deref(),
                     strip_camera_device: strip_camera_device.as_deref(),
+                    bottom_camera_device: bottom_camera_device.as_deref(),
+                    vision_port,
                     feed_mm_per_min: gcode_feed_mm_per_min,
                 },
                 || cancelled.load(Ordering::Relaxed),

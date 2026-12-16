@@ -55,7 +55,7 @@ pub fn preview_routes(
     kinematics: &Kinematics,
     gcode: Option<(&GcodeConfiguration, f64)>,
 ) -> Result<Vec<RoutePreview>> {
-    let offsets = placement_angle_offsets(simulation, kinematics)?;
+    let offsets = pair_rotation_offsets(simulation, kinematics)?;
     simulation
         .operations
         .iter()
@@ -152,7 +152,7 @@ pub fn preview_routes(
         .collect()
 }
 
-fn placement_angle_offsets(
+fn pair_rotation_offsets(
     simulation: &Simulation<'_>,
     kinematics: &Kinematics,
 ) -> Result<HashMap<usize, f64>> {
@@ -161,11 +161,25 @@ fn placement_angle_offsets(
     for (index, operation) in simulation.operations.iter().enumerate() {
         match operation {
             Operation::Pick {
-                nozzle_id, part_id, ..
-            } if kinematics.uses_placement_angle(nozzle_id)? => {
+                nozzle_id,
+                part_id,
+                nominal_pose,
+                feeder_id,
+            } if kinematics.uses_rotation_offset(nozzle_id)? => {
                 ensure!(
-                    pending.insert(*nozzle_id, (index, *part_id)).is_none(),
-                    "PlacementAngle nozzle {nozzle_id} picked again before placing"
+                    pending
+                        .insert(
+                            *nozzle_id,
+                            (
+                                index,
+                                *part_id,
+                                nominal_pose.with_context(|| format!(
+                                    "feeder {feeder_id} has no modeled pick position"
+                                ))?
+                            )
+                        )
+                        .is_none(),
+                    "rotation-offset nozzle {nozzle_id} picked again before placing"
                 );
             }
             Operation::Place {
@@ -173,23 +187,29 @@ fn placement_angle_offsets(
                 part_id,
                 nominal_pose,
                 ..
-            } if kinematics.uses_placement_angle(nozzle_id)? => {
-                let (pick, picked_part) = pending.remove(nozzle_id).with_context(|| {
-                    format!("PlacementAngle nozzle {nozzle_id} placed without a pick")
-                })?;
+            } if kinematics.uses_rotation_offset(nozzle_id)? => {
+                let (pick, picked_part, pick_pose) =
+                    pending.remove(nozzle_id).with_context(|| {
+                        format!("rotation-offset nozzle {nozzle_id} placed without a pick")
+                    })?;
                 ensure!(
                     picked_part == *part_id,
-                    "PlacementAngle part mismatch on {nozzle_id}: picked {picked_part}, placing {part_id}"
+                    "rotation-offset part mismatch on {nozzle_id}: picked {picked_part}, placing {part_id}"
                 );
                 // The simulated placement already incorporates board alignment.
-                offsets.insert(pick, nominal_pose.rotation_deg);
-                offsets.insert(index, nominal_pose.rotation_deg);
+                let [pick_offset, place_offset] = kinematics.pair_rotation_offsets(
+                    nozzle_id,
+                    pick_pose.rotation_deg,
+                    nominal_pose.rotation_deg,
+                )?;
+                offsets.insert(pick, pick_offset);
+                offsets.insert(index, place_offset);
             }
             _ => {}
         }
     }
     if let Some(nozzle_id) = pending.keys().next() {
-        anyhow::bail!("PlacementAngle nozzle {nozzle_id} picked without a matching place");
+        anyhow::bail!("rotation-offset nozzle {nozzle_id} picked without a matching place");
     }
     Ok(offsets)
 }

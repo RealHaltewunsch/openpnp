@@ -3,8 +3,11 @@
 
 mod actuator;
 mod auto_feed;
+pub mod bottom_alignment;
 #[cfg(feature = "controller")]
 mod live;
+#[cfg(feature = "controller")]
+mod live_bottom_camera;
 #[cfg(feature = "controller")]
 mod live_plan;
 #[cfg(feature = "controller")]

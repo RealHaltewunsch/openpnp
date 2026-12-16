@@ -1,0 +1,245 @@
+use std::{
+    path::Path,
+    thread,
+    time::{Duration, Instant},
+};
+
+use anyhow::{Context, Result, ensure};
+
+use crate::{
+    camera::{CameraCalibration, CameraFrame},
+    camera_image::CameraImageTransform,
+    capture::capture_rgb,
+    geometry::Pose,
+    vision::{Detection, VisionClient, VisionHints, VisionTask},
+    xml,
+};
+
+use super::actuator::unique;
+
+const REFERENCE_BOTTOM_VISION: &str = "org.openpnp.machine.reference.vision.ReferenceBottomVision";
+
+pub(super) struct LiveBottomCamera {
+    device: String,
+    pose: Pose,
+    settle: Duration,
+    calibration: CameraCalibration,
+    transform: CameraImageTransform,
+    client: VisionClient,
+}
+
+impl LiveBottomCamera {
+    pub(super) fn enabled(machine_xml: &Path) -> Result<bool> {
+        xml::read(machine_xml, "openpnp-machine", |root| {
+            let machine = xml::child(root, "machine").context("missing machine")?;
+            let mut active = false;
+            for alignment in xml::elements(machine, "part-alignments") {
+                if xml::bool_attr(alignment, "enabled", false)? {
+                    ensure!(
+                        alignment.attribute("class") == Some(REFERENCE_BOTTOM_VISION),
+                        "unsupported enabled part alignment engine"
+                    );
+                    ensure!(!active, "multiple enabled bottom vision engines");
+                    active = true;
+                }
+            }
+            Ok(active)
+        })
+    }
+
+    pub(super) fn load(machine_xml: &Path, device: &str, vision_port: u16) -> Result<Self> {
+        ensure!(
+            !device.trim().is_empty(),
+            "bottom vision requires a camera device"
+        );
+        ensure!(
+            Self::enabled(machine_xml)?,
+            "bottom vision is disabled in machine.xml"
+        );
+        let (id, pose, settle) = xml::read(machine_xml, "openpnp-machine", |root| {
+            let machine = xml::child(root, "machine").context("missing machine")?;
+            let mut candidates = xml::elements(machine, "cameras")
+                .filter(|camera| camera.attribute("looking") == Some("Up"));
+            let camera = candidates
+                .next()
+                .context("missing fixed upward-looking bottom camera")?;
+            ensure!(
+                candidates.next().is_none(),
+                "multiple fixed upward-looking cameras"
+            );
+            let class = xml::required(camera, "class")?;
+            ensure!(
+                !class
+                    .rsplit('.')
+                    .next()
+                    .unwrap_or_default()
+                    .starts_with("Simulated"),
+                "live bottom vision requires a physical upward-looking camera"
+            );
+            ensure!(
+                ["axis-X-id", "axis-Y-id", "axis-Z-id", "axis-rotation-id"]
+                    .into_iter()
+                    .all(|key| camera.attribute(key).is_none_or(str::is_empty)),
+                "bottom camera must have a fixed machine pose"
+            );
+            let offsets = xml::child(camera, "head-offsets")
+                .context("bottom camera needs saved head offsets")?;
+            for axis in ["x", "y", "z"] {
+                xml::required(offsets, axis)?;
+            }
+            let pose = xml::location(camera, "head-offsets")?;
+            let fixed = camera
+                .attribute("settle-time-ms")
+                .unwrap_or("250")
+                .parse::<u64>()
+                .context("invalid bottom camera settle time")?;
+            let settle = if matches!(camera.attribute("settle-method"), None | Some("FixedTime")) {
+                fixed
+            } else {
+                fixed.max(
+                    camera
+                        .attribute("settle-timeout-ms")
+                        .unwrap_or("500")
+                        .parse::<u64>()
+                        .context("invalid bottom camera settle timeout")?,
+                )
+            };
+            Ok((
+                xml::required(camera, "id")?.to_owned(),
+                pose,
+                Duration::from_millis(settle),
+            ))
+        })?;
+        let calibration = CameraCalibration::load(machine_xml, &id)?;
+        calibration.scale_mm_per_px(Some(pose.z_mm), Some(pose.z_mm))?;
+        Ok(Self {
+            device: device.to_owned(),
+            pose,
+            settle,
+            calibration,
+            transform: CameraImageTransform::load(machine_xml, &id)?,
+            client: VisionClient::new(vision_port, Duration::from_secs(10))?,
+        })
+    }
+
+    pub(super) fn camera_pose(&self) -> Pose {
+        self.pose
+    }
+
+    pub(super) fn nozzle_pose(&self, part_height_mm: f64, rotation_deg: f64) -> Result<Pose> {
+        let z_mm = self.pose.z_mm + part_height_mm;
+        ensure!(
+            part_height_mm.is_finite()
+                && part_height_mm > 0.0
+                && z_mm.is_finite()
+                && rotation_deg.is_finite(),
+            "bottom vision requires calibrated positive part height and finite inspection pose"
+        );
+        Ok(Pose {
+            z_mm,
+            rotation_deg,
+            ..self.pose
+        })
+    }
+
+    /// The caller verifies the inspection pose and the controller motion barrier.
+    pub(super) fn capture(
+        &self,
+        part_height_mm: f64,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<(CameraFrame, Detection)> {
+        self.nozzle_pose(part_height_mm, 0.0)?;
+        let start = Instant::now();
+        while let Some(remaining) = self.settle.checked_sub(start.elapsed()) {
+            ensure!(!cancelled(), "cancelled while settling bottom camera");
+            thread::sleep(remaining.min(Duration::from_millis(20)));
+        }
+        ensure!(!cancelled(), "cancelled before capturing bottom camera");
+        let image = capture_rgb(&self.device, &self.transform)?;
+        ensure!(!cancelled(), "cancelled before bottom vision inference");
+        let detection =
+            self.client
+                .infer_rgb(VisionTask::BottomVision, &image, &VisionHints::default())?;
+        ensure!(!cancelled(), "cancelled during bottom vision inference");
+        // The underside of the held part lies at the camera's calibrated focal Z.
+        let frame = self.calibration.frame(
+            [image.width(), image.height()],
+            Some(self.pose.z_mm),
+            Some(self.pose.z_mm),
+        )?;
+        Ok((frame, detection))
+    }
+}
+
+pub(super) fn max_pick_tolerance(machine_xml: &Path, nozzle_id: &str) -> Result<f64> {
+    xml::read(machine_xml, "openpnp-machine", |root| {
+        let machine = xml::child(root, "machine").context("missing machine")?;
+        let head = xml::elements(machine, "heads")
+            .next()
+            .context("missing default head")?;
+        let nozzle = unique(head, "nozzles", "id", nozzle_id)?;
+        let tip = unique(
+            machine,
+            "nozzle-tips",
+            "id",
+            xml::required(nozzle, "current-nozzle-tip-id")?,
+        )?;
+        let tolerance = xml::length_mm_or(tip, "max-pick-tolerance", 1.0)?;
+        ensure!(
+            tolerance.is_finite() && tolerance >= 0.0,
+            "invalid max-pick-tolerance for nozzle {nozzle_id}"
+        );
+        Ok(tolerance)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::*;
+
+    const SAVED_MACHINE: &str = include_str!("../test/resources/config/SampleJobTest/machine.xml");
+
+    #[test]
+    fn loads_fixed_camera_and_derives_held_part_focal_pose_offline() {
+        let config = tempfile::tempdir().unwrap();
+        let file = config.path().join("machine.xml");
+        fs::write(
+            &file,
+            SAVED_MACHINE.replace("SimulatedUpCamera", "OpenPnpCaptureCamera"),
+        )
+        .unwrap();
+        assert!(LiveBottomCamera::enabled(&file).unwrap());
+        assert!(LiveBottomCamera::load(&file, "", 8765).is_err());
+        let camera = LiveBottomCamera::load(&file, "explicit-device", 8765).unwrap();
+        assert_eq!(camera.camera_pose().x_mm, 118.799);
+        assert_eq!(camera.nozzle_pose(2.0, -37.5).unwrap().z_mm, -8.0);
+        assert_eq!(camera.nozzle_pose(2.0, -37.5).unwrap().rotation_deg, -37.5);
+        assert!(camera.nozzle_pose(0.0, 0.0).is_err());
+        assert_eq!(max_pick_tolerance(&file, "N1").unwrap(), 1.0);
+    }
+
+    #[test]
+    fn refuses_simulated_or_unsupported_active_configuration() {
+        let config = tempfile::tempdir().unwrap();
+        let file = config.path().join("machine.xml");
+        fs::write(&file, SAVED_MACHINE).unwrap();
+        assert!(LiveBottomCamera::load(&file, "explicit-device", 8765).is_err());
+        fs::write(
+            &file,
+            SAVED_MACHINE.replace("ReferenceBottomVision", "OtherAlignmentEngine"),
+        )
+        .unwrap();
+        assert!(LiveBottomCamera::enabled(&file).is_err());
+        fs::write(
+            &file,
+            SAVED_MACHINE.replace(
+                r#"enabled="true" pre-rotate"#,
+                r#"enabled="false" pre-rotate"#,
+            ),
+        )
+        .unwrap();
+        assert!(!LiveBottomCamera::enabled(&file).unwrap());
+    }
+}

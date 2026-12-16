@@ -12,6 +12,8 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     RunState,
+    bottom_alignment::correct_bottom_place,
+    live_bottom_camera::{LiveBottomCamera, max_pick_tolerance},
     live_plan::{LiveAction, LivePlan},
     live_strip_camera::LiveStripCamera,
     live_tray::TrayCursors,
@@ -21,6 +23,7 @@ use super::{
 use crate::{
     controller::{ConnectedController, ControllerQuery},
     job::{JobPlan, PlacementStateChange, update_placement_xml, write_new_job},
+    machine::MachineConfiguration,
     simulation::OwnedOperation,
     xml,
 };
@@ -32,6 +35,8 @@ pub struct LiveJobOptions<'a> {
     pub driver_id: &'a str,
     pub serial_port: Option<&'a str>,
     pub strip_camera_device: Option<&'a str>,
+    pub bottom_camera_device: Option<&'a str>,
+    pub vision_port: u16,
     pub feed_mm_per_min: f64,
 }
 
@@ -108,6 +113,19 @@ pub fn execute_live_job(
             .context("strip vision needs a camera device")?;
         Some(LiveStripCamera::load(&machine, options.driver_id, device)?)
     };
+    let bottom = if LiveBottomCamera::enabled(&machine)? {
+        let device = options.bottom_camera_device.context("enabled bottom vision requires --bottom-camera-device or a desktop bottom camera device")?;
+        let camera = LiveBottomCamera::load(&machine, device, options.vision_port)?;
+        let config = MachineConfiguration::load(options.configuration)?;
+        let tolerances = plan
+            .nozzle_ids()
+            .iter()
+            .map(|id| Ok((id.clone(), max_pick_tolerance(&machine, id)?)))
+            .collect::<Result<HashMap<_, _>>>()?;
+        Some((camera, config, tolerances))
+    } else {
+        None
+    };
     let query = ControllerQuery::load(&machine, options.driver_id)?;
     query.validate_live_start()?;
     ensure!(!cancelled(), "job cancelled before connecting");
@@ -162,6 +180,12 @@ pub fn execute_live_job(
             ) if feeder_id == feed => Some((feeder_id.clone(), nozzle_id.clone(), *pocket)),
             _ => None,
         };
+        let bottom_part = match &operations[index] {
+            OwnedOperation::Place {
+                nozzle_id, part_id, ..
+            } if bottom.is_some() => Some((nozzle_id.clone(), part_id.clone())),
+            _ => None,
+        };
         let result = (|| {
             let mut corrected_pick = None;
             if let Some((feeder, nozzle, pocket)) = &tray_pick {
@@ -190,7 +214,59 @@ pub fn execute_live_job(
                     corrected_pick = Some(vision.pick_pose(*pocket)?);
                 }
             }
-            let actions = plan.compile_step(index, &mut motion, corrected_pick)?;
+            let correction = if let (
+                Some((nozzle_id, part_id)),
+                Some((camera, config, tolerances)),
+            ) = (&bottom_part, &bottom)
+            {
+                let part_height = config
+                    .parts
+                    .get(part_id)
+                    .and_then(|part| part.height_mm)
+                    .context("bottom vision requires a calibrated part height")?;
+                let inspection = plan.bottom_inspection(
+                    index,
+                    &mut motion,
+                    camera.nozzle_pose(part_height, 0.0)?,
+                )?;
+                for action in &inspection.approach {
+                    ensure!(!cancelled(), "job cancelled before bottom camera motion");
+                    dispatch(&mut controller, &vacuum, action)?;
+                }
+                let reported = controller.read_position()?;
+                let measured_nozzle = plan.checked_bottom_pose(
+                    &motion,
+                    nozzle_id,
+                    &inspection.inspection_axes,
+                    &reported,
+                )?;
+                let detection = camera.capture(part_height, &cancelled);
+                for action in &inspection.retract {
+                    ensure!(
+                        !cancelled(),
+                        "job cancelled before bottom camera retraction"
+                    );
+                    dispatch(&mut controller, &vacuum, action)?;
+                }
+                let (frame, detection) = detection?;
+                let corrected = correct_bottom_place(
+                    &frame,
+                    &detection,
+                    camera.camera_pose(),
+                    measured_nozzle,
+                    inspection.desired,
+                )?;
+                let displacement = (corrected.x_mm - inspection.desired.x_mm)
+                    .hypot(corrected.y_mm - inspection.desired.y_mm);
+                ensure!(
+                    displacement <= tolerances[nozzle_id],
+                    "bottom alignment correction {displacement:.4} mm exceeds nozzle {nozzle_id} pick tolerance"
+                );
+                Some(corrected)
+            } else {
+                corrected_pick
+            };
+            let actions = plan.compile_step(index, &mut motion, correction)?;
             plan.run_mut().step(|operation| {
                 for action in &actions {
                     ensure!(!cancelled(), "job cancelled between controller actions");

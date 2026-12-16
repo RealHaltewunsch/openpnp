@@ -183,6 +183,12 @@ desktop's **Strip camera device** field. The runner moves the camera at Safe Z,
 verifies its reported position and takes a fresh frame to correct the pick.
 Keep the strip illuminated for capture. Parallax capture is pending.
 
+When `ReferenceBottomVision` is enabled, select the fixed upward-looking camera
+with `--bottom-camera-device` or **Bottom camera device** in the desktop. The
+local vision service uses port 8010 by default. The runner checks the actual
+inspection position, uses the calibrated image to correct the placement and
+checks the correction against the nozzle tip's saved pick tolerance.
+
 For `DirectionalSneakUp`, start the compensated X/Y axes at their configured
 reference position. The runner checks the backlash preposition and corrected
 endpoint against the soft limits and limits the feed rate of the final move.

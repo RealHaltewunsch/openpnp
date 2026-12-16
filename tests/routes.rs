@@ -831,9 +831,103 @@ fn move_before_feed_keeps_the_placement_angle_pick_compensation() {
 }
 
 #[test]
+fn limited_articulation_centers_aligned_rotations_and_keeps_release_angle() {
+    let (directory, job, xml) = rotation_fixture();
+    fs::write(
+        directory.path().join("machine.xml"),
+        xml.replace(
+            "id=\"N1\"",
+            "id=\"N1\" rotation-mode=\"LimitedArticulation\"",
+        ),
+    )
+    .unwrap();
+    let run = JobRun::preview(&job, directory.path(), 600.0, ALL_OUTPUTS).unwrap();
+    let routes: Vec<_> = (0..run.operations().len())
+        .filter_map(|index| run.route(index))
+        .collect();
+    assert_eq!(routes.len(), 4);
+    for (pair, [pick, place]) in routes
+        .chunks_exact(2)
+        .zip([[-48.75, 3.75], [-63.75, 18.75]])
+    {
+        for point in [&pair[0].approach, &pair[0].contact, &pair[0].retract] {
+            assert_gcode_angle(point, pick);
+        }
+        for point in [&pair[1].approach, &pair[1].contact, &pair[1].retract] {
+            assert_gcode_angle(point, place);
+        }
+        assert_angle(pair[0].contact.nozzle_pose.rotation_deg, 37.5);
+        assert_angle(pair[1].retract.nozzle_pose.rotation_deg, place);
+    }
+}
+
+#[test]
+fn limited_articulation_distributes_remaining_tolerance_inside_soft_limits() {
+    let (directory, mut job, xml) = rotation_fixture();
+    job.placements.truncate(1);
+    let doc = roxmltree::Document::parse(&xml).unwrap();
+    let rotation = doc
+        .descendants()
+        .find(|node| node.attribute("name") == Some("RotationN1"))
+        .unwrap()
+        .range();
+    let mut machine = xml.clone();
+    machine.replace_range(
+        rotation.clone(),
+        &xml[rotation]
+            .replace(
+                "wrap-around-rotation=\"true\"",
+                "wrap-around-rotation=\"false\"",
+            )
+            .replace(
+                "soft-limit-low-enabled=\"false\"",
+                "soft-limit-low-enabled=\"true\"",
+            )
+            .replace(
+                "soft-limit-high-enabled=\"false\"",
+                "soft-limit-high-enabled=\"true\"",
+            )
+            .replace(
+                "<soft-limit-low value=\"0.0\"",
+                "<soft-limit-low value=\"-40.0\"",
+            )
+            .replace(
+                "<soft-limit-high value=\"0.0\"",
+                "<soft-limit-high value=\"20.0\"",
+            ),
+    );
+    let path = directory.path().join("machine.xml");
+    let machine = machine.replace(
+        "id=\"N1\"",
+        "id=\"N1\" rotation-mode=\"LimitedArticulation\" max-pick-articulation-angle=\"30\"",
+    );
+    fs::write(&path, &machine).unwrap();
+    let run = JobRun::preview(&job, directory.path(), 600.0, ALL_OUTPUTS).unwrap();
+    let routes: Vec<_> = (0..run.operations().len())
+        .filter_map(|index| run.route(index))
+        .collect();
+    assert_gcode_angle(&routes[0].contact, -36.25);
+    assert_gcode_angle(&routes[1].contact, 16.25);
+    assert_gcode_angle(&routes[1].retract, 16.25);
+
+    fs::write(
+        &path,
+        machine.replace(
+            "<soft-limit-high value=\"20.0\"",
+            "<soft-limit-high value=\"10.0\"",
+        ),
+    )
+    .unwrap();
+    let error = JobRun::preview(&job, directory.path(), 600.0, ALL_OUTPUTS)
+        .err()
+        .expect("an impossible articulation was accepted");
+    assert!(format!("{error:#}").contains("LimitedArticulation nozzle N1 cannot reach"));
+}
+
+#[test]
 fn preview_rejects_unimplemented_nozzle_rotation_modes() {
     let (directory, job, xml) = pre_feed_fixture();
-    for mode in ["MinimalRotation", "LimitedArticulation"] {
+    for mode in ["MinimalRotation", "UnknownRotationMode"] {
         fs::write(
             directory.path().join("machine.xml"),
             xml.replace("id=\"N1\"", &format!("id=\"N1\" rotation-mode=\"{mode}\"")),

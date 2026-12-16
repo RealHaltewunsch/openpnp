@@ -712,3 +712,193 @@ fn live_strip_camera_checks_position_and_image_before_pick() {
         }
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn live_bottom_camera_corrects_placement_and_stops_on_inference_failure() {
+    use std::{io::Read, os::unix::fs::PermissionsExt};
+
+    const CAMERA: &str = r#"<cameras><camera class="org.openpnp.machine.reference.camera.OpenPnpCaptureCamera" id="BOTTOM" looking="Up" settle-time-ms="0">
+        <head-offsets units="Millimeters" x="40" y="45" z="-6"/>
+        <units-per-pixel units="Millimeters" x="0.05" y="0.05"/>
+    </camera></cameras>"#;
+    const ALIGNMENT: &str = r#"<part-alignments><part-alignment class="org.openpnp.machine.reference.vision.ReferenceBottomVision" enabled="true"/></part-alignments>"#;
+    for detected in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let dir = directory.path();
+        let controller = TcpListener::bind("127.0.0.1:0").unwrap();
+        let source = fixture(dir, controller.local_addr().unwrap().port());
+        fs::write(
+            dir.join("live.board.xml"),
+            BOARD
+                .lines()
+                .filter(|line| !line.contains("id=\"P2\""))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+        .unwrap();
+        let machine = dir.join("machine.xml");
+        let xml = fs::read_to_string(&machine)
+            .unwrap()
+            .replace("</machine>", &format!("{CAMERA}{ALIGNMENT}</machine>"))
+            .replace(
+                "</nozzle-tip>",
+                r#"<max-pick-tolerance units="Millimeters" value="2"/></nozzle-tip>"#,
+            )
+            .replace(
+                r"X:(?&lt;X&gt;\d+) Y:(?&lt;Y&gt;\d+) Z:(?&lt;Z&gt;-?\d+) C:(?&lt;C&gt;\d+)",
+                r"X:(?&lt;X&gt;-?\d+(?:\.\d+)?) Y:(?&lt;Y&gt;-?\d+(?:\.\d+)?) Z:(?&lt;Z&gt;-?\d+(?:\.\d+)?) C:(?&lt;C&gt;-?\d+(?:\.\d+)?)",
+            );
+        fs::write(&machine, xml).unwrap();
+
+        let frame = dir.join("frame.png");
+        image::RgbImage::new(200, 200).save(&frame).unwrap();
+        let stub = dir.join("ffmpeg");
+        fs::write(
+            &stub,
+            "#!/bin/sh\nfor dest do :; done\n/bin/cp \"$RAW_FRAME\" \"$dest\"\n",
+        )
+        .unwrap();
+        fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+        let vision = TcpListener::bind("127.0.0.1:0").unwrap();
+        let vision_port = vision.local_addr().unwrap().port().to_string();
+        let vision_thread = thread::spawn(move || {
+            vision.set_nonblocking(true).unwrap();
+            let start = Instant::now();
+            let (mut peer, _) = loop {
+                match vision.accept() {
+                    Ok(peer) => break peer,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        assert!(
+                            start.elapsed() < Duration::from_secs(8),
+                            "missing bottom vision request"
+                        );
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(error) => panic!("vision accept: {error}"),
+                }
+            };
+            peer.set_nonblocking(false).unwrap();
+            peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let mut reader = BufReader::new(&mut peer);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            assert!(line.starts_with("POST /v1/infer "));
+            let mut length = 0;
+            loop {
+                line.clear();
+                assert!(reader.read_line(&mut line).unwrap() > 0);
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = value.trim().parse().unwrap();
+                }
+            }
+            let mut bytes = vec![0; length];
+            reader.read_exact(&mut bytes).unwrap();
+            let request: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(request["task"], "bottom-vision");
+            assert!(
+                request["image_png_base64"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("iVBORw0KGgo")
+            );
+            let (status, body) = if detected {
+                (
+                    200,
+                    r#"{"task":"bottom-vision","status":"DETECTED","confidence":0.95,"model_version":"mock-1","center_px":[120.0,100.0],"size_px":[20.0,20.0],"angle_deg":-90.0,"ambiguity":"none"}"#,
+                )
+            } else {
+                (
+                    409,
+                    r#"{"status":"ERROR","error":{"code":"HEAD_UNAVAILABLE","detail":"no weights"}}"#,
+                )
+            };
+            write!(peer, "HTTP/1.1 {status} Test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        });
+
+        let controller_thread =
+            thread::spawn(move || firmware_with_position(controller, false, Some(0)));
+        let output = dir.join("confirmed.job.xml");
+        let device = if cfg!(target_os = "linux") {
+            "/dev/video0"
+        } else {
+            "0"
+        };
+        let result = Command::new(env!("CARGO_BIN_EXE_openpnp"))
+            .arg("run")
+            .arg(&source)
+            .arg("--config")
+            .arg(dir)
+            .args([
+                "--driver",
+                "D",
+                "--gcode-feed-mm-per-min",
+                "120",
+                "--output",
+            ])
+            .arg(&output)
+            .args([
+                "--confirm-prepared",
+                "--bottom-camera-device",
+                device,
+                "--vision-port",
+                &vision_port,
+            ])
+            .env("PATH", dir)
+            .env("RAW_FRAME", &frame)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert_eq!(result.status.success(), detected, "{stderr}");
+        vision_thread.join().unwrap();
+        let trace = controller_thread.join().unwrap();
+        let camera_xy = trace
+            .iter()
+            .position(|line| line.contains("X40.0000") && line.contains("Y45.0000"))
+            .unwrap();
+        let inspected = trace[camera_xy + 1..]
+            .iter()
+            .position(|line| line.contains("Z-5.0000"))
+            .unwrap()
+            + camera_xy
+            + 1;
+        assert!(
+            trace[inspected + 1..].iter().any(|line| line == "M114"),
+            "{trace:?}"
+        );
+        let retract = trace[inspected + 1..]
+            .iter()
+            .position(|line| line.contains("Z0.0000"))
+            .unwrap()
+            + inspected
+            + 1;
+        if detected {
+            assert!(
+                trace[retract + 1..]
+                    .iter()
+                    .any(|line| line.contains("X9.0000")
+                        && line.contains("Y10.0000")
+                        && line.contains("C-52.5000")),
+                "{trace:?}"
+            );
+            assert!(
+                trace[retract + 1..]
+                    .iter()
+                    .any(|line| line.contains("Z-4.0000"))
+            );
+            assert_eq!(load_job(&output).unwrap().pending().count(), 0);
+        } else {
+            assert!(stderr.contains("HEAD_UNAVAILABLE"), "{stderr}");
+            assert!(
+                !trace[inspected + 1..]
+                    .iter()
+                    .any(|line| line.contains("Z-4.0000")),
+                "{trace:?}"
+            );
+            assert!(!output.exists());
+        }
+    }
+}

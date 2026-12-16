@@ -25,6 +25,8 @@ pub(super) struct LiveRun {
     prepared: bool,
     measurements: Option<PathBuf>,
     strip_camera_device: String,
+    bottom_camera_device: String,
+    vision_port: u16,
     output: Option<PathBuf>,
     pending: Option<Pending>,
     result: Option<Result<usize>>,
@@ -45,6 +47,8 @@ impl LiveRun {
             prepared: false,
             measurements: None,
             strip_camera_device: String::new(),
+            bottom_camera_device: String::new(),
+            vision_port: openpnp::vision::DEFAULT_PORT,
             output: None,
             pending: None,
             result: None,
@@ -130,6 +134,16 @@ impl LiveRun {
                     ui.label("Strip camera device");
                     ui.add(egui::TextEdit::singleline(&mut self.strip_camera_device));
                 });
+                ui.horizontal(|ui| {
+                    ui.label("Bottom camera device");
+                    ui.add(egui::TextEdit::singleline(&mut self.bottom_camera_device));
+                });
+                if !self.bottom_camera_device.trim().is_empty() {
+                    ui.horizontal(|ui| {
+                        ui.label("Vision service port");
+                        ui.add(egui::DragValue::new(&mut self.vision_port).range(1..=u16::MAX));
+                    });
+                }
                 ui.checkbox(
                     &mut self.prepared,
                     "Controller homed, board registered, nozzle and feeder prepared",
@@ -155,6 +169,8 @@ impl LiveRun {
         let plan = self.plan.clone();
         let measurements = self.measurements.clone();
         let camera = self.strip_camera_device.trim().to_owned();
+        let bottom = self.bottom_camera_device.trim().to_owned();
+        let vision_port = self.vision_port;
         let feed = self.feed;
         let cancelled = Arc::new(AtomicBool::new(false));
         let stop = Arc::clone(&cancelled);
@@ -177,6 +193,9 @@ impl LiveRun {
                                 serial_port: None,
                                 strip_camera_device: (!camera.is_empty())
                                     .then_some(camera.as_str()),
+                                bottom_camera_device: (!bottom.is_empty())
+                                    .then_some(bottom.as_str()),
+                                vision_port,
                                 feed_mm_per_min: feed,
                             },
                             &stop,
