@@ -140,6 +140,14 @@ fn run(source: &Path, output: &Path) -> Output {
 }
 
 fn firmware(listener: TcpListener, fail_second_retract: bool) -> Vec<String> {
+    firmware_with_position(listener, fail_second_retract, None)
+}
+
+fn firmware_with_position(
+    listener: TcpListener,
+    fail_second_retract: bool,
+    camera_report_error: Option<i32>,
+) -> Vec<String> {
     listener.set_nonblocking(true).unwrap();
     let deadline = Instant::now() + Duration::from_secs(8);
     let stream = loop {
@@ -163,6 +171,7 @@ fn firmware(listener: TcpListener, fail_second_retract: bool) -> Vec<String> {
     let mut commands = Vec::new();
     let mut released = 0;
     let mut z = -2.0;
+    let (mut x, mut y, mut c) = (0.0, 0.0, 0.0);
     let mut holding = false;
     let mut failed = false;
     loop {
@@ -176,9 +185,13 @@ fn firmware(listener: TcpListener, fail_second_retract: bool) -> Vec<String> {
             !failed,
             "command dispatched after unconfirmed retract: {line}"
         );
+        let report = camera_report_error.map(|error| {
+            let error = if z == 0.0 { f64::from(error) } else { 0.0 };
+            format!("ok\nX:{} Y:{y} Z:{z} C:{c}\n", x + error)
+        });
         let response = match line {
             "G21" | "G90" | "M400" => "ok\n",
-            "M114" => "ok\nX:0 Y:0 Z:-2 C:0\n",
+            "M114" => report.as_deref().unwrap_or("ok\nX:0 Y:0 Z:-2 C:0\n"),
             "M42 P1 S1" => {
                 if z == -3.0 {
                     holding = true;
@@ -213,6 +226,11 @@ fn firmware(listener: TcpListener, fail_second_retract: bool) -> Vec<String> {
                     }
                 } else {
                     assert_eq!(z, 0.0, "lateral move before safe Z: {movement}");
+                    for (axis, coordinate) in [('X', &mut x), ('Y', &mut y), ('C', &mut c)] {
+                        if let Some(value) = words.iter().find_map(|word| word.strip_prefix(axis)) {
+                            *coordinate = value.parse().unwrap();
+                        }
+                    }
                     "ok\n"
                 }
             }
@@ -563,4 +581,134 @@ fn static_strip_persists_pockets_and_vision_strip_requires_camera_preflight() {
         .find(|node| node.has_tag_name("feeder"))
         .unwrap();
     assert_eq!(feeder.attribute("feed-count"), Some("2"));
+}
+
+#[cfg(unix)]
+#[test]
+fn live_strip_camera_checks_position_and_image_before_pick() {
+    use image::{Rgb, RgbImage};
+    use std::os::unix::fs::PermissionsExt;
+
+    const STRIP: &str = r#"<feeder class="org.openpnp.machine.reference.feeder.ReferenceStripFeeder" id="F" enabled="true" part-id="P" vision-enabled="true" standard-eia-481="true" max-feed-count="1" feed-count="0">
+        <location units="Millimeters" x="30" y="35" z="-3"/>
+        <reference-hole-location units="Millimeters" x="10" y="10" z="-3"/>
+        <last-hole-location units="Millimeters" x="10" y="2" z="-3"/>
+    </feeder>"#;
+    const CAMERA: &str = r#"<cameras><camera id="CAM" looking="Down" axis-X-id="x" axis-Y-id="y" settle-time-ms="0">
+        <head-offsets units="Millimeters" x="2" y="3" z="0"/>
+        <units-per-pixel units="Millimeters" x="0.05" y="0.0625"/>
+    </camera></cameras>"#;
+    for (report_error, blank_frame) in [(0, false), (1, false), (0, true)] {
+        let directory = tempfile::tempdir().unwrap();
+        let dir = directory.path();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let source = fixture_with_feeder(dir, listener.local_addr().unwrap().port(), STRIP);
+        fs::write(
+            dir.join("live.board.xml"),
+            BOARD
+                .lines()
+                .filter(|line| !line.contains("id=\"P2\""))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+        .unwrap();
+        let machine = dir.join("machine.xml");
+        let xml = fs::read_to_string(&machine)
+            .unwrap()
+            .replace("</head></heads>", &format!("{CAMERA}</head></heads>"));
+        let xml = ['X', 'Y'].into_iter().fold(xml, |xml, letter| {
+            xml.replace(
+                &format!(r#"letter="{letter}"/>"#),
+                &format!(r#"letter="{letter}" soft-limit-low-enabled="true" soft-limit-high-enabled="true">
+                    <soft-limit-low units="Millimeters" value="-5"/>
+                    <soft-limit-high units="Millimeters" value="100"/>
+                </axis>"#),
+            )
+        });
+        fs::write(&machine, &xml).unwrap();
+
+        let frame = dir.join("frame.png");
+        RgbImage::from_fn(600, 450, |x, y| {
+            let hole = !blank_frame
+                && (0..5).any(|index| {
+                    let dx = (f64::from(x) - 320.0) / 15.0;
+                    let dy = (f64::from(y) - (105.0 + f64::from(index) * 64.0)) / 12.0;
+                    dx * dx + dy * dy < 1.0
+                });
+            Rgb([if hole { 56 } else { 145 }; 3])
+        })
+        .save(&frame)
+        .unwrap();
+        let stub = dir.join("ffmpeg");
+        fs::write(&stub, "#!/bin/sh\nfor dest do :; done\n: > \"$CAPTURE_MARK\"\n/bin/cp \"$RAW_FRAME\" \"$dest\"\n").unwrap();
+        fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+        let marker = dir.join("captured");
+        let output = dir.join("confirmed.job.xml");
+        let peer =
+            thread::spawn(move || firmware_with_position(listener, false, Some(report_error)));
+        let device = if cfg!(target_os = "linux") {
+            "/dev/video0"
+        } else {
+            "0"
+        };
+        let result = Command::new(env!("CARGO_BIN_EXE_openpnp"))
+            .arg("run")
+            .arg(&source)
+            .arg("--config")
+            .arg(dir)
+            .args([
+                "--driver",
+                "D",
+                "--gcode-feed-mm-per-min",
+                "120",
+                "--output",
+            ])
+            .arg(&output)
+            .args(["--confirm-prepared", "--strip-camera-device", device])
+            .env("PATH", dir)
+            .env("RAW_FRAME", &frame)
+            .env("CAPTURE_MARK", &marker)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        let trace = peer.join().unwrap();
+        assert_eq!(marker.exists(), report_error == 0, "{stderr}");
+        let observe = trace
+            .iter()
+            .position(|line| line.contains("X8.0000") && line.contains("Y7.0000"))
+            .unwrap();
+        assert!(trace[observe + 1..].iter().any(|line| line == "M114"));
+        if report_error == 0 && !blank_frame {
+            assert!(result.status.success(), "{stderr}");
+            assert!(
+                trace[observe + 1..].iter().any(|line| {
+                    let x = line
+                        .split_whitespace()
+                        .find_map(|word| word.strip_prefix('X')?.parse::<f64>().ok());
+                    x.is_some_and(|x| (x - 14.5).abs() < 0.02) && line.contains("Y11.5000")
+                }),
+                "{trace:?}"
+            );
+            assert!(trace.iter().any(|line| line.contains("Z-3.0000")));
+            assert!(output.exists());
+            assert_eq!(
+                fs::read_to_string(&machine).unwrap(),
+                xml.replace("feed-count=\"0\"", "feed-count=\"1\"")
+            );
+        } else {
+            assert!(!result.status.success());
+            let expected = if blank_frame {
+                "no sprocket row"
+            } else {
+                "at strip camera capture"
+            };
+            assert!(stderr.contains(expected), "{stderr}");
+            assert!(
+                !trace.iter().any(|line| line.contains("Z-3.0000")),
+                "{trace:?}"
+            );
+            assert!(!output.exists());
+            assert_eq!(fs::read_to_string(&machine).unwrap(), xml);
+        }
+    }
 }

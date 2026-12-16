@@ -81,6 +81,9 @@ enum Command {
         gcode_feed_mm_per_min: f64,
         #[arg(long)]
         measurements: Option<PathBuf>,
+        /// Video device for the configured down-looking strip feeder camera.
+        #[arg(long)]
+        strip_camera_device: Option<String>,
         /// New job file beside the source for confirmed placement state.
         #[arg(long)]
         output: PathBuf,
@@ -521,6 +524,7 @@ fn main() -> Result<()> {
             serial_port,
             gcode_feed_mm_per_min,
             measurements,
+            strip_camera_device,
             output,
             confirm_prepared,
         } => {
@@ -547,6 +551,7 @@ fn main() -> Result<()> {
                     output: &output,
                     driver_id: &driver,
                     serial_port: serial_port.as_deref(),
+                    strip_camera_device: strip_camera_device.as_deref(),
                     feed_mm_per_min: gcode_feed_mm_per_min,
                 },
                 || cancelled.load(Ordering::Relaxed),

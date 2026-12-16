@@ -8,6 +8,8 @@ mod live;
 #[cfg(feature = "controller")]
 mod live_plan;
 #[cfg(feature = "controller")]
+mod live_strip_camera;
+#[cfg(feature = "controller")]
 mod live_tray;
 #[cfg(feature = "controller")]
 mod live_vacuum;

@@ -24,6 +24,7 @@ pub(super) struct LiveRun {
     feed: f64,
     prepared: bool,
     measurements: Option<PathBuf>,
+    strip_camera_device: String,
     output: Option<PathBuf>,
     pending: Option<Pending>,
     result: Option<Result<usize>>,
@@ -43,6 +44,7 @@ impl LiveRun {
             feed: 120.0,
             prepared: false,
             measurements: None,
+            strip_camera_device: String::new(),
             output: None,
             pending: None,
             result: None,
@@ -124,6 +126,10 @@ impl LiveRun {
                 if let Some(path) = &self.measurements {
                     ui.small(path.display().to_string());
                 }
+                ui.horizontal(|ui| {
+                    ui.label("Strip camera device");
+                    ui.add(egui::TextEdit::singleline(&mut self.strip_camera_device));
+                });
                 ui.checkbox(
                     &mut self.prepared,
                     "Controller homed, board registered, nozzle and feeder prepared",
@@ -148,6 +154,7 @@ impl LiveRun {
         let config = self.config.clone();
         let plan = self.plan.clone();
         let measurements = self.measurements.clone();
+        let camera = self.strip_camera_device.trim().to_owned();
         let feed = self.feed;
         let cancelled = Arc::new(AtomicBool::new(false));
         let stop = Arc::clone(&cancelled);
@@ -157,15 +164,24 @@ impl LiveRun {
         let worker = thread::Builder::new()
             .name("live-job".into())
             .spawn(move || {
-                let result = run(
-                    &source,
-                    &config,
-                    &output,
-                    plan,
-                    measurements.as_deref(),
-                    feed,
-                    &stop,
-                );
+                let result =
+                    openpnp::runtime::configured_live_driver(&config).and_then(|driver_id| {
+                        run(
+                            plan,
+                            measurements.as_deref(),
+                            LiveJobOptions {
+                                source: &source,
+                                configuration: &config,
+                                output: &output,
+                                driver_id: &driver_id,
+                                serial_port: None,
+                                strip_camera_device: (!camera.is_empty())
+                                    .then_some(camera.as_str()),
+                                feed_mm_per_min: feed,
+                            },
+                            &stop,
+                        )
+                    });
                 let _ = sender.send(result);
                 ctx.request_repaint();
             });
@@ -177,15 +193,11 @@ impl LiveRun {
 }
 
 fn run(
-    source: &Path,
-    configuration: &Path,
-    output: &Path,
     plan: JobPlan,
     measurements: Option<&Path>,
-    feed_mm_per_min: f64,
+    options: LiveJobOptions<'_>,
     stop: &AtomicBool,
 ) -> Result<usize> {
-    let driver_id = openpnp::runtime::configured_live_driver(configuration)?;
     let plan = match measurements {
         Some(path) => {
             let reader = File::open(path).with_context(|| format!("opening {}", path.display()))?;
@@ -193,16 +205,5 @@ fn run(
         }
         None => plan,
     };
-    execute_live_job(
-        &plan,
-        LiveJobOptions {
-            source,
-            configuration,
-            output,
-            driver_id: &driver_id,
-            serial_port: None,
-            feed_mm_per_min,
-        },
-        || stop.load(Ordering::Relaxed),
-    )
+    execute_live_job(&plan, options, || stop.load(Ordering::Relaxed))
 }

@@ -172,12 +172,20 @@ fiducial measurement CSV. Choose **Job → Run on machine…** for the same
 execution path in the Rust desktop application. The live path supports one
 reference nozzle or two opposing reference nozzles sharing a bounded Z axis,
 one millimeter G-code controller, fixed tube, supported Boolean auto-feeders and
-tray feeders or strip feeders with vision disabled, and calibrated absolute
+tray feeders or strip feeders, and calibrated absolute
 PartOn and PartOff vacuum measurements.
 With two nozzles, the runner completes each pick and place before starting the
 next pair. A tray, rotated tray or supported strip feeder starts at its saved pocket count,
 updates `machine.xml` after each confirmed pick and refuses a pocket beyond
-its configured capacity. A strip feeder with vision enabled requires camera alignment.
+its configured capacity. For a strip with vision enabled, select the device
+for the configured down-looking camera with `--strip-camera-device` or the
+desktop's **Strip camera device** field. The runner moves the camera at Safe Z,
+verifies its reported position and takes a fresh frame to correct the pick.
+Keep the strip illuminated for capture. Parallax capture is pending.
+
+For `DirectionalSneakUp`, start the compensated X/Y axes at their configured
+reference position. The runner checks the backlash preposition and corrected
+endpoint against the soft limits and limits the feed rate of the final move.
 
 The runner waits for motion completion and verifies the vacuum state before
 confirming a placement. It writes the resulting job beside the original and

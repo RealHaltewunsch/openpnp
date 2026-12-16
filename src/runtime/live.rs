@@ -13,8 +13,10 @@ use serde::{Deserialize, Serialize};
 use super::{
     RunState,
     live_plan::{LiveAction, LivePlan},
+    live_strip_camera::LiveStripCamera,
     live_tray::TrayCursors,
     live_vacuum::LiveVacuum,
+    strip_vision::StripVision,
 };
 use crate::{
     controller::{ConnectedController, ControllerQuery},
@@ -29,6 +31,7 @@ pub struct LiveJobOptions<'a> {
     pub output: &'a Path,
     pub driver_id: &'a str,
     pub serial_port: Option<&'a str>,
+    pub strip_camera_device: Option<&'a str>,
     pub feed_mm_per_min: f64,
 }
 
@@ -59,11 +62,12 @@ pub fn execute_live_job(
 ) -> Result<usize> {
     let machine = options.configuration.join("machine.xml");
     let mut trays = TrayCursors::load(&machine)?;
-    let plan = LivePlan::prepare(
+    let mut plan = LivePlan::prepare_with_camera(
         job,
         options.configuration,
         options.driver_id,
         options.feed_mm_per_min,
+        options.strip_camera_device.is_some(),
     )?;
     if job.pending().next().is_none() {
         return Ok(0);
@@ -85,6 +89,25 @@ pub fn execute_live_job(
         .collect::<Vec<_>>();
     let completed_xml = update_placement_xml(&source, &placements)?;
     let vacuum = LiveVacuum::load_all(&machine, plan.nozzle_ids(), options.driver_id)?;
+    let mut strip_vision = plan
+        .vision_feeders()
+        .iter()
+        .map(|id| {
+            Ok((
+                id.clone(),
+                StripVision::load(&machine, id)
+                    .with_context(|| format!("loading strip vision for {id}"))?,
+            ))
+        })
+        .collect::<Result<HashMap<_, _>>>()?;
+    let camera = if strip_vision.is_empty() {
+        None
+    } else {
+        let device = options
+            .strip_camera_device
+            .context("strip vision needs a camera device")?;
+        Some(LiveStripCamera::load(&machine, options.driver_id, device)?)
+    };
     let query = ControllerQuery::load(&machine, options.driver_id)?;
     query.validate_live_start()?;
     ensure!(!cancelled(), "job cancelled before connecting");
@@ -95,20 +118,12 @@ pub fn execute_live_job(
     trays.ensure_unchanged()?;
     let mut controller = query.connect(options.serial_port)?;
     let initial = controller.begin_live()?;
-    let commands = plan.commands(&initial)?;
-    for action in commands.iter().flatten() {
-        if let LiveAction::Move { movement, axes } = action {
-            crate::controller::validate_live_move_axes(movement, axes)?;
-        }
+    for action in plan.commands(&initial)?.iter().flatten() {
         if let LiveAction::Actuate(action) = action {
             crate::controller::validate_live_boolean(action, options.driver_id)?;
         }
     }
-    let mut run = plan.into_run();
-    ensure!(
-        commands.len() == run.total_operations(),
-        "live plan operation count changed"
-    );
+    let mut motion = plan.start(&initial)?;
     let mut journal = Journal::new(&journal_path)?;
     journal.write(&Record::Run {
         source: source.clone(),
@@ -116,53 +131,90 @@ pub fn execute_live_job(
         driver: options.driver_id.to_owned(),
     })?;
     sync_directory(&journal_path)?;
-    run.start()?;
-    for (index, actions) in commands.iter().enumerate() {
+    plan.run_mut().start()?;
+    for index in 0..plan.run().total_operations() {
         ensure!(!cancelled(), "job cancelled before operation {}", index + 1);
+        let operations = plan.run().operations();
         journal.write(&Record::Started {
             index,
-            operation: serde_json::to_value(&run.operations()[index])?,
+            operation: serde_json::to_value(&operations[index])?,
         })?;
         // If a process fails here, even an operation with no confirmed reply
         // may have moved the machine or changed feeder or nozzle state.
         reservation.retain = true;
         let tray_pick = match (
-            &run.operations()[index],
+            &operations[index],
             index
                 .checked_sub(1)
-                .and_then(|previous| run.operations().get(previous)),
+                .and_then(|previous| operations.get(previous)),
         ) {
             (
-                OwnedOperation::Pick { feeder_id, .. },
+                OwnedOperation::Pick {
+                    feeder_id,
+                    nozzle_id,
+                    ..
+                },
                 Some(OwnedOperation::Feed {
                     feeder_id: feed,
                     pocket: Some(pocket),
                     ..
                 }),
-            ) if feeder_id == feed => Some((feeder_id.clone(), *pocket)),
+            ) if feeder_id == feed => Some((feeder_id.clone(), nozzle_id.clone(), *pocket)),
             _ => None,
         };
-        let result = run.step(|operation| {
-            for action in actions {
-                ensure!(!cancelled(), "job cancelled between controller actions");
-                dispatch(&mut controller, &vacuum, action)?;
+        let result = (|| {
+            let mut corrected_pick = None;
+            if let Some((feeder, nozzle, pocket)) = &tray_pick {
+                if let Some(vision) = strip_vision.get_mut(feeder) {
+                    let camera = camera
+                        .as_ref()
+                        .context("missing preflighted strip camera")?;
+                    while let Some(observation) = vision.next_observation(*pocket)? {
+                        let xy = camera.target_raw_xy(observation);
+                        let (moves, expected_raw_xy) = plan.camera_xy(&mut motion, nozzle, xy)?;
+                        for action in &moves {
+                            ensure!(!cancelled(), "job cancelled before camera motion");
+                            dispatch(&mut controller, &vacuum, action)?;
+                        }
+                        let measured = camera.capture_at(
+                            &mut controller,
+                            vision,
+                            observation,
+                            expected_raw_xy,
+                            &cancelled,
+                        )?;
+                        vision.record_hole(observation, measured)?;
+                    }
+                    corrected_pick = Some(vision.pick_pose(*pocket)?);
+                }
             }
-            if let Some((feeder_id, pocket)) = tray_pick {
-                trays.confirm_pick(&feeder_id, pocket)?;
-            }
-            let placement = match operation {
-                OwnedOperation::Place {
-                    board_id,
-                    placement_id,
-                    ..
-                } => Some(ConfirmedPlacement {
-                    board_id: board_id.clone(),
-                    placement_id: placement_id.clone(),
-                }),
-                _ => None,
-            };
-            journal.write(&Record::Confirmed { index, placement })
-        });
+            let actions = plan.compile_step(index, &mut motion, corrected_pick)?;
+            plan.run_mut().step(|operation| {
+                for action in &actions {
+                    ensure!(!cancelled(), "job cancelled between controller actions");
+                    dispatch(&mut controller, &vacuum, action)?;
+                }
+                if let Some((feeder_id, _, pocket)) = tray_pick {
+                    if corrected_pick.is_some() {
+                        trays.confirm_observed_pick(&feeder_id, pocket)?;
+                    } else {
+                        trays.confirm_pick(&feeder_id, pocket)?;
+                    }
+                }
+                let placement = match operation {
+                    OwnedOperation::Place {
+                        board_id,
+                        placement_id,
+                        ..
+                    } => Some(ConfirmedPlacement {
+                        board_id: board_id.clone(),
+                        placement_id: placement_id.clone(),
+                    }),
+                    _ => None,
+                };
+                journal.write(&Record::Confirmed { index, placement })
+            })
+        })();
         if let Err(error) = result {
             let _ = journal.write(&Record::Failed {
                 index,
@@ -178,7 +230,8 @@ pub fn execute_live_job(
         }
     }
     ensure!(
-        run.state() == RunState::Completed && run.placement_changes().len() == placements.len(),
+        plan.run().state() == RunState::Completed
+            && plan.run().placement_changes().len() == placements.len(),
         "live job ended with incomplete placements"
     );
     ensure!(

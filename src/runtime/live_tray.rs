@@ -47,8 +47,17 @@ impl TrayCursors {
 
     /// The caller holds the machine reservation and has confirmed the pick.
     pub(super) fn confirm_pick(&mut self, feeder_id: &str, pocket: u64) -> Result<()> {
+        self.persist_pick(feeder_id, pocket, false)
+    }
+
+    /// The caller has also observed the strip by camera for this pick.
+    pub(super) fn confirm_observed_pick(&mut self, feeder_id: &str, pocket: u64) -> Result<()> {
+        self.persist_pick(feeder_id, pocket, true)
+    }
+
+    fn persist_pick(&mut self, feeder_id: &str, pocket: u64, observed: bool) -> Result<()> {
         self.ensure_unchanged()?;
-        let updated = update_cursor(&self.source, feeder_id, pocket)
+        let updated = update_cursor(&self.source, feeder_id, pocket, observed)
             .with_context(|| format!("recording confirmed pick from feeder {feeder_id}"))?;
         let directory = self.target.parent().context("missing machine directory")?;
         let mut temp = tempfile::Builder::new()
@@ -71,7 +80,7 @@ impl TrayCursors {
     }
 }
 
-fn update_cursor(source: &str, feeder_id: &str, pocket: u64) -> Result<String> {
+fn update_cursor(source: &str, feeder_id: &str, pocket: u64, observed: bool) -> Result<String> {
     let doc = Document::parse(source).context("parsing machine XML")?;
     let root = doc.root_element();
     ensure!(
@@ -83,9 +92,17 @@ fn update_cursor(source: &str, feeder_id: &str, pocket: u64) -> Result<String> {
         xml::elements(machine, "feeders").filter(|node| node.attribute("id") == Some(feeder_id));
     let feeder = feeders.next().context("missing feeder")?;
     ensure!(feeders.next().is_none(), "duplicate feeder ID");
-    let (previous, capacity) = Feeder::parse(feeder, feeder_id)?
-        .live_pockets()?
-        .context("feeder does not have a supported live cursor")?;
+    let parsed = Feeder::parse(feeder, feeder_id)?;
+    let pockets = if observed {
+        ensure!(
+            parsed.requires_live_vision(),
+            "observed pick requires a vision-enabled strip feeder"
+        );
+        parsed.live_pockets_with_vision(true)?
+    } else {
+        parsed.live_pockets()?
+    };
+    let (previous, capacity) = pockets.context("feeder does not have a supported live cursor")?;
     ensure!(
         previous.checked_add(1) == Some(pocket) && pocket <= capacity,
         "expected the next pocket after {previous} within capacity {capacity}, got {pocket}"
@@ -213,7 +230,7 @@ mod tests {
                 &format!("feed-count=\"{saved}\" tray-rotation=\"10\""),
             );
             let source = machine(&feeder);
-            let updated = update_cursor(&source, "R", first).unwrap();
+            let updated = update_cursor(&source, "R", first, false).unwrap();
             let doc = Document::parse(&updated).unwrap();
             let feeder = doc
                 .descendants()
@@ -226,7 +243,7 @@ mod tests {
                 xml::location(feeder, "location").unwrap().rotation_deg,
                 10.0
             );
-            assert!(update_cursor(&updated, "R", first + 1).is_ok());
+            assert!(update_cursor(&updated, "R", first + 1, false).is_ok());
         }
     }
 
@@ -271,15 +288,37 @@ mod tests {
     fn only_uses_configured_holes_for_an_explicitly_static_strip() {
         for vision in ["", "vision-enabled=\"true\""] {
             let source = machine(&STRIP.replace(r#"vision-enabled="false""#, vision));
-            let error = update_cursor(&source, "S", 1).unwrap_err();
+            let error = update_cursor(&source, "S", 1, false).unwrap_err();
             assert!(format!("{error:#}").contains("requires camera alignment"));
         }
         let missing_reference_z = STRIP.replace(
             r#"<reference-hole-location units="Millimeters" x="30" y="35" z="-10"/>"#,
             r#"<reference-hole-location units="Millimeters" x="30" y="35"/>"#,
         );
-        let error = update_cursor(&machine(&missing_reference_z), "S", 1).unwrap_err();
+        let error = update_cursor(&machine(&missing_reference_z), "S", 1, false).unwrap_err();
         assert!(format!("{error:#}").contains("requires saved reference hole X/Y/Z"));
+    }
+
+    #[test]
+    fn only_observed_confirmation_persists_a_vision_strip_cursor() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("machine.xml");
+        let source = machine(&STRIP.replace(r#"vision-enabled="false""#, ""));
+        fs::write(&path, &source).unwrap();
+        let mut cursors = TrayCursors::load(&path).unwrap();
+        assert!(cursors.confirm_pick("S", 1).is_err());
+        assert!(cursors.confirm_observed_pick("S", 2).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), source);
+        cursors.confirm_observed_pick("S", 1).unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            source.replace("feed-count='0'", "feed-count='1'")
+        );
+
+        fs::write(&path, machine(STRIP)).unwrap();
+        let mut cursors = TrayCursors::load(&path).unwrap();
+        assert!(cursors.confirm_observed_pick("S", 1).is_err());
+        cursors.confirm_pick("S", 1).unwrap();
     }
 
     #[test]

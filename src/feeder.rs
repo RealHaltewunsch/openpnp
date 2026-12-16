@@ -113,14 +113,24 @@ impl Feeder {
         self.initial
     }
 
+    #[cfg(feature = "controller")]
+    pub fn requires_live_vision(&self) -> bool {
+        matches!(&self.geometry, Geometry::Strip(strip) if strip.vision_enabled)
+    }
+
     /// Saved starting pocket and cursor limit for feeders that advance pockets in live jobs.
     #[cfg(feature = "controller")]
     pub fn live_pockets(&self) -> Result<Option<(u64, u64)>> {
+        self.live_pockets_with_vision(false)
+    }
+
+    #[cfg(feature = "controller")]
+    pub fn live_pockets_with_vision(&self, allow: bool) -> Result<Option<(u64, u64)>> {
         let capacity = match &self.geometry {
             Geometry::Tray(tray) => tray.capacity,
             Geometry::Strip(strip) => {
                 ensure!(
-                    !strip.vision_enabled,
+                    allow || !strip.vision_enabled,
                     "strip feeder {} requires camera alignment; live jobs require vision-enabled=false for a static strip",
                     self.id
                 );

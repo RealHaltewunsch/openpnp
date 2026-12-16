@@ -652,7 +652,7 @@ impl ConnectedController {
                 movement.driver_id,
                 self.driver_id
             );
-            let (command, words) = live_move_words(movement)?;
+            let (command, words, _) = live_move_words(movement)?;
             for letter in words.keys() {
                 ensure!(
                     self.position
@@ -1044,7 +1044,7 @@ fn single_letter(letter: &str) -> Option<char> {
     }
 }
 
-fn live_move_words(movement: &DriverMove) -> Result<(&str, GcodeWords)> {
+fn live_move_words(movement: &DriverMove) -> Result<(&str, GcodeWords, f64)> {
     let [line] = movement.commands.as_slice() else {
         bail!("live move requires one linear controller command");
     };
@@ -1053,10 +1053,10 @@ fn live_move_words(movement: &DriverMove) -> Result<(&str, GcodeWords)> {
         matches!(opcode, ('G', 0) | ('G', 1)),
         "unsupported live move command {line:?}"
     );
-    ensure!(
-        words.remove(&'F').is_some_and(|feed| feed > 0.0),
-        "live move requires a positive feed rate"
-    );
+    let feed = words
+        .remove(&'F')
+        .filter(|feed| *feed > 0.0)
+        .context("live move requires a positive feed rate")?;
     ensure!(
         !words.is_empty(),
         "live move must address at least one axis"
@@ -1065,7 +1065,21 @@ fn live_move_words(movement: &DriverMove) -> Result<(&str, GcodeWords)> {
         words.keys().all(|letter| "XYZABCUVWE".contains(*letter)),
         "live move contains a non-axis address"
     );
-    Ok((live_command_code(line)?, words))
+    Ok((live_command_code(line)?, words, feed))
+}
+
+pub(crate) fn validate_live_sneak_up(movement: &DriverMove, feed_limit: f64) -> Result<()> {
+    let (line, _, feed) = live_move_words(movement)?;
+    let (opcode, _) = live_words(line)?;
+    ensure!(
+        opcode == ('G', 1),
+        "backlash sneak-up requires G1 to honor its feed rate"
+    );
+    ensure!(
+        feed <= feed_limit + 1e-8,
+        "rendered sneak-up exceeds its configured feed"
+    );
+    Ok(())
 }
 
 /// Verify that the rendered move only changes the exact preflighted raw axes.
@@ -1081,7 +1095,7 @@ pub(crate) fn rendered_live_axis_values(
     axes: &[AxisCoordinate],
     tolerance: f64,
 ) -> Result<Vec<f64>> {
-    let (_, mut words) = live_move_words(movement)?;
+    let (_, mut words, _) = live_move_words(movement)?;
     let mut rendered = Vec::with_capacity(axes.len());
     for axis in axes {
         ensure!(

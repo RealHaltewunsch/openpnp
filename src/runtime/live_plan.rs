@@ -9,7 +9,7 @@ use anyhow::{Context, Result, bail, ensure};
 
 use super::{JobRun, PreviewEvent, PreviewOptions, actuator::unique};
 use crate::{
-    controller::{PositionReport, rendered_live_axis_values},
+    controller::{PositionReport, rendered_live_axis_values, validate_live_sneak_up},
     gcode::{DriverMove, GcodeConfiguration},
     job::JobPlan,
     motion::{AxisCoordinate, AxisType, Kinematics},
@@ -20,9 +20,9 @@ use crate::{
 
 const AUTO_FEEDER: &str = "org.openpnp.machine.reference.feeder.ReferenceAutoFeeder";
 const TUBE_FEEDER: &str = "org.openpnp.machine.reference.feeder.ReferenceTubeFeeder";
-const STRIP_FEEDER: &str = "org.openpnp.machine.reference.feeder.ReferenceStripFeeder";
 const TRAY_FEEDER: &str = "org.openpnp.machine.reference.feeder.ReferenceTrayFeeder";
 const ROTATED_TRAY_FEEDER: &str = "org.openpnp.machine.reference.feeder.ReferenceRotatedTrayFeeder";
+const STRIP_FEEDER: &str = "org.openpnp.machine.reference.feeder.ReferenceStripFeeder";
 
 #[derive(Debug)]
 pub enum LiveAction {
@@ -45,16 +45,55 @@ pub struct LivePlan {
     kinematics: Kinematics,
     gcode: GcodeConfiguration,
     feed_mm_per_min: f64,
+    driver_feed_limit: f64,
+    backlash: HashMap<String, DirectionalSneakUp>,
     /// Saved starting pocket and capacity of every feeder that advances pockets.
     pockets: HashMap<String, (u64, u64)>,
+    vision_feeders: Vec<String>,
+}
+
+pub(super) struct LiveMotion {
+    current: Vec<AxisCoordinate>,
+    backlash: HashMap<String, BacklashPosition>,
+    fed: HashMap<String, u64>,
+    holding: Option<String>,
+}
+
+const HORIZONTAL_ROUNDING: f64 = 0.000050001;
+
+#[derive(Clone, Copy)]
+struct DirectionalSneakUp {
+    offset: f64,
+    distance: f64,
+    speed_factor: f64,
+    axis_feed_limit: f64,
+    resolution: f64,
+    home: f64,
+}
+
+#[derive(Clone, Copy)]
+struct BacklashPosition {
+    nominal: f64,
+    applied_offset: f64,
 }
 
 impl LivePlan {
-    pub fn prepare(
+    #[cfg(test)]
+    fn prepare(
         job: &JobPlan,
         directory: &Path,
         driver_id: &str,
         feed_mm_per_min: f64,
+    ) -> Result<Self> {
+        Self::prepare_with_camera(job, directory, driver_id, feed_mm_per_min, false)
+    }
+
+    pub(super) fn prepare_with_camera(
+        job: &JobPlan,
+        directory: &Path,
+        driver_id: &str,
+        feed_mm_per_min: f64,
+        camera_available: bool,
     ) -> Result<Self> {
         ensure!(!job.simulated, "cannot execute a job saved from simulation");
         let path = directory.join("machine.xml");
@@ -76,59 +115,81 @@ impl LivePlan {
             })
             .collect::<HashSet<_>>();
 
-        let (nozzle_ids, shared_z, pockets) = xml::read(&path, "openpnp-machine", |root| {
-            let machine = xml::child(root, "machine").context("missing machine")?;
-            require_class(machine, "org.openpnp.machine.reference.ReferenceMachine")?;
-            let head = single(machine, "heads")?;
-            require_class(head, "org.openpnp.machine.reference.ReferenceHead")?;
-            let driver = single(machine, "drivers")?;
-            ensure!(
-                driver.attribute("id") == Some(driver_id),
-                "live job driver does not match the configured driver"
-            );
-            require_class(driver, "org.openpnp.machine.reference.driver.GcodeDriver")?;
-            ensure!(
-                matches!(driver.attribute("units"), None | Some("Millimeters")),
-                "live job driver must use millimeters"
-            );
-            ensure!(
-                !xml::bool_attr(driver, "supporting-pre-move", false)?,
-                "driver pre-move commands are unsupported for live jobs"
-            );
-            let (nozzle_ids, shared_z) = checked_nozzles(machine, head, driver_id)?;
+        let (nozzle_ids, shared_z, pockets, driver_feed_limit, backlash, vision_feeders) =
+            xml::read(&path, "openpnp-machine", |root| {
+                let machine = xml::child(root, "machine").context("missing machine")?;
+                require_class(machine, "org.openpnp.machine.reference.ReferenceMachine")?;
+                let head = single(machine, "heads")?;
+                require_class(head, "org.openpnp.machine.reference.ReferenceHead")?;
+                let driver = single(machine, "drivers")?;
+                ensure!(
+                    driver.attribute("id") == Some(driver_id),
+                    "live job driver does not match the configured driver"
+                );
+                require_class(driver, "org.openpnp.machine.reference.driver.GcodeDriver")?;
+                ensure!(
+                    matches!(driver.attribute("units"), None | Some("Millimeters")),
+                    "live job driver must use millimeters"
+                );
+                ensure!(
+                    !xml::bool_attr(driver, "supporting-pre-move", false)?,
+                    "driver pre-move commands are unsupported for live jobs"
+                );
+                let (nozzle_ids, shared_z) = checked_nozzles(machine, head, driver_id)?;
+                let configured_driver_feed = xml::number_attr(driver, "max-feed-rate", 0.0)?;
+                ensure!(
+                    configured_driver_feed >= 0.0,
+                    "negative driver max-feed-rate"
+                );
+                let driver_feed_limit = if configured_driver_feed == 0.0 {
+                    f64::INFINITY
+                } else {
+                    configured_driver_feed
+                };
+                let backlash = read_backlash(machine, driver_id)?;
 
-            let mut pockets = HashMap::new();
-            for feeder_id in &active_feeders {
-                let feeder = unique(machine, "feeders", "id", feeder_id)?;
-                ensure!(
-                    matches!(feeder.attribute("feed-options"), None | Some("Normal")),
-                    "feeder {feeder_id} needs unsupported mutable feed state"
-                );
-                let location = xml::child(feeder, "location")
-                    .with_context(|| format!("feeder {feeder_id} has no fixed pick location"))?;
-                for axis in ["x", "y", "z"] {
-                    xml::required(location, axis)?;
+                let mut pockets = HashMap::new();
+                let mut vision_feeders = Vec::new();
+                for feeder_id in &active_feeders {
+                    let feeder = unique(machine, "feeders", "id", feeder_id)?;
+                    ensure!(
+                        matches!(feeder.attribute("feed-options"), None | Some("Normal")),
+                        "feeder {feeder_id} needs unsupported mutable feed state"
+                    );
+                    let location = xml::child(feeder, "location").with_context(|| {
+                        format!("feeder {feeder_id} has no fixed pick location")
+                    })?;
+                    for axis in ["x", "y", "z"] {
+                        xml::required(location, axis)?;
+                    }
+                    ensure!(
+                        matches!(
+                            feeder.attribute("class"),
+                            Some(AUTO_FEEDER)
+                                | Some(TUBE_FEEDER)
+                                | Some(TRAY_FEEDER)
+                                | Some(ROTATED_TRAY_FEEDER)
+                                | Some(STRIP_FEEDER)
+                        ),
+                        "feeder {feeder_id} requires unsupported live feeder behavior"
+                    );
+                    let definition = crate::feeder::Feeder::parse(feeder, feeder_id)?;
+                    if let Some(range) = definition.live_pockets_with_vision(camera_available)? {
+                        pockets.insert((*feeder_id).to_owned(), range);
+                    }
+                    if definition.requires_live_vision() {
+                        vision_feeders.push((*feeder_id).to_owned());
+                    }
                 }
-                ensure!(
-                    matches!(
-                        feeder.attribute("class"),
-                        Some(AUTO_FEEDER)
-                            | Some(TUBE_FEEDER)
-                            | Some(STRIP_FEEDER)
-                            | Some(TRAY_FEEDER)
-                            | Some(ROTATED_TRAY_FEEDER)
-                    ),
-                    "feeder {feeder_id} requires unsupported live feeder behavior"
-                );
-                // Reuse the saved feeder geometry so live pocket checks match simulation.
-                if let Some(range) =
-                    crate::feeder::Feeder::parse(feeder, feeder_id)?.live_pockets()?
-                {
-                    pockets.insert((*feeder_id).to_owned(), range);
-                }
-            }
-            Ok((nozzle_ids, shared_z, pockets))
-        })?;
+                Ok((
+                    nozzle_ids,
+                    shared_z,
+                    pockets,
+                    driver_feed_limit,
+                    backlash,
+                    vision_feeders,
+                ))
+            })?;
         let plan = Self {
             run,
             nozzle_ids,
@@ -137,7 +198,10 @@ impl LivePlan {
             kinematics: Kinematics::load(&path)?,
             gcode: GcodeConfiguration::load(&path)?,
             feed_mm_per_min,
+            driver_feed_limit,
+            backlash,
             pockets,
+            vision_feeders,
         };
         // Prove all saved geometry, templates and operation projections without a transport.
         if !plan.is_empty() {
@@ -146,6 +210,13 @@ impl LivePlan {
                 for axis in &point.axes {
                     axes.entry(axis.id.clone()).or_insert_with(|| axis.clone());
                 }
+            }
+            for (id, compensation) in &plan.backlash {
+                axes.insert(
+                    id.clone(),
+                    plan.kinematics
+                        .checked_raw_coordinate(id, compensation.home)?,
+                );
             }
             plan.compile(axes.into_values().collect())?;
         }
@@ -160,16 +231,24 @@ impl LivePlan {
         self.run.operations().is_empty()
     }
 
-    pub fn into_run(self) -> JobRun {
-        self.run
+    pub(super) fn vision_feeders(&self) -> &[String] {
+        &self.vision_feeders
+    }
+    pub(super) fn run(&self) -> &JobRun {
+        &self.run
+    }
+    pub(super) fn run_mut(&mut self) -> &mut JobRun {
+        &mut self.run
     }
 
-    /// Recompile the complete job from the verified initial position.
-    /// The caller can dispatch one action list per logical operation.
     pub fn commands(&self, position: &PositionReport) -> Result<Vec<Vec<LiveAction>>> {
         if self.is_empty() {
             return Ok(Vec::new());
         }
+        self.compile_from_state(self.start(position)?)
+    }
+
+    pub(super) fn start(&self, position: &PositionReport) -> Result<LiveMotion> {
         let mut axes = BTreeMap::new();
         for nozzle in &self.nozzle_ids {
             let (reported, _) =
@@ -181,175 +260,297 @@ impl LivePlan {
             position.axes.len() == axes.len(),
             "live job controller reported unexpected axes"
         );
-        self.compile(axes.into_values().collect())
+        for (id, compensation) in &self.backlash {
+            let axis = &axes[id];
+            ensure!(
+                compensation.matches(axis.coordinate, compensation.home),
+                "backlash axis {} must start at its configured home to reset directional compensation",
+                axis.name
+            );
+        }
+        Ok(self.motion_state(axes.into_values().collect()))
     }
 
-    fn compile(&self, mut current: Vec<AxisCoordinate>) -> Result<Vec<Vec<LiveAction>>> {
-        let mut fed: HashMap<&str, u64> = HashMap::new();
-        let first = self
-            .run
-            .routes
-            .first()
-            .context("missing live motion routes")?;
-        let initial_nozzle = first.nozzle_id.as_str();
-        let initial_z = if let Some((low, high)) = self.shared_z {
-            current[z_index(&current)?].coordinate.clamp(low, high)
-        } else {
-            let start = self
-                .kinematics
-                .nozzle_pose_from_raw(initial_nozzle, &current)?;
-            let clearance = self.kinematics.raw_from_nozzle(
-                initial_nozzle,
-                crate::geometry::Pose {
-                    z_mm: self.kinematics.traverse_z(initial_nozzle, 0.0)?,
-                    ..start
-                },
-            )?;
-            clearance[z_index(&clearance)?].coordinate
-        };
-        let mut holding = None;
-        let mut steps = Vec::with_capacity(self.run.total_operations());
-        for index in 0..self.run.total_operations() {
-            let mut actions = Vec::new();
-            if index == 0 {
-                self.move_to_clearance(
-                    initial_nozzle,
-                    &mut current,
-                    initial_z,
-                    true,
-                    &mut actions,
-                )?;
-                actions.extend(
-                    self.nozzle_ids
-                        .iter()
-                        .map(|nozzle| vacuum_check(nozzle, false)),
-                );
-            }
-            let step = self
-                .run
-                .step_preview(index)
-                .context("missing live operation")?;
-            let nozzle = match step.operation {
-                OwnedOperation::Pick { nozzle_id, .. }
-                | OwnedOperation::Place { nozzle_id, .. } => nozzle_id.as_str(),
-                OwnedOperation::Feed {
-                    feeder_id, part_id, ..
-                } => {
-                    let Some(OwnedOperation::Pick {
-                        nozzle_id,
-                        feeder_id: next_feeder,
-                        part_id: next_part,
-                        ..
-                    }) = self.run.operations().get(index + 1)
-                    else {
-                        bail!("live feed requires a matching pick");
-                    };
-                    ensure!(
-                        feeder_id == next_feeder && part_id == next_part,
-                        "live feed does not match the next pick"
-                    );
-                    nozzle_id.as_str()
-                }
-                _ => bail!("live jobs cannot change nozzle tips"),
-            };
-            ensure!(
-                self.nozzle_ids.iter().any(|id| id == nozzle),
-                "unqualified live nozzle {nozzle}"
-            );
-            match step.operation {
-                OwnedOperation::Pick { .. } | OwnedOperation::Place { .. } => {
-                    let route = step.route.context("live operation has no motion route")?;
-                    ensure!(
-                        route.approach.nozzle_pose.z_mm > route.contact.nozzle_pose.z_mm
-                            && route.retract.nozzle_pose.z_mm > route.contact.nozzle_pose.z_mm,
-                        "live contact must be below approach and retract clearance"
-                    );
-                    let picking = matches!(step.operation, OwnedOperation::Pick { .. });
-                    ensure!(
-                        route
-                            .vacuum
-                            .as_ref()
-                            .is_some_and(|action| action.on == picking),
-                        "live operation is missing a vacuum transition"
-                    );
-                    if picking {
-                        ensure!(holding.is_none(), "live job cannot interleave nozzle picks");
-                        holding = Some(nozzle);
-                    } else {
-                        ensure!(
-                            holding == Some(nozzle),
-                            "live place nozzle does not hold a part"
-                        );
-                        actions.push(vacuum_check(nozzle, true));
-                        holding = None;
-                    }
-                }
-                OwnedOperation::Feed {
-                    feeder_id, pocket, ..
-                } => {
-                    ensure!(
-                        holding.is_none(),
-                        "live job cannot feed while a nozzle holds a part"
-                    );
-                    if let Some(pocket) = pocket {
-                        let (initial, capacity) =
-                            self.pockets.get(feeder_id.as_str()).with_context(|| {
-                                format!(
-                                    "feeder {feeder_id} advances pockets the live job cannot track"
-                                )
-                            })?;
-                        let advanced = fed.get(feeder_id.as_str()).copied().unwrap_or(0);
-                        ensure!(
-                            *pocket == initial + advanced + 1 && *pocket <= *capacity,
-                            "feeder {feeder_id} cannot feed pocket {pocket} of {capacity}"
-                        );
-                        fed.insert(feeder_id.as_str(), advanced + 1);
-                    }
-                }
-                _ => bail!("live jobs cannot change nozzle tips"),
-            }
-
-            for event in step.events() {
-                match event {
-                    PreviewEvent::Approach(point) => {
-                        let z = point.axes[z_index(&point.axes)?].coordinate;
-                        self.move_to_clearance(nozzle, &mut current, z, false, &mut actions)?;
-                        self.plan_move(nozzle, &mut current, &point.axes, &mut actions, false)?;
-                    }
-                    PreviewEvent::Contact(point) => {
-                        if matches!(step.operation, OwnedOperation::Pick { .. }) {
-                            actions.push(vacuum_check(nozzle, false));
-                        }
-                        self.plan_move(nozzle, &mut current, &point.axes, &mut actions, true)?;
-                    }
-                    PreviewEvent::Retract(point) => {
-                        self.plan_move(nozzle, &mut current, &point.axes, &mut actions, true)?;
-                        self.check_clearance(current[z_index(&current)?].coordinate)?;
-                        actions.push(vacuum_check(
-                            nozzle,
-                            matches!(step.operation, OwnedOperation::Pick { .. }),
-                        ));
-                    }
-                    PreviewEvent::Feed(action)
-                    | PreviewEvent::Pump(action)
-                    | PreviewEvent::Vacuum(action)
-                    | PreviewEvent::PostPick(action) => {
-                        ensure!(
-                            action.driver_id == self.driver_id,
-                            "live actuation uses another controller"
-                        );
-                        actions.push(LiveAction::Actuate(action.clone()));
-                    }
-                    PreviewEvent::SkipFeed => bail!("live job cannot skip a configured feed"),
-                }
-            }
-            steps.push(actions);
+    fn motion_state(&self, current: Vec<AxisCoordinate>) -> LiveMotion {
+        let backlash: HashMap<_, _> = current
+            .iter()
+            .filter(|axis| self.backlash.contains_key(&axis.id))
+            .map(|axis| {
+                (
+                    axis.id.clone(),
+                    BacklashPosition {
+                        nominal: axis.coordinate,
+                        applied_offset: 0.0,
+                    },
+                )
+            })
+            .collect();
+        LiveMotion {
+            current,
+            backlash,
+            fed: HashMap::new(),
+            holding: None,
         }
+    }
+
+    fn compile(&self, current: Vec<AxisCoordinate>) -> Result<Vec<Vec<LiveAction>>> {
+        self.compile_from_state(self.motion_state(current))
+    }
+
+    fn compile_from_state(&self, mut motion: LiveMotion) -> Result<Vec<Vec<LiveAction>>> {
+        let steps = (0..self.run.total_operations())
+            .map(|index| self.compile_step(index, &mut motion, None))
+            .collect::<Result<Vec<_>>>()?;
         ensure!(
-            holding.is_none(),
+            motion.holding.is_none(),
             "live job ends while a nozzle holds a part"
         );
         Ok(steps)
+    }
+
+    pub(super) fn compile_step(
+        &self,
+        index: usize,
+        motion: &mut LiveMotion,
+        correction: Option<crate::geometry::Pose>,
+    ) -> Result<Vec<LiveAction>> {
+        let LiveMotion {
+            current,
+            backlash,
+            fed,
+            holding,
+        } = motion;
+        let mut actions = Vec::new();
+        if index == 0 {
+            let first = self
+                .run
+                .routes
+                .first()
+                .context("missing live motion routes")?;
+            let initial_nozzle = first.nozzle_id.as_str();
+            let initial_z = if let Some((low, high)) = self.shared_z {
+                current[z_index(current)?].coordinate.clamp(low, high)
+            } else {
+                let start = self
+                    .kinematics
+                    .nozzle_pose_from_raw(initial_nozzle, current)?;
+                let clearance = self.kinematics.raw_from_nozzle(
+                    initial_nozzle,
+                    crate::geometry::Pose {
+                        z_mm: self.kinematics.traverse_z(initial_nozzle, 0.0)?,
+                        ..start
+                    },
+                )?;
+                clearance[z_index(&clearance)?].coordinate
+            };
+
+            self.move_to_clearance(initial_nozzle, current, initial_z, true, &mut actions)?;
+            actions.extend(
+                self.nozzle_ids
+                    .iter()
+                    .map(|nozzle| vacuum_check(nozzle, false)),
+            );
+        }
+        let step = self
+            .run
+            .step_preview(index)
+            .context("missing live operation")?;
+        let nozzle = match step.operation {
+            OwnedOperation::Pick { nozzle_id, .. } | OwnedOperation::Place { nozzle_id, .. } => {
+                nozzle_id.as_str()
+            }
+            OwnedOperation::Feed {
+                feeder_id, part_id, ..
+            } => {
+                let Some(OwnedOperation::Pick {
+                    nozzle_id,
+                    feeder_id: next_feeder,
+                    part_id: next_part,
+                    ..
+                }) = self.run.operations().get(index + 1)
+                else {
+                    bail!("live feed requires a matching pick");
+                };
+                ensure!(
+                    feeder_id == next_feeder && part_id == next_part,
+                    "live feed does not match the next pick"
+                );
+                nozzle_id.as_str()
+            }
+            _ => bail!("live jobs cannot change nozzle tips"),
+        };
+        ensure!(
+            self.nozzle_ids.iter().any(|id| id == nozzle),
+            "unqualified live nozzle {nozzle}"
+        );
+        match step.operation {
+            OwnedOperation::Pick { .. } | OwnedOperation::Place { .. } => {
+                let route = step.route.context("live operation has no motion route")?;
+                ensure!(
+                    route.approach.nozzle_pose.z_mm > route.contact.nozzle_pose.z_mm
+                        && route.retract.nozzle_pose.z_mm > route.contact.nozzle_pose.z_mm,
+                    "live contact must be below approach and retract clearance"
+                );
+                let picking = matches!(step.operation, OwnedOperation::Pick { .. });
+                ensure!(
+                    route
+                        .vacuum
+                        .as_ref()
+                        .is_some_and(|action| action.on == picking),
+                    "live operation is missing a vacuum transition"
+                );
+                if picking {
+                    ensure!(holding.is_none(), "live job cannot interleave nozzle picks");
+                    *holding = Some(nozzle.to_owned());
+                } else {
+                    ensure!(
+                        holding.as_deref() == Some(nozzle),
+                        "live place nozzle does not hold a part"
+                    );
+                    actions.push(vacuum_check(nozzle, true));
+                    *holding = None;
+                }
+            }
+            OwnedOperation::Feed {
+                feeder_id, pocket, ..
+            } => {
+                ensure!(
+                    holding.is_none(),
+                    "live job cannot feed while a nozzle holds a part"
+                );
+                if let Some(pocket) = pocket {
+                    let (initial, capacity) =
+                        self.pockets.get(feeder_id.as_str()).with_context(|| {
+                            format!("feeder {feeder_id} advances pockets the live job cannot track")
+                        })?;
+                    let advanced = fed.get(feeder_id.as_str()).copied().unwrap_or(0);
+                    ensure!(
+                        *pocket == initial + advanced + 1 && *pocket <= *capacity,
+                        "feeder {feeder_id} cannot feed pocket {pocket} of {capacity}"
+                    );
+                    fed.insert(feeder_id.to_owned(), advanced + 1);
+                }
+            }
+            _ => bail!("live jobs cannot change nozzle tips"),
+        }
+
+        let point_axes = |point: &crate::routes::RoutePoint| -> Result<Vec<AxisCoordinate>> {
+            if let Some(pose) = correction {
+                let route = step.route.context("missing strip pick route")?;
+                ensure!(
+                    matches!(step.operation, OwnedOperation::Pick { .. })
+                        && (pose.z_mm - route.contact.nozzle_pose.z_mm).abs() <= 1e-8,
+                    "strip correction must preserve pick depth"
+                );
+                self.kinematics.raw_from_nozzle(
+                    nozzle,
+                    crate::geometry::Pose {
+                        z_mm: point.nozzle_pose.z_mm,
+                        rotation_deg: pose.rotation_deg - route.rotation_offset_deg,
+                        ..pose
+                    },
+                )
+            } else {
+                Ok(point.axes.clone())
+            }
+        };
+        for event in step.events() {
+            match event {
+                PreviewEvent::Approach(point) => {
+                    let z = point.axes[z_index(&point.axes)?].coordinate;
+                    self.move_to_clearance(nozzle, current, z, false, &mut actions)?;
+                    self.plan_move(
+                        nozzle,
+                        current,
+                        &point_axes(point)?,
+                        &mut actions,
+                        false,
+                        backlash,
+                    )?;
+                }
+                PreviewEvent::Contact(point) => {
+                    if matches!(step.operation, OwnedOperation::Pick { .. }) {
+                        actions.push(vacuum_check(nozzle, false));
+                    }
+                    self.plan_move(
+                        nozzle,
+                        current,
+                        &point_axes(point)?,
+                        &mut actions,
+                        true,
+                        backlash,
+                    )?;
+                }
+                PreviewEvent::Retract(point) => {
+                    self.plan_move(
+                        nozzle,
+                        current,
+                        &point_axes(point)?,
+                        &mut actions,
+                        true,
+                        backlash,
+                    )?;
+                    self.check_clearance(current[z_index(current)?].coordinate)?;
+                    actions.push(vacuum_check(
+                        nozzle,
+                        matches!(step.operation, OwnedOperation::Pick { .. }),
+                    ));
+                }
+                PreviewEvent::Feed(action)
+                | PreviewEvent::Pump(action)
+                | PreviewEvent::Vacuum(action)
+                | PreviewEvent::PostPick(action) => {
+                    ensure!(
+                        action.driver_id == self.driver_id,
+                        "live actuation uses another controller"
+                    );
+                    actions.push(LiveAction::Actuate(action.clone()));
+                }
+                PreviewEvent::SkipFeed => bail!("live job cannot skip a configured feed"),
+            }
+        }
+        Ok(actions)
+    }
+
+    pub(super) fn camera_xy(
+        &self,
+        motion: &mut LiveMotion,
+        nozzle: &str,
+        target: [f64; 2],
+    ) -> Result<(Vec<LiveAction>, [f64; 2])> {
+        ensure!(
+            motion.holding.is_none(),
+            "strip observation requires both nozzles empty"
+        );
+        let mut actions = Vec::new();
+        let z = motion.current[z_index(&motion.current)?].coordinate;
+        self.check_clearance(z)?;
+        let axis = |axis_type: AxisType, value| {
+            let axis = motion
+                .current
+                .iter()
+                .find(|axis| axis.axis_type.variable() == axis_type.variable())
+                .context("missing camera translation axis")?;
+            self.kinematics.checked_raw_coordinate(&axis.id, value)
+        };
+        let targets = [axis(AxisType::X, target[0])?, axis(AxisType::Y, target[1])?];
+        self.plan_move(
+            nozzle,
+            &mut motion.current,
+            &targets,
+            &mut actions,
+            false,
+            &mut motion.backlash,
+        )?;
+        let rendered = |target: &AxisCoordinate| {
+            motion
+                .current
+                .iter()
+                .find(|axis| axis.id == target.id)
+                .map(|axis| axis.coordinate)
+                .context("missing camera translation axis")
+        };
+        Ok((actions, [rendered(&targets[0])?, rendered(&targets[1])?]))
     }
 
     fn check_clearance(&self, raw_z: f64) -> Result<()> {
@@ -375,7 +576,14 @@ impl LivePlan {
         if always || current[index].coordinate != raw_z {
             let mut clearance = current[index].clone();
             clearance.coordinate = raw_z;
-            self.plan_move(nozzle, current, &[clearance], actions, true)?;
+            self.emit_move(
+                nozzle,
+                current,
+                vec![clearance],
+                self.feed_mm_per_min,
+                1e-8,
+                actions,
+            )?;
         }
         self.check_clearance(current[index].coordinate)
     }
@@ -387,11 +595,9 @@ impl LivePlan {
         target: &[AxisCoordinate],
         actions: &mut Vec<LiveAction>,
         vertical: bool,
+        backlash: &mut HashMap<String, BacklashPosition>,
     ) -> Result<()> {
         let mut requested = Vec::new();
-        // Half of the last digit of the standard four-decimal G-code template.
-        // Clearance and contact heights remain exact.
-        const HORIZONTAL_ROUNDING: f64 = 0.000050001;
         for end in target {
             let start = current
                 .iter()
@@ -402,16 +608,46 @@ impl LivePlan {
                 requested.push(end.clone());
             } else {
                 let tolerance = if vertical { HORIZONTAL_ROUNDING } else { 1e-8 };
+                let offset = backlash
+                    .get(&end.id)
+                    .map_or(0.0, |state| state.applied_offset);
                 ensure!(
-                    (start.coordinate - end.coordinate).abs() <= tolerance,
+                    (start.coordinate - end.coordinate - offset).abs() <= tolerance,
                     "live move would change an unrelated axis {}",
                     end.id
                 );
             }
         }
+        let tolerance = if vertical { 1e-8 } else { HORIZONTAL_ROUNDING };
+        if !vertical && !backlash.is_empty() {
+            return self.move_with_backlash(nozzle, current, requested, actions, backlash);
+        }
+        self.emit_move(
+            nozzle,
+            current,
+            requested,
+            self.feed_mm_per_min,
+            tolerance,
+            actions,
+        )
+    }
+
+    fn emit_move(
+        &self,
+        nozzle: &str,
+        current: &mut [AxisCoordinate],
+        mut requested: Vec<AxisCoordinate>,
+        feed_mm_per_min: f64,
+        tolerance: f64,
+        actions: &mut Vec<LiveAction>,
+    ) -> Result<()> {
+        for axis in &requested {
+            self.kinematics
+                .checked_raw_coordinate(&axis.id, axis.coordinate)?;
+        }
         let mut movements =
             self.gcode
-                .preview_absolute_move(nozzle, &requested, self.feed_mm_per_min)?;
+                .preview_absolute_move(nozzle, &requested, feed_mm_per_min)?;
         ensure!(
             movements.len() == 1,
             "live move must address exactly one driver"
@@ -421,7 +657,6 @@ impl LivePlan {
             movement.driver_id == self.driver_id,
             "live move addresses another driver"
         );
-        let tolerance = if vertical { 1e-8 } else { HORIZONTAL_ROUNDING };
         let coordinates = rendered_live_axis_values(&movement, &requested, tolerance)?;
         for (axis, coordinate) in requested.iter_mut().zip(coordinates) {
             *axis = self
@@ -442,6 +677,210 @@ impl LivePlan {
         });
         Ok(())
     }
+    fn move_with_backlash(
+        &self,
+        nozzle: &str,
+        current: &mut [AxisCoordinate],
+        mut preposition: Vec<AxisCoordinate>,
+        actions: &mut Vec<LiveAction>,
+        backlash: &mut HashMap<String, BacklashPosition>,
+    ) -> Result<()> {
+        let mut final_axes = Vec::new();
+        let mut speed_factor = 1.0_f64;
+        for axis in &mut preposition {
+            let Some(compensation) = self.backlash.get(&axis.id) else {
+                continue;
+            };
+            let state = backlash
+                .get_mut(&axis.id)
+                .context("missing backlash axis state")?;
+            let actual = current
+                .iter()
+                .find(|value| value.id == axis.id)
+                .context("missing backlash axis position")?
+                .coordinate;
+            let nominal = axis.coordinate;
+            if compensation.matches(nominal, state.nominal) {
+                axis.coordinate = actual;
+                state.nominal = nominal;
+                continue;
+            }
+
+            let travel = direction(nominal - state.nominal);
+            let applied_offset = if travel == direction(compensation.offset) {
+                compensation.offset
+            } else {
+                0.0
+            };
+            let corrected = nominal + applied_offset;
+            let before = corrected - travel * compensation.distance;
+            axis.coordinate = if direction(state.applied_offset) == direction(applied_offset)
+                && (compensation.matches(before, actual) || direction(before - actual) != travel)
+            {
+                actual
+            } else {
+                before
+            };
+            final_axes.push((
+                AxisCoordinate {
+                    coordinate: corrected,
+                    ..axis.clone()
+                },
+                travel,
+            ));
+            speed_factor = speed_factor.min(compensation.speed_factor);
+            *state = BacklashPosition {
+                nominal,
+                applied_offset,
+            };
+        }
+
+        // Java shortens a same-direction approach to the current position when
+        // the remaining travel is shorter than the configured sneak distance.
+        if preposition.iter().any(|axis| {
+            current
+                .iter()
+                .any(|value| value.id == axis.id && value.coordinate != axis.coordinate)
+        }) {
+            self.emit_move(
+                nozzle,
+                current,
+                preposition,
+                self.feed_mm_per_min,
+                HORIZONTAL_ROUNDING,
+                actions,
+            )
+            .context("backlash preposition")?;
+        }
+        if final_axes.is_empty() {
+            return Ok(());
+        }
+        let (corrected_axes, travel_directions): (Vec<_>, Vec<_>) = final_axes.into_iter().unzip();
+        let preview =
+            self.gcode
+                .preview_absolute_move(nozzle, &corrected_axes, self.feed_mm_per_min)?;
+        let [preview] = preview.as_slice() else {
+            bail!("backlash corrected target must address one driver");
+        };
+        let rendered = rendered_live_axis_values(preview, &corrected_axes, HORIZONTAL_ROUNDING)?;
+        let mut segment_length = 0.0_f64;
+        let mut proportional_limit = f64::INFINITY;
+        let mut directions = Vec::with_capacity(corrected_axes.len());
+        for ((axis, target), travel) in corrected_axes.iter().zip(rendered).zip(travel_directions) {
+            let start = current
+                .iter()
+                .find(|value| value.id == axis.id)
+                .context("missing backlash preposition")?
+                .coordinate;
+            let movement = target - start;
+            ensure!(
+                direction(movement) == travel,
+                "axis {} cannot sneak up in the nominal travel direction",
+                axis.name
+            );
+            segment_length = segment_length.hypot(movement);
+            proportional_limit =
+                proportional_limit.min(self.backlash[&axis.id].axis_feed_limit / movement.abs());
+            directions.push((start, travel));
+        }
+        let feed = (segment_length * proportional_limit).min(self.driver_feed_limit) * speed_factor;
+        let feed = (feed.min(self.feed_mm_per_min) * 100.0).floor() / 100.0;
+        self.emit_move(
+            nozzle,
+            current,
+            corrected_axes,
+            feed,
+            HORIZONTAL_ROUNDING,
+            actions,
+        )
+        .context("backlash corrected target")?;
+        let Some(LiveAction::Move { movement, axes }) = actions.last() else {
+            bail!("missing rendered backlash move");
+        };
+        validate_live_sneak_up(movement, feed)?;
+        for (axis, (start, travel)) in axes.iter().zip(directions) {
+            ensure!(
+                direction(axis.coordinate - start) == travel,
+                "rendered axis {} loses sneak-up direction",
+                axis.name
+            );
+        }
+        Ok(())
+    }
+}
+
+impl DirectionalSneakUp {
+    fn matches(self, first: f64, second: f64) -> bool {
+        // Java Math.round compares controller coordinates at the configured axis resolution.
+        (first / self.resolution + 0.5).floor() == (second / self.resolution + 0.5).floor()
+    }
+}
+
+fn direction(value: f64) -> f64 {
+    if value == 0.0 { 0.0 } else { value.signum() }
+}
+
+fn read_backlash(
+    machine: Element<'_, '_>,
+    driver_id: &str,
+) -> Result<HashMap<String, DirectionalSneakUp>> {
+    xml::elements(machine, "axes")
+        .filter(|axis| {
+            axis.attribute("driver-id") == Some(driver_id)
+                && axis.attribute("backlash-compensation-method") == Some("DirectionalSneakUp")
+        })
+        .map(|axis| {
+            let id = xml::required(axis, "id")?;
+            let read = |key| -> Result<f64> {
+                let value = xml::child(axis, key)
+                    .with_context(|| format!("backlash axis {id} needs explicit {key}"))?;
+                xml::required(value, "value")?;
+                xml::length_mm(axis, key)
+            };
+            let offset = read("backlash-offset")?;
+            let distance = read("sneak-up-offset")?;
+            xml::required(axis, "backlash-speed-factor")?;
+            let speed_factor = xml::number_attr(axis, "backlash-speed-factor", 0.0)?;
+            let axis_feed_limit = read("feedrate-per-second")? * 60.0;
+            let home = read("home-coordinate")?;
+            let resolution = xml::child(axis, "resolution")
+                .and_then(|value| value.text())
+                .map(str::trim)
+                .unwrap_or("0.0001")
+                .parse::<f64>()
+                .context("invalid backlash axis resolution")?;
+            ensure!(
+                offset != 0.0
+                    && distance >= offset.abs()
+                    && distance > 0.0
+                    && speed_factor > 0.0
+                    && speed_factor <= 1.0
+                    && axis_feed_limit.is_finite()
+                    && axis_feed_limit > 0.0
+                    && resolution.is_finite()
+                    && resolution >= 1e-9,
+                "axis {id} has invalid DirectionalSneakUp geometry or speed"
+            );
+            ensure!(
+                xml::bool_attr(axis, "soft-limit-low-enabled", false)?
+                    && xml::bool_attr(axis, "soft-limit-high-enabled", false)?,
+                "backlash axis {id} requires both controller soft limits"
+            );
+            read("soft-limit-low")?;
+            read("soft-limit-high")?;
+            Ok((
+                id.to_owned(),
+                DirectionalSneakUp {
+                    offset,
+                    distance,
+                    speed_factor,
+                    axis_feed_limit,
+                    resolution,
+                    home,
+                },
+            ))
+        })
+        .collect()
 }
 
 fn vacuum_check(nozzle_id: &str, holding: bool) -> LiveAction {
@@ -518,7 +957,9 @@ fn checked_nozzles(
                 matches!(
                     axis.attribute("backlash-compensation-method"),
                     None | Some("None")
-                ),
+                ) || (matches!(axis_type, "X" | "Y")
+                    && axis.attribute("backlash-compensation-method")
+                        == Some("DirectionalSneakUp")),
                 "axis {id} needs backlash compensation"
             );
             ensure!(
@@ -791,6 +1232,105 @@ mod tests {
         fs::write(&packages, fs::read_to_string(&packages).unwrap().replace("</openpnp-packages>",
             r#"<package id="PK2"><compatible-nozzle-tip-ids><string>T2</string></compatible-nozzle-tip-ids></package></openpnp-packages>"#)).unwrap();
         (config, job)
+    }
+
+    fn backlash_machine(x_upper: f64, y_lower: f64) -> String {
+        [
+            ("x", "X", 11.0, 0.05187, -100.0, x_upper),
+            ("y", "Y", 22.0, 0.06885, y_lower, 200.0),
+        ]
+        .into_iter()
+        .fold(
+            MACHINE.to_owned(),
+            |machine, (id, letter, home, offset, low, high)| {
+                let base =
+                    format!(r#"id="{id}" type="{letter}" driver-id="D" letter="{letter}"/>"#);
+                machine.replace(
+                    &base,
+                    &format!(
+                        r#"
+                  id="{id}" type="{letter}" driver-id="D" letter="{letter}"
+                  backlash-compensation-method="DirectionalSneakUp" backlash-speed-factor="0.25"
+                  soft-limit-low-enabled="true" soft-limit-high-enabled="true">
+                    <home-coordinate units="Millimeters" value="{home}"/>
+                    <backlash-offset units="Millimeters" value="{offset}"/>
+                    <sneak-up-offset units="Millimeters" value="0.113137"/>
+                    <feedrate-per-second units="Millimeters" value="4"/>
+                    <soft-limit-low units="Millimeters" value="{low}"/>
+                    <soft-limit-high units="Millimeters" value="{high}"/>
+                  </axis>"#
+                    ),
+                )
+            },
+        )
+    }
+
+    #[test]
+    fn sneaks_into_directional_targets_and_preserves_offsets_through_z_moves() {
+        let (config, job) = two_placements(&backlash_machine(200.0, -100.0));
+        let plan = LivePlan::prepare(&job, config.path(), "D", 120.0).unwrap();
+        let steps = plan.commands(&reported()).unwrap();
+        check_move(
+            &steps[1][0],
+            &[("C", -52.5), ("X", 29.9387), ("Y", 34.9557)],
+        );
+        check_move(&steps[1][1], &[("X", 30.0519), ("Y", 35.0688)]);
+        let LiveAction::Move { movement, .. } = &steps[1][1] else {
+            panic!("missing sneak-up")
+        };
+        let feed = movement.commands[0].split_whitespace().last().unwrap()[1..]
+            .parse::<f64>()
+            .unwrap();
+        assert!((84.8..84.9).contains(&feed), "{}", movement.commands[0]);
+        check_move(&steps[1][3], &[("Z", -3.0)]);
+        // Return toward the feeder in the opposite direction. No offset is applied.
+        check_move(
+            &steps[4][0],
+            &[("C", -52.5), ("X", 30.1131), ("Y", 35.1131)],
+        );
+        check_move(&steps[4][1], &[("X", 30.0), ("Y", 35.0)]);
+        let mut away = reported();
+        away.axes[0].coordinate += 0.01;
+        assert!(format!("{:#}", plan.commands(&away).unwrap_err()).contains("configured home"));
+    }
+
+    #[test]
+    fn short_same_direction_sneak_keeps_stationary_axis_at_its_corrected_position() {
+        let (config, mut job) = fixture(&backlash_machine(200.0, -100.0));
+        job.placements[0].pose.x_mm = 30.01;
+        job.placements[0].pose.y_mm = 35.0;
+        let steps = LivePlan::prepare(&job, config.path(), "D", 120.0)
+            .unwrap()
+            .commands(&reported())
+            .unwrap();
+        // Rotation can finish while both linear axes hold their last corrected position.
+        check_move(&steps[2][1], &[("C", 0.0), ("X", 30.0519), ("Y", 35.0688)]);
+        check_move(&steps[2][2], &[("X", 30.0619)]);
+        check_move(&steps[2][3], &[("Z", -4.0)]);
+    }
+
+    #[test]
+    fn rejects_backlash_coordinates_outside_limits_and_rapid_sneak_up() {
+        for (machine, reason) in [
+            (
+                backlash_machine(100.01, -100.0),
+                "backlash corrected target",
+            ),
+            (
+                backlash_machine(200.0, 34.98).replace(r#"value="22""#, r#"value="34.98""#),
+                "backlash preposition",
+            ),
+            (
+                backlash_machine(200.0, -100.0).replace("<text>G1 ", "<text>G0 "),
+                "requires G1",
+            ),
+        ] {
+            let (config, job) = fixture(&machine);
+            let error = LivePlan::prepare(&job, config.path(), "D", 120.0)
+                .err()
+                .unwrap();
+            assert!(format!("{error:#}").contains(reason), "{error:#}");
+        }
     }
 
     #[test]
