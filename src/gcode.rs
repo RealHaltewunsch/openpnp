@@ -118,6 +118,47 @@ impl GcodeConfiguration {
             .collect()
     }
 
+    /// Render the driver's configured global offset template for rotation axes only.
+    pub fn preview_rotation_rebase(
+        &self,
+        driver_id: &str,
+        axes: &[AxisCoordinate],
+    ) -> Result<DriverMove> {
+        ensure!(
+            !axes.is_empty(),
+            "rotation rebase requires at least one axis"
+        );
+        ensure!(
+            axes.iter()
+                .all(|axis| axis.driver_id.as_deref() == Some(driver_id)
+                    && matches!(axis.axis_type, crate::motion::AxisType::Rotation)
+                    && axis.unit == AxisUnit::Degrees
+                    && axis.coordinate.is_finite()),
+            "rotation rebase requires finite rotation axes from the selected driver"
+        );
+        let driver = self
+            .drivers
+            .get(driver_id)
+            .with_context(|| format!("unknown driver {driver_id:?}"))?;
+        let mut templates = driver.commands.iter().filter(|command| {
+            command.kind == "SET_GLOBAL_OFFSETS_COMMAND"
+                && matches!(command.mount_id.as_deref(), None | Some("*"))
+        });
+        let template = templates
+            .next()
+            .context("missing SET_GLOBAL_OFFSETS_COMMAND")?;
+        ensure!(
+            templates.next().is_none(),
+            "ambiguous SET_GLOBAL_OFFSETS_COMMAND"
+        );
+        let axes = axes.iter().collect::<Vec<_>>();
+        let commands = driver.render_axes(template, &axes, HashMap::new())?;
+        Ok(DriverMove {
+            driver_id: driver_id.to_owned(),
+            commands,
+        })
+    }
+
     /// Expand the Boolean actuator subset for an offline preview. Both states
     /// must produce distinct, nonempty commands before either can be used.
     pub(crate) fn boolean_commands(
@@ -293,12 +334,21 @@ impl Driver {
         if self.max_feed_rate > 0.0 {
             rate = rate.min(self.max_feed_rate);
         }
-        let mut vars = HashMap::from([
+        let vars = HashMap::from([
             ("Id".to_owned(), Value::Text(nozzle_id)),
             ("Name".to_owned(), Value::Text(nozzle_name)),
             ("FeedRate".to_owned(), Value::Number(rate)),
             ("FeedRateF".to_owned(), Value::Number(rate)),
         ]);
+        self.render_axes(template, axes, vars)
+    }
+
+    fn render_axes<'a>(
+        &self,
+        template: &Command,
+        axes: &[&'a AxisCoordinate],
+        mut vars: HashMap<String, Value<'a>>,
+    ) -> Result<Vec<String>> {
         let mut axis_keys = HashSet::new();
         for axis in axes {
             let letter = axis

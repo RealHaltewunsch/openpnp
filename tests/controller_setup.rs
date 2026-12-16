@@ -204,3 +204,63 @@ fn checks_configured_home_coordinates_before_jogging() {
     );
     assert!(reserved);
 }
+
+#[test]
+fn rebases_rotation_without_a_move_and_rejects_unsafe_z() {
+    for (z, safe) in [(1.5, true), (-1.5, false)] {
+        let config = tempfile::tempdir().unwrap();
+        let machine = config.path().join("machine.xml");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let xml = MACHINE.replace("@PORT@", &port.to_string()).replace(
+            "</driver>",
+            r#"<command type="SET_GLOBAL_OFFSETS_COMMAND">
+                <text>G92 {X:X%.4f} {Y:Y%.4f} {Z:Z%.4f} {C:C%.4f}</text>
+            </command></driver>"#,
+        );
+        fs::write(&machine, xml).unwrap();
+
+        let firmware = thread::spawn(move || {
+            let mut firmware = BufReader::new(await_connection(listener));
+            reply(&mut firmware, "G21", "ok\n");
+            reply(&mut firmware, "G90", "ok\n");
+            reply(&mut firmware, "M400", "ok\n");
+            let before = format!("ok\nX:1 Y:2 Z:{z} C:720\n");
+            reply(&mut firmware, "M114", &before);
+            if safe {
+                reply(&mut firmware, "M400", "ok\n");
+                reply(&mut firmware, "M114", &before);
+                reply(&mut firmware, "G92 C0.0000", "ok\n");
+                reply(&mut firmware, "M400", "ok\n");
+                reply(&mut firmware, "M114", "ok\nX:1 Y:2 Z:1.5 C:0\n");
+            }
+            let mut extra = String::new();
+            firmware.read_line(&mut extra).unwrap();
+            assert!(extra.is_empty(), "unexpected command {extra:?}");
+        });
+
+        let result = Command::new(env!("CARGO_BIN_EXE_openpnp"))
+            .arg("controller-rebase-rotation")
+            .arg(&machine)
+            .args(["--driver", "D", "--confirm-prepared"])
+            .output()
+            .unwrap();
+        firmware.join().unwrap();
+        let error = String::from_utf8_lossy(&result.stderr);
+        assert_eq!(result.status.success(), safe, "{error}");
+        assert!(!config.path().join(".openpnp-rust-live.lock").exists());
+        if safe {
+            let report: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+            let axes = report["axes"].as_array().unwrap();
+            for (letter, coordinate) in [("X", 1.0), ("Y", 2.0), ("Z", 1.5), ("C", 0.0)] {
+                let reported = axes.iter().find(|axis| axis["letter"] == letter).unwrap();
+                assert_eq!(reported["coordinate"], coordinate);
+            }
+        } else {
+            assert!(
+                error.contains("outside the configured Safe Z zone"),
+                "{error}"
+            );
+        }
+    }
+}

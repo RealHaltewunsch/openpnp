@@ -8,7 +8,7 @@ use super::live::Reservation;
 use crate::{
     controller::{ControllerQuery, PositionReport, validate_live_move_axes},
     gcode::GcodeConfiguration,
-    motion::Kinematics,
+    motion::{AxisCoordinate, Kinematics},
 };
 
 pub struct SafeXyOptions<'a> {
@@ -62,17 +62,59 @@ pub fn jog_xy_at_safe_z(options: SafeXyOptions<'_>) -> Result<PositionReport> {
     controller.execute_move(movement)?;
     let after = controller.read_position()?;
     kinematics.checked_xy_at_safe_z(options.driver_id, &after, options.x_mm, options.y_mm)?;
+    verify_setup_position(&before, &after, &target)?;
+    drop(controller);
+    reservation.release()?;
+    Ok(after)
+}
+
+/// Relabel rotary coordinates by whole turns while the machine stays at rest.
+pub fn rebase_rotation_at_safe_z(
+    machine: &Path,
+    driver_id: &str,
+    serial_port: Option<&str>,
+) -> Result<PositionReport> {
+    let kinematics = Kinematics::load(machine)?;
+    let gcode = GcodeConfiguration::load(machine)?;
+    let query = ControllerQuery::load(machine, driver_id)?;
+    query.validate_live_start()?;
+    let configuration = machine
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut reservation = Reservation::acquire(
+        configuration,
+        Path::new("controller rotary coordinate setup"),
+    )?;
+    let mut controller = query.connect(serial_port)?;
+    let before = controller.begin_live()?;
+    let target = kinematics.rotation_rebase_at_safe_z(driver_id, &before)?;
+    if target.is_empty() {
+        drop(controller);
+        reservation.release()?;
+        return Ok(before);
+    }
+    let command = gcode.preview_rotation_rebase(driver_id, &target)?;
+    reservation.retain = true;
+    controller.rebase_rotation(&command, &target)?;
+    let after = controller.read_position()?;
+    verify_setup_position(&before, &after, &target)?;
+    drop(controller);
+    reservation.release()?;
+    Ok(after)
+}
+
+fn verify_setup_position(
+    before: &PositionReport,
+    after: &PositionReport,
+    target: &[AxisCoordinate],
+) -> Result<()> {
     for original in &before.axes {
         let current = after
             .axes
             .iter()
             .find(|axis| axis.axis_id == original.axis_id)
-            .with_context(|| {
-                format!(
-                    "controller omitted {} after XY setup motion",
-                    original.letter
-                )
-            })?;
+            .with_context(|| format!("controller omitted {} after setup", original.letter))?;
         let expected = target
             .iter()
             .find(|axis| axis.id == original.axis_id)
@@ -81,13 +123,11 @@ pub fn jog_xy_at_safe_z(options: SafeXyOptions<'_>) -> Result<PositionReport> {
             current.letter == original.letter
                 && current.unit == original.unit
                 && (current.coordinate - expected).abs() <= 0.02,
-            "axis {} reported {}, expected {} after XY setup motion",
+            "axis {} reported {}, expected {} after setup",
             original.letter,
             current.coordinate,
             expected
         );
     }
-    drop(controller);
-    reservation.release()?;
-    Ok(after)
+    Ok(())
 }

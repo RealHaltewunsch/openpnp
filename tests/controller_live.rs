@@ -206,3 +206,61 @@ fn setup_home_verifies_raw_xyz_and_preserves_unrelated_rotation() {
         peer.join().unwrap();
     }
 }
+
+#[test]
+fn live_rebase_requires_equivalent_reported_rotation_and_sends_only_g92() {
+    use openpnp::motion::{AxisCoordinate, AxisType, AxisUnit};
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("machine.xml");
+    fs::write(&path, MACHINE).unwrap();
+    let gcode = openpnp::gcode::GcodeConfiguration::load(&path).unwrap();
+
+    for (reported, valid) in [(720, true), (719, false)] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let peer = thread::spawn(move || {
+            let mut firmware = start_firmware(listener);
+            acknowledge(&mut firmware, "M400", "ok\nidle\n");
+            acknowledge(
+                &mut firmware,
+                "M114",
+                &format!("ok X:1.0000 Y:2.0000 Z:0.0000 C:{reported}.0000\n"),
+            );
+            if valid {
+                acknowledge(&mut firmware, "G92 C0.0000", "ok\n");
+                acknowledge(&mut firmware, "M400", "ok\nidle\n");
+            } else {
+                assert_eq!(firmware.read_line(&mut String::new()).unwrap(), 0);
+            }
+        });
+        let mut controller = query(port, MACHINE).connect(None).unwrap();
+        let report = controller.begin_live().unwrap();
+        let axes = [AxisCoordinate {
+            id: report.axes[3].axis_id.clone(),
+            name: "rotation".to_owned(),
+            driver_id: Some(DRIVER.to_owned()),
+            letter: Some("C".to_owned()),
+            unit: AxisUnit::Degrees,
+            axis_type: AxisType::Rotation,
+            coordinate: 0.0,
+        }];
+        let movement = gcode.preview_rotation_rebase(DRIVER, &axes).unwrap();
+        assert_eq!(
+            movement.commands[0]
+                .split(';')
+                .next()
+                .unwrap()
+                .split_whitespace()
+                .collect::<Vec<_>>(),
+            ["G92", "C0.0000"],
+        );
+        let movement = DriverMove {
+            driver_id: DRIVER.to_owned(),
+            commands: vec!["G92 C0.0000".to_owned()],
+        };
+        assert_eq!(controller.rebase_rotation(&movement, &axes).is_ok(), valid);
+        drop(controller);
+        peer.join().unwrap();
+    }
+}

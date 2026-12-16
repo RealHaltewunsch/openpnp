@@ -275,6 +275,18 @@ enum Command {
         #[arg(long)]
         confirm_prepared: bool,
     },
+    /// Normalize reported rotary coordinates by full turns while at Safe Z.
+    #[cfg(feature = "controller")]
+    ControllerRebaseRotation {
+        machine: PathBuf,
+        #[arg(long)]
+        driver: String,
+        #[arg(long)]
+        serial_port: Option<String>,
+        /// Confirm a homed and unloaded machine at rest.
+        #[arg(long)]
+        confirm_prepared: bool,
+    },
     /// Save a machine.xml copy with an updated controller connection.
     #[cfg(feature = "controller")]
     ConfigureController {
@@ -896,6 +908,25 @@ fn main() -> Result<()> {
                 feed_mm_per_min: gcode_feed_mm_per_min,
                 home,
             })?;
+            serde_json::to_writer_pretty(io::stdout().lock(), &report)?;
+            println!();
+        }
+        #[cfg(feature = "controller")]
+        Command::ControllerRebaseRotation {
+            machine,
+            driver,
+            serial_port,
+            confirm_prepared,
+        } => {
+            ensure!(
+                confirm_prepared,
+                "rotary coordinate setup requires --confirm-prepared"
+            );
+            let report = openpnp::runtime::rebase_rotation_at_safe_z(
+                &machine,
+                &driver,
+                serial_port.as_deref(),
+            )?;
             serde_json::to_writer_pretty(io::stdout().lock(), &report)?;
             println!();
         }

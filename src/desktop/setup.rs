@@ -8,7 +8,7 @@ use anyhow::{Context, Result};
 use eframe::egui;
 use openpnp::{
     controller::PositionReport,
-    runtime::{SafeXyOptions, configured_live_driver, jog_xy_at_safe_z},
+    runtime::{SafeXyOptions, configured_live_driver, jog_xy_at_safe_z, rebase_rotation_at_safe_z},
 };
 
 pub(super) struct SetupJog {
@@ -85,7 +85,16 @@ impl SetupJog {
                     .add_enabled(self.prepared, egui::Button::new("Move X/Y"))
                     .clicked()
                 {
-                    self.start(ctx);
+                    self.start(ctx, false);
+                }
+                if ui
+                    .add_enabled(
+                        self.prepared && !self.home,
+                        egui::Button::new("Normalize rotary coordinates"),
+                    )
+                    .clicked()
+                {
+                    self.start(ctx, true);
                 }
             });
             if self.running() {
@@ -107,7 +116,7 @@ impl SetupJog {
         open
     }
 
-    fn start(&mut self, ctx: &egui::Context) {
+    fn start(&mut self, ctx: &egui::Context, rebase: bool) {
         let configuration = self.configuration.clone();
         let (x_mm, y_mm, feed_mm_per_min, home) = (self.x_mm, self.y_mm, self.feed, self.home);
         let (sender, receiver) = mpsc::channel();
@@ -117,8 +126,12 @@ impl SetupJog {
             .name("safe-xy-jog".into())
             .spawn(move || {
                 let result = configured_live_driver(&configuration).and_then(|driver_id| {
+                    let machine = configuration.join("machine.xml");
+                    if rebase {
+                        return rebase_rotation_at_safe_z(&machine, &driver_id, None);
+                    }
                     jog_xy_at_safe_z(SafeXyOptions {
-                        machine: &configuration.join("machine.xml"),
+                        machine: &machine,
                         driver_id: &driver_id,
                         serial_port: None,
                         x_mm,

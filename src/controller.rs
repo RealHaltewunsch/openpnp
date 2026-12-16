@@ -19,7 +19,7 @@ use serialport::{DataBits, FlowControl, Parity, SerialPort, StopBits};
 
 use crate::{
     gcode::{CommandSession, DriverMove, GcodeConfiguration, LineEnding, ResponsePatterns},
-    motion::{AxisCoordinate, AxisUnit},
+    motion::{AxisCoordinate, AxisType, AxisUnit},
     routes::BooleanActuation,
     xml::{self, Element},
 };
@@ -671,6 +671,71 @@ impl ConnectedController {
             .context("executing controller move")
     }
 
+    /// Relabel equivalent reported rotation coordinates using the configured G92.
+    pub fn rebase_rotation(
+        &mut self,
+        movement: &DriverMove,
+        axes: &[AxisCoordinate],
+    ) -> Result<()> {
+        let result = (|| {
+            ensure!(
+                self.live_started,
+                "begin live controller mode before rotation rebase"
+            );
+            ensure!(
+                movement.driver_id == self.driver_id,
+                "rotation rebase is for a different driver"
+            );
+            let [line] = movement.commands.as_slice() else {
+                bail!("rotation rebase requires one configured G92");
+            };
+            let (opcode, words) = live_words(line)?;
+            ensure!(
+                opcode == ('G', 92) && !words.is_empty(),
+                "rotation rebase requires G92 with explicit rotation addresses"
+            );
+            ensure!(
+                axes.iter()
+                    .all(|axis| matches!(axis.axis_type, AxisType::Rotation)
+                        && axis.unit == AxisUnit::Degrees
+                        && axis
+                            .letter
+                            .as_deref()
+                            .and_then(single_letter)
+                            .is_some_and(|letter| "ABCUVWE".contains(letter))
+                        && self.position.axes.iter().any(|known| known.id == axis.id
+                            && Some(known.letter.as_str()) == axis.letter.as_deref()
+                            && known.unit == AxisUnit::Degrees)),
+                "rotation rebase contains unknown or non-rotation axes"
+            );
+            verify_axis_words(movement, axes, 1e-8, words)?;
+            self.wait_for_motion_completion()?;
+            let report = self.read_position()?;
+            for axis in axes {
+                let mut matching = report
+                    .axes
+                    .iter()
+                    .filter(|reported| reported.axis_id == axis.id);
+                let current = matching
+                    .next()
+                    .context("position report omitted rotation axis")?;
+                let turns = (current.coordinate - axis.coordinate) / 360.0;
+                ensure!(
+                    matching.next().is_none()
+                        && turns.round() != 0.0
+                        && (turns - turns.round()).abs() <= 1e-8,
+                    "rotation rebase must preserve the reported orientation on axis {}",
+                    axis.id
+                );
+            }
+            self.session.transport_mut().started = Instant::now();
+            self.session.send(live_command_code(line)?)?;
+            self.wait_for_motion_completion()
+        })();
+        self.finish_live(result)
+            .context("rebasing controller rotation coordinates")
+    }
+
     /// Confirm every command in a configured Boolean output transition, then dwell.
     pub fn execute_boolean(&mut self, action: &BooleanActuation) -> Result<()> {
         let result = (|| {
@@ -1095,7 +1160,16 @@ pub(crate) fn rendered_live_axis_values(
     axes: &[AxisCoordinate],
     tolerance: f64,
 ) -> Result<Vec<f64>> {
-    let (_, mut words, _) = live_move_words(movement)?;
+    let (_, words, _) = live_move_words(movement)?;
+    verify_axis_words(movement, axes, tolerance, words)
+}
+
+fn verify_axis_words(
+    movement: &DriverMove,
+    axes: &[AxisCoordinate],
+    tolerance: f64,
+    mut words: GcodeWords,
+) -> Result<Vec<f64>> {
     let mut rendered = Vec::with_capacity(axes.len());
     for axis in axes {
         ensure!(

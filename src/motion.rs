@@ -571,6 +571,71 @@ impl Kinematics {
         Ok((first_id, coordinates))
     }
 
+    /// Choose equivalent reported rotary coordinates with complete turns removed.
+    #[cfg(feature = "controller")]
+    pub(crate) fn rotation_rebase_at_safe_z(
+        &self,
+        driver: &str,
+        report: &crate::controller::PositionReport,
+    ) -> Result<Vec<AxisCoordinate>> {
+        let reported_xy = |letter: &str| {
+            report
+                .axes
+                .iter()
+                .find(|axis| axis.letter == letter)
+                .map(|axis| axis.coordinate)
+                .with_context(|| format!("controller omitted {letter}"))
+        };
+        self.checked_xy_at_safe_z(driver, report, reported_xy("X")?, reported_xy("Y")?)?;
+        let mut targets = Vec::new();
+        for (id, axis) in &self.axes {
+            let AxisKind::Controller {
+                driver: owner,
+                letter,
+                low,
+                high,
+                ..
+            } = &axis.kind
+            else {
+                continue;
+            };
+            if owner != driver || !matches!(axis.axis_type, AxisType::Rotation) {
+                continue;
+            }
+            let mut matching = report.axes.iter().filter(|value| &value.axis_id == id);
+            let before = matching
+                .next()
+                .with_context(|| format!("controller omitted {letter}"))?;
+            ensure!(
+                matching.next().is_none()
+                    && before.letter == *letter
+                    && before.unit == AxisUnit::Degrees
+                    && before.coordinate.is_finite(),
+                "invalid rotary coordinate report for {letter}"
+            );
+            let low = low.unwrap_or(-180.0);
+            let high = high.unwrap_or(180.0);
+            let original = before.coordinate;
+            if (low..=high).contains(&original) {
+                continue;
+            }
+            let mut target = original % 360.0;
+            if target < low {
+                target += ((low - target) / 360.0).ceil() * 360.0;
+            }
+            if target > high {
+                target -= ((target - high) / 360.0).ceil() * 360.0;
+            }
+            ensure!(
+                (low..=high).contains(&target),
+                "axis {letter} has no equivalent coordinate within {low}°..{high}°"
+            );
+            targets.push(axis.coordinate(id, target)?);
+        }
+        targets.sort_unstable_by(|a, b| a.letter.cmp(&b.letter));
+        Ok(targets)
+    }
+
     /// Return the nozzle's configured traverse height, accounting for a carried
     /// part when dynamic Safe Z is enabled.
     pub fn traverse_z(&self, nozzle_id: &str, carried_height_mm: f64) -> Result<f64> {

@@ -24,7 +24,7 @@ mod vacuum;
 #[cfg(feature = "controller")]
 pub use live::{LiveJobOptions, configured_live_driver, execute_live_job, recover_confirmed_job};
 #[cfg(feature = "controller")]
-pub use setup::{SafeXyOptions, jog_xy_at_safe_z};
+pub use setup::{SafeXyOptions, jog_xy_at_safe_z, rebase_rotation_at_safe_z};
 
 use std::{collections::HashMap, path::Path};
 
