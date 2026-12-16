@@ -151,6 +151,17 @@ openpnp controller-jog-xy path/to/machine.xml --driver DRIVER_ID \
   --x-mm 10 --y-mm 10 --gcode-feed-mm-per-min 120 --home --confirm-prepared
 ```
 
+After homing, use `controller-rebase-rotation` if rotary coordinates are outside
+their configured range by whole turns. The command checks Safe Z, uses the
+driver's configured `G92` template for the rotary axes, and verifies the
+reported position afterward. It issues no axis move. In the desktop, use
+**Normalize rotary coordinates** in the Safe Z setup dialog.
+
+```sh
+openpnp controller-rebase-rotation path/to/machine.xml --driver DRIVER_ID \
+  --confirm-prepared
+```
+
 Use `configure-controller` to save a machine XML copy with a different endpoint.
 Keep the copy in the configuration folder so associated files remain available.
 
