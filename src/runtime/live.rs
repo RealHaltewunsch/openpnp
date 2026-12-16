@@ -171,6 +171,8 @@ pub fn execute_live_job(
                         .context("missing preflighted strip camera")?;
                     while let Some(observation) = vision.next_observation(*pocket)? {
                         let xy = camera.target_raw_xy(observation);
+                        ensure!(!cancelled(), "job cancelled before camera clearance check");
+                        camera.verify_clearance(&mut controller, xy)?;
                         let (moves, expected_raw_xy) = plan.camera_xy(&mut motion, nozzle, xy)?;
                         for action in &moves {
                             ensure!(!cancelled(), "job cancelled before camera motion");

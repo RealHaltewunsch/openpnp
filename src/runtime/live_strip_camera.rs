@@ -117,6 +117,17 @@ impl LiveStripCamera {
         ]
     }
 
+    pub(super) fn verify_clearance(
+        &self,
+        controller: &mut ConnectedController,
+        target: [f64; 2],
+    ) -> Result<()> {
+        let report = controller.read_position()?;
+        self.kinematics
+            .checked_xy_at_safe_z(&self.driver_id, &report, target[0], target[1])?;
+        Ok(())
+    }
+
     pub(super) fn capture_at(
         &self,
         controller: &mut ConnectedController,
