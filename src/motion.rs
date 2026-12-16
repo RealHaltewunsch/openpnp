@@ -89,6 +89,7 @@ enum AxisKind {
         low: Option<f64>,
         high: Option<f64>,
         limit_rotation: bool,
+        home: Option<f64>,
         safe_low: Option<f64>,
         safe_high: Option<f64>,
     },
@@ -196,12 +197,73 @@ impl Kinematics {
             .get(nozzle_id)
             .with_context(|| format!("unknown nozzle {nozzle_id:?}"))?;
         match mount.rotation_mode.as_str() {
-            "AbsolutePartAngle" => Ok(false),
+            "AbsolutePartAngle" | "MinimalRotation" => Ok(false),
             "PlacementAngle" | "LimitedArticulation" => Ok(true),
             mode => bail!(
                 "unsupported nozzle rotation mode {mode:?} for {nozzle_id} in offline motion preview"
             ),
         }
+    }
+
+    pub(crate) fn uses_minimal_rotation(&self, nozzle_id: &str) -> bool {
+        self.nozzles
+            .get(nozzle_id)
+            .is_some_and(|mount| mount.rotation_mode == "MinimalRotation")
+    }
+
+    pub(crate) fn minimal_pick_offset(
+        &self,
+        nozzle_id: &str,
+        pick_deg: f64,
+        raw_positions: &HashMap<String, f64>,
+    ) -> Result<f64> {
+        let mount = &self.nozzles[nozzle_id];
+        let mapped = mount.axes[3]
+            .as_deref()
+            .context("MinimalRotation needs a rotation axis")?;
+        let expression = self.expand(mapped, &mut HashMap::new(), &mut HashSet::new())?;
+        ensure!(
+            expression.terms.len() == 1,
+            "MinimalRotation needs an independent rotation axis"
+        );
+        let (id, factor) = expression.terms.first_key_value().unwrap();
+        let axis = &self.axes[id];
+        ensure!(
+            matches!(axis.axis_type, AxisType::Rotation),
+            "MinimalRotation needs a raw rotation axis"
+        );
+        let raw = match raw_positions.get(id) {
+            Some(raw) => *raw,
+            None => {
+                let home = match &axis.kind {
+                    AxisKind::Controller { home, .. } => *home,
+                    AxisKind::Virtual { home } => Some(*home),
+                    _ => None,
+                }
+                .with_context(|| {
+                    format!(
+                        "MinimalRotation preview needs a configured home-coordinate for axis {id}"
+                    )
+                })?;
+                axis.coordinate(id, home)?.coordinate
+            }
+        };
+        let current =
+            expression.apply_stages(raw * factor + expression.offset) + mount.offsets.rotation_deg;
+        let delta = pick_deg - current;
+        ensure!(
+            delta.is_finite(),
+            "invalid MinimalRotation angle for {nozzle_id}"
+        );
+        // Java angleNorm preserves the sign of exact half turns.
+        let offset = delta % 360.0;
+        Ok(if offset > 180.0 {
+            offset - 360.0
+        } else if offset < -180.0 {
+            offset + 360.0
+        } else {
+            offset
+        })
     }
 
     pub(crate) fn pair_rotation_offsets(
@@ -834,6 +896,9 @@ impl Axis {
                     low,
                     high,
                     limit_rotation: xml::bool_attr(node, "limit-rotation", false)?,
+                    home: xml::child(node, "home-coordinate")
+                        .map(|_| xml::length_mm(node, "home-coordinate"))
+                        .transpose()?,
                     safe_low: enabled_distance(node, "safe-zone-low-enabled", "safe-zone-low")?,
                     safe_high: enabled_distance(node, "safe-zone-high-enabled", "safe-zone-high")?,
                 }

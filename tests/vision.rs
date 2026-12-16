@@ -115,6 +115,50 @@ fn infer_requires_one_source_and_config_for_capture() {
     }
 }
 
+#[test]
+fn measures_the_configured_homing_fiducial_from_a_prepared_frame() {
+    let dir = tempfile::tempdir().unwrap();
+    let machine = dir.path().join("machine.xml");
+    let image = dir.path().join("image.png");
+    std::fs::write(&image, PNG).unwrap();
+    std::fs::write(
+        &machine,
+        r#"<openpnp-machine><machine><heads>
+            <head id="H1" visual-homing-method="ResetToFiducialLocation">
+                <cameras><camera id="C1"><units-per-pixel units="Millimeters" x="0.1" y="0.2"/></camera></cameras>
+                <homing-fiducial-location units="Millimeters" x="12" y="15"/>
+            </head>
+        </heads></machine></openpnp-machine>"#,
+    )
+    .unwrap();
+    let (_, port, server) = mock_vision_service(
+        200,
+        r#"{"task":"homing","status":"DETECTED","confidence":0.95,"model_version":"mock-1","visibility":0.95,"center_px":[170,125]}"#,
+    );
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_openpnp"))
+        .args(["vision", "--port", &port.to_string(), "homing-measurement"])
+        .arg(&image)
+        .arg("--machine")
+        .arg(&machine)
+        .args(["--camera-x-mm", "10", "--camera-y-mm", "17"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["camera_id"], "C1");
+    assert_eq!(report["nominal_xy_mm"], serde_json::json!([12.0, 15.0]));
+    assert_eq!(report["measured_xy_mm"], serde_json::json!([11.0, 16.0]));
+    assert_eq!(
+        report["coordinate_shift_mm"],
+        serde_json::json!([1.0, -1.0])
+    );
+    assert_eq!(server.join().unwrap()["task"], "homing");
+}
+
 #[cfg(unix)]
 #[test]
 fn infer_captures_and_calibrates_one_transformed_frame() {

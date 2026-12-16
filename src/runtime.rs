@@ -164,6 +164,16 @@ impl JobRun {
         let plan = simulate(job, &machine)?;
         let path = directory.join("machine.xml");
         let kinematics = Kinematics::load(&path)?;
+        if live {
+            for operation in &plan.operations {
+                if let Operation::Pick { nozzle_id, .. } = operation {
+                    ensure!(
+                        !kinematics.uses_minimal_rotation(nozzle_id),
+                        "live MinimalRotation for nozzle {nozzle_id} requires measured rotational state"
+                    );
+                }
+            }
+        }
         let gcode = GcodeConfiguration::load(&path)?;
         let mut routes = preview_routes(
             &plan,

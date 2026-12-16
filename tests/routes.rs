@@ -924,26 +924,89 @@ fn limited_articulation_distributes_remaining_tolerance_inside_soft_limits() {
     assert!(format!("{error:#}").contains("LimitedArticulation nozzle N1 cannot reach"));
 }
 
+fn minimal_rotation_machine(xml: &str, home: f64) -> String {
+    let doc = roxmltree::Document::parse(xml).unwrap();
+    let rotation = doc
+        .descendants()
+        .find(|node| node.attribute("name") == Some("RotationN1"))
+        .unwrap()
+        .range();
+    let mut machine = xml.to_owned();
+    machine.replace_range(
+        rotation.clone(),
+        &xml[rotation].replace(
+            r#"<home-coordinate value="0.0""#,
+            &format!(r#"<home-coordinate value="{home}""#),
+        ),
+    );
+    machine.replace(r#"id="N1""#, r#"id="N1" rotation-mode="MinimalRotation""#)
+}
+
+#[test]
+fn minimal_rotation_starts_at_home_and_carries_actual_place_angle_to_next_feed() {
+    use openpnp::runtime::PreviewEvent;
+
+    let (directory, job, xml) = rotation_fixture();
+    let machine = minimal_rotation_machine(&xml, 20.0);
+    fs::write(directory.path().join("machine.xml"), machine).unwrap();
+    let run = JobRun::preview(&job, directory.path(), 600.0, ALL_OUTPUTS).unwrap();
+    let routes: Vec<_> = (0..run.operations().len())
+        .filter_map(|index| run.route(index))
+        .collect();
+    for (pair, [pick, place]) in routes.chunks_exact(2).zip([[20.0, 72.5], [72.5, 155.0]]) {
+        let feed = run.step_preview(pair[0].operation_index - 1).unwrap();
+        let feed_approach = feed
+            .events()
+            .find_map(|event| match event {
+                PreviewEvent::Approach(point) => Some(point),
+                _ => None,
+            })
+            .unwrap();
+        assert_gcode_angle(feed_approach, pick);
+        assert_gcode_angle(&pair[0].contact, pick);
+        assert_gcode_angle(&pair[1].contact, place);
+        assert_gcode_angle(&pair[1].retract, place);
+        assert_angle(pair[0].contact.nozzle_pose.rotation_deg, 37.5);
+    }
+}
+
+#[test]
+fn minimal_rotation_preserves_the_sign_of_exact_half_turns() {
+    let (directory, mut job, xml) = rotation_fixture();
+    job.placements.truncate(1);
+    for home in [-142.5, 217.5] {
+        fs::write(
+            directory.path().join("machine.xml"),
+            minimal_rotation_machine(&xml, home),
+        )
+        .unwrap();
+        let run = JobRun::preview(&job, directory.path(), 600.0, ALL_OUTPUTS).unwrap();
+        let pick = (0..run.operations().len())
+            .find_map(|index| run.route(index))
+            .unwrap();
+        assert_gcode_angle(&pick.contact, home);
+    }
+}
+
 #[test]
 fn preview_rejects_unimplemented_nozzle_rotation_modes() {
     let (directory, job, xml) = pre_feed_fixture();
-    for mode in ["MinimalRotation", "UnknownRotationMode"] {
-        fs::write(
-            directory.path().join("machine.xml"),
-            xml.replace("id=\"N1\"", &format!("id=\"N1\" rotation-mode=\"{mode}\"")),
-        )
-        .unwrap();
-        let error = JobRun::preview(&job, directory.path(), 600.0, PreviewOptions::default())
-            .err()
-            .expect("an unimplemented nozzle rotation mode was accepted");
-        let message = format!("{error:#}");
-        assert!(
-            message.contains("unsupported nozzle rotation mode"),
-            "{message}"
-        );
-        assert!(message.contains(mode), "{message}");
-        assert!(message.contains("N1"), "{message}");
-    }
+    let mode = "UnknownRotationMode";
+    fs::write(
+        directory.path().join("machine.xml"),
+        xml.replace("id=\"N1\"", &format!("id=\"N1\" rotation-mode=\"{mode}\"")),
+    )
+    .unwrap();
+    let error = JobRun::preview(&job, directory.path(), 600.0, PreviewOptions::default())
+        .err()
+        .expect("an unimplemented nozzle rotation mode was accepted");
+    let message = format!("{error:#}");
+    assert!(
+        message.contains("unsupported nozzle rotation mode"),
+        "{message}"
+    );
+    assert!(message.contains(mode), "{message}");
+    assert!(message.contains("N1"), "{message}");
 }
 
 #[test]

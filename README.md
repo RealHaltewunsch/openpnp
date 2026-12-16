@@ -89,6 +89,9 @@ Add `--motion` to a simulation with configured nozzle axes and Safe Z zones
 to preview approach, contact, and retract waypoints in controller coordinates.
 Supply `--gcode-feed-mm-per-min 600` to include G-code for those waypoints.
 The trace is an offline preview of saved positions and part heights.
+For `MinimalRotation`, the first pick starts from the configured rotary home
+coordinate. Each subsequent pick uses the last planned position of its rotary
+axis. Live execution requires measured rotary state and currently rejects this mode.
 
 To inspect every step and its ordered events in one JSON report, use a job
 and configuration with calibrated part heights and modeled pick positions.
@@ -355,6 +358,17 @@ model status and run a vision task on a saved PNG camera frame:
 cargo run --locked -- vision health
 cargo run --locked -- vision infer vision-service/tests/images/fixture.png --task bottom-vision
 cargo run --locked -- vision infer vision-service/tests/images/fixture.png --task homing
+```
+
+For a machine configured with `ResetToFiducialLocation`, measure the homing
+fiducial in a prepared PNG using the camera's actual XY position at exposure.
+Use `--device` in place of the PNG to capture a frame from the configured head
+camera. The JSON report gives the measured position and the XY coordinate
+shift. Applying the shift to the controller is a separate operation.
+
+```sh
+openpnp vision homing-measurement homing.png --machine path/to/machine.xml \
+  --camera-x-mm 10 --camera-y-mm 15
 ```
 
 These commands use the versioned loopback service on port 8010 by default.

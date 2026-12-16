@@ -430,6 +430,24 @@ enum VisionCommand {
         #[arg(long, value_enum)]
         task: InferenceTask,
     },
+    /// Measure the configured machine homing fiducial without moving the controller.
+    HomingMeasurement {
+        /// Already transformed PNG. Omit when using --device.
+        #[arg(required_unless_present = "device")]
+        image: Option<PathBuf>,
+        #[arg(long, conflicts_with = "image")]
+        device: Option<String>,
+        #[arg(long)]
+        machine: PathBuf,
+        /// Actual camera X coordinate at exposure, in millimeters.
+        #[arg(long, allow_negative_numbers = true)]
+        camera_x_mm: f64,
+        /// Actual camera Y coordinate at exposure, in millimeters.
+        #[arg(long, allow_negative_numbers = true)]
+        camera_y_mm: f64,
+        #[arg(long, allow_negative_numbers = true)]
+        camera_z_mm: Option<f64>,
+    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -671,6 +689,29 @@ fn main() -> Result<()> {
             let stdout = io::stdout().lock();
             match command {
                 VisionCommand::Health => serde_json::to_writer_pretty(stdout, &client.health()?)?,
+                VisionCommand::HomingMeasurement {
+                    image,
+                    device,
+                    machine,
+                    camera_x_mm,
+                    camera_y_mm,
+                    camera_z_mm,
+                } => {
+                    let home = openpnp::camera::homing::VisualHome::load(&machine)?;
+                    let hints = VisionHints::default();
+                    let result = if let Some(path) = image {
+                        let stream = File::open(&path)
+                            .with_context(|| format!("opening {}", path.display()))?;
+                        client.infer(VisionTask::Homing, stream, &hints)?
+                    } else {
+                        let transform = CameraImageTransform::load(&machine, home.camera_id())?;
+                        let device = device.as_deref().context("missing camera device")?;
+                        let frame = openpnp::capture::capture_rgb(device, &transform)?;
+                        client.infer_rgb(VisionTask::Homing, &frame, &hints)?
+                    };
+                    let report = home.measure(&result, [camera_x_mm, camera_y_mm], camera_z_mm)?;
+                    serde_json::to_writer_pretty(stdout, &report)?;
+                }
                 VisionCommand::Infer { input, task } => {
                     let task = match task {
                         InferenceTask::BottomVision => VisionTask::BottomVision,

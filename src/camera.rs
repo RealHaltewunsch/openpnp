@@ -1,6 +1,7 @@
 //! Map coordinates from already transformed OpenPnP camera frames into machine units.
 
 pub mod fiducials;
+pub mod homing;
 
 use std::path::Path;
 

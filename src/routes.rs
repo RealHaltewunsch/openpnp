@@ -56,7 +56,9 @@ pub fn preview_routes(
     gcode: Option<(&GcodeConfiguration, f64)>,
 ) -> Result<Vec<RoutePreview>> {
     let offsets = pair_rotation_offsets(simulation, kinematics)?;
-    simulation
+    let mut raw_rotations = HashMap::new();
+    let mut minimal_offsets = HashMap::new();
+    let routes = simulation
         .operations
         .iter()
         .enumerate()
@@ -97,7 +99,35 @@ pub fn preview_routes(
                     kinematics.traverse_z(nozzle, if placing { height } else { 0.0 })?;
                 let retract_z =
                     kinematics.traverse_z(nozzle, if placing { 0.0 } else { height })?;
-                let rotation_offset_deg = offsets.get(&index).copied().unwrap_or_default();
+                let rotation_offset_deg = if kinematics.uses_minimal_rotation(nozzle) {
+                    if placing {
+                        let (picked_part, offset) =
+                            minimal_offsets.remove(nozzle).with_context(|| {
+                                format!("MinimalRotation nozzle {nozzle} placed without a pick")
+                            })?;
+                        ensure!(
+                            part == picked_part,
+                            "MinimalRotation nozzle {nozzle} part mismatch"
+                        );
+                        offset
+                    } else {
+                        // Modeled automatic feeders with move-before-feed use this
+                        // same pick pose. Their approach installs the chosen C;
+                        // the subsequent Java pick preparation yields the same offset.
+                        let offset = kinematics.minimal_pick_offset(
+                            nozzle,
+                            contact.rotation_deg,
+                            &raw_rotations,
+                        )?;
+                        ensure!(
+                            minimal_offsets.insert(nozzle, (part, offset)).is_none(),
+                            "MinimalRotation nozzle {nozzle} picked again before placing"
+                        );
+                        offset
+                    }
+                } else {
+                    offsets.get(&index).copied().unwrap_or_default()
+                };
                 let mut retract = Pose {
                     z_mm: retract_z,
                     ..contact
@@ -125,7 +155,7 @@ pub fn preview_routes(
                         driver_commands,
                     })
                 };
-                Ok(RoutePreview {
+                let route = RoutePreview {
                     operation_index: index,
                     nozzle_id: nozzle.to_owned(),
                     approach: point(
@@ -140,7 +170,13 @@ pub fn preview_routes(
                     pump: None,
                     retract: point(retract, retract_offset)?,
                     rotation_offset_deg,
-                })
+                };
+                for axis in &route.retract.axes {
+                    if matches!(axis.axis_type, crate::motion::AxisType::Rotation) {
+                        raw_rotations.insert(axis.id.clone(), axis.coordinate);
+                    }
+                }
+                Ok(route)
             };
             preview().with_context(|| {
                 format!(
@@ -149,7 +185,11 @@ pub fn preview_routes(
                 )
             })
         })
-        .collect()
+        .collect::<Result<Vec<_>>>()?;
+    if let Some(nozzle) = minimal_offsets.keys().next() {
+        anyhow::bail!("MinimalRotation nozzle {nozzle} picked without a matching place");
+    }
+    Ok(routes)
 }
 
 fn pair_rotation_offsets(
