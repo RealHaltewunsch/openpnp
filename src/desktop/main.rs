@@ -580,7 +580,7 @@ impl eframe::App for Desktop {
                         }
                         #[cfg(feature = "controller")]
                         if let Some(directory) = &self.config_directory {
-                            if ui.button("Jog at Safe Z…").clicked() {
+                            if ui.button("Machine setup…").clicked() {
                                 ui.close_menu();
                                 self.setup_jog = Some(setup::SetupJog::new(directory.clone()));
                             }

@@ -141,6 +141,7 @@ fn skips_optional_rack_points_with_direction_specific_destination_speeds() {
 #[cfg(feature = "controller")]
 #[test]
 fn rack_motion_needs_explicit_finalization_and_faults_keep_receipt_incomplete() {
+    use openpnp::runtime::{TipChangeConfirmation, inspect_passive_tip_change};
     use std::{
         io::{BufRead, BufReader, Write},
         net::TcpListener,
@@ -246,6 +247,34 @@ fn rack_motion_needs_explicit_finalization_and_faults_keep_receipt_incomplete() 
             !fault
         );
         assert!(dir.path().join(".openpnp-rust-live.lock").exists());
+        assert_eq!(fs::read_to_string(&path).unwrap(), before);
+
+        let other_receipt = dir.path().join("other.jsonl");
+        fs::copy(&receipt, &other_receipt).unwrap();
+        assert!(
+            inspect_passive_tip_change(&path, &other_receipt)
+                .unwrap_err()
+                .to_string()
+                .contains("reservation does not match")
+        );
+        let confirmation = inspect_passive_tip_change(&path, &receipt);
+        if fault {
+            assert!(
+                confirmation
+                    .unwrap_err()
+                    .to_string()
+                    .contains("motion is incomplete")
+            );
+        } else {
+            assert_eq!(
+                confirmation.unwrap(),
+                TipChangeConfirmation {
+                    nozzle_id: "N1".into(),
+                    tip_id: "NT1".into(),
+                    unload: true,
+                }
+            );
+        }
         assert_eq!(fs::read_to_string(&path).unwrap(), before);
 
         let result = Command::new(env!("CARGO_BIN_EXE_openpnp"))

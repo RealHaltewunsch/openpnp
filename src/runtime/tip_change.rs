@@ -436,16 +436,20 @@ mod execution {
     }
 
     /// The caller confirms the physical tip state before invoking this step.
-    pub fn finalize_passive_tip_change(machine: &Path, receipt: &Path) -> Result<()> {
-        let receipt = receipt.canonicalize()?;
-        let machine = machine.canonicalize()?;
-        let configuration = machine_directory(&machine);
-        let lock = configuration.join(".openpnp-rust-live.lock");
+    #[derive(Debug, PartialEq, Eq)]
+    pub struct TipChangeConfirmation {
+        pub nozzle_id: String,
+        pub tip_id: String,
+        pub unload: bool,
+    }
+
+    fn completed_receipt(machine: &Path, receipt: &Path) -> Result<Receipt> {
+        let lock = machine_directory(machine).join(".openpnp-rust-live.lock");
         ensure!(
             fs::read_to_string(&lock)? == format!("{}\n", receipt.display()),
             "machine reservation does not match this tip change receipt"
         );
-        let source = fs::read_to_string(&receipt)?;
+        let source = fs::read_to_string(receipt)?;
         let mut lines = source.lines();
         let data: Receipt =
             serde_json::from_str(lines.next().context("empty tip change receipt")?)?;
@@ -457,6 +461,62 @@ mod execution {
             data.machine == machine,
             "tip change receipt belongs to a different machine"
         );
+        Ok(data)
+    }
+
+    fn saved_nozzle_state(source: &str) -> Result<(String, Option<String>)> {
+        let doc = roxmltree::Document::parse(source).context("parsing receipt machine XML")?;
+        let machine = xml::child(doc.root_element(), "machine").context("missing machine")?;
+        let head = xml::elements(machine, "heads")
+            .next()
+            .context("missing default head")?;
+        let nozzle = xml::elements(head, "nozzles")
+            .next()
+            .context("missing nozzle")?;
+        let nozzle_id = nozzle
+            .attribute("id")
+            .context("missing nozzle ID")?
+            .to_owned();
+        let tip = nozzle
+            .attribute("current-nozzle-tip-id")
+            .filter(|tip| !tip.is_empty())
+            .map(str::to_owned);
+        Ok((nozzle_id, tip))
+    }
+
+    /// Identify the physical state to verify for this machine's completed change.
+    pub fn inspect_passive_tip_change(
+        machine: &Path,
+        receipt: &Path,
+    ) -> Result<TipChangeConfirmation> {
+        let machine = machine.canonicalize()?;
+        let data = completed_receipt(&machine, &receipt.canonicalize()?)?;
+        let current = fs::read_to_string(machine)?;
+        ensure!(
+            current == data.before || current == data.after,
+            "machine XML changed since tip change preparation"
+        );
+        let (before_nozzle, before) = saved_nozzle_state(&data.before)?;
+        let (nozzle_id, after) = saved_nozzle_state(&data.after)?;
+        ensure!(before_nozzle == nozzle_id, "receipt nozzle changed");
+        let (tip_id, unload) = match (before, after) {
+            (Some(tip), None) => (tip, true),
+            (None, Some(tip)) => (tip, false),
+            _ => anyhow::bail!("receipt does not describe a single tip load or unload"),
+        };
+        Ok(TipChangeConfirmation {
+            nozzle_id,
+            tip_id,
+            unload,
+        })
+    }
+
+    pub fn finalize_passive_tip_change(machine: &Path, receipt: &Path) -> Result<()> {
+        let receipt = receipt.canonicalize()?;
+        let machine = machine.canonicalize()?;
+        let configuration = machine_directory(&machine);
+        let lock = configuration.join(".openpnp-rust-live.lock");
+        let data = completed_receipt(&machine, &receipt)?;
         // Claim finalization alongside the receipt while keeping the machine lock.
         let mut claim = receipt.as_os_str().to_owned();
         claim.push(".finalizing");
@@ -489,5 +549,6 @@ mod execution {
 
 #[cfg(feature = "controller")]
 pub use execution::{
-    PassiveTipChangeOptions, execute_passive_tip_change, finalize_passive_tip_change,
+    PassiveTipChangeOptions, TipChangeConfirmation, execute_passive_tip_change,
+    finalize_passive_tip_change, inspect_passive_tip_change,
 };

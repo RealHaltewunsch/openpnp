@@ -148,7 +148,7 @@ their controller Safe Z zones and moves the X and Y axes only. Provide raw
 controller X/Y coordinates and a feed rate. `--home` runs the configured raw
 homing sequence first and verifies the reported X, Y and Z home coordinates.
 Visual fiducial homing is a separate step.
-The Rust desktop exposes the same operation under **Machine → Jog at Safe Z…**.
+The Rust desktop exposes the same operation under **Machine → Machine setup…**.
 
 ```sh
 openpnp controller-jog-xy path/to/machine.xml --driver DRIVER_ID \
@@ -163,7 +163,7 @@ Supply `--approach-feed-mm-per-min` to have the controller move the head camera
 to the configured fiducial at Safe Z and verify the resulting position before capture.
 With an approach feed rate, `--home` can run and verify the raw homing sequence
 first, using the same controller session as the visual correction.
-In the Rust desktop, open **Machine → Jog at Safe Z… → Visual homing** and
+In the Rust desktop, open **Machine → Machine setup… → Visual homing** and
 select the head camera device and correction limit before applying the shift.
 
 ```sh
@@ -209,6 +209,8 @@ physical tip and rack afterward, then use `finalize-tip-change` to save the
 mounted-tip state. The motion receipt keeps the controller reserved until
 finalization. If the motion fails, inspect the machine and reconcile the
 physical tip state before clearing the retained reservation.
+In the desktop, open **Machine → Machine setup… → Passive tip change** to run
+the operation or open a receipt and confirm the physical tip state.
 
 ```sh
 openpnp controller-tip-change path/to/machine.xml --driver DRIVER_ID \

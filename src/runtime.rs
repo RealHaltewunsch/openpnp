@@ -31,7 +31,8 @@ pub use setup::{
 };
 #[cfg(feature = "controller")]
 pub use tip_change::{
-    PassiveTipChangeOptions, execute_passive_tip_change, finalize_passive_tip_change,
+    PassiveTipChangeOptions, TipChangeConfirmation, execute_passive_tip_change,
+    finalize_passive_tip_change, inspect_passive_tip_change,
 };
 pub use tip_change::{TipChangePoint, preview_tip_change};
 
