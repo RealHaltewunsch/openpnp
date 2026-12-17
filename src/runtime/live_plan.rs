@@ -1922,7 +1922,7 @@ mod tests {
     fn disabled_auto_feed_keeps_pick_approach_and_post_pick_action() {
         let (config, job) = fixture(&MACHINE.replace(
             r#"ReferenceTubeFeeder" id="F""#,
-            r#"ReferenceAutoFeeder" id="F" feed-options="Disable" move-before-feed="true" actuator-name="Advance" actuator-value="1" post-pick-actuator-name="Reset" post-pick-actuator-value="1""#,
+            r#"ReferenceAutoFeeder" id="F" feed-options="Disable" move-before-feed="true" post-pick-actuator-name="Reset" post-pick-actuator-value="1""#,
         ));
         let steps = LivePlan::prepare(&job, config.path(), "D", 120.0)
             .unwrap()

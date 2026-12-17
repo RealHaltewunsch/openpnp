@@ -24,11 +24,10 @@ pub(super) enum Action {
 }
 
 struct Feeder {
-    feed: BooleanActuation,
+    feed: Option<BooleanActuation>,
     move_before_feed: Option<Pose>,
     post_pick: Option<BooleanActuation>,
     skip_next: bool,
-    disabled: bool,
 }
 
 impl Feeder {
@@ -38,6 +37,11 @@ impl Feeder {
         head: Element<'_, '_>,
         gcode: &GcodeConfiguration,
     ) -> Result<Self> {
+        let mode = node.attribute("feed-options").unwrap_or("Normal");
+        ensure!(
+            matches!(mode, "Normal" | "Disable" | "SkipNext"),
+            "unsupported feed option {mode}"
+        );
         let move_before_feed = if xml::bool_attr(node, "move-before-feed", false)? {
             let location =
                 xml::child(node, "location").context("move-before-feed needs a location")?;
@@ -90,7 +94,9 @@ impl Feeder {
             let [off_action, on_action] = boolean_actuator(owner, name, gcode)?;
             Ok(if on { on_action } else { off_action })
         };
-        let feed = resolve("actuator-name", "actuator-value")?;
+        let feed = (mode != "Disable")
+            .then(|| resolve("actuator-name", "actuator-value"))
+            .transpose()?;
         let post_pick = if node
             .attribute("post-pick-actuator-name")
             .is_some_and(|s| !s.trim().is_empty())
@@ -106,17 +112,11 @@ impl Feeder {
             );
             None
         };
-        let mode = node.attribute("feed-options").unwrap_or("Normal");
-        ensure!(
-            matches!(mode, "Normal" | "Disable" | "SkipNext"),
-            "unsupported feed option {mode}"
-        );
         Ok(Self {
             feed,
             move_before_feed,
             post_pick,
             skip_next: mode == "SkipNext",
-            disabled: mode == "Disable",
         })
     }
 }
@@ -221,9 +221,11 @@ pub(super) fn plan(
                 id == feeder_id,
                 "auto-feeder {feeder_id} followed by pick from {id}"
             );
-            let action = if feeder.disabled || std::mem::take(&mut feeder.skip_next) {
-                Action::Skip
-            } else {
+            let action = if let Some(command) = feeder
+                .feed
+                .as_ref()
+                .filter(|_| !std::mem::take(&mut feeder.skip_next))
+            {
                 let approach_index = feeder
                     .move_before_feed
                     .map(|location| {
@@ -232,9 +234,11 @@ pub(super) fn plan(
                     .transpose()
                     .with_context(|| format!("auto-feeder {feeder_id}"))?;
                 Action::Feed {
-                    command: feeder.feed.clone(),
+                    command: command.clone(),
                     approach_index,
                 }
+            } else {
+                Action::Skip
             };
             actions.insert(index, action);
             // ReferencePnpJobProcessor calls postPick after retract even when feed was skipped.
