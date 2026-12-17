@@ -59,6 +59,37 @@ impl TrayCursors {
         self.ensure_unchanged()?;
         let updated = update_cursor(&self.source, feeder_id, pocket, observed)
             .with_context(|| format!("recording confirmed pick from feeder {feeder_id}"))?;
+        self.persist_xml(updated)
+    }
+
+    /// Keep a disabled feeder disabled and consume a preloaded part once its pick is confirmed.
+    pub(super) fn confirm_skipped_auto_pick(&mut self, feeder_id: &str) -> Result<()> {
+        self.ensure_unchanged()?;
+        let doc = Document::parse(&self.source).context("parsing machine XML")?;
+        let machine =
+            xml::child(doc.root_element(), "machine").context("missing machine definition")?;
+        let feeder = super::actuator::unique(machine, "feeders", "id", feeder_id)?;
+        ensure!(
+            feeder.attribute("class")
+                == Some("org.openpnp.machine.reference.feeder.ReferenceAutoFeeder"),
+            "skip confirmation requires a reference auto-feeder"
+        );
+        let option = feeder
+            .attribute_node("feed-options")
+            .context("missing auto-feeder mode")?;
+        if option.value() == "Disable" {
+            return Ok(());
+        }
+        ensure!(
+            option.value() == "SkipNext",
+            "expected a pending SkipNext for feeder {feeder_id}"
+        );
+        let mut updated = self.source.clone();
+        updated.replace_range(option.range_value(), "Normal");
+        self.persist_xml(updated)
+    }
+
+    fn persist_xml(&mut self, updated: String) -> Result<()> {
         let directory = self.target.parent().context("missing machine directory")?;
         let mut temp = tempfile::Builder::new()
             .prefix(".openpnp-machine-")

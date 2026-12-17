@@ -140,7 +140,7 @@ fn run(source: &Path, output: &Path) -> Output {
 }
 
 fn firmware(listener: TcpListener, fail_second_retract: bool) -> Vec<String> {
-    firmware_with_position(listener, fail_second_retract, None, None, false)
+    firmware_with_position(listener, fail_second_retract, None, None, false, false)
 }
 
 fn firmware_with_position(
@@ -149,6 +149,7 @@ fn firmware_with_position(
     camera_report_error: Option<i32>,
     initial_rotation: Option<f64>,
     wrong_retract_report: bool,
+    fail_first_pick: bool,
 ) -> Vec<String> {
     listener.set_nonblocking(true).unwrap();
     let deadline = Instant::now() + Duration::from_secs(8);
@@ -204,6 +205,10 @@ fn firmware_with_position(
             "M42 P3 S1" if initial_rotation.is_some() => {
                 c += 5.0;
                 "ok\n"
+            }
+            "M42 P1 S1" if fail_first_pick && z == -3.0 => {
+                failed = true;
+                "error: pick interlock\n"
             }
             "M42 P1 S1" => {
                 if z == -3.0 {
@@ -281,8 +286,9 @@ fn live_minimal_rotation_uses_loopback_reports_before_each_pick() {
         );
     fs::write(machine, xml).unwrap();
     let output = directory.path().join("minimal-placed.job.xml");
-    let peer =
-        thread::spawn(move || firmware_with_position(listener, false, None, Some(720.0), false));
+    let peer = thread::spawn(move || {
+        firmware_with_position(listener, false, None, Some(720.0), false, false)
+    });
     let result = run(&source, &output);
     assert!(
         result.status.success(),
@@ -310,6 +316,76 @@ fn live_minimal_rotation_uses_loopback_reports_before_each_pick() {
 }
 
 #[test]
+fn live_auto_feeder_skip_next_is_consumed_only_after_confirmed_pick() {
+    for fail_pick in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let source = fixture_with_feeder(
+            directory.path(),
+            listener.local_addr().unwrap().port(),
+            r#"<feeder class="org.openpnp.machine.reference.feeder.ReferenceAutoFeeder" id="F"
+                enabled="true" part-id="P" feed-options="SkipNext" actuator-name="Advance" actuator-value="1">
+                <location units="Millimeters" x="30" y="35" z="-3" rotation="37.5"/>
+            </feeder>"#,
+        );
+        let machine = directory.path().join("machine.xml");
+        let before = fs::read_to_string(&machine)
+            .unwrap()
+            .replace(
+                "</actuators>",
+                r#"<actuator class="org.openpnp.machine.reference.ReferenceActuator"
+                id="A" name="Advance" driver-id="D" value-type="Boolean"/></actuators>"#,
+            )
+            .replace(
+                "</driver>",
+                r#"<command type="ACTUATE_BOOLEAN_COMMAND" head-mountable-id="A">
+                <text>{True:M42 P3 S1}{False:M42 P3 S0}</text></command></driver>"#,
+            );
+        fs::write(&machine, &before).unwrap();
+        let output = directory.path().join("skip-placed.job.xml");
+        let peer = thread::spawn(move || {
+            firmware_with_position(listener, false, None, Some(0.0), false, fail_pick)
+        });
+        let result = run(&source, &output);
+        let trace = peer.join().unwrap();
+        let after = fs::read_to_string(&machine).unwrap();
+        let advances: Vec<_> = trace
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| line.as_str() == "M42 P3 S1")
+            .collect();
+        if fail_pick {
+            assert!(!result.status.success());
+            assert!(String::from_utf8_lossy(&result.stderr).contains("pick interlock"));
+            assert!(advances.is_empty());
+            assert_eq!(after, before);
+            assert!(!output.exists());
+        } else {
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            assert_eq!(
+                after,
+                before.replace(r#"feed-options="SkipNext""#, r#"feed-options="Normal""#)
+            );
+            assert_eq!(advances.len(), 1);
+            let first_pick = trace
+                .iter()
+                .position(|line| line.split_whitespace().any(|word| word == "Z-3.0000"))
+                .unwrap();
+            let second_pick = trace
+                .iter()
+                .rposition(|line| line.split_whitespace().any(|word| word == "Z-3.0000"))
+                .unwrap();
+            assert!(first_pick < advances[0].0 && advances[0].0 < second_pick);
+            assert_eq!(load_job(&output).unwrap().pending().count(), 0);
+        }
+    }
+}
+
+#[test]
 fn live_async_driver_requires_reported_retract_before_confirming_placement() {
     for wrong_retract in [false, true] {
         let directory = tempfile::tempdir().unwrap();
@@ -322,7 +398,7 @@ fn live_async_driver_requires_reported_retract_before_confirming_placement() {
         fs::write(machine, xml).unwrap();
         let output = directory.path().join("async-placed.job.xml");
         let peer = thread::spawn(move || {
-            firmware_with_position(listener, false, Some(0), None, wrong_retract)
+            firmware_with_position(listener, false, Some(0), None, wrong_retract, false)
         });
         let result = run(&source, &output);
         let trace = peer.join().unwrap();
@@ -762,7 +838,7 @@ fn live_strip_camera_checks_position_and_image_before_pick() {
         let marker = dir.join("captured");
         let output = dir.join("confirmed.job.xml");
         let peer = thread::spawn(move || {
-            firmware_with_position(listener, false, Some(report_error), None, false)
+            firmware_with_position(listener, false, Some(report_error), None, false, false)
         });
         let device = if cfg!(target_os = "linux") {
             "/dev/video0"
@@ -937,8 +1013,9 @@ fn live_bottom_camera_corrects_placement_and_stops_on_inference_failure() {
             write!(peer, "HTTP/1.1 {status} Test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
         });
 
-        let controller_thread =
-            thread::spawn(move || firmware_with_position(controller, false, Some(0), None, false));
+        let controller_thread = thread::spawn(move || {
+            firmware_with_position(controller, false, Some(0), None, false, false)
+        });
         let output = dir.join("confirmed.job.xml");
         let device = if cfg!(target_os = "linux") {
             "/dev/video0"

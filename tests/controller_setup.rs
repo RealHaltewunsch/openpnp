@@ -297,13 +297,16 @@ fn visual_home(approach: bool, raw_home: bool) {
             "id=\"H\">",
             r#"id="H" visual-homing-method="ResetToFiducialLocation">
         <homing-fiducial-location units="Millimeters" x="1" y="2"/>
-        <cameras><camera id="C1" axis-X-id="x" axis-Y-id="y" settle-time-ms="0">
+        <actuators><actuator class="org.openpnp.machine.reference.ReferenceActuator" id="LIGHT" name="Top" driver-id="D" value-type="Boolean"/></actuators>
+        <cameras><camera id="C1" light-actuator-id="LIGHT" after-capture-light-off="true" axis-X-id="x" axis-Y-id="y" settle-time-ms="0">
             <units-per-pixel units="Millimeters" x="0.1" y="0.2"/>
         </camera></cameras>"#,
         )
         .replace(
             "</driver>",
-            r#"<command type="SET_GLOBAL_OFFSETS_COMMAND">
+            r#"<command type="ACTUATE_BOOLEAN_COMMAND" head-mountable-id="LIGHT">
+        <text><![CDATA[{True:M150 S1 P192 R255 U255 B192}{False:M150 S1 P0}]]></text>
+    </command><command type="SET_GLOBAL_OFFSETS_COMMAND">
         <text>G92 {X:X%.4f} {Y:Y%.4f} {Z:Z%.4f} {C:C%.4f}</text>
     </command></driver>"#,
         );
@@ -376,6 +379,8 @@ fn visual_home(approach: bool, raw_home: bool) {
             (before, "G92 X0.0000 Y3.0000", "ok\nX:0 Y:3 Z:1.5 C:12\n")
         };
         for (request, response) in [
+            ("M150 S1 P192 R255 U255 B192", "ok\n"),
+            ("M150 S1 P0", "ok\n"),
             ("M400", "ok\n"),
             ("M114", position),
             (rebase, "ok\n"),

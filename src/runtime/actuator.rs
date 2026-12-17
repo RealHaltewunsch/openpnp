@@ -30,6 +30,15 @@ pub(super) fn boolean_actuator(
     gcode: &GcodeConfiguration,
 ) -> Result<[BooleanActuation; 2]> {
     let actuator = unique(owner, "actuators", "name", name)?;
+    boolean_actuator_node(owner, actuator, gcode)
+}
+
+pub(super) fn boolean_actuator_node(
+    owner: Element<'_, '_>,
+    actuator: Element<'_, '_>,
+    gcode: &GcodeConfiguration,
+) -> Result<[BooleanActuation; 2]> {
+    let name = xml::required(actuator, "name")?;
     let id = xml::required(actuator, "id")?;
     // G-code templates address actuators by ID without a head qualifier.
     let machine =

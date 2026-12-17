@@ -201,7 +201,8 @@ impl LivePlan {
                 let mode = feeder.attribute("feed-options").unwrap_or("Normal");
                 ensure!(
                     mode == "Normal"
-                        || (mode == "Disable" && feeder.attribute("class") == Some(AUTO_FEEDER)),
+                        || (matches!(mode, "Disable" | "SkipNext")
+                            && feeder.attribute("class") == Some(AUTO_FEEDER)),
                     "feeder {feeder_id} needs unsupported mutable feed state"
                 );
                 let location = xml::child(feeder, "location")
@@ -621,8 +622,8 @@ impl LivePlan {
                     );
                     actions.push(LiveAction::Actuate(action.clone()));
                 }
-                // Preflight accepts SkipFeed only for an auto-feeder whose
-                // configured Disable state does not advance feed state.
+                // Only fixed auto-feeders may skip. The executor consumes a
+                // one-shot SkipNext after it confirms the corresponding pick.
                 PreviewEvent::SkipFeed => {}
             }
         }

@@ -839,12 +839,20 @@ impl ConnectedController {
 
     /// Confirm every command in a configured Boolean output transition, then dwell.
     pub fn execute_boolean(&mut self, action: &BooleanActuation) -> Result<()> {
+        self.execute_output(action, false)
+    }
+
+    pub(crate) fn execute_camera_light(&mut self, action: &BooleanActuation) -> Result<()> {
+        self.execute_output(action, true)
+    }
+
+    fn execute_output(&mut self, action: &BooleanActuation, camera_light: bool) -> Result<()> {
         let result = (|| {
             ensure!(
                 self.live_started,
                 "begin live controller mode before actuation"
             );
-            validate_live_boolean(action, &self.driver_id)?;
+            validate_boolean_output(action, &self.driver_id, camera_light)?;
             self.session.transport_mut().started = Instant::now();
             for command in &action.commands {
                 self.session.send(live_command_code(command)?)?;
@@ -1303,6 +1311,18 @@ fn verify_axis_words(
 
 /// Preflight the supported non-motion Boolean output commands.
 pub(crate) fn validate_live_boolean(action: &BooleanActuation, driver_id: &str) -> Result<()> {
+    validate_boolean_output(action, driver_id, false)
+}
+
+pub(crate) fn validate_camera_light(action: &BooleanActuation, driver_id: &str) -> Result<()> {
+    validate_boolean_output(action, driver_id, true)
+}
+
+fn validate_boolean_output(
+    action: &BooleanActuation,
+    driver_id: &str,
+    camera_light: bool,
+) -> Result<()> {
     ensure!(
         action.driver_id == driver_id,
         "actuator {} belongs to driver {}, not {driver_id}",
@@ -1319,6 +1339,17 @@ pub(crate) fn validate_live_boolean(action: &BooleanActuation, driver_id: &str) 
         let valid = match opcode {
             ('M', 8 | 9) => words.is_empty(),
             ('M', 42) => words.len() == 2 && words.contains_key(&'P') && words.contains_key(&'S'),
+            ('M', 150) if camera_light => {
+                !words.is_empty()
+                    && words.iter().all(|(letter, value)| {
+                        value.fract() == 0.0
+                            && match letter {
+                                'S' => (0.0..=1.0).contains(value),
+                                'P' | 'R' | 'U' | 'B' | 'W' => (0.0..=255.0).contains(value),
+                                _ => false,
+                            }
+                    })
+            }
             ('M', 106) => words.keys().all(|letter| matches!(letter, 'P' | 'S')),
             ('M', 107) => words.keys().all(|letter| *letter == 'P'),
             _ => false,
@@ -1602,6 +1633,29 @@ impl Write for DeadlineTransport {
             Wire::Tcp(socket) => socket.flush(),
             // Write completion is timed by the serial transport; do not drain an unresponsive port.
             Wire::Serial(_) => Ok(()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod illumination_tests {
+    use super::*;
+
+    #[test]
+    fn rgb_output_requires_camera_context_and_valid_parameters() {
+        let mut action = BooleanActuation {
+            actuator_id: "camera-light".into(),
+            driver_id: "D".into(),
+            commands: vec!["M150 S1 P192 R255 U255 B192".into()],
+            on: true,
+            dwell_ms: 0,
+        };
+        assert!(validate_camera_light(&action, "D").is_ok());
+        assert!(validate_camera_light(&action, "other").is_err());
+        assert!(validate_live_boolean(&action, "D").is_err());
+        for command in ["M150 S1 P256", "M150 S2 P0", "M150 S1 P192 G28"] {
+            action.commands[0] = command.into();
+            assert!(validate_camera_light(&action, "D").is_err());
         }
     }
 }

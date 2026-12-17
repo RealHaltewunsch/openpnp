@@ -9,9 +9,13 @@ use crate::{
     camera::homing::{HomeMeasurement, VisualHome},
     camera_image::CameraImageTransform,
     capture::capture_rgb,
-    controller::{ConnectedController, ControllerQuery, PositionReport, validate_live_move_axes},
+    controller::{
+        ConnectedController, ControllerQuery, PositionReport, validate_camera_light,
+        validate_live_move_axes,
+    },
     gcode::GcodeConfiguration,
     motion::{AxisCoordinate, AxisUnit, Kinematics},
+    routes::BooleanActuation,
     vision::{VisionClient, VisionHints, VisionTask},
     xml,
 };
@@ -69,9 +73,9 @@ pub fn visual_home_at_safe_z(options: VisualHomeOptions<'_>) -> Result<VisualHom
     );
     let home = VisualHome::load(machine)?;
     let transform = CameraImageTransform::load(machine, home.camera_id())?;
-    let camera = homing_camera_mount(machine, home.camera_id())?;
     let kinematics = Kinematics::load(machine)?;
     let gcode = GcodeConfiguration::load(machine)?;
+    let camera = homing_camera_mount(machine, home.camera_id(), driver_id, &gcode)?;
     let query = ControllerQuery::load(machine, driver_id)?;
     query.validate_live_start()?;
     if raw_home {
@@ -124,8 +128,21 @@ pub fn visual_home_at_safe_z(options: VisualHomeOptions<'_>) -> Result<VisualHom
         (xy[0] - nominal_x).hypot(xy[1] - nominal_y) <= max_correction_mm,
         "position the camera within {max_correction_mm} mm of the configured homing fiducial"
     );
+    if let Some(on) = &camera.light_on {
+        reservation.retain = true;
+        controller.execute_camera_light(on)?;
+        reservation.retain = false;
+    }
     std::thread::sleep(camera.settle);
-    let frame = capture_rgb(device, &transform)?;
+    let frame = capture_rgb(device, &transform);
+    if let Some(off) = &camera.light_off {
+        reservation.retain = true;
+        controller
+            .execute_camera_light(off)
+            .context("switching off the homing camera light")?;
+        reservation.retain = false;
+    }
+    let frame = frame?;
     let detection = vision.infer_rgb(VisionTask::Homing, &frame, &VisionHints::default())?;
     let measurement = home.measure(&detection, xy, Some(camera.offset.z_mm))?;
     let [dx, dy] = measurement.coordinate_shift_mm;
@@ -161,9 +178,16 @@ struct HomingCameraMount {
     xy_ids: [String; 2],
     offset: crate::geometry::Pose,
     settle: Duration,
+    light_on: Option<BooleanActuation>,
+    light_off: Option<BooleanActuation>,
 }
 
-fn homing_camera_mount(machine: &Path, camera_id: &str) -> Result<HomingCameraMount> {
+fn homing_camera_mount(
+    machine: &Path,
+    camera_id: &str,
+    driver_id: &str,
+    gcode: &GcodeConfiguration,
+) -> Result<HomingCameraMount> {
     xml::read(machine, "openpnp-machine", |root| {
         let machine = xml::child(root, "machine").context("missing machine")?;
         let head = xml::elements(machine, "heads")
@@ -201,10 +225,38 @@ fn homing_camera_mount(machine: &Path, camera_id: &str) -> Result<HomingCameraMo
                     .context("invalid homing camera settle timeout")?,
             )
         };
+        let before = xml::bool_attr(camera, "before-capture-light-on", true)?;
+        let after = xml::bool_attr(camera, "after-capture-light-off", false)?;
+        let mut light_on = None;
+        let mut light_off = None;
+        if let Some(id) = camera
+            .attribute("light-actuator-id")
+            .filter(|id| !id.is_empty() && (before || after))
+        {
+            let (owner, actuator) = std::iter::once(machine)
+                .chain(xml::elements(machine, "heads"))
+                .find_map(|owner| {
+                    xml::elements(owner, "actuators")
+                        .find(|actuator| actuator.attribute("id") == Some(id))
+                        .map(|actuator| (owner, actuator))
+                })
+                .with_context(|| format!("missing homing camera light actuator {id}"))?;
+            let [off, on] = super::actuator::boolean_actuator_node(owner, actuator, gcode)?;
+            if before {
+                validate_camera_light(&on, driver_id)?;
+                light_on = Some(on);
+            }
+            if after {
+                validate_camera_light(&off, driver_id)?;
+                light_off = Some(off);
+            }
+        }
         Ok(HomingCameraMount {
             xy_ids,
             offset,
             settle: Duration::from_millis(settle),
+            light_on,
+            light_off,
         })
     })
 }

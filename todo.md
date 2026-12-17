@@ -18,6 +18,8 @@ Funktionsumfang als auch die Prüfung. Sie misst keinen Anteil an Quellcode.
 | Installer, CI und Release | 15 | 0 | 9 | Der Branch enthält Rust-Pakete und Rust-Release-Schritte. DMG und DEB sind einschließlich Datenerhalt geprüft, RPM auf einem früheren Stand. Aktueller MSI-Lebenszyklus, weitere Architekturen und signierte Release-Auslieferung bleiben offen. |
 | **Gesamt** | **100** | **20** | **53** | **+33 Prozentpunkte seit dem Ausgangsstand** |
 
+- [x] **Einmalig vorgeladenes Teil in Rust aufnehmen.** Der simulierte Live-Job bestätigt `SkipNext`, speichert danach `Normal` und nutzt beim nächsten Pick den Vorschub. Bei einem fehlgeschlagenen Pick bleibt die Konfiguration bytegenau erhalten.
+- [x] **Beleuchtung bei der visuellen Referenzfahrt aus der Maschinenkonfiguration steuern.** Das Steuerungstestdoppel bestätigt die Lichtbefehle vor und nach der Aufnahme gemäß den gespeicherten Einstellungen. Die physische Licht- und Kameraabnahme steht aus.
 - [ ] Einen Bestückungsjob an einer autorisierten Maschine vollständig in Rust abnehmen. Referenzfahrt, Einrichtung, Feeder, Kamera, Aufnahme, Korrektur, Ablage und sichere Fehlerbehandlung prüfen.
 - [ ] Fehlende Feeder-, Düsenwechsel-, Kalibrierungs- und Desktop-Abläufe portieren. Bestehende Maschinen-XMLs und Jobs anhand realer Konfigurationen weiter prüfen.
 - [ ] Windows-MSI mit sichtbarem Start, Upgrade und Deinstallation prüfen. Für macOS und Linux die unterstützten Architekturen sowie den aktuellen RPM-Stand abdecken. Den Wechsel von installierten Java-Versionen auf Rust prüfen und Benutzerdaten bytegenau vergleichen.

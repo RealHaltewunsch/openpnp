@@ -181,6 +181,17 @@ pub fn execute_live_job(
             ) if feeder_id == feed => Some((feeder_id.clone(), nozzle_id.clone(), *pocket)),
             _ => None,
         };
+        let skipped_pick = if let OwnedOperation::Pick { feeder_id, .. } = &operations[index] {
+            index.checked_sub(1)
+                .and_then(|previous| plan.run().step_preview(previous))
+                .filter(|feed| {
+                    matches!(feed.operation, OwnedOperation::Feed { feeder_id: id, .. } if id == feeder_id)
+                        && feed.events().any(|event| matches!(event, super::PreviewEvent::SkipFeed))
+                })
+                .map(|_| feeder_id.clone())
+        } else {
+            None
+        };
         let bottom_part = match &operations[index] {
             OwnedOperation::Place {
                 nozzle_id, part_id, ..
@@ -287,6 +298,9 @@ pub fn execute_live_job(
                     } else {
                         trays.confirm_pick(&feeder_id, pocket)?;
                     }
+                }
+                if let Some(feeder_id) = &skipped_pick {
+                    trays.confirm_skipped_auto_pick(feeder_id)?;
                 }
                 let placement = match operation {
                     OwnedOperation::Place {
