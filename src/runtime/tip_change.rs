@@ -32,6 +32,42 @@ pub fn preview_tip_change(
     unload: bool,
     feed_mm_per_min: f64,
 ) -> Result<Vec<TipChangePoint>> {
+    preview_rack_path(
+        machine_xml,
+        nozzle_id,
+        tip_id,
+        unload,
+        feed_mm_per_min,
+        false,
+    )
+}
+
+/// Preview the rack path using an existing Java slot vision calibration.
+pub fn preview_tip_change_with_saved_vision(
+    machine_xml: &Path,
+    nozzle_id: &str,
+    tip_id: &str,
+    unload: bool,
+    feed_mm_per_min: f64,
+) -> Result<Vec<TipChangePoint>> {
+    preview_rack_path(
+        machine_xml,
+        nozzle_id,
+        tip_id,
+        unload,
+        feed_mm_per_min,
+        true,
+    )
+}
+
+fn preview_rack_path(
+    machine_xml: &Path,
+    nozzle_id: &str,
+    tip_id: &str,
+    unload: bool,
+    feed_mm_per_min: f64,
+    use_saved_vision: bool,
+) -> Result<Vec<TipChangePoint>> {
     ensure!(
         feed_mm_per_min.is_finite() && feed_mm_per_min > 0.0,
         "tip change feed must be finite and positive"
@@ -62,18 +98,51 @@ pub fn preview_tip_change(
             "tip change preview requires a physical ReferenceNozzleTip"
         );
         ensure!(
-            matches!(tip.attribute("vision-calibration"), None | Some("None"))
-                && xml::child(tip, "vision-calibration-offset").is_none()
-                && matches!(
-                    tip.attribute("z-calibration-trigger"),
-                    None | Some("Manual")
-                )
-                && !xml::child(tip, "calibration")
-                    .map(|node| xml::bool_attr(node, "enabled", false))
-                    .transpose()?
-                    .unwrap_or(false),
+            matches!(
+                tip.attribute("z-calibration-trigger"),
+                None | Some("Manual")
+            ) && !xml::child(tip, "calibration")
+                .map(|node| xml::bool_attr(node, "enabled", false))
+                .transpose()?
+                .unwrap_or(false),
             "calibrated nozzle-tip changer paths are unsupported"
         );
+        let vision_mode = tip.attribute("vision-calibration");
+        let has_offset = xml::child(tip, "vision-calibration-offset").is_some();
+        let offset = if use_saved_vision {
+            ensure!(
+                matches!(
+                    vision_mode,
+                    Some(
+                        "FirstLocation"
+                            | "SecondLocation"
+                            | "ThirdLocation"
+                            | "LastLocation"
+                            | "TouchLocation"
+                    )
+                ) && has_offset,
+                "saved vision preview requires an enabled slot calibration and a stored offset"
+            );
+            ensure!(
+                matches!(
+                    tip.attribute("vision-calibration-trigger"),
+                    None | Some("Manual" | "MachineHome")
+                ),
+                "saved vision preview cannot refresh a calibration triggered by a tip change"
+            );
+            let offset = xml::location(tip, "vision-calibration-offset")?;
+            ensure!(
+                offset.z_mm == 0.0 && offset.rotation_deg == 0.0,
+                "saved slot vision offset must contain only XY translation"
+            );
+            offset
+        } else {
+            ensure!(
+                matches!(vision_mode, None | Some("None")) && !has_offset,
+                "calibrated nozzle-tip changer paths are unsupported without offline saved vision preview"
+            );
+            Pose::default()
+        };
         for name in [
             "changer-actuator-post-step-one",
             "changer-actuator-post-step-two",
@@ -93,7 +162,9 @@ pub fn preview_tip_change(
             "changer-mid-location-2",
             "changer-end-location",
         ] {
-            let pose = xml::location(tip, key)?;
+            let mut pose = xml::location(tip, key)?;
+            pose.x_mm += offset.x_mm;
+            pose.y_mm += offset.y_mm;
             let initialized = (pose != Pose::default()).then_some(pose);
             if matches!(key, "changer-start-location" | "changer-end-location") {
                 ensure!(

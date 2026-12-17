@@ -166,7 +166,7 @@ enum Command {
         #[arg(long)]
         gcode_feed_mm_per_min: Option<f64>,
     },
-    /// Preview a saved passive nozzle-tip change at the configured Safe Z.
+    /// Preview a saved nozzle-tip change at the configured Safe Z.
     TipChangePreview {
         machine: PathBuf,
         #[arg(long)]
@@ -177,6 +177,9 @@ enum Command {
         unload: bool,
         #[arg(long)]
         gcode_feed_mm_per_min: f64,
+        /// Apply the saved XY slot vision offset without capturing a new image.
+        #[arg(long)]
+        use_saved_vision_offset: bool,
     },
     /// Execute a passive tip change and record the confirmed motion.
     #[cfg(feature = "controller")]
@@ -854,14 +857,14 @@ fn main() -> Result<()> {
             tip,
             unload,
             gcode_feed_mm_per_min,
+            use_saved_vision_offset,
         } => {
-            let path = openpnp::runtime::preview_tip_change(
-                &machine,
-                &nozzle,
-                &tip,
-                unload,
-                gcode_feed_mm_per_min,
-            )?;
+            let preview = if use_saved_vision_offset {
+                openpnp::runtime::preview_tip_change_with_saved_vision
+            } else {
+                openpnp::runtime::preview_tip_change
+            };
+            let path = preview(&machine, &nozzle, &tip, unload, gcode_feed_mm_per_min)?;
             serde_json::to_writer_pretty(io::stdout().lock(), &path)?;
             println!();
         }

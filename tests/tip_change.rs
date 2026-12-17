@@ -138,6 +138,67 @@ fn skips_optional_rack_points_with_direction_specific_destination_speeds() {
     }
 }
 
+#[test]
+fn offline_saved_slot_offset_is_applied_in_both_directions() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("machine.xml");
+    let calibrated = machine()
+        .replace("id=\"NT1\" name=\"NT1\"", "id=\"NT1\" name=\"NT1\" vision-calibration=\"FirstLocation\"")
+        .replace("<changer-start-location", "<vision-calibration-offset units=\"Inches\" x=\"0.125\" y=\"-0.25\"/><changer-start-location");
+    fs::write(&path, &calibrated).unwrap();
+    assert!(!preview(&path, false).status.success());
+    let saved_preview = |unload| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_openpnp"));
+        command.arg("tip-change-preview").arg(&path).args([
+            "--nozzle",
+            "N1",
+            "--tip",
+            "NT1",
+            "--gcode-feed-mm-per-min",
+            "600",
+            "--use-saved-vision-offset",
+        ]);
+        if unload {
+            command.arg("--unload");
+        }
+        command.output().unwrap()
+    };
+    for (unload, expected_x) in [
+        (false, [10, 10, 11, 12, 13, 13]),
+        (true, [13, 13, 12, 11, 10, 10]),
+    ] {
+        let output = saved_preview(unload);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let points: Vec<Value> = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(points.len(), expected_x.len());
+        for (index, point) in points.iter().enumerate() {
+            let pose = &point["nozzle_pose"];
+            assert!(
+                (pose["x_mm"].as_f64().unwrap() - f64::from(expected_x[index]) - 3.175).abs()
+                    < 1e-8
+            );
+            assert_eq!(pose["y_mm"], -6.35);
+            assert_eq!(pose["rotation_deg"], 0.0);
+        }
+    }
+
+    for (invalid, expected) in [
+        (calibrated.replace("vision-calibration-offset", "unused-offset"), "stored offset"),
+        (calibrated.replace("vision-calibration=\"FirstLocation\"", "vision-calibration=\"FirstLocation\" vision-calibration-trigger=\"NozzleTipChange\""), "cannot refresh"),
+        (calibrated.replace("y=\"-0.25\"", "y=\"-0.25\" z=\"1\""), "only XY translation"),
+    ] {
+        fs::write(&path, invalid).unwrap();
+        let output = saved_preview(false);
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains(expected));
+        assert!(output.stdout.is_empty());
+    }
+}
+
 #[cfg(feature = "controller")]
 #[test]
 fn rack_motion_needs_explicit_finalization_and_faults_keep_receipt_incomplete() {

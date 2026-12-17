@@ -34,7 +34,7 @@ pub use tip_change::{
     PassiveTipChangeOptions, TipChangeConfirmation, execute_passive_tip_change,
     finalize_passive_tip_change, inspect_passive_tip_change,
 };
-pub use tip_change::{TipChangePoint, preview_tip_change};
+pub use tip_change::{TipChangePoint, preview_tip_change, preview_tip_change_with_saved_vision};
 
 use std::{collections::HashMap, path::Path};
 
