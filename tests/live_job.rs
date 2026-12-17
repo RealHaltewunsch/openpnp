@@ -45,7 +45,7 @@ const MACHINE: &str = r#"<openpnp-machine>
     <command type="COMMAND_CONFIRM_REGEX"><text>ok</text></command>
     <command type="COMMAND_ERROR_REGEX"><text>error:.*</text></command>
     <command type="GET_POSITION_COMMAND"><text>M114</text></command>
-    <command type="POSITION_REPORT_REGEX"><text>X:(?&lt;X&gt;\d+) Y:(?&lt;Y&gt;\d+) Z:(?&lt;Z&gt;-?\d+) C:(?&lt;C&gt;-?\d+(?:\.\d+)?)</text></command>
+    <command type="POSITION_REPORT_REGEX"><text>X:(?&lt;X&gt;\d+) Y:(?&lt;Y&gt;\d+) Z:(?&lt;Z&gt;-?\d+(?:\.\d+)?) C:(?&lt;C&gt;-?\d+(?:\.\d+)?)</text></command>
     <command type="MOVE_TO_COMPLETE_COMMAND"><text>M400</text></command>
     <command type="MOVE_TO_COMMAND"><text>G1 {X:X%.4f} {Y:Y%.4f} {Z:Z%.4f} {C:C%.4f} {FeedRate:F%.2f}</text></command>
     <command type="ACTUATE_BOOLEAN_COMMAND" head-mountable-id="V"><text>{True:M42 P1 S1}{False:M42 P1 S0}</text></command>
@@ -140,7 +140,7 @@ fn run(source: &Path, output: &Path) -> Output {
 }
 
 fn firmware(listener: TcpListener, fail_second_retract: bool) -> Vec<String> {
-    firmware_with_position(listener, fail_second_retract, None, None)
+    firmware_with_position(listener, fail_second_retract, None, None, false)
 }
 
 fn firmware_with_position(
@@ -148,6 +148,7 @@ fn firmware_with_position(
     fail_second_retract: bool,
     camera_report_error: Option<i32>,
     initial_rotation: Option<f64>,
+    wrong_retract_report: bool,
 ) -> Vec<String> {
     listener.set_nonblocking(true).unwrap();
     let deadline = Instant::now() + Duration::from_secs(8);
@@ -190,6 +191,11 @@ fn firmware_with_position(
             .or_else(|| initial_rotation.map(|_| 0))
             .map(|error| {
                 let error = if z == 0.0 { f64::from(error) } else { 0.0 };
+                let z = if wrong_retract_report && released == 2 && z == 0.0 {
+                    -0.01
+                } else {
+                    z
+                };
                 format!("ok\nX:{} Y:{y} Z:{z} C:{c}\n", x + error)
             });
         let response = match line {
@@ -275,7 +281,8 @@ fn live_minimal_rotation_uses_loopback_reports_before_each_pick() {
         );
     fs::write(machine, xml).unwrap();
     let output = directory.path().join("minimal-placed.job.xml");
-    let peer = thread::spawn(move || firmware_with_position(listener, false, None, Some(720.0)));
+    let peer =
+        thread::spawn(move || firmware_with_position(listener, false, None, Some(720.0), false));
     let result = run(&source, &output);
     assert!(
         result.status.success(),
@@ -299,6 +306,54 @@ fn live_minimal_rotation_uses_loopback_reports_before_each_pick() {
         .filter(|(_, line)| line.as_str() == "M42 P3 S1")
     {
         assert_eq!(trace[feed + 1], "M114");
+    }
+}
+
+#[test]
+fn live_async_driver_requires_reported_retract_before_confirming_placement() {
+    for wrong_retract in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let source = fixture(directory.path(), listener.local_addr().unwrap().port());
+        let machine = directory.path().join("machine.xml");
+        let xml = fs::read_to_string(&machine)
+            .unwrap()
+            .replace(".driver.GcodeDriver", ".driver.GcodeAsyncDriver");
+        fs::write(machine, xml).unwrap();
+        let output = directory.path().join("async-placed.job.xml");
+        let peer = thread::spawn(move || {
+            firmware_with_position(listener, false, Some(0), None, wrong_retract)
+        });
+        let result = run(&source, &output);
+        let trace = peer.join().unwrap();
+        assert_eq!(
+            trace.last().unwrap(),
+            if wrong_retract { "M114" } else { "M42 P1 S0" }
+        );
+        if wrong_retract {
+            assert!(!result.status.success());
+            assert!(
+                String::from_utf8_lossy(&result.stderr)
+                    .contains("move endpoint axis z reported -0.01, expected 0")
+            );
+            assert!(!output.exists());
+            let journal =
+                fs::read_to_string(directory.path().join("async-placed.job.xml.run.jsonl"))
+                    .unwrap();
+            let confirmed_places = journal
+                .lines()
+                .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                .filter(|record| record["event"] == "confirmed" && record["placement"].is_object())
+                .count();
+            assert_eq!(confirmed_places, 1);
+        } else {
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            assert_eq!(load_job(&output).unwrap().pending().count(), 0);
+        }
     }
 }
 
@@ -707,7 +762,7 @@ fn live_strip_camera_checks_position_and_image_before_pick() {
         let marker = dir.join("captured");
         let output = dir.join("confirmed.job.xml");
         let peer = thread::spawn(move || {
-            firmware_with_position(listener, false, Some(report_error), None)
+            firmware_with_position(listener, false, Some(report_error), None, false)
         });
         let device = if cfg!(target_os = "linux") {
             "/dev/video0"
@@ -883,7 +938,7 @@ fn live_bottom_camera_corrects_placement_and_stops_on_inference_failure() {
         });
 
         let controller_thread =
-            thread::spawn(move || firmware_with_position(controller, false, Some(0), None));
+            thread::spawn(move || firmware_with_position(controller, false, Some(0), None, false));
         let output = dir.join("confirmed.job.xml");
         let device = if cfg!(target_os = "linux") {
             "/dev/video0"

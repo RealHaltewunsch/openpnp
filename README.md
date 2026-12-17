@@ -197,6 +197,9 @@ Home and register the board before running it. Load the configured nozzle tip,
 clear the work area and prepare the feeder. `--measurements` applies a saved
 fiducial measurement CSV. Choose **Job → Run on machine…** for the same
 execution path in the Rust desktop application. The live path supports one
+configured G-code driver. For a `GcodeAsyncDriver`, reported location
+confirmation must be enabled. Rust verifies the reported endpoint after each
+move before dispatching the next action. Supported head layouts include one
 reference nozzle or two opposing reference nozzles sharing a bounded Z axis,
 one millimeter G-code controller, fixed tube, supported Boolean auto-feeders and
 tray feeders or strip feeders, and calibrated absolute

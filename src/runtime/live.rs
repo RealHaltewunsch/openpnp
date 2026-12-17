@@ -14,7 +14,7 @@ use super::{
     RunState,
     bottom_alignment::correct_bottom_place,
     live_bottom_camera::{LiveBottomCamera, max_pick_tolerance},
-    live_plan::{LiveAction, LivePlan},
+    live_plan::{LiveAction, LivePlan, PositionConfirmation},
     live_strip_camera::LiveStripCamera,
     live_tray::TrayCursors,
     live_vacuum::LiveVacuum,
@@ -93,6 +93,7 @@ pub fn execute_live_job(
         })
         .collect::<Vec<_>>();
     let completed_xml = update_placement_xml(&source, &placements)?;
+    let position_confirmation = plan.position_confirmation();
     let vacuum = LiveVacuum::load_all(&machine, plan.nozzle_ids(), options.driver_id)?;
     let mut strip_vision = plan
         .vision_feeders()
@@ -200,7 +201,7 @@ pub fn execute_live_job(
                         let (moves, expected_raw_xy) = plan.camera_xy(&mut motion, nozzle, xy)?;
                         for action in &moves {
                             ensure!(!cancelled(), "job cancelled before camera motion");
-                            dispatch(&mut controller, &vacuum, action)?;
+                            dispatch(&mut controller, &vacuum, action, position_confirmation)?;
                         }
                         let measured = camera.capture_at(
                             &mut controller,
@@ -231,7 +232,7 @@ pub fn execute_live_job(
                 )?;
                 for action in &inspection.approach {
                     ensure!(!cancelled(), "job cancelled before bottom camera motion");
-                    dispatch(&mut controller, &vacuum, action)?;
+                    dispatch(&mut controller, &vacuum, action, position_confirmation)?;
                 }
                 let reported = controller.read_position()?;
                 let measured_nozzle = plan.checked_bottom_pose(
@@ -246,7 +247,7 @@ pub fn execute_live_job(
                         !cancelled(),
                         "job cancelled before bottom camera retraction"
                     );
-                    dispatch(&mut controller, &vacuum, action)?;
+                    dispatch(&mut controller, &vacuum, action, position_confirmation)?;
                 }
                 let (frame, detection) = detection?;
                 let corrected = correct_bottom_place(
@@ -278,7 +279,7 @@ pub fn execute_live_job(
             plan.run_mut().step(|operation| {
                 for action in &actions {
                     ensure!(!cancelled(), "job cancelled between controller actions");
-                    dispatch(&mut controller, &vacuum, action)?;
+                    dispatch(&mut controller, &vacuum, action, position_confirmation)?;
                 }
                 if let Some((feeder_id, _, pocket)) = tray_pick {
                     if corrected_pick.is_some() {
@@ -336,9 +337,47 @@ fn dispatch(
     controller: &mut ConnectedController,
     vacuum: &HashMap<String, LiveVacuum>,
     action: &LiveAction,
+    position_confirmation: Option<PositionConfirmation>,
 ) -> Result<()> {
     match action {
-        LiveAction::Move { movement, .. } => controller.execute_move(movement),
+        LiveAction::Move { movement, axes } => {
+            controller.execute_move(movement)?;
+            if let Some(confirmation) = position_confirmation {
+                let report = controller
+                    .read_position()
+                    .context("confirming live move endpoint")?;
+                for axis in axes {
+                    let mut matches = report
+                        .axes
+                        .iter()
+                        .filter(|reported| reported.axis_id == axis.id);
+                    let actual = matches
+                        .next()
+                        .with_context(|| format!("move report omitted axis {}", axis.id))?;
+                    let is_safe_z = |coordinate| {
+                        confirmation.z_safe_low.is_none_or(|low| coordinate >= low)
+                            && confirmation
+                                .z_safe_high
+                                .is_none_or(|high| coordinate <= high)
+                    };
+                    let preserves_clearance = !matches!(axis.axis_type, crate::motion::AxisType::Z)
+                        || !is_safe_z(axis.coordinate)
+                        || is_safe_z(actual.coordinate);
+                    ensure!(
+                        matches.next().is_none()
+                            && axis.letter.as_deref() == Some(actual.letter.as_str())
+                            && axis.unit == actual.unit
+                            && (axis.coordinate - actual.coordinate).abs() <= 0.02
+                            && preserves_clearance,
+                        "move endpoint axis {} reported {}, expected {}",
+                        axis.id,
+                        actual.coordinate,
+                        axis.coordinate
+                    );
+                }
+            }
+            Ok(())
+        }
         LiveAction::Actuate(action) => controller.execute_boolean(action),
         LiveAction::CheckVacuum { nozzle_id, holding } => {
             let vacuum = vacuum

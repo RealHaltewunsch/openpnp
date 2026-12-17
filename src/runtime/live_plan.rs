@@ -44,12 +44,19 @@ pub struct LivePlan {
     driver_id: String,
     kinematics: Kinematics,
     gcode: GcodeConfiguration,
+    position_confirmation: Option<PositionConfirmation>,
     feed_mm_per_min: f64,
     driver_feed_limit: f64,
     backlash: HashMap<String, DirectionalSneakUp>,
     /// Saved starting pocket and capacity of every feeder that advances pockets.
     pockets: HashMap<String, (u64, u64)>,
     vision_feeders: Vec<String>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct PositionConfirmation {
+    pub z_safe_low: Option<f64>,
+    pub z_safe_high: Option<f64>,
 }
 
 pub(super) struct LiveMotion {
@@ -123,81 +130,112 @@ impl LivePlan {
             })
             .collect::<HashSet<_>>();
 
-        let (nozzle_ids, shared_z, pockets, driver_feed_limit, backlash, vision_feeders) =
-            xml::read(&path, "openpnp-machine", |root| {
-                let machine = xml::child(root, "machine").context("missing machine")?;
-                require_class(machine, "org.openpnp.machine.reference.ReferenceMachine")?;
-                let head = single(machine, "heads")?;
-                require_class(head, "org.openpnp.machine.reference.ReferenceHead")?;
-                let driver = single(machine, "drivers")?;
-                ensure!(
-                    driver.attribute("id") == Some(driver_id),
-                    "live job driver does not match the configured driver"
-                );
-                require_class(driver, "org.openpnp.machine.reference.driver.GcodeDriver")?;
-                ensure!(
-                    matches!(driver.attribute("units"), None | Some("Millimeters")),
-                    "live job driver must use millimeters"
-                );
-                ensure!(
-                    !xml::bool_attr(driver, "supporting-pre-move", false)?,
-                    "driver pre-move commands are unsupported for live jobs"
-                );
-                let (nozzle_ids, shared_z) = checked_nozzles(machine, head, driver_id)?;
-                let configured_driver_feed = xml::number_attr(driver, "max-feed-rate", 0.0)?;
-                ensure!(
-                    configured_driver_feed >= 0.0,
-                    "negative driver max-feed-rate"
-                );
-                let driver_feed_limit = if configured_driver_feed == 0.0 {
-                    f64::INFINITY
-                } else {
-                    configured_driver_feed
-                };
-                let backlash = read_backlash(machine, driver_id)?;
-
-                let mut pockets = HashMap::new();
-                let mut vision_feeders = Vec::new();
-                for feeder_id in &active_feeders {
-                    let feeder = unique(machine, "feeders", "id", feeder_id)?;
+        let (
+            nozzle_ids,
+            shared_z,
+            pockets,
+            driver_feed_limit,
+            backlash,
+            vision_feeders,
+            position_confirmation,
+        ) = xml::read(&path, "openpnp-machine", |root| {
+            let machine = xml::child(root, "machine").context("missing machine")?;
+            require_class(machine, "org.openpnp.machine.reference.ReferenceMachine")?;
+            let head = single(machine, "heads")?;
+            require_class(head, "org.openpnp.machine.reference.ReferenceHead")?;
+            let driver = single(machine, "drivers")?;
+            ensure!(
+                driver.attribute("id") == Some(driver_id),
+                "live job driver does not match the configured driver"
+            );
+            let position_confirmation = match driver.attribute("class") {
+                Some("org.openpnp.machine.reference.driver.GcodeDriver") => None,
+                Some("org.openpnp.machine.reference.driver.GcodeAsyncDriver") => {
                     ensure!(
-                        matches!(feeder.attribute("feed-options"), None | Some("Normal")),
-                        "feeder {feeder_id} needs unsupported mutable feed state"
+                        xml::bool_attr(driver, "reported-location-confirmation", true)?,
+                        "live GcodeAsyncDriver requires reported-location-confirmation"
                     );
-                    let location = xml::child(feeder, "location").with_context(|| {
-                        format!("feeder {feeder_id} has no fixed pick location")
-                    })?;
-                    for axis in ["x", "y", "z"] {
-                        xml::required(location, axis)?;
-                    }
-                    ensure!(
-                        matches!(
-                            feeder.attribute("class"),
-                            Some(AUTO_FEEDER)
-                                | Some(TUBE_FEEDER)
-                                | Some(TRAY_FEEDER)
-                                | Some(ROTATED_TRAY_FEEDER)
-                                | Some(STRIP_FEEDER)
-                        ),
-                        "feeder {feeder_id} requires unsupported live feeder behavior"
-                    );
-                    let definition = crate::feeder::Feeder::parse(feeder, feeder_id)?;
-                    if let Some(range) = definition.live_pockets_with_vision(camera_available)? {
-                        pockets.insert((*feeder_id).to_owned(), range);
-                    }
-                    if definition.requires_live_vision() {
-                        vision_feeders.push((*feeder_id).to_owned());
-                    }
+                    let z = xml::elements(machine, "axes")
+                        .find(|axis| {
+                            axis.attribute("driver-id") == Some(driver_id)
+                                && axis.attribute("type") == Some("Z")
+                        })
+                        .context("missing live controller Z axis")?;
+                    let bound = |flag, key| -> Result<Option<f64>> {
+                        xml::bool_attr(z, flag, false)?
+                            .then(|| xml::length_mm(z, key))
+                            .transpose()
+                    };
+                    Some(PositionConfirmation {
+                        z_safe_low: bound("safe-zone-low-enabled", "safe-zone-low")?,
+                        z_safe_high: bound("safe-zone-high-enabled", "safe-zone-high")?,
+                    })
                 }
-                Ok((
-                    nozzle_ids,
-                    shared_z,
-                    pockets,
-                    driver_feed_limit,
-                    backlash,
-                    vision_feeders,
-                ))
-            })?;
+                class => bail!("unsupported live controller driver {class:?}"),
+            };
+            ensure!(
+                matches!(driver.attribute("units"), None | Some("Millimeters")),
+                "live job driver must use millimeters"
+            );
+            ensure!(
+                !xml::bool_attr(driver, "supporting-pre-move", false)?,
+                "driver pre-move commands are unsupported for live jobs"
+            );
+            let (nozzle_ids, shared_z) = checked_nozzles(machine, head, driver_id)?;
+            let configured_driver_feed = xml::number_attr(driver, "max-feed-rate", 0.0)?;
+            ensure!(
+                configured_driver_feed >= 0.0,
+                "negative driver max-feed-rate"
+            );
+            let driver_feed_limit = if configured_driver_feed == 0.0 {
+                f64::INFINITY
+            } else {
+                configured_driver_feed
+            };
+            let backlash = read_backlash(machine, driver_id)?;
+
+            let mut pockets = HashMap::new();
+            let mut vision_feeders = Vec::new();
+            for feeder_id in &active_feeders {
+                let feeder = unique(machine, "feeders", "id", feeder_id)?;
+                ensure!(
+                    matches!(feeder.attribute("feed-options"), None | Some("Normal")),
+                    "feeder {feeder_id} needs unsupported mutable feed state"
+                );
+                let location = xml::child(feeder, "location")
+                    .with_context(|| format!("feeder {feeder_id} has no fixed pick location"))?;
+                for axis in ["x", "y", "z"] {
+                    xml::required(location, axis)?;
+                }
+                ensure!(
+                    matches!(
+                        feeder.attribute("class"),
+                        Some(AUTO_FEEDER)
+                            | Some(TUBE_FEEDER)
+                            | Some(TRAY_FEEDER)
+                            | Some(ROTATED_TRAY_FEEDER)
+                            | Some(STRIP_FEEDER)
+                    ),
+                    "feeder {feeder_id} requires unsupported live feeder behavior"
+                );
+                let definition = crate::feeder::Feeder::parse(feeder, feeder_id)?;
+                if let Some(range) = definition.live_pockets_with_vision(camera_available)? {
+                    pockets.insert((*feeder_id).to_owned(), range);
+                }
+                if definition.requires_live_vision() {
+                    vision_feeders.push((*feeder_id).to_owned());
+                }
+            }
+            Ok((
+                nozzle_ids,
+                shared_z,
+                pockets,
+                driver_feed_limit,
+                backlash,
+                vision_feeders,
+                position_confirmation,
+            ))
+        })?;
         let plan = Self {
             run,
             nozzle_ids,
@@ -210,6 +248,7 @@ impl LivePlan {
             backlash,
             pockets,
             vision_feeders,
+            position_confirmation,
         };
         // Prove all saved geometry, templates and operation projections without a transport.
         if !plan.is_empty() {
@@ -236,6 +275,10 @@ impl LivePlan {
             }
         }
         Ok(plan)
+    }
+
+    pub(super) fn position_confirmation(&self) -> Option<PositionConfirmation> {
+        self.position_confirmation
     }
 
     pub fn nozzle_ids(&self) -> &[String] {
