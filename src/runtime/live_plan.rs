@@ -198,8 +198,10 @@ impl LivePlan {
             let mut vision_feeders = Vec::new();
             for feeder_id in &active_feeders {
                 let feeder = unique(machine, "feeders", "id", feeder_id)?;
+                let mode = feeder.attribute("feed-options").unwrap_or("Normal");
                 ensure!(
-                    matches!(feeder.attribute("feed-options"), None | Some("Normal")),
+                    mode == "Normal"
+                        || (mode == "Disable" && feeder.attribute("class") == Some(AUTO_FEEDER)),
                     "feeder {feeder_id} needs unsupported mutable feed state"
                 );
                 let location = xml::child(feeder, "location")
@@ -619,7 +621,9 @@ impl LivePlan {
                     );
                     actions.push(LiveAction::Actuate(action.clone()));
                 }
-                PreviewEvent::SkipFeed => bail!("live job cannot skip a configured feed"),
+                // Preflight accepts SkipFeed only for an auto-feeder whose
+                // configured Disable state does not advance feed state.
+                PreviewEvent::SkipFeed => {}
             }
         }
         Ok(actions)
@@ -1912,6 +1916,27 @@ mod tests {
             LiveAction::CheckVacuum { holding: true, .. }
         ));
         assert!(matches!(&pick[5], LiveAction::Actuate(action) if action.actuator_id == "R"));
+    }
+
+    #[test]
+    fn disabled_auto_feed_keeps_pick_approach_and_post_pick_action() {
+        let (config, job) = fixture(&MACHINE.replace(
+            r#"ReferenceTubeFeeder" id="F""#,
+            r#"ReferenceAutoFeeder" id="F" feed-options="Disable" move-before-feed="true" actuator-name="Advance" actuator-value="1" post-pick-actuator-name="Reset" post-pick-actuator-value="1""#,
+        ));
+        let steps = LivePlan::prepare(&job, config.path(), "D", 120.0)
+            .unwrap()
+            .commands(&reported())
+            .unwrap();
+        assert_eq!(steps[0].len(), 2);
+        check_move(&steps[0][0], &[("Z", 0.0)]);
+        check_move(&steps[1][0], &[("C", -52.5), ("X", 30.0), ("Y", 35.0)]);
+        check_move(&steps[1][2], &[("Z", -3.0)]);
+        assert!(
+            matches!(steps[1].last(), Some(LiveAction::Actuate(action)) if action.actuator_id == "R")
+        );
+        assert!(!steps.iter().flatten().any(|action| matches!(action,
+            LiveAction::Actuate(action) if action.actuator_id == "A")));
     }
 
     #[test]
