@@ -23,7 +23,7 @@ pub struct TipChangePoint {
 }
 
 /// Preview the rack path from a nozzle already at Safe Z. This passive subset
-/// requires all four saved waypoints and no rack actuators, vision offsets,
+/// requires saved start and end waypoints and no rack actuators, vision offsets,
 /// automatic Z calibration or tip runout calibration.
 pub fn preview_tip_change(
     machine_xml: &Path,
@@ -93,13 +93,15 @@ pub fn preview_tip_change(
             "changer-mid-location-2",
             "changer-end-location",
         ] {
-            xml::child(tip, key).with_context(|| format!("missing {key} for tip {tip_id}"))?;
             let pose = xml::location(tip, key)?;
-            ensure!(
-                pose != Pose::default(),
-                "uninitialized {key} for tip {tip_id}"
-            );
-            waypoints.push((key, pose));
+            let initialized = (pose != Pose::default()).then_some(pose);
+            if matches!(key, "changer-start-location" | "changer-end-location") {
+                ensure!(
+                    initialized.is_some(),
+                    "missing or uninitialized {key} for tip {tip_id}"
+                );
+            }
+            waypoints.push((key, initialized));
         }
         let mut factors = Vec::new();
         for key in [
@@ -133,8 +135,8 @@ pub fn preview_tip_change(
         waypoints.reverse();
         factors.reverse();
     }
-    let first = waypoints[0].1;
-    let last = waypoints[3].1;
+    let first = waypoints[0].1.context("missing first rack waypoint")?;
+    let last = waypoints[3].1.context("missing last rack waypoint")?;
     ensure!(
         first.z_mm < clearance && last.z_mm < clearance,
         "tip changer entry and exit must be below configured Safe Z"
@@ -190,12 +192,16 @@ pub fn preview_tip_change(
     };
     append("approach-at-safe-z", approach, 1.0, None)?;
     for (index, (name, pose)) in waypoints.into_iter().enumerate() {
-        append(
-            name,
-            pose,
-            index.checked_sub(1).map_or(1.0, |edge| factors[edge]),
-            (index == 0).then_some(approach),
-        )?;
+        if let Some(pose) = pose {
+            // Java selects the rate by the destination even when it skips an
+            // optional intermediate waypoint. Preserve the original index.
+            append(
+                name,
+                pose,
+                index.checked_sub(1).map_or(1.0, |edge| factors[edge]),
+                (index == 0).then_some(approach),
+            )?;
+        }
     }
     append("retract-to-safe-z", retract, 1.0, Some(last))?;
     Ok(points)

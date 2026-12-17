@@ -111,3 +111,29 @@ fn refuses_rack_actuation_and_out_of_bounds_waypoints_before_writing_json() {
         assert!(String::from_utf8_lossy(&output.stderr).contains(expected));
     }
 }
+
+#[test]
+fn skips_optional_rack_points_with_direction_specific_destination_speeds() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("machine.xml");
+    let xml = machine()
+        .replace(r#"<changer-mid-location units="Millimeters" x="11" y="0.0" z="-2.0" rotation="0.0"/>"#, "")
+        .replace(r#"<changer-mid-location-2 units="Millimeters" x="12" y="0.0" z="-2.0" rotation="0.0"/>"#,
+            r#"<changer-mid-location-2 units="Millimeters" x="0" y="0" z="0" rotation="0"/>"#);
+    fs::write(&path, xml).unwrap();
+    for (unload, expected_name, expected_feed) in [
+        (false, "changer-end-location", 300.0),
+        (true, "changer-start-location", 120.0),
+    ] {
+        let output = preview(&path, unload);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let points: Vec<Value> = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(points.len(), 4);
+        assert_eq!(points[2]["waypoint"], expected_name);
+        assert_eq!(points[2]["requested_feed_mm_per_min"], expected_feed);
+    }
+}

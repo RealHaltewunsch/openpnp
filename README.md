@@ -193,6 +193,16 @@ openpnp configure-controller path/to/machine.xml --driver DRIVER_ID \
 For serial, use `serial --port PORT --baud BAUD` in place of `tcp` and its
 options. The source and existing destination files are preserved.
 
+Preview a saved path for loading a nozzle tip from a passive rack. Add
+`--unload` to preview the reverse path. The preview checks the saved rack
+waypoints, Safe Z and controller limits. Racks with actuators and tip
+calibration that changes the rack path require additional support.
+
+```sh
+openpnp tip-change-preview path/to/machine.xml --nozzle NOZZLE_ID \
+  --tip TIP_ID --gcode-feed-mm-per-min 120
+```
+
 ### Live job execution
 
 `openpnp run JOB --config CONFIG --driver DRIVER_ID --gcode-feed-mm-per-min RATE
