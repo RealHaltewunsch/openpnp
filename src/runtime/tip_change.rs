@@ -211,7 +211,7 @@ pub fn preview_tip_change(
 mod execution {
     use std::{
         fs,
-        io::Write,
+        io::{Read, Write},
         path::{Path, PathBuf},
     };
 
@@ -378,6 +378,7 @@ mod execution {
         let mut file = receipt_options
             .open(&receipt_path)
             .context("creating tip change receipt")?;
+        fs2::FileExt::try_lock_exclusive(&file).context("locking new tip change receipt")?;
         serde_json::to_writer(
             &mut file,
             &Receipt {
@@ -430,6 +431,7 @@ mod execution {
                 );
             }
         }
+        drop(controller);
         writeln!(file, "{MOTION_COMPLETE}")?;
         file.sync_all()?;
         Ok(())
@@ -443,13 +445,14 @@ mod execution {
         pub unload: bool,
     }
 
-    fn completed_receipt(machine: &Path, receipt: &Path) -> Result<Receipt> {
+    fn completed_receipt(machine: &Path, receipt: &Path, mut file: &fs::File) -> Result<Receipt> {
         let lock = machine_directory(machine).join(".openpnp-rust-live.lock");
         ensure!(
             fs::read_to_string(&lock)? == format!("{}\n", receipt.display()),
             "machine reservation does not match this tip change receipt"
         );
-        let source = fs::read_to_string(receipt)?;
+        let mut source = String::new();
+        file.read_to_string(&mut source)?;
         let mut lines = source.lines();
         let data: Receipt =
             serde_json::from_str(lines.next().context("empty tip change receipt")?)?;
@@ -490,7 +493,8 @@ mod execution {
         receipt: &Path,
     ) -> Result<TipChangeConfirmation> {
         let machine = machine.canonicalize()?;
-        let data = completed_receipt(&machine, &receipt.canonicalize()?)?;
+        let receipt = receipt.canonicalize()?;
+        let data = completed_receipt(&machine, &receipt, &fs::File::open(&receipt)?)?;
         let current = fs::read_to_string(machine)?;
         ensure!(
             current == data.before || current == data.after,
@@ -516,34 +520,24 @@ mod execution {
         let machine = machine.canonicalize()?;
         let configuration = machine_directory(&machine);
         let lock = configuration.join(".openpnp-rust-live.lock");
-        let data = completed_receipt(&machine, &receipt)?;
-        // Claim finalization alongside the receipt while keeping the machine lock.
-        let mut claim = receipt.as_os_str().to_owned();
-        claim.push(".finalizing");
-        let _claim = fs::OpenOptions::new()
-            .create_new(true)
+        // A process exit releases this lock without leaving a stale claim.
+        let file = fs::OpenOptions::new()
+            .read(true)
             .write(true)
-            .open(&claim)
-            .context("claiming tip change finalization")?;
-        let result = (|| {
+            .open(&receipt)?;
+        fs2::FileExt::try_lock_exclusive(&file)
+            .context("locking tip change receipt for finalization")?;
+        let data = completed_receipt(&machine, &receipt, &file)?;
+        let mut writer = TrayCursors::load(&machine)?;
+        let current = fs::read_to_string(&machine)?;
+        if current != data.after {
             ensure!(
-                fs::read_to_string(&lock)? == format!("{}\n", receipt.display()),
-                "tip change reservation changed"
+                current == data.before,
+                "machine XML changed since tip change preparation"
             );
-            let mut writer = TrayCursors::load(&machine)?;
-            let current = fs::read_to_string(&machine)?;
-            if current != data.after {
-                ensure!(
-                    current == data.before,
-                    "machine XML changed since tip change preparation"
-                );
-                writer.persist_xml(data.after)?;
-            }
-            fs::remove_file(&lock).context("releasing tip change reservation")
-        })();
-        drop(_claim);
-        fs::remove_file(claim)?;
-        result
+            writer.persist_xml(data.after)?;
+        }
+        fs::remove_file(&lock).context("releasing tip change reservation")
     }
 }
 

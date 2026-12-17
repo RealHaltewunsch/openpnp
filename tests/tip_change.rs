@@ -277,6 +277,22 @@ fn rack_motion_needs_explicit_finalization_and_faults_keep_receipt_incomplete() 
         }
         assert_eq!(fs::read_to_string(&path).unwrap(), before);
 
+        let orphan = dir.path().join("tip-change.jsonl.finalizing");
+        if !fault {
+            fs::write(&orphan, "").unwrap();
+            let held = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&receipt)
+                .unwrap();
+            fs2::FileExt::try_lock_exclusive(&held).unwrap();
+            let error = openpnp::runtime::finalize_passive_tip_change(&path, &receipt).unwrap_err();
+            assert!(error.to_string().contains("locking tip change receipt"));
+            assert_eq!(fs::read_to_string(&path).unwrap(), before);
+            assert!(dir.path().join(".openpnp-rust-live.lock").exists());
+            drop(held);
+        }
+
         let result = Command::new(env!("CARGO_BIN_EXE_openpnp"))
             .arg("finalize-tip-change")
             .arg(&path)
@@ -301,5 +317,6 @@ fn rack_motion_needs_explicit_finalization_and_faults_keep_receipt_incomplete() 
             }
         );
         assert_eq!(dir.path().join(".openpnp-rust-live.lock").exists(), fault);
+        assert_eq!(orphan.exists(), !fault);
     }
 }
