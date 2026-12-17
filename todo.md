@@ -1,4 +1,29 @@
-# OpenPnP Vision – Arbeitsplan
+# OpenPnP – Arbeitsplan
+
+## Rust-Port
+
+**Stand 17. Dezember 2026.** Funktionaler Fortschritt geschätzt **53 %**,
+gegenüber **20 %** beim Ausgangscommit `69ea263fb`. Die Bewertung gewichtet
+Jobausführung am stärksten und berücksichtigt in jeder Kategorie sowohl den
+Funktionsumfang als auch die Prüfung. Sie misst keinen Anteil an Quellcode.
+
+| Bereich | Gewicht | Ausgangsstand | Aktuell | Geprüfter Stand und nächste Abnahme |
+| --- | ---: | ---: | ---: | --- |
+| Desktop | 15 | 4 | 7 | Offline-Planung und Kamera waren vorhanden. Live-Job und Safe-Z-Einrichtung sind angebunden. Ein vollständiger Bedienablauf mit Einrichtung, Kalibrierung und maschineller Fehlerbehebung fehlt noch. |
+| CLI und Dateikompatibilität | 10 | 5 | 8 | Lesen, Import und Simulation waren vorhanden. Rust nutzt bestehende Konfigurationsordner, bearbeitet Jobs und führt sie aus. Weitere reale Maschinenkonfigurationen und gespeicherte Jobvarianten prüfen. |
+| Maschinensteuerung | 15 | 3 | 8 | Aus einer Positionsabfrage wurde eine persistente Steuerung mit Bewegungsbestätigung, Sensoren und Safe-Z-XY-Jog. Früherer Controller-Test bestätigte Homing und XY. Erweiterte Fehlerfälle, Rückmeldungen und weitere Treiberkonfigurationen prüfen. |
+| Jobausführung | 20 | 3 | 10 | Aus Vorschau und Simulation wurde ein Live-Pick-and-Place-Ablauf mit Vakuumprüfungen, Feedern, Rotationsmodi und Wiederherstellung bestätigter Platzierungen. Automatischer Düsenwechsel, weitere Feeder und ein produktiver Maschinenlauf fehlen. |
+| Kamera und Vision | 15 | 4 | 6 | Auf die Einzelbildaufnahme, Kalibrierungsdaten und Inferenz folgten Live-Korrekturen für Sprossenlöcher und Bottom-Vision. Reale Abnahme, Beleuchtungssteuerung, Kalibrierabläufe und lose Teile bleiben offen. |
+| Maschineneinrichtung | 10 | 1 | 5 | Rust kann roh homen, die Referenzmarke auf Safe Z anfahren, optisch messen und das XY-System korrigieren. Die kombinierte Sequenz ist mit Testdoppeln geprüft. Abnahme an der Maschine und die vollständige Einrichtung fehlen. |
+| Installer, CI und Release | 15 | 0 | 9 | Der Branch enthält Rust-Pakete und Rust-Release-Schritte. DMG und DEB sind einschließlich Datenerhalt geprüft, RPM auf einem früheren Stand. Aktueller MSI-Lebenszyklus, weitere Architekturen und signierte Release-Auslieferung bleiben offen. |
+| **Gesamt** | **100** | **20** | **53** | **+33 Prozentpunkte seit dem Ausgangsstand** |
+
+- [ ] Einen Bestückungsjob an einer autorisierten Maschine vollständig in Rust abnehmen. Referenzfahrt, Einrichtung, Feeder, Kamera, Aufnahme, Korrektur, Ablage und sichere Fehlerbehandlung prüfen.
+- [ ] Fehlende Feeder-, Düsenwechsel-, Kalibrierungs- und Desktop-Abläufe portieren. Bestehende Maschinen-XMLs und Jobs anhand realer Konfigurationen weiter prüfen.
+- [ ] Windows-MSI mit sichtbarem Start, Upgrade und Deinstallation prüfen. Für macOS und Linux die unterstützten Architekturen sowie den aktuellen RPM-Stand abdecken. Den Wechsel von installierten Java-Versionen auf Rust prüfen und Benutzerdaten bytegenau vergleichen.
+- [ ] JVM-freie Build-, Test-, Start- und Release-Wege durchgängig belegen. Java-Komponenten erst nach Prüfung ihrer Ersatzfunktionen entfernen. Auf dem Branch liegen noch **795 `.java`-Dateien**.
+
+## OpenPnP Vision – Arbeitsplan
 
 **Stand 11. Dezember 2026.** Die erweiterte Top-Kalibrierung ist gespeichert. Auf Windows liegen 1.426 ältere Leerbilder und eine als abgeschlossen protokollierte SOIC-8-Pilotserie mit 134 Bildern für N1 und 132 für N2, jeweils inklusive Fokusbildern. Die Pilotserie muss noch gesichtet und für die Auswertung aufbereitet werden.
 
