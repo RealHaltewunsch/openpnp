@@ -101,7 +101,13 @@ impl SetupJog {
                     ui.add(egui::DragValue::new(&mut self.feed).range(1.0..=100_000.0));
                     ui.end_row();
                 });
-                ui.checkbox(&mut self.home, "Home the controller before jogging");
+                if ui
+                    .checkbox(&mut self.home, "Home the controller before moving")
+                    .changed()
+                {
+                    self.prepared = false;
+                    self.homing_ready = false;
+                }
                 let readiness = if self.home {
                     "Work area clear and nozzles unloaded"
                 } else {
@@ -150,7 +156,9 @@ impl SetupJog {
                     }
                     ui.checkbox(
                         &mut self.homing_ready,
-                        if self.approach_fiducial {
+                        if self.approach_fiducial && self.home {
+                            "X/Y travel is clear after raw homing"
+                        } else if self.approach_fiducial {
                             "X/Y travel is clear and all nozzles are at Safe Z"
                         } else {
                             "Camera is stationary above the homing fiducial at Safe Z"
@@ -159,7 +167,7 @@ impl SetupJog {
                     if ui
                         .add_enabled(
                             self.prepared
-                                && !self.home
+                                && (!self.home || self.approach_fiducial)
                                 && self.homing_ready
                                 && !self.homing_device.trim().is_empty(),
                             egui::Button::new("Apply visual home"),
@@ -232,6 +240,7 @@ impl SetupJog {
                                 vision: &vision,
                                 max_correction_mm,
                                 approach_feed_mm_per_min,
+                                home,
                             })?;
                             return Ok(SetupReport {
                                 position: report.position,

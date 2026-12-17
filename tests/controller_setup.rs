@@ -268,17 +268,23 @@ fn rebases_rotation_without_a_move_and_rejects_unsafe_z() {
 #[cfg(unix)]
 #[test]
 fn visual_home_applies_a_measured_xy_shift_at_safe_z() {
-    visual_home(false);
+    visual_home(false, false);
 }
 
 #[cfg(unix)]
 #[test]
 fn visual_home_approaches_the_camera_target_at_safe_z_before_capture() {
-    visual_home(true);
+    visual_home(true, false);
 }
 
 #[cfg(unix)]
-fn visual_home(approach: bool) {
+#[test]
+fn visual_home_runs_raw_homing_before_approaching_the_fiducial() {
+    visual_home(true, true);
+}
+
+#[cfg(unix)]
+fn visual_home(approach: bool, raw_home: bool) {
     use std::{io::Read, os::unix::fs::PermissionsExt};
 
     let config = tempfile::tempdir().unwrap();
@@ -344,14 +350,14 @@ fn visual_home(approach: bool) {
     let firmware = thread::spawn(move || {
         let mut firmware = BufReader::new(await_connection(listener));
         let before = "ok\nX:1 Y:2 Z:1.5 C:12\n";
-        for (request, response) in [
-            ("G21", "ok\n"),
-            ("G90", "ok\n"),
-            ("M400", "ok\n"),
-            ("M114", before),
-        ] {
+        for (request, response) in [("G21", "ok\n"), ("G90", "ok\n"), ("M400", "ok\n")] {
             reply(&mut firmware, request, response);
         }
+        if raw_home {
+            reply(&mut firmware, "G28", "ok\n");
+            reply(&mut firmware, "M400", "ok\n");
+        }
+        reply(&mut firmware, "M114", before);
         let (position, rebase, after) = if approach {
             let at_camera = "ok\nX:-1 Y:-1 Z:1.5 C:12\n";
             reply(&mut firmware, "G1 X-1.0000 Y-1.0000 F120.00", "ok\n");
@@ -407,6 +413,9 @@ fn visual_home(approach: bool) {
         command
             .args(["--approach-feed-mm-per-min", "120"])
             .env("APPROACH_REPORTED", approach_reported);
+    }
+    if raw_home {
+        command.arg("--home");
     }
     let output = command.output().unwrap();
     assert!(

@@ -161,6 +161,8 @@ vision service. The command applies the measured X/Y shift within the supplied
 distance limit and verifies the updated controller coordinates.
 Supply `--approach-feed-mm-per-min` to have the controller move the head camera
 to the configured fiducial at Safe Z and verify the resulting position before capture.
+With an approach feed rate, `--home` can run and verify the raw homing sequence
+first, using the same controller session as the visual correction.
 In the Rust desktop, open **Machine → Jog at Safe Z… → Visual homing** and
 select the head camera device and correction limit before applying the shift.
 

@@ -34,6 +34,7 @@ pub struct VisualHomeOptions<'a> {
     pub vision: &'a VisionClient,
     pub max_correction_mm: f64,
     pub approach_feed_mm_per_min: Option<f64>,
+    pub home: bool,
 }
 
 #[derive(serde::Serialize)]
@@ -52,6 +53,7 @@ pub fn visual_home_at_safe_z(options: VisualHomeOptions<'_>) -> Result<VisualHom
         vision,
         max_correction_mm,
         approach_feed_mm_per_min,
+        home: raw_home,
     } = options;
     ensure!(
         max_correction_mm.is_finite() && max_correction_mm > 0.0,
@@ -61,6 +63,10 @@ pub fn visual_home_at_safe_z(options: VisualHomeOptions<'_>) -> Result<VisualHom
         approach_feed_mm_per_min.is_none_or(|feed| feed.is_finite() && feed > 0.0),
         "visual homing approach feed must be finite and positive"
     );
+    ensure!(
+        !raw_home || approach_feed_mm_per_min.is_some(),
+        "raw homing before visual homing requires an approach feed rate"
+    );
     let home = VisualHome::load(machine)?;
     let transform = CameraImageTransform::load(machine, home.camera_id())?;
     let camera = homing_camera_mount(machine, home.camera_id())?;
@@ -68,13 +74,21 @@ pub fn visual_home_at_safe_z(options: VisualHomeOptions<'_>) -> Result<VisualHom
     let gcode = GcodeConfiguration::load(machine)?;
     let query = ControllerQuery::load(machine, driver_id)?;
     query.validate_live_start()?;
+    if raw_home {
+        query.validate_home_for_setup()?;
+    }
     let configuration = machine
         .parent()
         .filter(|path| !path.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     let mut reservation = Reservation::acquire(configuration, Path::new("controller visual home"))?;
     let mut controller = query.connect(serial_port)?;
-    let before = controller.begin_live()?;
+    let before = if raw_home {
+        reservation.retain = true;
+        controller.home_for_setup()?
+    } else {
+        controller.begin_live()?
+    };
     let [x, y] = reported_xy(&before)?;
     let (_, current) = kinematics.checked_xy_at_safe_z(driver_id, &before, x, y)?;
     ensure!(

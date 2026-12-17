@@ -307,7 +307,10 @@ enum Command {
         /// Move the head camera above the fiducial at this feed rate. Otherwise observe from the current position.
         #[arg(long)]
         approach_feed_mm_per_min: Option<f64>,
-        /// Confirm a homed and unloaded machine with a clear work area.
+        /// Run the configured raw homing sequence before approaching the fiducial.
+        #[arg(long, requires = "approach_feed_mm_per_min")]
+        home: bool,
+        /// Confirm an unloaded machine with a clear work area, already homed unless --home is supplied.
         #[arg(long)]
         confirm_prepared: bool,
     },
@@ -1005,11 +1008,12 @@ fn main() -> Result<()> {
             vision_timeout_seconds,
             max_correction_mm,
             approach_feed_mm_per_min,
+            home,
             confirm_prepared,
         } => {
             ensure!(
                 confirm_prepared,
-                "confirm the machine is homed and unloaded with a clear work area using --confirm-prepared"
+                "confirm the machine is unloaded with a clear work area and homed unless --home is set using --confirm-prepared"
             );
             let vision =
                 VisionClient::new(vision_port, Duration::from_secs(vision_timeout_seconds))?;
@@ -1022,6 +1026,7 @@ fn main() -> Result<()> {
                     vision: &vision,
                     max_correction_mm,
                     approach_feed_mm_per_min,
+                    home,
                 })?;
             serde_json::to_writer_pretty(io::stdout().lock(), &report)?;
             println!();
