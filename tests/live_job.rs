@@ -924,7 +924,7 @@ fn live_strip_camera_checks_position_and_image_before_pick() {
 fn live_bottom_camera_corrects_placement_and_stops_on_inference_failure() {
     use std::{io::Read, os::unix::fs::PermissionsExt};
 
-    const CAMERA: &str = r#"<cameras><camera class="org.openpnp.machine.reference.camera.OpenPnpCaptureCamera" id="BOTTOM" looking="Up" settle-time-ms="0">
+    const CAMERA: &str = r#"<cameras><camera class="org.openpnp.machine.reference.camera.OpenPnpCaptureCamera" id="BOTTOM" light-actuator-id="LIGHT" after-capture-light-off="true" looking="Up" settle-time-ms="0">
         <head-offsets units="Millimeters" x="40" y="45" z="-6"/>
         <units-per-pixel units="Millimeters" x="0.05" y="0.05"/>
     </camera></cameras>"#;
@@ -946,7 +946,8 @@ fn live_bottom_camera_corrects_placement_and_stops_on_inference_failure() {
         let machine = dir.join("machine.xml");
         let xml = fs::read_to_string(&machine)
             .unwrap()
-            .replace("</machine>", &format!("{CAMERA}{ALIGNMENT}</machine>"))
+            .replace("</machine>", &format!(r#"<actuators><actuator class="org.openpnp.machine.reference.ReferenceActuator" id="LIGHT" name="Bottom" driver-id="D" value-type="Boolean"/></actuators>{CAMERA}{ALIGNMENT}</machine>"#))
+            .replace("</driver>", r#"<command type="ACTUATE_BOOLEAN_COMMAND" head-mountable-id="LIGHT"><text>{True:M150 S1 P192 R255}{False:M150 S1 P0}</text></command></driver>"#)
             .replace(
                 "</nozzle-tip>",
                 r#"<max-pick-tolerance units="Millimeters" value="2"/></nozzle-tip>"#,
@@ -1082,6 +1083,12 @@ fn live_bottom_camera_corrects_placement_and_stops_on_inference_failure() {
             .unwrap()
             + inspected
             + 1;
+        let light_commands: Vec<_> = trace[inspected..retract]
+            .iter()
+            .filter(|command| command.starts_with("M150"))
+            .map(String::as_str)
+            .collect();
+        assert_eq!(light_commands, ["M150 S1 P192 R255", "M150 S1 P0"]);
         if detected {
             assert!(
                 trace[retract + 1..]

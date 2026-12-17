@@ -20,6 +20,9 @@ Funktionsumfang als auch die Prüfung. Sie misst keinen Anteil an Quellcode.
 
 - [x] **Einmalig vorgeladenes Teil in Rust aufnehmen.** Der simulierte Live-Job bestätigt `SkipNext`, speichert danach `Normal` und nutzt beim nächsten Pick den Vorschub. Bei einem fehlgeschlagenen Pick bleibt die Konfiguration bytegenau erhalten.
 - [x] **Beleuchtung bei der visuellen Referenzfahrt aus der Maschinenkonfiguration steuern.** Das Steuerungstestdoppel bestätigt die Lichtbefehle vor und nach der Aufnahme gemäß den gespeicherten Einstellungen. Die physische Licht- und Kameraabnahme steht aus.
+- [x] **Kameraprofile beim Wechsel der Maschinenkonfiguration neu laden.** Der Desktop-Test prüft, dass ein asynchroner Lesevorgang kein altes Profil wiederherstellt.
+- [x] **Gespeicherte Lichtbefehle bei Live-Streifenvision und Bottom-Inspektion verwenden.** Die Steuerungstests prüfen das Schalten bei erfolgreicher Aufnahme und Vision-Fehlern. Die Hardwareabnahme bleibt offen.
+- [x] **Passiven Düsenwechsel als G-Code vorschauen.** `tip-change-preview` prüft gespeicherte Wege, Segmentgeschwindigkeiten, Safe Z und Achsgrenzen. Kalibrierte Magazine, Aktoren und der produktive Wechsel bleiben offen.
 - [ ] Einen Bestückungsjob an einer autorisierten Maschine vollständig in Rust abnehmen. Referenzfahrt, Einrichtung, Feeder, Kamera, Aufnahme, Korrektur, Ablage und sichere Fehlerbehandlung prüfen.
 - [ ] Fehlende Feeder-, Düsenwechsel-, Kalibrierungs- und Desktop-Abläufe portieren. Bestehende Maschinen-XMLs und Jobs anhand realer Konfigurationen weiter prüfen.
 - [ ] Windows-MSI mit sichtbarem Start, Upgrade und Deinstallation prüfen. Für macOS und Linux die unterstützten Architekturen sowie den aktuellen RPM-Stand abdecken. Den Wechsel von installierten Java-Versionen auf Rust prüfen und Benutzerdaten bytegenau vergleichen.

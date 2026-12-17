@@ -20,6 +20,7 @@ mod live_vacuum;
 mod setup;
 #[cfg(feature = "controller")]
 pub mod strip_vision;
+mod tip_change;
 mod vacuum;
 #[cfg(feature = "controller")]
 pub use live::{LiveJobOptions, configured_live_driver, execute_live_job, recover_confirmed_job};
@@ -28,6 +29,7 @@ pub use setup::{
     SafeXyOptions, VisualHomeOptions, VisualHomeReport, jog_xy_at_safe_z,
     rebase_rotation_at_safe_z, visual_home_at_safe_z,
 };
+pub use tip_change::{TipChangePoint, preview_tip_change};
 
 use std::{collections::HashMap, path::Path};
 

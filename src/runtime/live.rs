@@ -116,7 +116,8 @@ pub fn execute_live_job(
     };
     let bottom = if LiveBottomCamera::enabled(&machine)? {
         let device = options.bottom_camera_device.context("enabled bottom vision requires --bottom-camera-device or a desktop bottom camera device")?;
-        let camera = LiveBottomCamera::load(&machine, device, options.vision_port)?;
+        let camera =
+            LiveBottomCamera::load(&machine, options.driver_id, device, options.vision_port)?;
         let config = MachineConfiguration::load(options.configuration)?;
         let tolerances = plan
             .nozzle_ids()
@@ -252,7 +253,7 @@ pub fn execute_live_job(
                     &inspection.inspection_axes,
                     &reported,
                 )?;
-                let detection = camera.capture(part_height, &cancelled);
+                let detection = camera.capture(&mut controller, part_height, &cancelled);
                 for action in &inspection.retract {
                     ensure!(
                         !cancelled(),

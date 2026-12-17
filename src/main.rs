@@ -166,6 +166,18 @@ enum Command {
         #[arg(long)]
         gcode_feed_mm_per_min: Option<f64>,
     },
+    /// Preview a saved passive nozzle-tip change at the configured Safe Z.
+    TipChangePreview {
+        machine: PathBuf,
+        #[arg(long)]
+        nozzle: String,
+        #[arg(long)]
+        tip: String,
+        #[arg(long)]
+        unload: bool,
+        #[arg(long)]
+        gcode_feed_mm_per_min: f64,
+    },
     /// Measure suction bore focus in saved frames or one camera capture.
     NozzleFocus {
         #[arg(required_unless_present = "device")]
@@ -802,6 +814,23 @@ fn main() -> Result<()> {
             } else {
                 serde_json::to_writer_pretty(writer, &coordinates)?;
             }
+            println!();
+        }
+        Command::TipChangePreview {
+            machine,
+            nozzle,
+            tip,
+            unload,
+            gcode_feed_mm_per_min,
+        } => {
+            let path = openpnp::runtime::preview_tip_change(
+                &machine,
+                &nozzle,
+                &tip,
+                unload,
+                gcode_feed_mm_per_min,
+            )?;
+            serde_json::to_writer_pretty(io::stdout().lock(), &path)?;
             println!();
         }
         Command::NozzleFocus {

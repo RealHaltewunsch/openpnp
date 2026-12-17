@@ -1,3 +1,4 @@
+use super::actuator::CameraLight;
 use std::{
     path::Path,
     thread,
@@ -10,6 +11,8 @@ use crate::{
     camera::{CameraCalibration, CameraFrame},
     camera_image::CameraImageTransform,
     capture::capture_rgb,
+    controller::ConnectedController,
+    gcode::GcodeConfiguration,
     geometry::Pose,
     vision::{Detection, VisionClient, VisionHints, VisionTask},
     xml,
@@ -23,6 +26,7 @@ pub(super) struct LiveBottomCamera {
     device: String,
     pose: Pose,
     settle: Duration,
+    light: CameraLight,
     calibration: CameraCalibration,
     transform: CameraImageTransform,
     client: VisionClient,
@@ -47,7 +51,12 @@ impl LiveBottomCamera {
         })
     }
 
-    pub(super) fn load(machine_xml: &Path, device: &str, vision_port: u16) -> Result<Self> {
+    pub(super) fn load(
+        machine_xml: &Path,
+        driver_id: &str,
+        device: &str,
+        vision_port: u16,
+    ) -> Result<Self> {
         ensure!(
             !device.trim().is_empty(),
             "bottom vision requires a camera device"
@@ -56,7 +65,8 @@ impl LiveBottomCamera {
             Self::enabled(machine_xml)?,
             "bottom vision is disabled in machine.xml"
         );
-        let (id, pose, settle) = xml::read(machine_xml, "openpnp-machine", |root| {
+        let gcode = GcodeConfiguration::load(machine_xml)?;
+        let (id, pose, settle, light) = xml::read(machine_xml, "openpnp-machine", |root| {
             let machine = xml::child(root, "machine").context("missing machine")?;
             let mut candidates = xml::elements(machine, "cameras")
                 .filter(|camera| camera.attribute("looking") == Some("Up"));
@@ -108,6 +118,7 @@ impl LiveBottomCamera {
                 xml::required(camera, "id")?.to_owned(),
                 pose,
                 Duration::from_millis(settle),
+                CameraLight::load(machine, camera, driver_id, &gcode)?,
             ))
         })?;
         let calibration = CameraCalibration::load(machine_xml, &id)?;
@@ -116,6 +127,7 @@ impl LiveBottomCamera {
             device: device.to_owned(),
             pose,
             settle,
+            light,
             calibration,
             transform: CameraImageTransform::load(machine_xml, &id)?,
             client: VisionClient::new(vision_port, Duration::from_secs(10))?,
@@ -145,17 +157,21 @@ impl LiveBottomCamera {
     /// The caller verifies the inspection pose and the controller motion barrier.
     pub(super) fn capture(
         &self,
+        controller: &mut ConnectedController,
         part_height_mm: f64,
         cancelled: &impl Fn() -> bool,
     ) -> Result<(CameraFrame, Detection)> {
         self.nozzle_pose(part_height_mm, 0.0)?;
-        let start = Instant::now();
-        while let Some(remaining) = self.settle.checked_sub(start.elapsed()) {
-            ensure!(!cancelled(), "cancelled while settling bottom camera");
-            thread::sleep(remaining.min(Duration::from_millis(20)));
-        }
-        ensure!(!cancelled(), "cancelled before capturing bottom camera");
-        let image = capture_rgb(&self.device, &self.transform)?;
+        ensure!(!cancelled(), "cancelled before bottom camera illumination");
+        let image = self.light.capture(controller, || {
+            let start = Instant::now();
+            while let Some(remaining) = self.settle.checked_sub(start.elapsed()) {
+                ensure!(!cancelled(), "cancelled while settling bottom camera");
+                thread::sleep(remaining.min(Duration::from_millis(20)));
+            }
+            ensure!(!cancelled(), "cancelled before capturing bottom camera");
+            capture_rgb(&self.device, &self.transform)
+        })?;
         ensure!(!cancelled(), "cancelled before bottom vision inference");
         let detection =
             self.client
@@ -207,12 +223,16 @@ mod tests {
         let file = config.path().join("machine.xml");
         fs::write(
             &file,
-            SAVED_MACHINE.replace("SimulatedUpCamera", "OpenPnpCaptureCamera"),
+            SAVED_MACHINE.replace("SimulatedUpCamera", "OpenPnpCaptureCamera").replace(
+                "</driver>",
+                r#"<command type="ACTUATE_BOOLEAN_COMMAND" head-mountable-id="ACT16584ca976098384"><text>{True:M150 S0 P96 R255 U255 B255}{False:M150 S0 P0}</text></command></driver>"#,
+            ),
         )
         .unwrap();
         assert!(LiveBottomCamera::enabled(&file).unwrap());
-        assert!(LiveBottomCamera::load(&file, "", 8765).is_err());
-        let camera = LiveBottomCamera::load(&file, "explicit-device", 8765).unwrap();
+        assert!(LiveBottomCamera::load(&file, "D", "", 8765).is_err());
+        let camera =
+            LiveBottomCamera::load(&file, "DRV165852d288e966d4", "explicit-device", 8765).unwrap();
         assert_eq!(camera.camera_pose().x_mm, 118.799);
         assert_eq!(camera.nozzle_pose(2.0, -37.5).unwrap().z_mm, -8.0);
         assert_eq!(camera.nozzle_pose(2.0, -37.5).unwrap().rotation_deg, -37.5);
@@ -225,7 +245,7 @@ mod tests {
         let config = tempfile::tempdir().unwrap();
         let file = config.path().join("machine.xml");
         fs::write(&file, SAVED_MACHINE).unwrap();
-        assert!(LiveBottomCamera::load(&file, "explicit-device", 8765).is_err());
+        assert!(LiveBottomCamera::load(&file, "D", "explicit-device", 8765).is_err());
         fs::write(
             &file,
             SAVED_MACHINE.replace("ReferenceBottomVision", "OtherAlignmentEngine"),
