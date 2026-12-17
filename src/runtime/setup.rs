@@ -9,7 +9,7 @@ use crate::{
     camera::homing::{HomeMeasurement, VisualHome},
     camera_image::CameraImageTransform,
     capture::capture_rgb,
-    controller::{ControllerQuery, PositionReport, validate_live_move_axes},
+    controller::{ConnectedController, ControllerQuery, PositionReport, validate_live_move_axes},
     gcode::GcodeConfiguration,
     motion::{AxisCoordinate, AxisUnit, Kinematics},
     vision::{VisionClient, VisionHints, VisionTask},
@@ -33,6 +33,7 @@ pub struct VisualHomeOptions<'a> {
     pub device: &'a str,
     pub vision: &'a VisionClient,
     pub max_correction_mm: f64,
+    pub approach_feed_mm_per_min: Option<f64>,
 }
 
 #[derive(serde::Serialize)]
@@ -50,10 +51,15 @@ pub fn visual_home_at_safe_z(options: VisualHomeOptions<'_>) -> Result<VisualHom
         device,
         vision,
         max_correction_mm,
+        approach_feed_mm_per_min,
     } = options;
     ensure!(
         max_correction_mm.is_finite() && max_correction_mm > 0.0,
         "visual homing correction limit must be finite and positive"
+    );
+    ensure!(
+        approach_feed_mm_per_min.is_none_or(|feed| feed.is_finite() && feed > 0.0),
+        "visual homing approach feed must be finite and positive"
     );
     let home = VisualHome::load(machine)?;
     let transform = CameraImageTransform::load(machine, home.camera_id())?;
@@ -68,17 +74,9 @@ pub fn visual_home_at_safe_z(options: VisualHomeOptions<'_>) -> Result<VisualHom
         .unwrap_or(Path::new("."));
     let mut reservation = Reservation::acquire(configuration, Path::new("controller visual home"))?;
     let mut controller = query.connect(serial_port)?;
-    let exposure = controller.begin_live()?;
-    let axis_position = |letter| -> Result<_> {
-        exposure
-            .axes
-            .iter()
-            .find(|axis| axis.letter == letter && axis.unit == AxisUnit::Millimeters)
-            .with_context(|| format!("visual homing position is missing {letter}"))
-    };
-    let x = axis_position("X")?.coordinate;
-    let y = axis_position("Y")?.coordinate;
-    let (_, current) = kinematics.checked_xy_at_safe_z(driver_id, &exposure, x, y)?;
+    let before = controller.begin_live()?;
+    let [x, y] = reported_xy(&before)?;
+    let (_, current) = kinematics.checked_xy_at_safe_z(driver_id, &before, x, y)?;
     ensure!(
         current
             .iter()
@@ -86,8 +84,28 @@ pub fn visual_home_at_safe_z(options: VisualHomeOptions<'_>) -> Result<VisualHom
             .eq(camera.xy_ids.iter().map(String::as_str)),
         "homing camera must use the nozzles' direct X/Y controller axes"
     );
-    let xy = [x + camera.offset.x_mm, y + camera.offset.y_mm];
     let [nominal_x, nominal_y] = home.nominal_xy_mm();
+    let exposure = if let Some(feed) = approach_feed_mm_per_min {
+        let target = [
+            nominal_x - camera.offset.x_mm,
+            nominal_y - camera.offset.y_mm,
+        ];
+        let after = move_xy_at_safe_z(
+            &mut controller,
+            &mut reservation,
+            &kinematics,
+            &gcode,
+            driver_id,
+            &before,
+            (target, feed),
+        )?;
+        reservation.retain = false;
+        after
+    } else {
+        before
+    };
+    let [x, y] = reported_xy(&exposure)?;
+    let xy = [x + camera.offset.x_mm, y + camera.offset.y_mm];
     ensure!(
         (xy[0] - nominal_x).hypot(xy[1] - nominal_y) <= max_correction_mm,
         "position the camera within {max_correction_mm} mm of the configured homing fiducial"
@@ -111,6 +129,18 @@ pub fn visual_home_at_safe_z(options: VisualHomeOptions<'_>) -> Result<VisualHom
         measurement,
         position,
     })
+}
+
+fn reported_xy(position: &PositionReport) -> Result<[f64; 2]> {
+    let coordinate = |letter| {
+        position
+            .axes
+            .iter()
+            .find(|axis| axis.letter == letter && axis.unit == AxisUnit::Millimeters)
+            .map(|axis| axis.coordinate)
+            .with_context(|| format!("visual homing position is missing {letter}"))
+    };
+    Ok([coordinate("X")?, coordinate("Y")?])
 }
 
 struct HomingCameraMount {
@@ -195,9 +225,31 @@ pub fn jog_xy_at_safe_z(options: SafeXyOptions<'_>) -> Result<PositionReport> {
     } else {
         controller.begin_live()?
     };
-    let (nozzle, target) =
-        kinematics.checked_xy_at_safe_z(options.driver_id, &before, options.x_mm, options.y_mm)?;
-    let moves = gcode.preview_absolute_move(nozzle, &target, options.feed_mm_per_min)?;
+    let after = move_xy_at_safe_z(
+        &mut controller,
+        &mut reservation,
+        &kinematics,
+        &gcode,
+        options.driver_id,
+        &before,
+        ([options.x_mm, options.y_mm], options.feed_mm_per_min),
+    )?;
+    drop(controller);
+    reservation.release()?;
+    Ok(after)
+}
+
+fn move_xy_at_safe_z(
+    controller: &mut ConnectedController,
+    reservation: &mut Reservation,
+    kinematics: &Kinematics,
+    gcode: &GcodeConfiguration,
+    driver_id: &str,
+    before: &PositionReport,
+    ([x, y], feed): ([f64; 2], f64),
+) -> Result<PositionReport> {
+    let (nozzle, target) = kinematics.checked_xy_at_safe_z(driver_id, before, x, y)?;
+    let moves = gcode.preview_absolute_move(nozzle, &target, feed)?;
     let [movement] = moves.as_slice() else {
         anyhow::bail!("setup jog must address exactly one driver")
     };
@@ -205,10 +257,8 @@ pub fn jog_xy_at_safe_z(options: SafeXyOptions<'_>) -> Result<PositionReport> {
     reservation.retain = true;
     controller.execute_move(movement)?;
     let after = controller.read_position()?;
-    kinematics.checked_xy_at_safe_z(options.driver_id, &after, options.x_mm, options.y_mm)?;
-    verify_setup_position(&before, &after, &target)?;
-    drop(controller);
-    reservation.release()?;
+    kinematics.checked_xy_at_safe_z(driver_id, &after, x, y)?;
+    verify_setup_position(before, &after, &target)?;
     Ok(after)
 }
 

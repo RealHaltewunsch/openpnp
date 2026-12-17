@@ -287,7 +287,7 @@ enum Command {
         #[arg(long)]
         confirm_prepared: bool,
     },
-    /// Apply visual homing with the camera already above the fiducial at Safe Z.
+    /// Apply visual homing using the head camera at Safe Z.
     #[cfg(feature = "controller")]
     ControllerVisualHome {
         machine: PathBuf,
@@ -304,7 +304,10 @@ enum Command {
         /// Maximum XY discrepancy and correction in millimeters.
         #[arg(long)]
         max_correction_mm: f64,
-        /// Confirm a homed and unloaded machine at rest above the fiducial.
+        /// Move the head camera above the fiducial at this feed rate. Otherwise observe from the current position.
+        #[arg(long)]
+        approach_feed_mm_per_min: Option<f64>,
+        /// Confirm a homed and unloaded machine with a clear work area.
         #[arg(long)]
         confirm_prepared: bool,
     },
@@ -1001,11 +1004,12 @@ fn main() -> Result<()> {
             vision_port,
             vision_timeout_seconds,
             max_correction_mm,
+            approach_feed_mm_per_min,
             confirm_prepared,
         } => {
             ensure!(
                 confirm_prepared,
-                "confirm the machine is homed, unloaded and stationary above the fiducial with --confirm-prepared"
+                "confirm the machine is homed and unloaded with a clear work area using --confirm-prepared"
             );
             let vision =
                 VisionClient::new(vision_port, Duration::from_secs(vision_timeout_seconds))?;
@@ -1017,6 +1021,7 @@ fn main() -> Result<()> {
                     device: &device,
                     vision: &vision,
                     max_correction_mm,
+                    approach_feed_mm_per_min,
                 })?;
             serde_json::to_writer_pretty(io::stdout().lock(), &report)?;
             println!();

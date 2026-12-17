@@ -159,6 +159,8 @@ After raw homing, position the head camera above the homing fiducial at Safe Z.
 `controller-visual-home` captures and measures the fiducial using the local
 vision service. The command applies the measured X/Y shift within the supplied
 distance limit and verifies the updated controller coordinates.
+Supply `--approach-feed-mm-per-min` to have the controller move the head camera
+to the configured fiducial at Safe Z and verify the resulting position before capture.
 In the Rust desktop, open **Machine → Jog at Safe Z… → Visual homing** and
 select the head camera device and correction limit before applying the shift.
 

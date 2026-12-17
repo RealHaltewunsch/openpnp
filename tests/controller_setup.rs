@@ -268,6 +268,17 @@ fn rebases_rotation_without_a_move_and_rejects_unsafe_z() {
 #[cfg(unix)]
 #[test]
 fn visual_home_applies_a_measured_xy_shift_at_safe_z() {
+    visual_home(false);
+}
+
+#[cfg(unix)]
+#[test]
+fn visual_home_approaches_the_camera_target_at_safe_z_before_capture() {
+    visual_home(true);
+}
+
+#[cfg(unix)]
+fn visual_home(approach: bool) {
     use std::{io::Read, os::unix::fs::PermissionsExt};
 
     let config = tempfile::tempdir().unwrap();
@@ -290,9 +301,18 @@ fn visual_home_applies_a_measured_xy_shift_at_safe_z() {
         <text>G92 {X:X%.4f} {Y:Y%.4f} {Z:Z%.4f} {C:C%.4f}</text>
     </command></driver>"#,
         );
+    let xml = if approach {
+        xml.replace(
+            "<units-per-pixel",
+            r#"<head-offsets units="Millimeters" x="2" y="3" z="0"/><units-per-pixel"#,
+        )
+    } else {
+        xml
+    };
     fs::write(&machine, xml).unwrap();
     let stub = config.path().join("ffmpeg");
-    fs::write(&stub, "#!/bin/sh\nfor dest do :; done\n/bin/cp vision-service/tests/images/fixture.png \"$dest\"\n").unwrap();
+    let approach_reported = config.path().join("approach-reported");
+    fs::write(&stub, "#!/bin/sh\nfor dest do :; done\n[ -z \"$APPROACH_REPORTED\" ] || [ -f \"$APPROACH_REPORTED\" ] || exit 98\n/bin/cp vision-service/tests/images/fixture.png \"$dest\"\n").unwrap();
     fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
 
     let listener_vision = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -320,6 +340,7 @@ fn visual_home_applies_a_measured_xy_shift_at_safe_z() {
         let body = r#"{"task":"homing","status":"DETECTED","confidence":0.95,"model_version":"mock-1","visibility":0.95,"center_px":[169.9996,125]}"#;
         write!(stream.get_mut(), "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
     });
+    let report_marker = approach_reported.clone();
     let firmware = thread::spawn(move || {
         let mut firmware = BufReader::new(await_connection(listener));
         let before = "ok\nX:1 Y:2 Z:1.5 C:12\n";
@@ -328,11 +349,32 @@ fn visual_home_applies_a_measured_xy_shift_at_safe_z() {
             ("G90", "ok\n"),
             ("M400", "ok\n"),
             ("M114", before),
+        ] {
+            reply(&mut firmware, request, response);
+        }
+        let (position, rebase, after) = if approach {
+            let at_camera = "ok\nX:-1 Y:-1 Z:1.5 C:12\n";
+            reply(&mut firmware, "G1 X-1.0000 Y-1.0000 F120.00", "ok\n");
+            reply(&mut firmware, "M400", "ok\n");
+            let mut query = String::new();
+            firmware.read_line(&mut query).unwrap();
+            assert_eq!(query.trim(), "M114");
+            fs::write(report_marker, "").unwrap();
+            firmware.get_mut().write_all(at_camera.as_bytes()).unwrap();
+            (
+                at_camera,
+                "G92 X-2.0000 Y0.0000",
+                "ok\nX:-2 Y:0 Z:1.5 C:12\n",
+            )
+        } else {
+            (before, "G92 X0.0000 Y3.0000", "ok\nX:0 Y:3 Z:1.5 C:12\n")
+        };
+        for (request, response) in [
             ("M400", "ok\n"),
-            ("M114", before),
-            ("G92 X0.0000 Y3.0000", "ok\n"),
+            ("M114", position),
+            (rebase, "ok\n"),
             ("M400", "ok\n"),
-            ("M114", "ok\nX:0 Y:3 Z:1.5 C:12\n"),
+            ("M114", after),
         ] {
             reply(&mut firmware, request, response);
         }
@@ -341,7 +383,8 @@ fn visual_home_applies_a_measured_xy_shift_at_safe_z() {
         assert!(extra.is_empty(), "unexpected command {extra:?}");
     });
 
-    let output = Command::new(env!("CARGO_BIN_EXE_openpnp"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_openpnp"));
+    command
         .env("PATH", config.path())
         .arg("controller-visual-home")
         .arg(machine)
@@ -359,9 +402,13 @@ fn visual_home_applies_a_measured_xy_shift_at_safe_z() {
             "--max-correction-mm",
             "2",
             "--confirm-prepared",
-        ])
-        .output()
-        .unwrap();
+        ]);
+    if approach {
+        command
+            .args(["--approach-feed-mm-per-min", "120"])
+            .env("APPROACH_REPORTED", approach_reported);
+    }
+    let output = command.output().unwrap();
     assert!(
         output.status.success(),
         "{}",

@@ -35,6 +35,7 @@ pub(super) struct SetupJog {
     home: bool,
     prepared: bool,
     homing_ready: bool,
+    approach_fiducial: bool,
     homing_device: String,
     vision_port: u16,
     max_correction_mm: f64,
@@ -52,6 +53,7 @@ impl SetupJog {
             home: false,
             prepared: false,
             homing_ready: false,
+            approach_fiducial: false,
             homing_device: String::new(),
             vision_port: DEFAULT_PORT,
             max_correction_mm: 2.0,
@@ -137,9 +139,22 @@ impl SetupJog {
                         );
                         ui.end_row();
                     });
+                    if ui
+                        .checkbox(
+                            &mut self.approach_fiducial,
+                            "Approach fiducial at the configured jog feed rate",
+                        )
+                        .changed()
+                    {
+                        self.homing_ready = false;
+                    }
                     ui.checkbox(
                         &mut self.homing_ready,
-                        "Camera is stationary above the homing fiducial at Safe Z",
+                        if self.approach_fiducial {
+                            "X/Y travel is clear and all nozzles are at Safe Z"
+                        } else {
+                            "Camera is stationary above the homing fiducial at Safe Z"
+                        },
                     );
                     if ui
                         .add_enabled(
@@ -184,6 +199,7 @@ impl SetupJog {
         let device = self.homing_device.trim().to_owned();
         let vision_port = self.vision_port;
         let max_correction_mm = self.max_correction_mm;
+        let approach_feed_mm_per_min = self.approach_fiducial.then_some(feed_mm_per_min);
         let (sender, receiver) = mpsc::channel();
         let ctx = ctx.clone();
         self.report = None;
@@ -215,6 +231,7 @@ impl SetupJog {
                                 device: &device,
                                 vision: &vision,
                                 max_correction_mm,
+                                approach_feed_mm_per_min,
                             })?;
                             return Ok(SetupReport {
                                 position: report.position,
