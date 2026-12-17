@@ -178,6 +178,38 @@ enum Command {
         #[arg(long)]
         gcode_feed_mm_per_min: f64,
     },
+    /// Execute a passive tip change and record the confirmed motion.
+    #[cfg(feature = "controller")]
+    ControllerTipChange {
+        machine: PathBuf,
+        #[arg(long)]
+        driver: String,
+        #[arg(long)]
+        serial_port: Option<String>,
+        #[arg(long)]
+        nozzle: String,
+        #[arg(long)]
+        tip: String,
+        #[arg(long)]
+        unload: bool,
+        #[arg(long)]
+        gcode_feed_mm_per_min: f64,
+        #[arg(long)]
+        receipt: PathBuf,
+        /// Confirm a clear rack path, a homed machine at Safe Z and the expected physical tip state.
+        #[arg(long)]
+        confirm_prepared: bool,
+    },
+    /// Save the verified physical tip state after a completed passive change.
+    #[cfg(feature = "controller")]
+    FinalizeTipChange {
+        machine: PathBuf,
+        #[arg(long)]
+        receipt: PathBuf,
+        /// Confirm the physical nozzle and rack match the completed change.
+        #[arg(long)]
+        confirm_tip_state: bool,
+    },
     /// Measure suction bore focus in saved frames or one camera capture.
     NozzleFocus {
         #[arg(required_unless_present = "device")]
@@ -832,6 +864,51 @@ fn main() -> Result<()> {
             )?;
             serde_json::to_writer_pretty(io::stdout().lock(), &path)?;
             println!();
+        }
+        #[cfg(feature = "controller")]
+        Command::ControllerTipChange {
+            machine,
+            driver,
+            serial_port,
+            nozzle,
+            tip,
+            unload,
+            gcode_feed_mm_per_min,
+            receipt,
+            confirm_prepared,
+        } => {
+            ensure!(
+                confirm_prepared,
+                "confirm Safe Z, a clear rack path and the expected physical tip state with --confirm-prepared"
+            );
+            openpnp::runtime::execute_passive_tip_change(
+                openpnp::runtime::PassiveTipChangeOptions {
+                    machine: &machine,
+                    driver_id: &driver,
+                    serial_port: serial_port.as_deref(),
+                    nozzle_id: &nozzle,
+                    tip_id: &tip,
+                    unload,
+                    feed_mm_per_min: gcode_feed_mm_per_min,
+                    receipt: &receipt,
+                },
+            )?;
+            println!(
+                "Motion complete. Verify the physical tip and rack before finalizing {}.",
+                receipt.display()
+            );
+        }
+        #[cfg(feature = "controller")]
+        Command::FinalizeTipChange {
+            machine,
+            receipt,
+            confirm_tip_state,
+        } => {
+            ensure!(
+                confirm_tip_state,
+                "verify the physical tip and rack before using --confirm-tip-state"
+            );
+            openpnp::runtime::finalize_passive_tip_change(&machine, &receipt)?;
         }
         Command::NozzleFocus {
             images,

@@ -29,6 +29,10 @@ pub use setup::{
     SafeXyOptions, VisualHomeOptions, VisualHomeReport, jog_xy_at_safe_z,
     rebase_rotation_at_safe_z, visual_home_at_safe_z,
 };
+#[cfg(feature = "controller")]
+pub use tip_change::{
+    PassiveTipChangeOptions, execute_passive_tip_change, finalize_passive_tip_change,
+};
 pub use tip_change::{TipChangePoint, preview_tip_change};
 
 use std::{collections::HashMap, path::Path};

@@ -206,3 +206,288 @@ pub fn preview_tip_change(
     append("retract-to-safe-z", retract, 1.0, Some(last))?;
     Ok(points)
 }
+
+#[cfg(feature = "controller")]
+mod execution {
+    use std::{
+        fs,
+        io::Write,
+        path::{Path, PathBuf},
+    };
+
+    use anyhow::{Context, Result, ensure};
+    use serde::{Deserialize, Serialize};
+
+    use super::{
+        super::{live::Reservation, live_tray::TrayCursors},
+        preview_tip_change, unique,
+    };
+    use crate::{
+        controller::{ControllerQuery, validate_live_move_axes},
+        motion::{AxisType, Kinematics},
+        xml,
+    };
+
+    pub struct PassiveTipChangeOptions<'a> {
+        pub machine: &'a Path,
+        pub driver_id: &'a str,
+        pub serial_port: Option<&'a str>,
+        pub nozzle_id: &'a str,
+        pub tip_id: &'a str,
+        pub unload: bool,
+        pub feed_mm_per_min: f64,
+        pub receipt: &'a Path,
+    }
+
+    #[derive(Serialize, Deserialize)]
+    struct Receipt {
+        machine: PathBuf,
+        before: String,
+        after: String,
+    }
+
+    const MOTION_COMPLETE: &str = "motion-complete";
+
+    fn machine_directory(machine: &Path) -> &Path {
+        machine
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or(Path::new("."))
+    }
+
+    fn tip_change_xml(source: &str, nozzle_id: &str, tip_id: &str, unload: bool) -> Result<String> {
+        let doc = roxmltree::Document::parse(source).context("parsing machine XML")?;
+        let root = doc.root_element();
+        ensure!(
+            root.has_tag_name("openpnp-machine"),
+            "expected openpnp-machine"
+        );
+        let machine = xml::child(root, "machine").context("missing machine")?;
+        let mut heads = xml::elements(machine, "heads");
+        let head = heads.next().context("missing default head")?;
+        ensure!(
+            heads.next().is_none() && xml::elements(head, "nozzles").count() == 1,
+            "passive tip change setup requires one physical nozzle"
+        );
+        let nozzle = unique(head, "nozzles", "id", nozzle_id)?;
+        let current = nozzle.attribute_node("current-nozzle-tip-id");
+        let mut updated = source.to_owned();
+        if unload {
+            let mount = current
+                .filter(|attribute| attribute.value() == tip_id)
+                .context("requested unload tip does not match the saved mounted tip")?;
+            updated.replace_range(mount.range(), "");
+        } else {
+            ensure!(
+                current
+                    .as_ref()
+                    .is_none_or(|attribute| attribute.value().is_empty()),
+                "loading a tip requires a saved bare nozzle"
+            );
+            let value = tip_id
+                .replace('&', "&amp;")
+                .replace('"', "&quot;")
+                .replace('\'', "&apos;")
+                .replace('<', "&lt;");
+            if let Some(attribute) = current {
+                updated.replace_range(attribute.range_value(), &value);
+            } else {
+                let start = nozzle.range().start;
+                let prefix = format!("<{}", nozzle.tag_name().name());
+                ensure!(
+                    source[start..].starts_with(&prefix),
+                    "qualified nozzle tags are unsupported"
+                );
+                updated.insert_str(
+                    start + prefix.len(),
+                    &format!(" current-nozzle-tip-id=\"{value}\""),
+                );
+            }
+        }
+        roxmltree::Document::parse(&updated).context("checking proposed nozzle identity")?;
+        Ok(updated)
+    }
+
+    /// Move through the saved rack path. The machine stays reserved until the
+    /// operator verifies the physical tip and finalizes the completed receipt.
+    pub fn execute_passive_tip_change(options: PassiveTipChangeOptions<'_>) -> Result<()> {
+        let machine = options.machine.canonicalize()?;
+        let configuration = machine_directory(&machine);
+        let before = fs::read_to_string(&machine)?;
+        let after = tip_change_xml(&before, options.nozzle_id, options.tip_id, options.unload)?;
+        let points = preview_tip_change(
+            &machine,
+            options.nozzle_id,
+            options.tip_id,
+            options.unload,
+            options.feed_mm_per_min,
+        )?;
+        for point in &points {
+            let [movement] = point.driver_commands.as_slice() else {
+                anyhow::bail!("tip change requires one controller movement per waypoint");
+            };
+            ensure!(
+                movement.driver_id == options.driver_id,
+                "tip change waypoint uses another controller"
+            );
+            validate_live_move_axes(movement, &point.axes)?;
+        }
+        let kinematics = Kinematics::load(&machine)?;
+        let query = ControllerQuery::load(&machine, options.driver_id)?;
+        query.validate_live_start()?;
+        let receipt_path = machine_directory(options.receipt).canonicalize()?.join(
+            options
+                .receipt
+                .file_name()
+                .context("missing tip change receipt name")?,
+        );
+        let mut reservation = Reservation::acquire(configuration, &receipt_path)?;
+        ensure!(
+            fs::read_to_string(&machine)? == before,
+            "machine XML changed during tip change preflight"
+        );
+        let mut controller = query.connect(options.serial_port)?;
+        let initial = controller.begin_live()?;
+        let (mut current, _) =
+            kinematics.checked_nozzle_position(options.nozzle_id, options.driver_id, &initial)?;
+        ensure!(
+            current.len() == 4 && initial.axes.len() == current.len(),
+            "tip change needs four reported controller axes"
+        );
+        let clearance = points[0]
+            .axes
+            .iter()
+            .find(|axis| matches!(axis.axis_type, AxisType::Z))
+            .context("tip change approach omitted Z")?;
+        let measured = current
+            .iter()
+            .find(|axis| axis.id == clearance.id)
+            .context("tip change report omitted Z")?;
+        ensure!(
+            (measured.coordinate - clearance.coordinate).abs() <= 1e-8,
+            "tip change requires the reported Z at the configured traverse clearance"
+        );
+
+        let mut receipt_options = fs::OpenOptions::new();
+        receipt_options.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            receipt_options.mode(0o600);
+        }
+        let mut file = receipt_options
+            .open(&receipt_path)
+            .context("creating tip change receipt")?;
+        serde_json::to_writer(
+            &mut file,
+            &Receipt {
+                machine: machine.clone(),
+                before,
+                after,
+            },
+        )?;
+        writeln!(file)?;
+        file.sync_all()?;
+        #[cfg(unix)]
+        fs::File::open(machine_directory(&receipt_path))?.sync_all()?;
+
+        reservation.retain = true;
+        for point in &points {
+            for axis in &point.axes {
+                current
+                    .iter_mut()
+                    .find(|entry| entry.id == axis.id)
+                    .context("tip change waypoint changed the axis mapping")?
+                    .coordinate = axis.coordinate;
+            }
+            controller.execute_move(&point.driver_commands[0])?;
+            let report = controller.read_position()?;
+            let (measured, _) = kinematics.checked_nozzle_position(
+                options.nozzle_id,
+                options.driver_id,
+                &report,
+            )?;
+            ensure!(
+                report.axes.len() == current.len(),
+                "unexpected tip change controller axes"
+            );
+            for (expected, actual) in current.iter().zip(measured) {
+                let tolerance = if matches!(expected.axis_type, AxisType::Z)
+                    && expected.coordinate == clearance.coordinate
+                {
+                    1e-8
+                } else {
+                    0.02
+                };
+                ensure!(
+                    expected.id == actual.id
+                        && (expected.coordinate - actual.coordinate).abs() <= tolerance,
+                    "tip change {}: axis {} reported {}, expected {}",
+                    point.waypoint,
+                    expected.id,
+                    actual.coordinate,
+                    expected.coordinate
+                );
+            }
+        }
+        writeln!(file, "{MOTION_COMPLETE}")?;
+        file.sync_all()?;
+        Ok(())
+    }
+
+    /// The caller confirms the physical tip state before invoking this step.
+    pub fn finalize_passive_tip_change(machine: &Path, receipt: &Path) -> Result<()> {
+        let receipt = receipt.canonicalize()?;
+        let machine = machine.canonicalize()?;
+        let configuration = machine_directory(&machine);
+        let lock = configuration.join(".openpnp-rust-live.lock");
+        ensure!(
+            fs::read_to_string(&lock)? == format!("{}\n", receipt.display()),
+            "machine reservation does not match this tip change receipt"
+        );
+        let source = fs::read_to_string(&receipt)?;
+        let mut lines = source.lines();
+        let data: Receipt =
+            serde_json::from_str(lines.next().context("empty tip change receipt")?)?;
+        ensure!(
+            lines.next() == Some(MOTION_COMPLETE) && lines.next().is_none(),
+            "tip change motion is incomplete and requires reconciliation"
+        );
+        ensure!(
+            data.machine == machine,
+            "tip change receipt belongs to a different machine"
+        );
+        // Claim finalization alongside the receipt while keeping the machine lock.
+        let mut claim = receipt.as_os_str().to_owned();
+        claim.push(".finalizing");
+        let _claim = fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&claim)
+            .context("claiming tip change finalization")?;
+        let result = (|| {
+            ensure!(
+                fs::read_to_string(&lock)? == format!("{}\n", receipt.display()),
+                "tip change reservation changed"
+            );
+            let mut writer = TrayCursors::load(&machine)?;
+            let current = fs::read_to_string(&machine)?;
+            if current != data.after {
+                ensure!(
+                    current == data.before,
+                    "machine XML changed since tip change preparation"
+                );
+                writer.persist_xml(data.after)?;
+            }
+            fs::remove_file(&lock).context("releasing tip change reservation")
+        })();
+        drop(_claim);
+        fs::remove_file(claim)?;
+        result
+    }
+}
+
+#[cfg(feature = "controller")]
+pub use execution::{
+    PassiveTipChangeOptions, execute_passive_tip_change, finalize_passive_tip_change,
+};

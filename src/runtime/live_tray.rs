@@ -89,7 +89,7 @@ impl TrayCursors {
         self.persist_xml(updated)
     }
 
-    fn persist_xml(&mut self, updated: String) -> Result<()> {
+    pub(super) fn persist_xml(&mut self, updated: String) -> Result<()> {
         let directory = self.target.parent().context("missing machine directory")?;
         let mut temp = tempfile::Builder::new()
             .prefix(".openpnp-machine-")

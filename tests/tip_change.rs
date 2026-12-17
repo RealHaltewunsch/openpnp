@@ -137,3 +137,140 @@ fn skips_optional_rack_points_with_direction_specific_destination_speeds() {
         assert_eq!(points[2]["requested_feed_mm_per_min"], expected_feed);
     }
 }
+
+#[cfg(feature = "controller")]
+#[test]
+fn rack_motion_needs_explicit_finalization_and_faults_keep_receipt_incomplete() {
+    use std::{
+        io::{BufRead, BufReader, Write},
+        net::TcpListener,
+        thread,
+        time::Duration,
+    };
+
+    const DRIVER: &str = "DRV165852d288e966d4";
+    for fault in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("machine.xml");
+        let receipt = dir.path().join("tip-change.jsonl");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let before = machine().replace(
+            "ip-address=\"GcodeServer\" port=\"23\"",
+            &format!(
+                "ip-address=\"127.0.0.1\" port=\"{}\"",
+                listener.local_addr().unwrap().port()
+            ),
+        );
+        fs::write(&path, &before).unwrap();
+        let peer = thread::spawn(move || {
+            listener.set_nonblocking(true).unwrap();
+            let start = std::time::Instant::now();
+            let stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        assert!(
+                            start.elapsed() < Duration::from_secs(8),
+                            "missing controller connection"
+                        );
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(error) => panic!("controller connection: {error}"),
+                }
+            };
+            stream.set_nonblocking(false).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut firmware = BufReader::new(stream);
+            let mut axes = [0.0_f64; 4];
+            let mut moves = 0;
+            loop {
+                let mut line = String::new();
+                if firmware.read_line(&mut line).unwrap() == 0 {
+                    break;
+                }
+                let line = line.trim();
+                let response = match line {
+                    "G21" | "G90" | "M400" => "ok\n".to_owned(),
+                    "M114" => {
+                        let [x, y, z, c] = axes;
+                        let x = if fault && moves == 1 { x + 1.0 } else { x };
+                        format!("ok C: X:{x:.4} Y:{y:.4} Z:{z:.4} C:{c:.4}\n")
+                    }
+                    _ => {
+                        assert!(line.starts_with("G1"));
+                        moves += 1;
+                        for word in line.split_whitespace().skip(1) {
+                            let (letter, value) = word.split_at(1);
+                            if let Some(i) = "XYZC".find(letter) {
+                                axes[i] = value.parse().unwrap();
+                            }
+                        }
+                        "ok\n".to_owned()
+                    }
+                };
+                firmware.get_mut().write_all(response.as_bytes()).unwrap();
+            }
+            moves
+        });
+        let result = Command::new(env!("CARGO_BIN_EXE_openpnp"))
+            .arg("controller-tip-change")
+            .arg(&path)
+            .args([
+                "--driver",
+                DRIVER,
+                "--nozzle",
+                "N1",
+                "--tip",
+                "NT1",
+                "--unload",
+                "--gcode-feed-mm-per-min",
+                "600",
+                "--confirm-prepared",
+                "--receipt",
+            ])
+            .arg(&receipt)
+            .output()
+            .unwrap();
+        assert_eq!(peer.join().unwrap(), if fault { 1 } else { 6 });
+        assert_eq!(
+            result.status.success(),
+            !fault,
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let motion_receipt = fs::read_to_string(&receipt).unwrap();
+        assert_eq!(
+            motion_receipt.lines().last() == Some("motion-complete"),
+            !fault
+        );
+        assert!(dir.path().join(".openpnp-rust-live.lock").exists());
+        assert_eq!(fs::read_to_string(&path).unwrap(), before);
+
+        let result = Command::new(env!("CARGO_BIN_EXE_openpnp"))
+            .arg("finalize-tip-change")
+            .arg(&path)
+            .arg("--receipt")
+            .arg(&receipt)
+            .arg("--confirm-tip-state")
+            .output()
+            .unwrap();
+        assert_eq!(
+            result.status.success(),
+            !fault,
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let actual = fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            actual,
+            if fault {
+                before
+            } else {
+                before.replace("current-nozzle-tip-id=\"NT1\"", "")
+            }
+        );
+        assert_eq!(dir.path().join(".openpnp-rust-live.lock").exists(), fault);
+    }
+}

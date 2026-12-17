@@ -203,6 +203,21 @@ openpnp tip-change-preview path/to/machine.xml --nozzle NOZZLE_ID \
   --tip TIP_ID --gcode-feed-mm-per-min 120
 ```
 
+On a homed single-nozzle machine carrying no part and using a supported passive rack,
+`controller-tip-change` can execute the saved route from Safe Z. Verify the
+physical tip and rack afterward, then use `finalize-tip-change` to save the
+mounted-tip state. The motion receipt keeps the controller reserved until
+finalization. If the motion fails, inspect the machine and reconcile the
+physical tip state before clearing the retained reservation.
+
+```sh
+openpnp controller-tip-change path/to/machine.xml --driver DRIVER_ID \
+  --nozzle NOZZLE_ID --tip TIP_ID --gcode-feed-mm-per-min 120 \
+  --receipt tip-change.json --confirm-prepared
+openpnp finalize-tip-change path/to/machine.xml \
+  --receipt tip-change.json --confirm-tip-state
+```
+
 ### Live job execution
 
 `openpnp run JOB --config CONFIG --driver DRIVER_ID --gcode-feed-mm-per-min RATE
