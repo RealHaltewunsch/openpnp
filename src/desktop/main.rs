@@ -230,7 +230,7 @@ impl Desktop {
             .map(|error| format!("Exporting {}\n{error:#}", output.display()));
     }
 
-    fn select_config(&mut self) {
+    fn select_config(&mut self, ctx: &egui::Context) {
         let dialog = rfd::FileDialog::new().set_title("Select an OpenPnP configuration folder");
         let dialog = match &self.config_directory {
             Some(directory) => dialog.set_directory(directory),
@@ -239,6 +239,10 @@ impl Desktop {
         if let Some(directory) = dialog.pick_folder() {
             match MachineConfiguration::load(&directory) {
                 Ok(_) => {
+                    if self.config_directory.as_ref() != Some(&directory) {
+                        self.camera
+                            .change_configuration(ctx, directory.join("machine.xml"));
+                    }
                     self.config_directory = Some(directory);
                     self.error = None;
                 }
@@ -247,9 +251,9 @@ impl Desktop {
         }
     }
 
-    fn simulate_job(&mut self, with_measurements: bool) {
+    fn simulate_job(&mut self, ctx: &egui::Context, with_measurements: bool) {
         if self.config_directory.is_none() {
-            self.select_config();
+            self.select_config(ctx);
         }
         let (Some((_, job)), Some(directory)) = (&self.job, self.config_directory.clone()) else {
             return;
@@ -529,7 +533,7 @@ impl eframe::App for Desktop {
                             .clicked()
                         {
                             ui.close_menu();
-                            self.simulate_job(false);
+                            self.simulate_job(ui.ctx(), false);
                         }
                         #[cfg(feature = "controller")]
                         if let Some((_, plan)) = &self.job {
@@ -542,7 +546,7 @@ impl eframe::App for Desktop {
                             {
                                 ui.close_menu();
                                 if self.config_directory.is_none() {
-                                    self.select_config();
+                                    self.select_config(ui.ctx());
                                 }
                                 if let (Some((source, plan)), Some(config)) =
                                     (&self.job, &self.config_directory)
@@ -563,7 +567,7 @@ impl eframe::App for Desktop {
                             .clicked()
                         {
                             ui.close_menu();
-                            self.simulate_job(true);
+                            self.simulate_job(ui.ctx(), true);
                         }
                     });
                     ui.menu_button("Machine", |ui| {
@@ -572,7 +576,7 @@ impl eframe::App for Desktop {
                         }
                         if ui.button("Select configuration folder…").clicked() {
                             ui.close_menu();
-                            self.select_config();
+                            self.select_config(ui.ctx());
                         }
                         #[cfg(feature = "controller")]
                         if let Some(directory) = &self.config_directory {

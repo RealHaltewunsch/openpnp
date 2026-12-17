@@ -125,3 +125,71 @@ pub(super) fn check_roles(run: &super::JobRun) -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(feature = "controller")]
+pub(super) struct CameraLight {
+    pub(super) on: Option<BooleanActuation>,
+    pub(super) off: Option<BooleanActuation>,
+}
+
+#[cfg(feature = "controller")]
+impl CameraLight {
+    pub(super) fn load(
+        machine: Element<'_, '_>,
+        camera: Element<'_, '_>,
+        driver_id: &str,
+        gcode: &GcodeConfiguration,
+    ) -> Result<Self> {
+        use crate::controller::validate_camera_light;
+        let before = xml::bool_attr(camera, "before-capture-light-on", true)?;
+        let after = xml::bool_attr(camera, "after-capture-light-off", false)?;
+        let mut light_on = None;
+        let mut light_off = None;
+        if let Some(id) = camera
+            .attribute("light-actuator-id")
+            .filter(|id| !id.is_empty() && (before || after))
+        {
+            let (owner, actuator) = std::iter::once(machine)
+                .chain(xml::elements(machine, "heads"))
+                .find_map(|owner| {
+                    xml::elements(owner, "actuators")
+                        .find(|actuator| actuator.attribute("id") == Some(id))
+                        .map(|actuator| (owner, actuator))
+                })
+                .with_context(|| format!("missing camera light actuator {id}"))?;
+            let [off, on] = boolean_actuator_node(owner, actuator, gcode)?;
+            if before {
+                validate_camera_light(&on, driver_id)?;
+                light_on = Some(on);
+            }
+            if after {
+                validate_camera_light(&off, driver_id)?;
+                light_off = Some(off);
+            }
+        }
+
+        Ok(Self {
+            on: light_on,
+            off: light_off,
+        })
+    }
+
+    pub(super) fn capture<T>(
+        &self,
+        controller: &mut crate::controller::ConnectedController,
+        capture: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        if let Some(on) = &self.on {
+            controller
+                .execute_camera_light(on)
+                .context("switching on the camera light")?;
+        }
+        let result = capture();
+        if let Some(off) = &self.off {
+            controller
+                .execute_camera_light(off)
+                .context("switching off the camera light")?;
+        }
+        result
+    }
+}

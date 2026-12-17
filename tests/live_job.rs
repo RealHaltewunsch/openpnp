@@ -200,7 +200,7 @@ fn firmware_with_position(
                 format!("ok\nX:{} Y:{y} Z:{z} C:{c}\n", x + error)
             });
         let response = match line {
-            "G21" | "G90" | "M400" => "ok\n",
+            "G21" | "G90" | "M400" | "M150 S1 P192 R255" | "M150 S1 P0" => "ok\n",
             "M114" => report.as_deref().unwrap_or("ok\nX:0 Y:0 Z:-2 C:0\n"),
             "M42 P3 S1" if initial_rotation.is_some() => {
                 c += 5.0;
@@ -787,7 +787,7 @@ fn live_strip_camera_checks_position_and_image_before_pick() {
         <reference-hole-location units="Millimeters" x="10" y="10" z="-3"/>
         <last-hole-location units="Millimeters" x="10" y="2" z="-3"/>
     </feeder>"#;
-    const CAMERA: &str = r#"<cameras><camera id="CAM" looking="Down" axis-X-id="x" axis-Y-id="y" settle-time-ms="0">
+    const CAMERA: &str = r#"<cameras><camera id="CAM" light-actuator-id="LIGHT" after-capture-light-off="true" looking="Down" axis-X-id="x" axis-Y-id="y" settle-time-ms="0">
         <head-offsets units="Millimeters" x="2" y="3" z="0"/>
         <units-per-pixel units="Millimeters" x="0.05" y="0.0625"/>
     </camera></cameras>"#;
@@ -808,7 +808,9 @@ fn live_strip_camera_checks_position_and_image_before_pick() {
         let machine = dir.join("machine.xml");
         let xml = fs::read_to_string(&machine)
             .unwrap()
-            .replace("</head></heads>", &format!("{CAMERA}</head></heads>"));
+            .replace("</head></heads>", &format!("{CAMERA}</head></heads>"))
+            .replace("</actuators>", r#"<actuator class="org.openpnp.machine.reference.ReferenceActuator" id="LIGHT" name="Top" driver-id="D" value-type="Boolean"/></actuators>"#)
+            .replace("</driver>", r#"<command type="ACTUATE_BOOLEAN_COMMAND" head-mountable-id="LIGHT"><text>{True:M150 S1 P192 R255}{False:M150 S1 P0}</text></command></driver>"#);
         let xml = ['X', 'Y'].into_iter().fold(xml, |xml, letter| {
             xml.replace(
                 &format!(r#"letter="{letter}"/>"#),
@@ -872,6 +874,16 @@ fn live_strip_camera_checks_position_and_image_before_pick() {
             .position(|line| line.contains("X8.0000") && line.contains("Y7.0000"))
             .unwrap();
         assert!(trace[observe + 1..].iter().any(|line| line == "M114"));
+        let lighting: Vec<_> = trace
+            .iter()
+            .filter(|line| line.starts_with("M150"))
+            .map(String::as_str)
+            .collect();
+        if report_error == 0 {
+            assert_eq!(lighting, ["M150 S1 P192 R255", "M150 S1 P0"]);
+        } else {
+            assert!(lighting.is_empty());
+        }
         if report_error == 0 && !blank_frame {
             assert!(result.status.success(), "{stderr}");
             assert!(

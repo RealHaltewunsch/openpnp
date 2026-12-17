@@ -33,6 +33,7 @@ pub(super) struct CameraWindow {
     device: String,
     profiles: Option<(PathBuf, Vec<Arc<CameraProfile>>)>,
     profile: Option<usize>,
+    queued_profiles: Option<PathBuf>,
     pending: Option<Pending>,
     discard_frame: bool,
     error: Option<String>,
@@ -64,6 +65,17 @@ impl CameraWindow {
 
     pub(super) fn load_default_profiles(&mut self, ctx: &egui::Context, path: PathBuf) {
         if self.profiles.is_none() && self.pending.is_none() && path.is_file() {
+            self.load_profiles(ctx, path);
+        }
+    }
+
+    pub(super) fn change_configuration(&mut self, ctx: &egui::Context, path: PathBuf) {
+        self.close_preview();
+        self.profiles = None;
+        self.profile = None;
+        if self.pending.is_some() {
+            self.queued_profiles = Some(path);
+        } else if self.visible {
             self.load_profiles(ctx, path);
         }
     }
@@ -143,6 +155,12 @@ impl CameraWindow {
         };
         self.pending = None;
         let discard_frame = std::mem::take(&mut self.discard_frame);
+        if let Some(path) = self.queued_profiles.take() {
+            if self.visible {
+                self.load_profiles(ctx, path);
+            }
+            return;
+        }
         match result {
             Ok(Update::Devices(list)) => {
                 if let Some(first) = list.devices.first() {
@@ -582,6 +600,40 @@ impl CameraWindow {
 mod tests {
     use super::*;
     use openpnp::capture::CameraDevice;
+
+    #[test]
+    fn selecting_another_machine_discards_profiles_from_an_inflight_read() {
+        let ctx = egui::Context::default();
+        let dir = tempfile::tempdir().unwrap();
+        let new_path = dir.path().join("machine.xml");
+        std::fs::write(&new_path, r#"<openpnp-machine><machine><cameras><camera id="new"/></cameras></machine></openpnp-machine>"#).unwrap();
+        let (sender, result) = mpsc::channel();
+        let mut window = CameraWindow {
+            visible: true,
+            pending: Some(Pending {
+                label: "Old read",
+                result,
+            }),
+            ..Default::default()
+        };
+        window.change_configuration(&ctx, new_path.clone());
+        sender
+            .send(Ok(Update::Profiles(PathBuf::from("old.xml"), Vec::new())))
+            .unwrap();
+        window.poll(&ctx);
+        assert!(window.profiles.is_none());
+        let response = window
+            .pending
+            .take()
+            .unwrap()
+            .result
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(response, Update::Profiles(path, profiles) if path == new_path && profiles.len() == 1)
+        );
+    }
 
     #[test]
     fn closing_then_reopening_does_not_restore_an_inflight_snapshot() {

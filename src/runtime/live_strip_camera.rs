@@ -7,18 +7,23 @@ use crate::{
     camera_image::CameraImageTransform,
     capture::capture_rgb,
     controller::{ConnectedController, ControllerQuery},
+    gcode::GcodeConfiguration,
     geometry::Pose,
     motion::Kinematics,
     xml,
 };
 
-use super::strip_vision::{StripObservation, StripVision};
+use super::{
+    actuator::CameraLight,
+    strip_vision::{StripObservation, StripVision},
+};
 
 pub(super) struct LiveStripCamera {
     device: String,
     driver_id: String,
     offsets: Pose,
     settle: Duration,
+    light: CameraLight,
     calibration: CameraCalibration,
     transform: CameraImageTransform,
     kinematics: Kinematics,
@@ -31,7 +36,8 @@ impl LiveStripCamera {
             "strip vision needs a camera device"
         );
         ControllerQuery::load(machine_xml, driver_id)?.validate_live_start()?;
-        let (id, offsets, settle) = xml::read(machine_xml, "openpnp-machine", |root| {
+        let gcode = GcodeConfiguration::load(machine_xml)?;
+        let (id, offsets, settle, light) = xml::read(machine_xml, "openpnp-machine", |root| {
             let machine = xml::child(root, "machine").context("missing machine")?;
             let head = xml::elements(machine, "heads")
                 .next()
@@ -95,6 +101,7 @@ impl LiveStripCamera {
                 xml::required(camera, "id")?.to_owned(),
                 offsets,
                 Duration::from_millis(settle_ms),
+                CameraLight::load(machine, camera, driver_id, &gcode)?,
             ))
         })?;
         let calibration = CameraCalibration::load(machine_xml, &id)?;
@@ -104,6 +111,7 @@ impl LiveStripCamera {
             driver_id: driver_id.to_owned(),
             offsets,
             settle,
+            light,
             calibration,
             transform: CameraImageTransform::load(machine_xml, &id)?,
             kinematics: Kinematics::load(machine_xml)?,
@@ -170,13 +178,16 @@ impl LiveStripCamera {
                 _ => anyhow::bail!("unexpected strip camera axis"),
             }
         }
-        let start = std::time::Instant::now();
-        while let Some(remaining) = self.settle.checked_sub(start.elapsed()) {
-            ensure!(!cancelled(), "cancelled while settling strip camera");
-            thread::sleep(remaining.min(Duration::from_millis(25)));
-        }
-        ensure!(!cancelled(), "cancelled before strip image capture");
-        let frame = capture_rgb(&self.device, &self.transform)?;
+        ensure!(!cancelled(), "cancelled before strip camera illumination");
+        let frame = self.light.capture(controller, || {
+            let start = std::time::Instant::now();
+            while let Some(remaining) = self.settle.checked_sub(start.elapsed()) {
+                ensure!(!cancelled(), "cancelled while settling strip camera");
+                thread::sleep(remaining.min(Duration::from_millis(25)));
+            }
+            ensure!(!cancelled(), "cancelled before strip image capture");
+            capture_rgb(&self.device, &self.transform)
+        })?;
         ensure!(!cancelled(), "cancelled during strip image capture");
         vision.measure_hole(observation, &frame, &self.calibration, pose)
     }
