@@ -4,7 +4,7 @@ use std::{
     collections::{HashMap, HashSet},
     path::Path,
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, ensure};
@@ -30,6 +30,7 @@ pub(super) struct LiveVacuum {
     pump: Option<[BooleanActuation; 2]>,
     part_on: VacuumRange,
     check_before_place: bool,
+    establish_part_on: bool,
     part_off: Option<PartOff>,
 }
 
@@ -154,10 +155,7 @@ impl LiveVacuum {
             .map(xml::boolean)
             .transpose()?
             .unwrap_or(true);
-        ensure!(
-            !xml::bool_attr(tip, "establish-part-on-level", false)?,
-            "tip {tip_id} uses unsupported establish-part-on-level"
-        );
+        let establish_part_on = xml::bool_attr(tip, "establish-part-on-level", false)?;
         let part_on =
             VacuumRange::load(tip, "vacuum-level-part-on-low", "vacuum-level-part-on-high")?;
         let part_off = if check_off {
@@ -192,8 +190,41 @@ impl LiveVacuum {
             pump,
             part_on,
             check_before_place,
+            establish_part_on,
             part_off,
         })
+    }
+
+    pub(super) fn open_pick_vacuum(
+        &self,
+        controller: &mut ConnectedController,
+        action: &BooleanActuation,
+    ) -> Result<()> {
+        if !self.establish_part_on {
+            return controller.execute_boolean(action);
+        }
+        let mut valve = action.clone();
+        valve.dwell_ms = 0;
+        controller.execute_boolean(&valve)?;
+        let started = Instant::now();
+        let dwell = Duration::from_millis(u64::from(action.dwell_ms));
+        loop {
+            let reading = self
+                .read(controller)
+                .context("establishing PartOn vacuum at pick height")?;
+            if self.part_on.contains(reading) {
+                return Ok(());
+            }
+            let remaining = dwell.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                // The normal after-pick measurement confirms the held part after retraction.
+                return Ok(());
+            }
+            thread::sleep(remaining.min(Duration::from_millis(10)));
+            if started.elapsed() >= dwell {
+                return Ok(());
+            }
+        }
     }
 
     pub(super) fn check_part_on(&self, controller: &mut ConnectedController) -> Result<()> {
@@ -290,9 +321,13 @@ impl VacuumRange {
         Ok(range)
     }
 
+    fn contains(&self, reading: f64) -> bool {
+        (self.low..=self.high).contains(&reading)
+    }
+
     fn confirm(&self, reading: f64, nozzle: &str, stage: &str) -> Result<()> {
         ensure!(
-            (self.low..=self.high).contains(&reading),
+            self.contains(reading),
             "nozzle {nozzle}: {stage} vacuum {reading} outside calibrated range {}..={}",
             self.low,
             self.high

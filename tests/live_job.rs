@@ -262,7 +262,8 @@ fn firmware_with_position(
                 holding = false;
                 "ok\n"
             }
-            "M105" => {
+            "M105 P0" if holding && z == -3.0 => "ok\nvacuum: 50\n",
+            "M105" | "M105 P0" => {
                 assert_eq!(z, 0.0, "vacuum checked before safe Z");
                 if holding {
                     "ok\nvacuum: 50\n"
@@ -779,6 +780,51 @@ fn disabled_part_off_does_not_probe_but_still_releases_each_part() {
         );
         assert_eq!(trace.iter().filter(|line| *line == "M42 P1 S1").count(), 2);
         assert_eq!(trace.iter().filter(|line| *line == "M42 P1 S0").count(), 2);
+    }
+}
+
+#[test]
+fn establishes_absolute_part_on_at_pick_height_before_retracting() {
+    let dir = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let source = fixture(dir.path(), listener.local_addr().unwrap().port());
+    let machine = dir.path().join("machine.xml");
+    let xml = fs::read_to_string(&machine)
+        .unwrap()
+        .replace(
+            "id=\"T\">",
+            "id=\"T\" establish-part-on-level=\"true\" pick-dwell-milliseconds=\"300\" >",
+        )
+        .replace("<text>M105</text>", "<text>M105 P0</text>")
+        .replace(
+            "<method-part-off>Absolute</method-part-off>",
+            "<method-part-off>None</method-part-off>",
+        );
+    fs::write(&machine, xml).unwrap();
+    let output = dir.path().join("placed.job.xml");
+    let peer = thread::spawn(move || firmware(listener, false));
+
+    let result = run(&source, &output);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let trace = peer.join().unwrap();
+    let openings: Vec<_> = trace
+        .iter()
+        .enumerate()
+        .filter(|(_, line)| *line == "M42 P1 S1")
+        .collect();
+    assert_eq!(openings.len(), 2);
+    for (index, _) in openings {
+        assert_eq!(&trace[index + 1], "M105 P0");
+        assert!(
+            trace[index + 2..]
+                .iter()
+                .take_while(|line| line.as_str() != "M105 P0")
+                .any(|line| line.contains("Z0.0000"))
+        );
     }
 }
 

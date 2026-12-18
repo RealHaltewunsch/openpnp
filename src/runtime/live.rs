@@ -100,7 +100,7 @@ fn validate_live_outputs(
             live_output_channel, validate_live_boolean, validate_live_numeric,
         };
         match action {
-            LiveAction::Actuate(action) => {
+            LiveAction::Actuate(action) | LiveAction::OpenPickVacuum { action, .. } => {
                 validate_live_boolean(action, driver_id)?;
                 for line in &action.commands {
                     boolean_channels.insert(live_output_channel(line)?);
@@ -609,6 +609,10 @@ fn dispatch(
             Ok(())
         }
         LiveAction::Actuate(action) => controller.execute_boolean(action),
+        LiveAction::OpenPickVacuum { nozzle_id, action } => vacuum
+            .get(nozzle_id)
+            .context("missing preflighted nozzle vacuum configuration")?
+            .open_pick_vacuum(controller, action),
         LiveAction::ActuateNumeric(action) => controller.execute_numeric(action),
         LiveAction::CheckVacuumBeforePlace { nozzle_id } => vacuum
             .get(nozzle_id)

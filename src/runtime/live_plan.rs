@@ -31,6 +31,10 @@ pub enum LiveAction {
         axes: Vec<AxisCoordinate>,
     },
     Actuate(BooleanActuation),
+    OpenPickVacuum {
+        nozzle_id: String,
+        action: BooleanActuation,
+    },
     ActuateNumeric(NumericActuation),
     CheckVacuumBeforePlace {
         nozzle_id: String,
@@ -642,6 +646,16 @@ impl LivePlan {
                         "live actuation uses another controller"
                     );
                     actions.push(LiveAction::ActuateNumeric(action.clone()));
+                }
+                PreviewEvent::Vacuum(action) if action.on => {
+                    ensure!(
+                        action.driver_id == self.driver_id,
+                        "live actuation uses another controller"
+                    );
+                    actions.push(LiveAction::OpenPickVacuum {
+                        nozzle_id: nozzle.to_owned(),
+                        action: action.clone(),
+                    });
                 }
                 PreviewEvent::Feed(FeederActuation::Boolean(action))
                 | PreviewEvent::PostPick(FeederActuation::Boolean(action))
@@ -1745,7 +1759,7 @@ mod tests {
         check_move(&second_pick[1], &[("A", -52.5), ("X", 31.0), ("Y", 36.0)]);
         check_move(&second_pick[3], &[("Z", 3.0)]);
         assert!(
-            matches!(&second_pick[4], LiveAction::Actuate(action) if action.actuator_id == "V2" && action.on)
+            matches!(&second_pick[4], LiveAction::OpenPickVacuum { action, .. } if action.actuator_id == "V2" && action.on)
         );
         check_move(&second_pick[5], &[("Z", 1.0)]);
         assert!(
@@ -1872,7 +1886,7 @@ mod tests {
         ));
         check_move(&pick[2], &[("Z", -3.0)]);
         assert!(
-            matches!(&pick[3], LiveAction::Actuate(action) if action.actuator_id == "V" && action.on)
+            matches!(&pick[3], LiveAction::OpenPickVacuum { action, .. } if action.actuator_id == "V" && action.on)
         );
         check_move(&pick[4], &[("Z", 0.0)]);
         assert!(matches!(
