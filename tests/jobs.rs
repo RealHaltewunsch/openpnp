@@ -105,3 +105,80 @@ fn derives_panel_fiducials_from_descendants_on_the_active_face() {
     assert!((mark.pose.y_mm - 149.902692).abs() < 1e-6);
     assert!((mark.pose.rotation_deg - 66.086816).abs() < 1e-6);
 }
+
+#[test]
+fn aligns_an_existing_job_from_cli_camera_fiducial_measurements() {
+    use openpnp::alignment::{Alignment, read_measurements};
+
+    let job_path = repository_file("samples/EAT001/EAT001.job.xml");
+    let job = load_job(&job_path).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let machine = dir.path().join("machine.xml");
+    std::fs::write(
+        &machine,
+        r#"<openpnp-machine><machine><cameras><camera id="TOP" looking="Down">
+        <units-per-pixel units="Millimeters" x="0.05" y="0.05"/>
+        </camera></cameras></machine></openpnp-machine>"#,
+    )
+    .unwrap();
+    let image = dir.path().join("fiducial.png");
+    image::RgbImage::from_fn(100, 100, |x, y| {
+        let inside = (i64::from(x) - 56).pow(2) + (i64::from(y) - 47).pow(2) <= 100;
+        image::Rgb([if inside { 215 } else { 42 }; 3])
+    })
+    .save(&image)
+    .unwrap();
+
+    let mut measurements = Vec::new();
+    for fiducial in ["FID1", "FID2"] {
+        let mark = job
+            .fiducials
+            .iter()
+            .find(|mark| mark.holder_id == "Brd1" && mark.fiducial_id == fiducial)
+            .unwrap();
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_openpnp"))
+            .arg("measure-fiducial")
+            .arg(&job_path)
+            .arg(&image)
+            .arg("--machine")
+            .arg(&machine)
+            .args([
+                "--camera",
+                "TOP",
+                "--holder",
+                "Brd1",
+                "--fiducial",
+                fiducial,
+                "--diameter-mm",
+                "1",
+                "--search-radius-mm",
+                "1.5",
+                "--camera-x-mm",
+                &mark.pose.x_mm.to_string(),
+                "--camera-y-mm",
+                &mark.pose.y_mm.to_string(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        measurements.extend(read_measurements(output.stdout.as_slice()).unwrap());
+    }
+    let aligned = Alignment::fit(&job, &measurements)
+        .unwrap()
+        .apply(job.clone())
+        .unwrap();
+    let before = job
+        .pending()
+        .find(|placement| placement.board_id == "Brd1")
+        .unwrap();
+    let after = aligned
+        .pending()
+        .find(|placement| placement.board_id == "Brd1")
+        .unwrap();
+    assert!((after.pose.x_mm - before.pose.x_mm - 0.3).abs() < 1e-8);
+    assert!((after.pose.y_mm - before.pose.y_mm - 0.15).abs() < 1e-8);
+}

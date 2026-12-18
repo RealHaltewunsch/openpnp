@@ -365,8 +365,8 @@ fn auto_feed_refuses_undefined_mappings_and_unsupported_motion() {
             "unsupported legacy actuator-type",
         ),
         (
-            xml.replace("actuator-value=\"2.5\"", ""),
-            "requires actuator-value",
+            xml.replace("actuator-value=\"2.5\"", "actuator-value=\"invalid\""),
+            "invalid actuator-value",
         ),
         (
             xml.replace("actuator-name=\"Advance\"", ""),

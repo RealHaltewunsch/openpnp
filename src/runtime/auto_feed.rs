@@ -61,7 +61,7 @@ impl Feeder {
         }
         let resolve = |name_key: &str, value_key: &str| -> Result<BooleanActuation> {
             let name = xml::required(node, name_key)?;
-            xml::required(node, value_key)?;
+            // The optional Java double fields default to zero.
             let on = xml::number_attr(node, value_key, 0.0)? != 0.0;
             let owner =
                 if xml::elements(head, "actuators").any(|a| a.attribute("name") == Some(name)) {

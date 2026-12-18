@@ -1,5 +1,6 @@
 //! Map coordinates from already transformed OpenPnP camera frames into machine units.
 
+pub mod fiducial_circle;
 pub mod fiducials;
 pub mod homing;
 

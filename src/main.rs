@@ -36,6 +36,29 @@ struct Cli {
 enum Command {
     /// Summarize an existing OpenPnP job.
     Inspect { job: PathBuf },
+    /// Measure a circular board fiducial in an already transformed downward camera frame.
+    MeasureFiducial {
+        job: PathBuf,
+        image: PathBuf,
+        #[arg(long)]
+        machine: PathBuf,
+        #[arg(long)]
+        camera: String,
+        #[arg(long)]
+        holder: String,
+        #[arg(long)]
+        fiducial: String,
+        #[arg(long)]
+        diameter_mm: f64,
+        #[arg(long)]
+        search_radius_mm: f64,
+        #[arg(long, allow_negative_numbers = true)]
+        camera_x_mm: f64,
+        #[arg(long, allow_negative_numbers = true)]
+        camera_y_mm: f64,
+        #[arg(long, allow_negative_numbers = true)]
+        camera_z_mm: Option<f64>,
+    },
     /// Create an offline starter machine, parts and packages in a new directory.
     InitConfig {
         /// Defaults to OPENPNP_CONFIG_DIR or ~/.openpnp2.
@@ -753,6 +776,54 @@ fn main() -> Result<()> {
                 &placements,
                 part_ids,
             )?;
+        }
+        Command::MeasureFiducial {
+            job,
+            image,
+            machine,
+            camera,
+            holder,
+            fiducial,
+            diameter_mm,
+            search_radius_mm,
+            camera_x_mm,
+            camera_y_mm,
+            camera_z_mm,
+        } => {
+            use openpnp::camera::{camera_profiles, fiducial_circle, fiducials};
+            let job = load_job(job)?;
+            let mark = job
+                .fiducials
+                .iter()
+                .find(|mark| mark.holder_id == holder && mark.fiducial_id == fiducial)
+                .context("unknown or inactive job fiducial")?;
+            let profile = camera_profiles(machine)?
+                .into_iter()
+                .find(|profile| profile.id == camera)
+                .context("unknown camera ID")?;
+            ensure!(profile.looking_down, "select a downward-looking camera");
+            let image = image::open(&image)
+                .with_context(|| format!("opening {}", image.display()))?
+                .into_rgb8();
+            let frame = profile.calibration?.frame(
+                [image.width(), image.height()],
+                Some(mark.pose.z_mm),
+                camera_z_mm,
+            )?;
+            let expected =
+                frame.pixel_at_offset([mark.pose.x_mm - camera_x_mm, mark.pose.y_mm - camera_y_mm]);
+            let center =
+                fiducial_circle::detect(&image, frame, expected, diameter_mm, search_radius_mm)?;
+            let measurement = fiducials::measure(mark, frame, [camera_x_mm, camera_y_mm], center)?;
+            let mut writer = csv::Writer::from_writer(io::stdout().lock());
+            writer.write_record(["holder_id", "fiducial_id", "x_mm", "y_mm"])?;
+            writer.write_record([
+                measurement.holder_id,
+                measurement.fiducial_id,
+                measurement.x_mm.to_string(),
+                measurement.y_mm.to_string(),
+            ])?;
+            writer.flush()?;
         }
         Command::Vision {
             port,

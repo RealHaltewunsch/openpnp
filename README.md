@@ -66,6 +66,18 @@ Two points determine translation, rotation and uniform scale. Three or more
 noncollinear points allow an affine fit. Where both a board and its parent
 panel have measurements, the board uses its own fit.
 
+`measure-fiducial` finds an isolated round pad in a prepared image from a
+calibrated downward-facing camera. Provide the actual camera XY position at
+exposure, the pad diameter and the search radius around the nominal mark.
+Each call writes a CSV header and one measurement. Combine the rows under one
+header to align a job.
+
+```sh
+openpnp measure-fiducial path/to/job.xml frame.png --machine path/to/machine.xml \
+  --camera TOP --holder Brd1 --fiducial FID1 --camera-x-mm 145.55 \
+  --camera-y-mm 33.76 --diameter-mm 1 --search-radius-mm 1.5
+```
+
 Run a job offline against a matching OpenPnP configuration:
 
 ```sh

@@ -202,6 +202,10 @@ fn firmware_with_position(
         let response = match line {
             "G21" | "G90" | "M400" | "M150 S1 P192 R255" | "M150 S1 P0" => "ok\n",
             "M114" => report.as_deref().unwrap_or("ok\nX:0 Y:0 Z:-2 C:0\n"),
+            "M42 P3 S0" => {
+                assert_eq!(z, 0.0, "feeder actuated before safe Z");
+                "ok\n"
+            }
             "M42 P3 S1" if initial_rotation.is_some() => {
                 c += 5.0;
                 "ok\n"
@@ -312,6 +316,75 @@ fn live_minimal_rotation_uses_loopback_reports_before_each_pick() {
         .filter(|(_, line)| line.as_str() == "M42 P3 S1")
     {
         assert_eq!(trace[feed + 1], "M114");
+    }
+}
+
+#[test]
+fn live_auto_feeder_defaults_omitted_values_to_boolean_off() {
+    let directory = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let source = fixture_with_feeder(
+        directory.path(),
+        listener.local_addr().unwrap().port(),
+        r#"<feeder class="org.openpnp.machine.reference.feeder.ReferenceAutoFeeder" id="F"
+            enabled="true" part-id="P" actuator-name="Advance" post-pick-actuator-name="Advance">
+            <location units="Millimeters" x="30" y="35" z="-3" rotation="37.5"/>
+        </feeder>"#,
+    );
+    let machine = directory.path().join("machine.xml");
+    let xml = fs::read_to_string(&machine)
+        .unwrap()
+        .replace(
+            "</actuators>",
+            r#"<actuator class="org.openpnp.machine.reference.ReferenceActuator"
+            id="A" name="Advance" driver-id="D" value-type="Boolean"/></actuators>"#,
+        )
+        .replace(
+            "</driver>",
+            r#"<command type="ACTUATE_BOOLEAN_COMMAND" head-mountable-id="A">
+            <text>{True:M42 P3 S1}{False:M42 P3 S0}</text></command></driver>"#,
+        );
+    fs::write(&machine, &xml).unwrap();
+
+    let output = directory.path().join("default-values-placed.job.xml");
+    let peer = thread::spawn(move || firmware(listener, false));
+    let result = run(&source, &output);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert_eq!(load_job(&output).unwrap().pending().count(), 0);
+    let trace = peer.join().unwrap();
+    let events: Vec<_> = trace
+        .iter()
+        .filter_map(|line| {
+            if line == "M42 P3 S0" {
+                Some("off")
+            } else if line.split_whitespace().any(|word| word == "Z-3.0000") {
+                Some("pick")
+            } else if line.split_whitespace().any(|word| word == "Z-4.0000") {
+                Some("place")
+            } else {
+                None
+            }
+        })
+        .collect();
+    assert_eq!(
+        events,
+        ["off", "pick", "off", "place", "off", "pick", "off", "place"]
+    );
+    assert_eq!(fs::read_to_string(&machine).unwrap(), xml);
+
+    for key in ["actuator-value", "post-pick-actuator-value"] {
+        let invalid = xml.replace(
+            r#"post-pick-actuator-name="Advance""#,
+            &format!(r#"post-pick-actuator-name="Advance" {key}="bad""#),
+        );
+        fs::write(&machine, invalid).unwrap();
+        let result = run(&source, &directory.path().join("invalid-values.job.xml"));
+        assert!(!result.status.success());
+        assert!(String::from_utf8_lossy(&result.stderr).contains(&format!("invalid {key}")));
     }
 }
 
