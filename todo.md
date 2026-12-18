@@ -10,17 +10,30 @@ Klassen. Die ältere Funktionsschätzung unten misst diesen Abbau nicht.
 
 ### Nächste Schritte in dieser Reihenfolge
 
-1. **Windows-Start und -Auslieferung auf Rust umstellen.** `openpnp.bat`
-   als Einstieg prüfen. Wenn es noch als Einstieg gebraucht wird, auf die
-   Rust-Anwendung umstellen, andernfalls entfernen. `scripts/build-windows.ps1`
-   durch `packaging/windows/build.ps1` ablösen und alte Windows-Aufrufer,
-   Dokumentation und Release-Verweise bereinigen. Vor dem Löschen prüfen,
-   ob die alte Paketierung noch Vision-Runtime oder Modelle liefert, und
-   diese Bereitstellung im Rust-Weg nachweisen. Abnahme unter Windows mit
-   dem aktuellen MSVC-MSI: Installation, Startmenü, CLI, Upgrade von einem
-   früher ausgelieferten Paket und Deinstallation. Maschinenkonfiguration
-   und Jobs müssen dieselben Hashes behalten. Der GNU-Lebenszyklus ist
-   geprüft. Die MSVC-Abnahme und der Wechsel vom alten Windows-Paket sind offen.
+1. **Windows-Start und -Auslieferung auf Rust umstellen.**
+   - `openpnp.bat` startet die Rust-Anwendung (Release/Debug-Build oder
+     MSI-Installation via `HKCU\Software\OpenPnP\Rust\Installer`). Erledigt.
+   - `scripts/build-windows.ps1` ist ein Kompatibilitäts-Shim, der
+     `packaging/windows/build.ps1` (Rust-MSI via WiX 3) aufruft; CI und
+     Release verwenden nur den neuen Weg. Erledigt.
+   - Doku-Bereinigung: `docs/DINOv3-and-Packaging.md` §4.4 markiert die alten
+     jpackage-Skripte als Legacy-Shims. Erledigt.
+   - Löschprüfung alte Paketierung: `scripts/stage-windows-vision-service.ps1`
+     und `scripts/test-windows-vision-service.ps1` liefern weiterhin die
+     eingebettete CPython-Runtime, Wheel-Abhängigkeiten und Modelle für den
+     alten Installer (`staging/app/vision-service`), werden aber von CI und
+     Skripten nicht mehr aufgerufen. Der Rust-MSI bindet derzeit **keine**
+     Vision-Runtime ein; der Dienst läuft nur aus dem Checkout via
+     `vision-service/start-windows.ps1` mit System-Python. Die Löschung der
+     alten Staging-Skripte bleibt daher offen, bis die Rust-Paketierung eine
+     gleichwertige Vision-Bereitstellung nachweist.
+   - Offen: MSVC-Abnahme unter Windows (Installation, Startmenü, CLI, Upgrade
+     von einem früher ausgelieferten Paket, Deinstallation; Maschinenkonfiguration
+     und Jobs behalten dieselben Hashes). Der GNU-Lebenszyklus ist geprüft
+     (`openpnp-rust-check-1214-01`, 2.6.10 → 2.6.11 bestanden). Der Wechsel vom
+     alten Windows-Paket ist offen. Der Windows-PC (`windows-pc`) hat WiX 3 unter
+     `%USERPROFILE%\wix`, ein GNU-Devkit und die Rust-1.85-MSVC-Toolchain in
+     `%USERPROFILE%\.rustup`, aber keinen MSVC-Linker (keine VS-Build-Tools).
 2. **Produktiven Blade10-Bestückungsablauf in Rust abnehmen.** Den Vorabcheck
    für U1 mit unveränderter Maschinenkonfiguration wiederholen. DirectShow
    mit den gespeicherten Kamera-IDs und den Vision-Dienst mit produktiven

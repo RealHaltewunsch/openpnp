@@ -285,21 +285,20 @@ locally on macOS and Windows 11):
 - install4j (upstream) remains the production path for the original project;
   this pipeline is for the fork's private/learning builds.
 
-### 4.4 Build scripts (this fork)
+### 4.4 Build scripts (legacy Java pipeline, kept as compatibility shims)
 
-Two separate scripts — one per OS — both using paths relative to the repo (no
-personal paths; tools are discovered via env vars or the user profile):
+The original per-OS scripts described here were replaced by the native
+package builders. Both script paths still exist as shims so old invocations
+keep working; the real builds live in `packaging/`:
 
-- `scripts/build-mac.sh` — macOS `.app` build (local, jpackage). `JAVA_HOME`
-  is auto-discovered under `/Library/Java/JavaVirtualMachines` if unset.
-  Steps: `mvn -q -B package -DskipTests` → staging → jpackage (`.app`) →
-  `--version` smoke test.
-- `scripts/build-windows.ps1` — Windows `.exe` build (run on a Windows host).
-  Discovery via `JAVA_HOME` / `MAVEN_HOME` / `WIX_HOME` env vars, then the
-  user profile (e.g. `%USERPROFILE%\maven`, `%USERPROFILE%\wix`), then
-  `PATH`. Steps: `git pull --ff-only` → `mvn -q -B package -DskipTests` →
-  staging → jpackage `.exe` (icon) → `--version` smoke test on a built
-  app-image.
+- `scripts/build-mac.sh` — shim that forwards to `packaging/macos/build.sh`
+  (native macOS package). The jpackage steps below (`JAVA_HOME` discovery,
+  `mvn package`, jpackage `.app`) describe the earlier Java build only.
+- `scripts/build-windows.ps1` — shim that forwards to
+  `packaging/windows/build.ps1` (native Windows MSI via WiX 3). The jpackage
+  `.exe` steps below describe the earlier Java build only. See
+  [packaging/windows/README.md](../packaging/windows/README.md) for the
+  current MSI build and lifecycle verification.
 
 Both produce unsigned artifacts for private/learning use. `staging/`, `dist/`,
 `dist-appimage/` and `models/` are build artifacts (gitignored).
