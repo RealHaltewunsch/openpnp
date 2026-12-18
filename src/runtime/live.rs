@@ -181,7 +181,6 @@ fn run_live_job(
     if job.pending().next().is_none() {
         return Ok(0);
     }
-    let output = new_output(options.source, options.output)?;
     let placements = job
         .pending()
         .map(|target| PlacementStateChange {
@@ -292,6 +291,7 @@ fn run_live_job(
         check_job_dependencies(&snapshot.dependencies)?;
         return Ok(placements.len());
     }
+    let output = new_output(options.source, options.output)?;
     let mut journal_path = output.as_os_str().to_owned();
     journal_path.push(".run.jsonl");
     let journal_path = PathBuf::from(journal_path);

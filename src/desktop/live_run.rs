@@ -16,7 +16,9 @@ use openpnp::{
     alignment::{Alignment, read_measurements},
     capture::{self, CameraDevices},
     job::JobPlan,
-    runtime::{LiveJobOptions, LiveRegistrationOptions, execute_live_job_with_progress},
+    runtime::{
+        LiveJobOptions, LiveRegistrationOptions, execute_live_job_with_progress, preflight_live_job,
+    },
 };
 
 pub(super) struct LiveRun {
@@ -40,6 +42,7 @@ pub(super) struct LiveRun {
 }
 
 struct Pending {
+    preflight: bool,
     cancelled: Arc<AtomicBool>,
     result: Receiver<Result<usize>>,
 }
@@ -111,17 +114,20 @@ impl LiveRun {
 
     pub(super) fn show(&mut self, ctx: &egui::Context) -> bool {
         if let Some(pending) = &self.pending {
-            match pending.result.try_recv() {
-                Ok(result) => {
-                    self.result = Some(result);
-                    self.pending = None;
-                }
+            let result = match pending.result.try_recv() {
+                Ok(result) => Some(result),
                 Err(TryRecvError::Disconnected) => {
-                    self.result =
-                        Some(Err(anyhow::anyhow!("Live job worker stopped unexpectedly")));
-                    self.pending = None;
+                    Some(Err(anyhow::anyhow!("Live job worker stopped unexpectedly")))
                 }
-                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Empty) => None,
+            };
+            if let Some(result) = result {
+                if pending.preflight {
+                    show_preflight_result(result);
+                } else {
+                    self.result = Some(result);
+                }
+                self.pending = None;
             }
         }
         if let Some(scan) = &self.camera_scan {
@@ -148,7 +154,12 @@ impl LiveRun {
             if !self.serial_port.is_empty() {
                 ui.label(format!("Serial port override: {}", self.serial_port));
             }
-            if self.pending.is_some() || self.result.is_some() {
+            if self
+                .pending
+                .as_ref()
+                .is_some_and(|pending| !pending.preflight)
+                || self.result.is_some()
+            {
                 let total = self.plan.pending().count();
                 let confirmed = self.confirmed.load(Ordering::Relaxed);
                 ui.add(
@@ -173,7 +184,13 @@ impl LiveRun {
                 if ui
                     .add_enabled(
                         !requested,
-                        egui::Button::new(if requested { "Stopping…" } else { "Stop job" }),
+                        egui::Button::new(if requested {
+                            "Stopping…"
+                        } else if pending.preflight {
+                            "Cancel check"
+                        } else {
+                            "Stop job"
+                        }),
                     )
                     .clicked()
                 {
@@ -261,6 +278,15 @@ impl LiveRun {
                         ui.add(egui::DragValue::new(&mut self.vision_port).range(1..=u16::MAX));
                     });
                 }
+                if ui
+                    .add_enabled(
+                        self.registration.ready(),
+                        egui::Button::new("Check job before connecting"),
+                    )
+                    .clicked()
+                {
+                    self.start(ctx, None);
+                }
                 ui.checkbox(
                     &mut self.prepared,
                     if self.registration.enabled {
@@ -279,7 +305,7 @@ impl LiveRun {
                     if let Some(output) =
                         super::copy_dialog(&self.source, "Save confirmed placements", "confirmed")
                     {
-                        self.start(ctx, output);
+                        self.start(ctx, Some(output));
                     }
                 }
             }
@@ -366,7 +392,7 @@ impl LiveRun {
         });
     }
 
-    fn start(&mut self, ctx: &egui::Context, output: PathBuf) {
+    fn start(&mut self, ctx: &egui::Context, output: Option<PathBuf>) {
         let source = self.source.clone();
         let config = self.config.clone();
         let serial_port = self.serial_port.clone();
@@ -382,7 +408,8 @@ impl LiveRun {
         let (sender, result) = mpsc::channel();
         let ctx = ctx.clone();
         let confirmed = Arc::clone(&self.confirmed);
-        self.output = Some(output.clone());
+        let preflight = output.is_none();
+        self.output.clone_from(&output);
         let worker = thread::Builder::new()
             .name("live-job".into())
             .spawn(move || {
@@ -395,7 +422,7 @@ impl LiveRun {
                             LiveJobOptions {
                                 source: &source,
                                 configuration: &config,
-                                output: &output,
+                                output: output.as_deref().unwrap_or(&source),
                                 driver_id: &driver_id,
                                 serial_port: (!serial_port.is_empty())
                                     .then_some(serial_port.as_str()),
@@ -406,6 +433,7 @@ impl LiveRun {
                                 vision_port,
                                 feed_mm_per_min: feed,
                             },
+                            preflight,
                             &stop,
                             |count| {
                                 confirmed.store(count, Ordering::Relaxed);
@@ -417,8 +445,21 @@ impl LiveRun {
                 ctx.request_repaint();
             });
         match worker {
-            Ok(_) => self.pending = Some(Pending { cancelled, result }),
-            Err(error) => self.result = Some(Err(error).context("starting live job worker")),
+            Ok(_) => {
+                self.pending = Some(Pending {
+                    preflight,
+                    cancelled,
+                    result,
+                })
+            }
+            Err(error) => {
+                let error = Err(error).context("starting live job worker");
+                if preflight {
+                    show_preflight_result(error);
+                } else {
+                    self.result = Some(error);
+                }
+            }
         }
     }
 }
@@ -458,42 +499,49 @@ fn camera_device_input(
     changed
 }
 
+fn show_preflight_result(result: Result<usize>) {
+    let (level, summary) = match result {
+        Ok(count) => (
+            rfd::MessageLevel::Info,
+            format!("Preflight passed for {count} pending placements."),
+        ),
+        Err(error) => (rfd::MessageLevel::Error, format!("{error:#}")),
+    };
+    rfd::MessageDialog::new()
+        .set_title("Live job preflight")
+        .set_level(level)
+        .set_description(summary)
+        .show();
+}
+
 fn run(
     plan: JobPlan,
     measurements: Option<&Path>,
     registration: Registration,
     options: LiveJobOptions<'_>,
+    preflight: bool,
     stop: &AtomicBool,
     progress: impl FnMut(usize),
 ) -> Result<usize> {
-    if registration.enabled {
-        let holders: Vec<_> = registration.holders.into_iter().collect();
-        return execute_live_job_with_progress(
-            &plan,
-            options,
-            Some(LiveRegistrationOptions {
-                camera_id: registration.camera.trim(),
-                device: registration.device.trim(),
-                holders: &holders,
-                diameter_mm: registration.diameter_mm,
-                search_radius_mm: registration.search_radius_mm,
-            }),
-            || stop.load(Ordering::Relaxed),
-            progress,
-        );
-    }
-    let plan = match measurements {
+    let holders: Vec<_> = registration.holders.into_iter().collect();
+    let registration = registration.enabled.then_some(LiveRegistrationOptions {
+        camera_id: registration.camera.trim(),
+        device: registration.device.trim(),
+        holders: &holders,
+        diameter_mm: registration.diameter_mm,
+        search_radius_mm: registration.search_radius_mm,
+    });
+    let plan = match measurements.filter(|_| registration.is_none()) {
         Some(path) => {
             let reader = File::open(path).with_context(|| format!("opening {}", path.display()))?;
             Alignment::fit(&plan, &read_measurements(reader)?)?.apply(plan)?
         }
         None => plan,
     };
-    execute_live_job_with_progress(
-        &plan,
-        options,
-        None,
-        || stop.load(Ordering::Relaxed),
-        progress,
-    )
+    let cancelled = || stop.load(Ordering::Relaxed);
+    if preflight {
+        preflight_live_job(&plan, options, registration, cancelled)
+    } else {
+        execute_live_job_with_progress(&plan, options, registration, cancelled, progress)
+    }
 }

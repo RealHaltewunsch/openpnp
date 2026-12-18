@@ -127,8 +127,8 @@ enum Command {
         #[arg(long, default_value_t = DEFAULT_PORT)]
         vision_port: u16,
         /// New job file beside the source for confirmed placement state.
-        #[arg(long)]
-        output: PathBuf,
+        #[arg(long, required_unless_present = "preflight_only")]
+        output: Option<PathBuf>,
         /// Check live inputs and dependencies without opening the controller or saving files.
         #[arg(long, conflicts_with = "confirm_prepared")]
         preflight_only: bool,
@@ -776,7 +776,7 @@ fn main() -> Result<()> {
             let options = LiveJobOptions {
                 source: &job,
                 configuration: &config_directory(config)?,
-                output: &output,
+                output: output.as_deref().unwrap_or(&job),
                 driver_id: &driver,
                 serial_port: serial_port.as_deref(),
                 strip_camera_device: strip_camera_device.as_deref(),
