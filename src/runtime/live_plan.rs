@@ -13,7 +13,7 @@ use crate::{
     gcode::{DriverMove, GcodeConfiguration},
     job::JobPlan,
     motion::{AxisCoordinate, AxisType, Kinematics},
-    routes::BooleanActuation,
+    routes::{BooleanActuation, FeederActuation, NumericActuation},
     simulation::OwnedOperation,
     xml::{self, Element},
 };
@@ -31,6 +31,7 @@ pub enum LiveAction {
         axes: Vec<AxisCoordinate>,
     },
     Actuate(BooleanActuation),
+    ActuateNumeric(NumericActuation),
     CheckVacuum {
         nozzle_id: String,
         holding: bool,
@@ -612,10 +613,18 @@ impl LivePlan {
                         matches!(step.operation, OwnedOperation::Pick { .. }),
                     ));
                 }
-                PreviewEvent::Feed(action)
+                PreviewEvent::Feed(FeederActuation::Numeric(action))
+                | PreviewEvent::PostPick(FeederActuation::Numeric(action)) => {
+                    ensure!(
+                        action.driver_id == self.driver_id,
+                        "live actuation uses another controller"
+                    );
+                    actions.push(LiveAction::ActuateNumeric(action.clone()));
+                }
+                PreviewEvent::Feed(FeederActuation::Boolean(action))
+                | PreviewEvent::PostPick(FeederActuation::Boolean(action))
                 | PreviewEvent::Pump(action)
-                | PreviewEvent::Vacuum(action)
-                | PreviewEvent::PostPick(action) => {
+                | PreviewEvent::Vacuum(action) => {
                     ensure!(
                         action.driver_id == self.driver_id,
                         "live actuation uses another controller"

@@ -202,6 +202,10 @@ fn firmware_with_position(
         let response = match line {
             "G21" | "G90" | "M400" | "M150 S1 P192 R255" | "M150 S1 P0" => "ok\n",
             "M114" => report.as_deref().unwrap_or("ok\nX:0 Y:0 Z:-2 C:0\n"),
+            "M42 P3 S3.50" | "M42 P2 S2.25" => {
+                assert_eq!(z, 0.0, "numeric feeder actuated before safe Z");
+                "ok\n"
+            }
             "M42 P3 S0" => {
                 assert_eq!(z, 0.0, "feeder actuated before safe Z");
                 "ok\n"
@@ -385,6 +389,96 @@ fn live_auto_feeder_defaults_omitted_values_to_boolean_off() {
         let result = run(&source, &directory.path().join("invalid-values.job.xml"));
         assert!(!result.status.success());
         assert!(String::from_utf8_lossy(&result.stderr).contains(&format!("invalid {key}")));
+    }
+}
+
+#[test]
+fn live_numeric_auto_feeder_executes_only_qualified_outputs() {
+    for (template, expected_error) in [
+        ("M42 P{IntegerValue:%d} S{DoubleValue:%.2f}", None),
+        ("M42 P1 S{DoubleValue}", Some("shares a controller address")),
+        ("G1 X{DoubleValue}", Some("unsupported live numeric output")),
+        (
+            "M42 P5 S{DoubleValue:99%.2f}",
+            Some("unsupported live numeric output"),
+        ),
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let source = fixture_with_feeder(
+            directory.path(),
+            listener.local_addr().unwrap().port(),
+            r#"<feeder class="org.openpnp.machine.reference.feeder.ReferenceAutoFeeder" id="F"
+                enabled="true" part-id="P" actuator-name="Advance" actuator-value="3.5"
+                post-pick-actuator-name="Advance" post-pick-actuator-value="2.25">
+                <location units="Millimeters" x="30" y="35" z="-3" rotation="37.5"/>
+            </feeder>"#,
+        );
+        let machine = directory.path().join("machine.xml");
+        let xml = fs::read_to_string(&machine)
+            .unwrap()
+            .replace(
+                "</actuators>",
+                r#"<actuator class="org.openpnp.machine.reference.ReferenceActuator"
+                id="A" name="Advance" driver-id="D" value-type="Double"/></actuators>"#,
+            )
+            .replace(
+                "</driver>",
+                &format!(
+                    r#"<command type="ACTUATE_DOUBLE_COMMAND" head-mountable-id="A">
+                <text>{template}</text></command></driver>"#
+                ),
+            );
+        fs::write(&machine, &xml).unwrap();
+
+        let output = directory.path().join("numeric-feeder-placed.job.xml");
+        let peer = thread::spawn(move || firmware(listener, false));
+        let result = run(&source, &output);
+        let trace = peer.join().unwrap();
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        if let Some(expected_error) = expected_error {
+            assert!(!result.status.success());
+            assert!(stderr.contains(expected_error), "{stderr}");
+            assert!(
+                trace
+                    .iter()
+                    .all(|line| matches!(line.as_str(), "G21" | "G90" | "M114" | "M400"))
+            );
+            assert!(!output.exists());
+        } else {
+            assert!(result.status.success(), "{stderr}");
+            assert_eq!(load_job(&output).unwrap().pending().count(), 0);
+            let events: Vec<_> = trace
+                .iter()
+                .filter_map(|line| {
+                    if line == "M42 P3 S3.50" {
+                        Some("feed")
+                    } else if line == "M42 P2 S2.25" {
+                        Some("post-pick")
+                    } else if line.split_whitespace().any(|word| word == "Z-3.0000") {
+                        Some("pick")
+                    } else if line.split_whitespace().any(|word| word == "Z-4.0000") {
+                        Some("place")
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            assert_eq!(
+                events,
+                [
+                    "feed",
+                    "pick",
+                    "post-pick",
+                    "place",
+                    "feed",
+                    "pick",
+                    "post-pick",
+                    "place"
+                ]
+            );
+        }
+        assert_eq!(fs::read_to_string(&machine).unwrap(), xml);
     }
 }
 

@@ -440,6 +440,18 @@ fn visual_home(approach: bool, raw_home: bool) {
 #[cfg(unix)]
 #[test]
 fn board_fiducial_capture_follows_verified_safe_z_approach() {
+    check_board_fiducial_capture(false, false);
+}
+
+#[cfg(unix)]
+#[test]
+fn batch_fiducials_emit_csv_only_after_all_marks_are_measured() {
+    check_board_fiducial_capture(true, false);
+    check_board_fiducial_capture(true, true);
+}
+
+#[cfg(unix)]
+fn check_board_fiducial_capture(batch: bool, fail_second: bool) {
     use openpnp::{
         geometry::{Pose, Side},
         job::{JobMount, MountKind, create_job},
@@ -459,6 +471,7 @@ fn board_fiducial_capture_follows_verified_safe_z_approach() {
     let board = dir.join("board.xml");
     fs::write(&board, r#"<openpnp-board><dimensions units="Millimeters" x="40" y="40"/><placements>
       <placement id="F1" side="Top" type="Fiducial"><location units="Millimeters" x="10" y="20"/></placement>
+      <placement id="F2" side="Top" type="Fiducial"><location units="Millimeters" x="20" y="20"/></placement>
     </placements></openpnp-board>"#).unwrap();
     let job = dir.join("board.job.xml");
     create_job(
@@ -482,7 +495,7 @@ fn board_fiducial_capture_follows_verified_safe_z_approach() {
     .save(&frame)
     .unwrap();
     let stub = dir.join("ffmpeg");
-    fs::write(&stub, "#!/bin/sh\nfor dest do :; done\n[ -f \"$AT_TARGET\" ] || exit 98\n/bin/cp \"$FRAME\" \"$dest\"\n").unwrap();
+    fs::write(&stub, "#!/bin/sh\nfor dest do :; done\n[ -f \"$AT_TARGET\" ] || exit 98\n[ -z \"$FAIL_SECOND\" ] || [ ! -f \"$AT_TARGET.second\" ] || exit 99\n/bin/cp \"$FRAME\" \"$dest\"\n").unwrap();
     fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
     let marker = dir.join("at-target");
     let peer_marker = marker.clone();
@@ -501,11 +514,17 @@ fn board_fiducial_capture_follows_verified_safe_z_approach() {
         let mut line = String::new();
         firmware.read_line(&mut line).unwrap();
         assert_eq!(line.trim(), "M114");
-        fs::write(peer_marker, "").unwrap();
+        fs::write(&peer_marker, "").unwrap();
         firmware
             .get_mut()
             .write_all(b"ok\nX:8 Y:17 Z:1.5 C:12\n")
             .unwrap();
+        if batch {
+            reply(&mut firmware, "G1 X18.0000 Y17.0000 F120.00", "ok\n");
+            reply(&mut firmware, "M400", "ok\n");
+            fs::write(peer_marker.with_extension("second"), "").unwrap();
+            reply(&mut firmware, "M114", "ok\nX:18 Y:17 Z:1.5 C:12\n");
+        }
         line.clear();
         firmware.read_line(&mut line).unwrap();
         assert!(line.is_empty(), "unexpected command {line:?}");
@@ -515,7 +534,8 @@ fn board_fiducial_capture_follows_verified_safe_z_approach() {
     } else {
         "0"
     };
-    let output = Command::new(env!("CARGO_BIN_EXE_openpnp"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_openpnp"));
+    command
         .arg("controller-measure-fiducial")
         .arg(&job)
         .arg("--machine")
@@ -529,8 +549,6 @@ fn board_fiducial_capture_follows_verified_safe_z_approach() {
             device,
             "--holder",
             "B1",
-            "--fiducial",
-            "F1",
             "--diameter-mm",
             "0.8",
             "--search-radius-mm",
@@ -541,17 +559,32 @@ fn board_fiducial_capture_follows_verified_safe_z_approach() {
         ])
         .env("PATH", dir)
         .env("FRAME", frame)
-        .env("AT_TARGET", marker)
-        .output()
-        .unwrap();
+        .env("AT_TARGET", marker);
+    if !batch {
+        command.args(["--fiducial", "F1"]);
+    }
+    if fail_second {
+        command.env("FAIL_SECOND", "1");
+    }
+    let output = command.output().unwrap();
     firmware.join().unwrap();
+    if fail_second {
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        assert!(!dir.join(".openpnp-rust-live.lock").exists());
+        return;
+    }
     assert!(
         output.status.success(),
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
     let measured = openpnp::alignment::read_measurements(output.stdout.as_slice()).unwrap();
-    assert_eq!(measured.len(), 1);
+    assert_eq!(measured.len(), if batch { 2 } else { 1 });
+    if batch {
+        assert!((measured[1].x_mm - 20.2).abs() < 1e-10);
+        assert!((measured[1].y_mm - 20.15).abs() < 1e-10);
+    }
     assert!((measured[0].x_mm - 10.2).abs() < 1e-10);
     assert!((measured[0].y_mm - 20.15).abs() < 1e-10);
     assert!(!dir.join(".openpnp-rust-live.lock").exists());

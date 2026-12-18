@@ -371,10 +371,12 @@ enum Command {
         camera: String,
         #[arg(long)]
         device: String,
+        /// Measure this board or panel. Repeat to measure several.
+        #[arg(long, required = true)]
+        holder: Vec<String>,
+        /// Measure only this mark on a single holder. Omit for a validated holder-wide measurement.
         #[arg(long)]
-        holder: String,
-        #[arg(long)]
-        fiducial: String,
+        fiducial: Option<String>,
         #[arg(long)]
         diameter_mm: f64,
         #[arg(long)]
@@ -615,15 +617,19 @@ fn load_job_with_measurements(job: PathBuf, measurements: Option<PathBuf>) -> Re
     Ok(plan)
 }
 
-fn write_fiducial_row(measurement: openpnp::alignment::FiducialMeasurement) -> Result<()> {
+fn write_fiducial_rows(
+    measurements: impl IntoIterator<Item = openpnp::alignment::FiducialMeasurement>,
+) -> Result<()> {
     let mut writer = csv::Writer::from_writer(io::stdout().lock());
     writer.write_record(["holder_id", "fiducial_id", "x_mm", "y_mm"])?;
-    writer.write_record([
-        measurement.holder_id,
-        measurement.fiducial_id,
-        measurement.x_mm.to_string(),
-        measurement.y_mm.to_string(),
-    ])?;
+    for measurement in measurements {
+        writer.write_record([
+            measurement.holder_id,
+            measurement.fiducial_id,
+            measurement.x_mm.to_string(),
+            measurement.y_mm.to_string(),
+        ])?;
+    }
     writer.flush()?;
     Ok(())
 }
@@ -856,7 +862,7 @@ fn main() -> Result<()> {
             let center =
                 fiducial_circle::detect(&image, frame, expected, diameter_mm, search_radius_mm)?;
             let measurement = fiducials::measure(mark, frame, [camera_x_mm, camera_y_mm], center)?;
-            write_fiducial_row(measurement)?;
+            write_fiducial_rows([measurement])?;
         }
         Command::Vision {
             port,
@@ -1231,25 +1237,35 @@ fn main() -> Result<()> {
                 "confirm the homed, unloaded machine and clear work area with --confirm-prepared"
             );
             let plan = load_job(job)?;
+            ensure!(
+                fiducial.is_none() || holder.len() == 1,
+                "--fiducial requires a single --holder"
+            );
             let mark = plan
                 .fiducials
                 .iter()
-                .find(|mark| mark.holder_id == holder && mark.fiducial_id == fiducial)
+                .find(|mark| {
+                    holder.contains(&mark.holder_id)
+                        && fiducial.as_ref().is_none_or(|id| mark.fiducial_id == *id)
+                })
                 .context("unknown or inactive job fiducial")?;
-            let measurement = openpnp::runtime::measure_fiducial_at_safe_z(
-                openpnp::runtime::FiducialSetupOptions {
-                    machine: &machine,
-                    driver_id: &driver,
-                    serial_port: serial_port.as_deref(),
-                    camera_id: &camera,
-                    device: &device,
-                    mark,
-                    diameter_mm,
-                    search_radius_mm,
-                    feed_mm_per_min,
-                },
-            )?;
-            write_fiducial_row(measurement)?;
+            let options = openpnp::runtime::FiducialSetupOptions {
+                machine: &machine,
+                driver_id: &driver,
+                serial_port: serial_port.as_deref(),
+                camera_id: &camera,
+                device: &device,
+                mark,
+                diameter_mm,
+                search_radius_mm,
+                feed_mm_per_min,
+            };
+            let measurements = if fiducial.is_some() {
+                vec![openpnp::runtime::measure_fiducial_at_safe_z(options)?]
+            } else {
+                openpnp::runtime::measure_fiducials_at_safe_z(options, &plan, &holder)?
+            };
+            write_fiducial_rows(measurements)?;
         }
         #[cfg(feature = "controller")]
         Command::ControllerVisualHome {

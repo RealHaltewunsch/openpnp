@@ -242,6 +242,71 @@ impl GcodeConfiguration {
         Ok([off, on])
     }
 
+    pub(crate) fn numeric_actuator_commands(
+        &self,
+        driver_id: &str,
+        id: &str,
+        name: &str,
+        index: i32,
+        value: f64,
+    ) -> Result<Vec<String>> {
+        ensure!(
+            (f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&value),
+            "numeric actuator value outside the supported signed 32-bit range"
+        );
+        let driver = self
+            .drivers
+            .get(driver_id)
+            .with_context(|| format!("unknown G-code driver {driver_id:?}"))?;
+        let kind = "ACTUATE_DOUBLE_COMMAND";
+        let template = driver
+            .command(kind, id)
+            .with_context(|| format!("missing {kind} for actuator {id}"))?;
+        if template.mount_id.as_deref() != Some(id) {
+            let defaults = driver.commands.iter().filter(|candidate| {
+                candidate.kind == kind && matches!(candidate.mount_id.as_deref(), None | Some("*"))
+            });
+            ensure!(defaults.count() == 1, "ambiguous {kind} default for {id}");
+        }
+        let variables = HashMap::from([
+            ("Id".into(), Value::Text(id)),
+            ("Name".into(), Value::Text(name)),
+            ("Index".into(), Value::Number(f64::from(index))),
+            ("DoubleValue".into(), Value::Number(value)),
+            ("IntegerValue".into(), Value::Number(value.trunc())),
+        ]);
+        let mut used = HashSet::new();
+        let mut lines = Vec::new();
+        for line in template.lines.iter().flat_map(|text| text.lines()) {
+            let line = line.split(';').next().unwrap_or_default();
+            if line.trim().is_empty() {
+                continue;
+            }
+            // Numeric commands do not have MOVE_TO's optional axis placeholders.
+            for token in line.split('{').skip(1) {
+                let (token, _) = token
+                    .split_once('}')
+                    .context("unclosed actuator variable")?;
+                let key = token.split(':').next().unwrap_or_default();
+                ensure!(
+                    variables.contains_key(key),
+                    "unsupported numeric actuator variable {key}"
+                );
+            }
+            let expanded = expand(line, &variables, &mut used)?;
+            ensure!(
+                !expanded.contains(['\n', '\r', '\0', '{', '}', '¿', ';']),
+                "unresolved numeric actuator template"
+            );
+            lines.push(expanded.trim().to_owned());
+        }
+        ensure!(
+            !lines.is_empty() && (used.contains("DoubleValue") || used.contains("IntegerValue")),
+            "numeric actuator {id} needs a command with DoubleValue or IntegerValue"
+        );
+        Ok(lines)
+    }
+
     /// Compile the controller acknowledgement and error patterns from a saved driver.
     pub fn response_patterns(&self, driver_id: &str) -> Result<ResponsePatterns> {
         let driver = self

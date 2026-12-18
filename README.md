@@ -91,6 +91,10 @@ openpnp controller-measure-fiducial path/to/job.xml --machine path/to/machine.xm
   --diameter-mm 1 --search-radius-mm 1.5 --feed-mm-per-min 120 --confirm-prepared
 ```
 
+Omit `--fiducial` to measure all active marks on a holder in one controller
+session, and repeat `--holder` for additional boards or panels. The command
+writes the CSV after all selected measurements pass the alignment fit.
+
 Run a job offline against a matching OpenPnP configuration:
 
 ```sh
@@ -258,7 +262,7 @@ configured G-code driver. For a `GcodeAsyncDriver`, reported location
 confirmation must be enabled. Rust verifies the reported endpoint after each
 move before dispatching the next action. Supported head layouts include one
 reference nozzle or two opposing reference nozzles sharing a bounded Z axis,
-one millimeter G-code controller, fixed tube, supported Boolean auto-feeders and
+one millimeter G-code controller, fixed tube, supported Boolean or numeric auto-feeders and
 tray feeders or strip feeders, and calibrated absolute
 PartOn and PartOff vacuum measurements.
 With two nozzles, the runner completes each pick and place before starting the
@@ -354,11 +358,12 @@ mode `None` omits those events. The preview rejects shared actuator IDs or
 identical driver command sequences across pump, valve and feeder roles.
 Deferred pump modes, vacuum sensing, analog vacuum and blow-off are unsupported.
 
-**Boolean auto-feeder** previews `ReferenceAutoFeeder` commands before the
-pick and optional post-pick commands after retract. Select it for a job using
-at least one such feeder with explicit actuator names and numeric values.
-The preview resolves names on the head first and then on the machine. A
-nonzero value means on. `SkipNext` omits one feed command per feeder and
+**Auto-feeder** previews `ReferenceAutoFeeder` commands before the pick and
+optional post-pick commands after retract. The preview resolves saved actuator
+names on the head first and then on the machine. An omitted value defaults to
+zero. A nonzero value means on for a Boolean actuator. Numeric actuators use
+the saved `ACTUATE_DOUBLE_COMMAND` template. Live numeric commands are limited
+to validated `M42` and `M106` outputs. `SkipNext` omits one feed command per feeder and
 `Disable` omits all feed commands. Both preserve post-pick commands.
 With `move-before-feed="true"`, the preview moves the pick approach to the
 feed step, before actuator commands. A skipped feed leaves the approach in

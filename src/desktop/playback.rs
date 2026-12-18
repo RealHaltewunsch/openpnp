@@ -96,7 +96,7 @@ impl Playback {
             ui.horizontal_wrapped(|ui| {
                 ui.label("Mock outputs");
                 ui.checkbox(&mut self.options.vacuum, "Boolean vacuum valve");
-                ui.checkbox(&mut self.options.auto_feed, "Boolean auto-feeder");
+                ui.checkbox(&mut self.options.auto_feed, "Auto-feeder");
             });
             ui.horizontal(|ui| {
                 ui.label("Feed rate");
@@ -254,7 +254,20 @@ fn show_event(ui: &mut egui::Ui, event: PreviewEvent<'_>) {
                 }
             }
         }
-        Feed(action) | Pump(action) | Vacuum(action) | PostPick(action) => {
+        Feed(openpnp::routes::FeederActuation::Numeric(action))
+        | PostPick(openpnp::routes::FeederActuation::Numeric(action)) => {
+            ui.strong(format!(
+                "{name} {} · {} · {}",
+                action.value, action.actuator_id, action.driver_id
+            ));
+            for command in &action.commands {
+                ui.monospace(command);
+            }
+        }
+        Feed(openpnp::routes::FeederActuation::Boolean(action))
+        | PostPick(openpnp::routes::FeederActuation::Boolean(action))
+        | Pump(action)
+        | Vacuum(action) => {
             ui.strong(format!(
                 "{name} {} · {} · {}",
                 if action.on { "on" } else { "off" },

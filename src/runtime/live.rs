@@ -138,11 +138,32 @@ pub fn execute_live_job(
     trays.ensure_unchanged()?;
     let mut controller = query.connect(options.serial_port)?;
     let initial = controller.begin_live()?;
+    let mut boolean_channels = std::collections::HashSet::new();
+    let mut numeric_channels = std::collections::HashSet::new();
     for action in plan.commands(&initial)?.iter().flatten() {
-        if let LiveAction::Actuate(action) = action {
-            crate::controller::validate_live_boolean(action, options.driver_id)?;
+        use crate::controller::{
+            live_output_channel, validate_live_boolean, validate_live_numeric,
+        };
+        match action {
+            LiveAction::Actuate(action) => {
+                validate_live_boolean(action, options.driver_id)?;
+                for line in &action.commands {
+                    boolean_channels.insert(live_output_channel(line)?);
+                }
+            }
+            LiveAction::ActuateNumeric(action) => {
+                validate_live_numeric(action, options.driver_id)?;
+                for line in &action.commands {
+                    numeric_channels.insert(live_output_channel(line)?);
+                }
+            }
+            _ => (),
         }
     }
+    ensure!(
+        boolean_channels.is_disjoint(&numeric_channels),
+        "numeric feeder output shares a controller address with a Boolean actuator"
+    );
     let mut motion = plan.start(&initial)?;
     let mut journal = Journal::new(&journal_path)?;
     journal.write(&Record::Run {
@@ -394,6 +415,7 @@ fn dispatch(
             Ok(())
         }
         LiveAction::Actuate(action) => controller.execute_boolean(action),
+        LiveAction::ActuateNumeric(action) => controller.execute_numeric(action),
         LiveAction::CheckVacuum { nozzle_id, holding } => {
             let vacuum = vacuum
                 .get(nozzle_id)

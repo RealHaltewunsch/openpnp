@@ -1,12 +1,12 @@
-//! ReferenceAutoFeeder.feed and postPick for Boolean actuators.
+//! ReferenceAutoFeeder.feed and postPick for qualified actuators.
 use std::{collections::HashMap, path::Path};
 
-use super::actuator::{boolean_actuator, unique};
+use super::actuator::{boolean_actuator_node, numeric_actuator_node, unique};
 use crate::{
     gcode::GcodeConfiguration,
     geometry::Pose,
     motion::Kinematics,
-    routes::{BooleanActuation, RoutePreview},
+    routes::{FeederActuation, RoutePreview},
     simulation::{Operation, Simulation},
     xml::{self, Element},
 };
@@ -16,17 +16,17 @@ const CLASS: &str = "org.openpnp.machine.reference.feeder.ReferenceAutoFeeder";
 
 pub(super) enum Action {
     Feed {
-        command: BooleanActuation,
+        command: FeederActuation,
         approach_index: Option<usize>,
     },
     Skip,
-    PostPick(BooleanActuation),
+    PostPick(FeederActuation),
 }
 
 struct Feeder {
-    feed: Option<BooleanActuation>,
+    feed: Option<FeederActuation>,
     move_before_feed: Option<Pose>,
-    post_pick: Option<BooleanActuation>,
+    post_pick: Option<FeederActuation>,
     skip_next: bool,
 }
 
@@ -52,17 +52,13 @@ impl Feeder {
         } else {
             None
         };
-        // Old configurations can override the actuator type during Java migration.
-        for key in ["actuator-type", "post-pick-actuator-type"] {
-            ensure!(
-                matches!(node.attribute(key), None | Some("Boolean")),
-                "unsupported legacy {key} for Boolean preview"
-            );
-        }
-        let resolve = |name_key: &str, value_key: &str| -> Result<BooleanActuation> {
+        let resolve = |name_key: &str,
+                       value_key: &str,
+                       type_key: &str|
+         -> Result<FeederActuation> {
             let name = xml::required(node, name_key)?;
             // The optional Java double fields default to zero.
-            let on = xml::number_attr(node, value_key, 0.0)? != 0.0;
+            let value = xml::number_attr(node, value_key, 0.0)?;
             let owner =
                 if xml::elements(head, "actuators").any(|a| a.attribute("name") == Some(name)) {
                     // Feed-only previews must also honor the head's reserved outputs.
@@ -91,11 +87,30 @@ impl Feeder {
                 } else {
                     machine
                 };
-            let [off_action, on_action] = boolean_actuator(owner, name, gcode)?;
-            Ok(if on { on_action } else { off_action })
+            let actuator = unique(owner, "actuators", "name", name)?;
+            let value_type = xml::required(actuator, "value-type")?;
+            ensure!(
+                node.attribute(type_key)
+                    .is_none_or(|legacy| legacy == value_type),
+                "unsupported legacy {type_key} would change the saved value type of actuator {name}"
+            );
+            match value_type {
+                "Boolean" => {
+                    let [off, on] = boolean_actuator_node(owner, actuator, gcode)?;
+                    Ok(FeederActuation::Boolean(if value != 0.0 {
+                        on
+                    } else {
+                        off
+                    }))
+                }
+                "Double" => Ok(FeederActuation::Numeric(numeric_actuator_node(
+                    owner, actuator, value, gcode,
+                )?)),
+                _ => anyhow::bail!("unsupported feeder actuator value type {value_type}"),
+            }
         };
         let feed = (mode != "Disable")
-            .then(|| resolve("actuator-name", "actuator-value"))
+            .then(|| resolve("actuator-name", "actuator-value", "actuator-type"))
             .transpose()?;
         let post_pick = if node
             .attribute("post-pick-actuator-name")
@@ -104,6 +119,7 @@ impl Feeder {
             Some(resolve(
                 "post-pick-actuator-name",
                 "post-pick-actuator-value",
+                "post-pick-actuator-type",
             )?)
         } else {
             ensure!(

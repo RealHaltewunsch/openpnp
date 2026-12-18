@@ -208,17 +208,65 @@ pub struct FiducialSetupOptions<'a> {
 pub fn measure_fiducial_at_safe_z(
     options: FiducialSetupOptions<'_>,
 ) -> Result<crate::alignment::FiducialMeasurement> {
+    let mut measurements = capture_fiducials_at_safe_z(&options, &[options.mark])?;
+    measurements.pop().context("missing fiducial measurement")
+}
+
+/// Measure all active marks on the selected boards or panels and validate their alignment.
+pub fn measure_fiducials_at_safe_z(
+    options: FiducialSetupOptions<'_>,
+    job: &crate::job::JobPlan,
+    holders: &[String],
+) -> Result<Vec<crate::alignment::FiducialMeasurement>> {
+    ensure!(!holders.is_empty(), "select at least one fiducial holder");
+    let mut selected = std::collections::HashSet::new();
+    for holder in holders {
+        ensure!(
+            selected.insert(holder.as_str()),
+            "duplicate fiducial holder {holder}"
+        );
+        ensure!(
+            job.fiducials.iter().any(|mark| mark.holder_id == *holder),
+            "unknown or inactive fiducial holder {holder}"
+        );
+    }
+    let marks = job
+        .fiducials
+        .iter()
+        .filter(|mark| selected.contains(mark.holder_id.as_str()))
+        .collect::<Vec<_>>();
+    let nominal = marks
+        .iter()
+        .map(|mark| crate::alignment::FiducialMeasurement {
+            holder_id: mark.holder_id.clone(),
+            fiducial_id: mark.fiducial_id.clone(),
+            x_mm: mark.pose.x_mm,
+            y_mm: mark.pose.y_mm,
+        })
+        .collect::<Vec<_>>();
+    crate::alignment::Alignment::fit(job, &nominal)
+        .context("validating nominal fiducial geometry")?;
+    let measured = capture_fiducials_at_safe_z(&options, &marks)?;
+    crate::alignment::Alignment::fit(job, &measured)
+        .context("validating measured fiducial alignment")?;
+    Ok(measured)
+}
+
+fn capture_fiducials_at_safe_z(
+    options: &FiducialSetupOptions<'_>,
+    marks: &[&crate::job::FiducialTarget],
+) -> Result<Vec<crate::alignment::FiducialMeasurement>> {
     let FiducialSetupOptions {
         machine,
         driver_id,
         serial_port,
         device,
         camera_id,
-        mark,
+        mark: _,
         feed_mm_per_min,
         diameter_mm,
         search_radius_mm,
-    } = options;
+    } = *options;
     ensure!(
         !device.trim().is_empty() && feed_mm_per_min.is_finite() && feed_mm_per_min > 0.0,
         "select a camera device and a positive finite approach feed"
@@ -235,11 +283,18 @@ pub fn measure_fiducial_at_safe_z(
     let kinematics = Kinematics::load(machine)?;
     let gcode = GcodeConfiguration::load(machine)?;
     let camera = fixed_down_camera_mount(machine, camera_id, driver_id, &gcode)?;
-    let scale = calibration.scale_mm_per_px(Some(mark.pose.z_mm), Some(camera.offset.z_mm))?;
-    ensure!(
-        diameter_mm / scale[0].max(scale[1]) >= 6.0,
-        "fiducial diameter must span at least six pixels"
-    );
+    let scales = marks
+        .iter()
+        .map(|mark| {
+            let scale =
+                calibration.scale_mm_per_px(Some(mark.pose.z_mm), Some(camera.offset.z_mm))?;
+            ensure!(
+                diameter_mm / scale[0].max(scale[1]) >= 6.0,
+                "fiducial diameter must span at least six pixels"
+            );
+            Ok(scale)
+        })
+        .collect::<Result<Vec<_>>>()?;
     let query = ControllerQuery::load(machine, driver_id)?;
     query.validate_live_start()?;
     let configuration = machine
@@ -251,37 +306,61 @@ pub fn measure_fiducial_at_safe_z(
         Path::new("controller board fiducial measurement"),
     )?;
     let mut controller = query.connect(serial_port)?;
-    let before = controller.begin_live()?;
-    let target = [
-        mark.pose.x_mm - camera.offset.x_mm,
-        mark.pose.y_mm - camera.offset.y_mm,
-    ];
-    let (_, axes) = kinematics.checked_xy_at_safe_z(driver_id, &before, target[0], target[1])?;
-    ensure!(
-        axes.iter()
-            .map(|axis| axis.id.as_str())
-            .eq(camera.xy_ids.iter().map(String::as_str)),
-        "camera must use the nozzles' direct X/Y controller axes"
-    );
-    let position = move_xy_at_safe_z(
-        &mut controller,
-        &mut reservation,
-        &kinematics,
-        &gcode,
-        driver_id,
-        &before,
-        (target, feed_mm_per_min),
-    )?;
-    reservation.retain = false;
-    let [x, y] = reported_xy(&position)?;
-    let xy = [x + camera.offset.x_mm, y + camera.offset.y_mm];
-    let image = camera.capture(&mut controller, &mut reservation, device, &transform)?;
+    let mut before = controller.begin_live()?;
+    // Check geometry and rendered XY-only commands for all marks before the first move.
+    let mut targets = Vec::with_capacity(marks.len());
+    for mark in marks {
+        let target = [
+            mark.pose.x_mm - camera.offset.x_mm,
+            mark.pose.y_mm - camera.offset.y_mm,
+        ];
+        let (nozzle, axes) =
+            kinematics.checked_xy_at_safe_z(driver_id, &before, target[0], target[1])?;
+        ensure!(
+            axes.iter()
+                .map(|axis| axis.id.as_str())
+                .eq(camera.xy_ids.iter().map(String::as_str)),
+            "camera must use the nozzles' direct X/Y controller axes"
+        );
+        let moves = gcode.preview_absolute_move(nozzle, &axes, feed_mm_per_min)?;
+        let [movement] = moves.as_slice() else {
+            anyhow::bail!("setup jog must address exactly one driver")
+        };
+        validate_live_move_axes(movement, &axes)?;
+        targets.push(target);
+    }
+
+    let mut measurements = Vec::with_capacity(marks.len());
+    for ((mark, scale), target) in marks.iter().zip(scales).zip(targets) {
+        let position = move_xy_at_safe_z(
+            &mut controller,
+            &mut reservation,
+            &kinematics,
+            &gcode,
+            driver_id,
+            &before,
+            (target, feed_mm_per_min),
+        )?;
+        reservation.retain = false;
+        let [x, y] = reported_xy(&position)?;
+        let xy = [x + camera.offset.x_mm, y + camera.offset.y_mm];
+        let image = camera.capture(&mut controller, &mut reservation, device, &transform)?;
+        let frame = crate::camera::CameraFrame::new([image.width(), image.height()], scale)?;
+        let expected = frame.pixel_at_offset([mark.pose.x_mm - xy[0], mark.pose.y_mm - xy[1]]);
+        let center =
+            fiducial_circle::detect(&image, frame, expected, diameter_mm, search_radius_mm)
+                .with_context(|| {
+                    format!(
+                        "measuring fiducial {} on {}",
+                        mark.fiducial_id, mark.holder_id
+                    )
+                })?;
+        measurements.push(fiducials::measure(mark, frame, xy, center)?);
+        before = position;
+    }
     drop(controller);
     reservation.release()?;
-    let frame = crate::camera::CameraFrame::new([image.width(), image.height()], scale)?;
-    let expected = frame.pixel_at_offset([mark.pose.x_mm - xy[0], mark.pose.y_mm - xy[1]]);
-    let center = fiducial_circle::detect(&image, frame, expected, diameter_mm, search_radius_mm)?;
-    fiducials::measure(mark, frame, xy, center)
+    Ok(measurements)
 }
 
 fn fixed_down_camera_mount(

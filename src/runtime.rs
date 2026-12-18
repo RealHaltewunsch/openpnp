@@ -27,7 +27,8 @@ pub use live::{LiveJobOptions, configured_live_driver, execute_live_job, recover
 #[cfg(feature = "controller")]
 pub use setup::{
     FiducialSetupOptions, SafeXyOptions, VisualHomeOptions, VisualHomeReport, jog_xy_at_safe_z,
-    measure_fiducial_at_safe_z, rebase_rotation_at_safe_z, visual_home_at_safe_z,
+    measure_fiducial_at_safe_z, measure_fiducials_at_safe_z, rebase_rotation_at_safe_z,
+    visual_home_at_safe_z,
 };
 #[cfg(feature = "controller")]
 pub use tip_change::{
@@ -46,7 +47,9 @@ use crate::{
     job::{JobPlan, PlacementStateChange},
     machine::MachineConfiguration,
     motion::Kinematics,
-    routes::{BooleanActuation, RoutePoint, RoutePreview, preview_routes_with_mode},
+    routes::{
+        BooleanActuation, FeederActuation, RoutePoint, RoutePreview, preview_routes_with_mode,
+    },
     simulation::{Operation, OwnedOperation, Simulation, simulate},
 };
 
@@ -69,14 +72,14 @@ pub struct PreviewOptions {
 #[derive(Debug, Serialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum PreviewEvent<'a> {
-    Feed(&'a BooleanActuation),
+    Feed(&'a FeederActuation),
     SkipFeed,
     Approach(&'a RoutePoint),
     Contact(&'a RoutePoint),
     Pump(&'a BooleanActuation),
     Vacuum(&'a BooleanActuation),
     Retract(&'a RoutePoint),
-    PostPick(&'a BooleanActuation),
+    PostPick(&'a FeederActuation),
 }
 
 /// One logical operation with optional preflighted actions in execution order.

@@ -19,6 +19,7 @@ Funktionsumfang als auch die Prüfung. Sie misst keinen Anteil an Quellcode.
 | **Gesamt** | **100** | **20** | **53** | **+33 Prozentpunkte seit dem Ausgangsstand** |
 
 - [x] **Einmalig vorgeladenes Teil in Rust aufnehmen.** Der simulierte Live-Job bestätigt `SkipNext`, speichert danach `Normal` und nutzt beim nächsten Pick den Vorschub. Bei einem fehlgeschlagenen Pick bleibt die Konfiguration bytegenau erhalten.
+- [x] **Auto-Feeder mit gespeicherten numerischen Aktorwerten ansteuern.** Die Steuerungstests prüfen die gerenderten Befehle und lehnen Fahrbefehle, ungültige Werte und Überschneidungen mit Boolean-Ausgängen ab.
 - [x] **Beleuchtung bei der visuellen Referenzfahrt aus der Maschinenkonfiguration steuern.** Das Steuerungstestdoppel bestätigt die Lichtbefehle vor und nach der Aufnahme gemäß den gespeicherten Einstellungen. Die physische Licht- und Kameraabnahme steht aus.
 - [x] **Kameraprofile beim Wechsel der Maschinenkonfiguration neu laden.** Der Desktop-Test prüft, dass ein asynchroner Lesevorgang kein altes Profil wiederherstellt.
 - [x] **Gespeicherte Lichtbefehle bei Live-Streifenvision und Bottom-Inspektion verwenden.** Die Steuerungstests prüfen das Schalten bei erfolgreicher Aufnahme und Vision-Fehlern. Die Hardwareabnahme bleibt offen.
@@ -27,6 +28,7 @@ Funktionsumfang als auch die Prüfung. Sie misst keinen Anteil an Quellcode.
 - [x] **Gespeicherten XY-Versatz kalibrierter Düsenmagazine vorschauen.** Die Offline-Vorschau berücksichtigt geeignete gespeicherte Kalibrierungen in beiden Richtungen. Live-Kalibrierung und reale Fahrten mit Kalibrierversatz stehen aus.
 - [x] **Runde Leiterplatten-Fiducials messen und auf Safe Z anfahren.** Der CLI-Test richtet einen vorhandenen Job aus zwei synthetischen Aufnahmen aus. Ein Loopback-Test prüft die Anfahrt und bestätigte Aufnahmeposition mit gespeichertem Kameraversatz. Reale Bilder und automatische Anfahrt während eines Jobs bleiben offen.
 - [x] **Kreismitte im Desktop vorschlagen.** Das Kamerafenster zeigt den erkannten Mittelpunkt zur Kontrolle an. Die Messung wird nach Prüfung aufgezeichnet und wie eine manuelle Markierung exportiert.
+- [x] **Fiducials eines Boards oder Panels in einer Controller-Sitzung erfassen.** Die CLI prüft die Anfahrten und gibt die CSV erst nach der vollständigen Messung und Ausrichtungsprüfung aus. Die Integration dieses Ablaufs in Bestückungsjobs bleibt offen.
 - [ ] Einen Bestückungsjob an einer autorisierten Maschine vollständig in Rust abnehmen. Referenzfahrt, Einrichtung, Feeder, Kamera, Aufnahme, Korrektur, Ablage und sichere Fehlerbehandlung prüfen.
 - [ ] Fehlende Feeder-, Düsenwechsel-, Kalibrierungs- und Desktop-Abläufe portieren. Bestehende Maschinen-XMLs und Jobs anhand realer Konfigurationen weiter prüfen.
 - [x] **Java-App-Bundle auf macOS ARM64 durch Rust ersetzen.** Das vorhandene Java-Bundle 2.6.0 wurde in einem isolierten Installationsordner durch das Rust-DMG von `8460ed193` ersetzt. Rust-CLI und Desktop starteten. Konfigurationen und Jobs blieben bis nach der Deinstallation bytegenau erhalten. Die Java-App wurde als Ausgangsinstallation bereitgestellt.

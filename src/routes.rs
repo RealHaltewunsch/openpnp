@@ -38,6 +38,21 @@ pub struct BooleanActuation {
     pub dwell_ms: u32,
 }
 
+#[derive(Clone, Debug, Serialize)]
+#[serde(untagged)]
+pub enum FeederActuation {
+    Boolean(BooleanActuation),
+    Numeric(NumericActuation),
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct NumericActuation {
+    pub driver_id: String,
+    pub actuator_id: String,
+    pub value: f64,
+    pub commands: Vec<String>,
+}
+
 #[derive(Debug, Serialize)]
 pub struct RoutePoint {
     /// Nozzle pose in the rotation frame active at this point in the route.

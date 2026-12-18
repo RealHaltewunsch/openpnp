@@ -327,12 +327,12 @@ fn auto_feed_resolves_head_then_machine_and_runs_post_pick_after_retract() {
                         if mode == "Disable" || (first && mode == "SkipNext") {
                             assert!(matches!(events.as_slice(), [SkipFeed]));
                         } else {
-                            assert!(matches!(events.as_slice(), [Feed(action)] if action.commands == ["MOCK AF1 true"]));
+                            assert!(matches!(events.as_slice(), [Feed(openpnp::routes::FeederActuation::Boolean(action))] if action.commands == ["MOCK AF1 true"]));
                             fed += 1;
                         }
                     }
                     OwnedOperation::Pick {..} => assert!(matches!(events.as_slice(),
-                        [Approach(_), Contact(_), Vacuum(on), Retract(_), PostPick(reset)] if on.on && reset.commands == ["MOCK AF2 false"]
+                        [Approach(_), Contact(_), Vacuum(on), Retract(_), PostPick(openpnp::routes::FeederActuation::Boolean(reset))] if on.on && reset.commands == ["MOCK AF2 false"]
                     )),
                     OwnedOperation::Place {..} => assert!(matches!(events.as_slice(),
                         [Approach(_), Contact(_), Vacuum(off), Retract(_)] if !off.on

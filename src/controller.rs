@@ -20,7 +20,7 @@ use serialport::{DataBits, FlowControl, Parity, SerialPort, StopBits};
 use crate::{
     gcode::{CommandSession, DriverMove, GcodeConfiguration, LineEnding, ResponsePatterns},
     motion::{AxisCoordinate, AxisType, AxisUnit},
-    routes::BooleanActuation,
+    routes::{BooleanActuation, NumericActuation},
     xml::{self, Element},
 };
 
@@ -846,22 +846,31 @@ impl ConnectedController {
         self.execute_output(action, true)
     }
 
+    pub(crate) fn execute_numeric(&mut self, action: &NumericActuation) -> Result<()> {
+        let result = validate_live_numeric(action, &self.driver_id)
+            .and_then(|_| self.send_live_output(&action.commands, 0));
+        self.finish_live(result)
+            .with_context(|| format!("executing numeric output {}", action.actuator_id))
+    }
+
     fn execute_output(&mut self, action: &BooleanActuation, camera_light: bool) -> Result<()> {
-        let result = (|| {
-            ensure!(
-                self.live_started,
-                "begin live controller mode before actuation"
-            );
-            validate_boolean_output(action, &self.driver_id, camera_light)?;
-            self.session.transport_mut().started = Instant::now();
-            for command in &action.commands {
-                self.session.send(live_command_code(command)?)?;
-            }
-            std::thread::sleep(Duration::from_millis(u64::from(action.dwell_ms)));
-            Ok(())
-        })();
+        let result = validate_boolean_output(action, &self.driver_id, camera_light)
+            .and_then(|_| self.send_live_output(&action.commands, action.dwell_ms));
         self.finish_live(result)
             .with_context(|| format!("executing Boolean output {}", action.actuator_id))
+    }
+
+    fn send_live_output(&mut self, commands: &[String], dwell_ms: u32) -> Result<()> {
+        ensure!(
+            self.live_started,
+            "begin live controller mode before actuation"
+        );
+        self.session.transport_mut().started = Instant::now();
+        for command in commands {
+            self.session.send(live_command_code(command)?)?;
+        }
+        std::thread::sleep(Duration::from_millis(u64::from(dwell_ms)));
+        Ok(())
     }
 
     fn finish_live<T>(&mut self, result: Result<T>) -> Result<T> {
@@ -1363,6 +1372,51 @@ fn validate_boolean_output(
     Ok(())
 }
 
+/// Qualify numeric feeder output as bounded, non-motion controller commands.
+pub(crate) fn validate_live_numeric(action: &NumericActuation, driver_id: &str) -> Result<()> {
+    ensure!(
+        action.driver_id == driver_id && !action.commands.is_empty(),
+        "numeric feeder actuator {} has no output on driver {driver_id}",
+        action.actuator_id
+    );
+    for line in &action.commands {
+        let (opcode, words) = live_words(line)?;
+        let valid_address =
+            |address: &f64| (0.0..=f64::from(i32::MAX)).contains(address) && address.fract() == 0.0;
+        let valid_level = |level: &f64| (0.0..=255.0).contains(level);
+        let valid = match opcode {
+            ('M', 42) => {
+                words.len() == 2
+                    && words.get(&'P').is_some_and(valid_address)
+                    && words.get(&'S').is_some_and(valid_level)
+            }
+            ('M', 106) => {
+                words.keys().all(|word| matches!(word, 'P' | 'S'))
+                    && words.get(&'P').is_none_or(valid_address)
+                    && words.get(&'S').is_some_and(valid_level)
+            }
+            _ => false,
+        };
+        ensure!(
+            valid,
+            "unsupported live numeric output {line:?} for actuator {}",
+            action.actuator_id
+        );
+    }
+    Ok(())
+}
+
+pub(crate) fn live_output_channel(line: &str) -> Result<(u16, u64)> {
+    let ((_, opcode), words) = live_words(line)?;
+    let group = match opcode {
+        9 => 8,
+        107 => 106,
+        _ => opcode,
+    };
+    let address = words.get(&'P').copied().unwrap_or_default();
+    Ok((group, if address == 0.0 { 0 } else { address.to_bits() }))
+}
+
 /// Find common output addresses between two preflighted Boolean valves or pumps.
 pub(crate) fn shares_live_boolean_output(
     actions: &[BooleanActuation; 2],
@@ -1371,22 +1425,13 @@ pub(crate) fn shares_live_boolean_output(
     if actions[0].driver_id != other[0].driver_id {
         return Ok(false);
     }
-    let channel = |line: &str| -> Result<_> {
-        let ((_, opcode), words) = live_words(line)?;
-        let group = match opcode {
-            9 => 8,
-            107 => 106,
-            _ => opcode,
-        };
-        Ok((group, words.get(&'P').copied().unwrap_or_default()))
-    };
     let channels = actions
         .iter()
         .flat_map(|action| &action.commands)
-        .map(|line| channel(line))
+        .map(|line| live_output_channel(line))
         .collect::<Result<Vec<_>>>()?;
     for line in other.iter().flat_map(|action| &action.commands) {
-        if channels.contains(&channel(line)?) {
+        if channels.contains(&live_output_channel(line)?) {
             return Ok(true);
         }
     }
