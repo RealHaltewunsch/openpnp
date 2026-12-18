@@ -7,6 +7,87 @@ use crate::{
     xml::{self, Element},
 };
 
+pub(crate) const SLOT_AUTO_FEEDER: &str =
+    "org.openpnp.machine.reference.feeder.ReferenceSlotAutoFeeder";
+pub(crate) const SLOT_SCHULTZ_FEEDER: &str =
+    "org.openpnp.machine.reference.feeder.SlotSchultzFeeder";
+
+pub(crate) fn slot_assignment<'a, 'input>(
+    machine: Element<'a, 'input>,
+    slot: Element<'a, 'input>,
+) -> Result<Option<Element<'a, 'input>>> {
+    let property = match slot.attribute("class") {
+        Some(SLOT_AUTO_FEEDER) => "ReferenceAutoFeederSlot.banks",
+        Some(SLOT_SCHULTZ_FEEDER) => "SchultzFeederSlot.banks",
+        _ => bail!("expected a slot feeder"),
+    };
+    let Some(feeder_id) = slot.attribute("feeder-id").filter(|id| !id.is_empty()) else {
+        return Ok(None);
+    };
+    let bank_id = xml::required(slot, "bank-id")?;
+    let unique = |mut matches: Vec<Element<'a, 'input>>, what: &str| -> Result<_> {
+        ensure!(
+            matches.len() == 1,
+            "expected one {what}, found {}",
+            matches.len()
+        );
+        Ok(matches.pop().unwrap())
+    };
+    let entry = unique(
+        xml::elements(machine, "properties")
+            .filter(|entry| {
+                xml::child(*entry, "string").and_then(|key| key.text()) == Some(property)
+            })
+            .collect(),
+        property,
+    )?;
+    let object = xml::child(entry, "object").context("missing feeder bank data")?;
+    let bank = unique(
+        xml::elements(object, "banks")
+            .filter(|bank| bank.attribute("id") == Some(bank_id))
+            .collect(),
+        bank_id,
+    )?;
+    let feeder = unique(
+        xml::elements(bank, "feeders")
+            .filter(|feeder| feeder.attribute("id") == Some(feeder_id))
+            .collect(),
+        feeder_id,
+    )?;
+    ensure!(
+        !xml::elements(machine, "feeders").any(|other| other != slot
+            && other.attribute("class") == slot.attribute("class")
+            && other.attribute("bank-id") == Some(bank_id)
+            && other.attribute("feeder-id") == Some(feeder_id)),
+        "feeder {feeder_id} in bank {bank_id} is assigned to multiple slots"
+    );
+    Ok(Some(feeder))
+}
+
+pub(crate) fn slot_pick_pose(slot: Element<'_, '_>, feeder: Element<'_, '_>) -> Result<Pose> {
+    let location = xml::child(slot, "location").context("slot needs a saved location")?;
+    for axis in ["x", "y", "z"] {
+        xml::required(location, axis)?;
+    }
+    let base = xml::location(slot, "location")?;
+    xml::child(feeder, "offsets").context("assigned feeder needs saved offsets")?;
+    let offset = xml::location(feeder, "offsets")?;
+    let (sin, cos) = base.rotation_deg.to_radians().sin_cos();
+    let pose = Pose {
+        x_mm: base.x_mm + offset.x_mm * cos - offset.y_mm * sin,
+        y_mm: base.y_mm + offset.x_mm * sin + offset.y_mm * cos,
+        z_mm: base.z_mm + offset.z_mm,
+        rotation_deg: base.rotation_deg + offset.rotation_deg,
+    };
+    ensure!(
+        [pose.x_mm, pose.y_mm, pose.z_mm, pose.rotation_deg]
+            .into_iter()
+            .all(f64::is_finite),
+        "non-finite slot feeder pick pose"
+    );
+    Ok(pose)
+}
+
 #[derive(Debug)]
 pub(crate) struct Feeder {
     pub id: String,
@@ -109,6 +190,12 @@ impl Feeder {
             initial,
             geometry,
         })
+    }
+
+    pub fn parse_slot(slot: Element<'_, '_>, id: &str, feeder: Element<'_, '_>) -> Result<Self> {
+        let mut definition = Self::parse(slot, id)?;
+        definition.geometry = Geometry::Fixed(Some(slot_pick_pose(slot, feeder)?));
+        Ok(definition)
     }
 
     pub fn cursor(&self) -> Cursor {
@@ -413,6 +500,38 @@ mod tests {
     fn parse(source: &str) -> Feeder {
         let doc = Document::parse(source).unwrap();
         Feeder::parse(doc.root_element(), "test").unwrap()
+    }
+
+    #[test]
+    fn resolves_slot_part_and_rotates_pick_offsets() {
+        let doc = roxmltree::Document::parse(
+            r#"<machine>
+                <properties><entry>
+                    <string>ReferenceAutoFeederSlot.banks</string>
+                    <object><banks><bank id="B"><feeders><feeder id="F" part-id="P">
+                        <offsets units="Millimeters" x="2" y="3" z="1" rotation="15"/>
+                    </feeder></feeders></bank></banks></object>
+                </entry></properties>
+                <feeders><feeder class="org.openpnp.machine.reference.feeder.ReferenceSlotAutoFeeder"
+                    id="S" bank-id="B" feeder-id="F" part-id="">
+                    <location units="Millimeters" x="30" y="35" z="-4" rotation="90"/>
+                </feeder></feeders>
+            </machine>"#,
+        )
+        .unwrap();
+        let machine = doc.root_element();
+        let slot = xml::elements(machine, "feeders").next().unwrap();
+        let assignment = slot_assignment(machine, slot).unwrap().unwrap();
+        assert_eq!(assignment.attribute("part-id"), Some("P"));
+        assert_eq!(
+            slot_pick_pose(slot, assignment).unwrap(),
+            Pose {
+                x_mm: 27.0,
+                y_mm: 37.0,
+                z_mm: -3.0,
+                rotation_deg: 105.0,
+            }
+        );
     }
 
     #[test]

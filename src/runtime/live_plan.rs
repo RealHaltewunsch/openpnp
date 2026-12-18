@@ -214,7 +214,8 @@ impl LivePlan {
                 ensure!(
                     matches!(
                         feeder.attribute("class"),
-                        Some(AUTO_FEEDER)
+                        Some(crate::feeder::SLOT_AUTO_FEEDER | crate::feeder::SLOT_SCHULTZ_FEEDER)
+                            | Some(AUTO_FEEDER)
                             | Some(SCHULTZ_FEEDER)
                             | Some(TUBE_FEEDER)
                             | Some(TRAY_FEEDER)

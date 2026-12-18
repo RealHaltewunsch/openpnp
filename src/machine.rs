@@ -156,7 +156,23 @@ fn feeders(machine: Element<'_, '_>) -> Result<HashMap<String, Vec<Feeder>>> {
         let id = xml::required(feeder, "id")?;
         ensure!(ids.insert(id), "duplicate feeder ID {id:?}");
         if xml::bool_attr(feeder, "enabled", false)? {
-            if let Some(part) = feeder.attribute("part-id").filter(|part| !part.is_empty()) {
+            if matches!(
+                feeder.attribute("class"),
+                Some(crate::feeder::SLOT_AUTO_FEEDER | crate::feeder::SLOT_SCHULTZ_FEEDER)
+            ) {
+                if let Some(assignment) = crate::feeder::slot_assignment(machine, feeder)
+                    .with_context(|| format!("slot {id}"))?
+                {
+                    if let Some(part) = assignment
+                        .attribute("part-id")
+                        .filter(|part| !part.is_empty())
+                    {
+                        let definition = Feeder::parse_slot(feeder, id, assignment)
+                            .with_context(|| format!("slot {id}"))?;
+                        feeders.entry(part.to_owned()).or_default().push(definition);
+                    }
+                }
+            } else if let Some(part) = feeder.attribute("part-id").filter(|part| !part.is_empty()) {
                 let definition =
                     Feeder::parse(feeder, id).with_context(|| format!("feeder {id}"))?;
                 feeders.entry(part.to_owned()).or_default().push(definition);

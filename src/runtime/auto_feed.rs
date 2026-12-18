@@ -3,6 +3,7 @@ use std::{collections::HashMap, path::Path};
 
 use super::actuator::{boolean_actuator_node, numeric_actuator_node, unique};
 use crate::{
+    feeder::{SLOT_AUTO_FEEDER, SLOT_SCHULTZ_FEEDER, slot_assignment, slot_pick_pose},
     gcode::GcodeConfiguration,
     geometry::Pose,
     motion::Kinematics,
@@ -38,10 +39,12 @@ impl Feeder {
         head: Element<'_, '_>,
         gcode: &GcodeConfiguration,
     ) -> Result<Self> {
-        let schultz = node.attribute("class") == Some(SCHULTZ_FEEDER);
+        let class = node.attribute("class");
+        let schultz = matches!(class, Some(SCHULTZ_FEEDER | SLOT_SCHULTZ_FEEDER));
+        let slot = matches!(class, Some(SLOT_AUTO_FEEDER | SLOT_SCHULTZ_FEEDER));
         let mode = node.attribute("feed-options").unwrap_or("Normal");
         ensure!(
-            mode == "Normal" || (!schultz && matches!(mode, "Disable" | "SkipNext")),
+            mode == "Normal" || (!schultz && !slot && matches!(mode, "Disable" | "SkipNext")),
             "unsupported feed option {mode}"
         );
         // SchultzFeeder always approaches its saved pick location at Safe Z.
@@ -51,7 +54,13 @@ impl Feeder {
             for axis in ["x", "y", "z"] {
                 xml::required(location, axis)?;
             }
-            Some(xml::location(node, "location")?)
+            if slot {
+                let assignment =
+                    slot_assignment(machine, node)?.context("no feeder loaded in slot")?;
+                Some(slot_pick_pose(node, assignment)?)
+            } else {
+                Some(xml::location(node, "location")?)
+            }
         } else {
             None
         };
@@ -226,7 +235,10 @@ pub(super) fn plan(
             let feeder = match feeders.entry(*feeder_id) {
                 std::collections::hash_map::Entry::Vacant(slot) => {
                     let node = unique(machine, "feeders", "id", feeder_id)?;
-                    if !matches!(node.attribute("class"), Some(CLASS | SCHULTZ_FEEDER)) {
+                    if !matches!(
+                        node.attribute("class"),
+                        Some(CLASS | SCHULTZ_FEEDER | SLOT_AUTO_FEEDER | SLOT_SCHULTZ_FEEDER)
+                    ) {
                         continue;
                     }
                     slot.insert(
