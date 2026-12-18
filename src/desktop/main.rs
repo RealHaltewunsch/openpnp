@@ -154,6 +154,33 @@ impl Desktop {
         }
     }
 
+    #[cfg(feature = "controller")]
+    fn recover_live_job(&mut self) {
+        let mut dialog = rfd::FileDialog::new()
+            .set_title("Select the live-job journal")
+            .add_filter("Live-job journal", &["jsonl"]);
+        if let Some(directory) = self.job.as_ref().and_then(|(path, _)| path.parent()) {
+            dialog = dialog.set_directory(directory);
+        }
+        let Some(journal) = dialog.pick_file() else {
+            return;
+        };
+        let result_name = journal.with_extension("").with_extension("");
+        let Some(output) = copy_dialog(
+            &result_name,
+            "Save recovered job beside the original",
+            "recovered",
+        ) else {
+            return;
+        };
+        match openpnp::runtime::recover_confirmed_job(&journal, &output) {
+            Ok(_) => self.request_open(output),
+            Err(error) => {
+                self.error = Some(format!("Recovering {}\n{error:#}", journal.display()));
+            }
+        }
+    }
+
     fn request_open(&mut self, path: PathBuf) {
         if self.edits.is_empty() && !self.camera.unexported() {
             self.open(path);
@@ -534,6 +561,14 @@ impl eframe::App for Desktop {
                         {
                             ui.close_menu();
                             self.simulate_job(ui.ctx(), false);
+                        }
+                        #[cfg(feature = "controller")]
+                        if ui.button("Recover interrupted job…")
+                            .on_hover_text("Export confirmed placements. The machine reservation stays in place.")
+                            .clicked()
+                        {
+                            ui.close_menu();
+                            self.recover_live_job();
                         }
                         #[cfg(feature = "controller")]
                         if let Some((_, plan)) = &self.job {
