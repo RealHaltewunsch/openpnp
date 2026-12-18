@@ -7,7 +7,7 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 
-use super::{JobRun, PreviewEvent, PreviewOptions, actuator::unique};
+use super::{JobRun, PreviewEvent, PreviewOptions, actuator::unique, auto_feed::SCHULTZ_FEEDER};
 use crate::{
     controller::{PositionReport, rendered_live_axis_values, validate_live_sneak_up},
     gcode::{DriverMove, GcodeConfiguration},
@@ -215,6 +215,7 @@ impl LivePlan {
                     matches!(
                         feeder.attribute("class"),
                         Some(AUTO_FEEDER)
+                            | Some(SCHULTZ_FEEDER)
                             | Some(TUBE_FEEDER)
                             | Some(TRAY_FEEDER)
                             | Some(ROTATED_TRAY_FEEDER)

@@ -104,6 +104,17 @@ enum Command {
         gcode_feed_mm_per_min: f64,
         #[arg(long)]
         measurements: Option<PathBuf>,
+        /// Measure selected board or panel fiducials before placement.
+        #[arg(long, conflicts_with = "measurements", requires_all = ["fiducial_camera", "fiducial_holder", "fiducial_diameter_mm", "fiducial_search_radius_mm"])]
+        fiducial_camera_device: Option<String>,
+        #[arg(long, requires = "fiducial_camera_device")]
+        fiducial_camera: Option<String>,
+        #[arg(long, requires = "fiducial_camera_device")]
+        fiducial_holder: Vec<String>,
+        #[arg(long, requires = "fiducial_camera_device")]
+        fiducial_diameter_mm: Option<f64>,
+        #[arg(long, requires = "fiducial_camera_device")]
+        fiducial_search_radius_mm: Option<f64>,
         /// Video device for the configured down-looking strip feeder camera.
         #[arg(long)]
         strip_camera_device: Option<String>,
@@ -703,13 +714,21 @@ fn main() -> Result<()> {
             serial_port,
             gcode_feed_mm_per_min,
             measurements,
+            fiducial_camera_device,
+            fiducial_camera,
+            fiducial_holder,
+            fiducial_diameter_mm,
+            fiducial_search_radius_mm,
             strip_camera_device,
             bottom_camera_device,
             vision_port,
             output,
             confirm_prepared,
         } => {
-            use openpnp::runtime::{LiveJobOptions, execute_live_job};
+            use openpnp::runtime::{
+                LiveJobOptions, LiveRegistrationOptions, execute_live_job,
+                execute_live_job_with_registration,
+            };
             use std::sync::{
                 Arc,
                 atomic::{AtomicBool, Ordering},
@@ -724,21 +743,37 @@ fn main() -> Result<()> {
             let signal = Arc::clone(&cancelled);
             ctrlc::try_set_handler(move || signal.store(true, Ordering::Relaxed))
                 .context("installing live-run interrupt handler")?;
-            let count = execute_live_job(
-                &plan,
-                LiveJobOptions {
-                    source: &job,
-                    configuration: &config_directory(config)?,
-                    output: &output,
-                    driver_id: &driver,
-                    serial_port: serial_port.as_deref(),
-                    strip_camera_device: strip_camera_device.as_deref(),
-                    bottom_camera_device: bottom_camera_device.as_deref(),
-                    vision_port,
-                    feed_mm_per_min: gcode_feed_mm_per_min,
-                },
-                || cancelled.load(Ordering::Relaxed),
-            )?;
+            let options = LiveJobOptions {
+                source: &job,
+                configuration: &config_directory(config)?,
+                output: &output,
+                driver_id: &driver,
+                serial_port: serial_port.as_deref(),
+                strip_camera_device: strip_camera_device.as_deref(),
+                bottom_camera_device: bottom_camera_device.as_deref(),
+                vision_port,
+                feed_mm_per_min: gcode_feed_mm_per_min,
+            };
+            let stop_requested = || cancelled.load(Ordering::Relaxed);
+            let count = if let Some(device) = fiducial_camera_device.as_deref() {
+                execute_live_job_with_registration(
+                    &plan,
+                    options,
+                    LiveRegistrationOptions {
+                        camera_id: fiducial_camera
+                            .as_deref()
+                            .context("missing fiducial camera ID")?,
+                        device,
+                        holders: &fiducial_holder,
+                        diameter_mm: fiducial_diameter_mm.context("missing fiducial diameter")?,
+                        search_radius_mm: fiducial_search_radius_mm
+                            .context("missing fiducial search radius")?,
+                    },
+                    stop_requested,
+                )?
+            } else {
+                execute_live_job(&plan, options, stop_requested)?
+            };
             println!("Confirmed placements: {count}");
         }
         #[cfg(feature = "controller")]

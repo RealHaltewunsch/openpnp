@@ -265,6 +265,14 @@ reference nozzle or two opposing reference nozzles sharing a bounded Z axis,
 one millimeter G-code controller, fixed tube, supported Boolean or numeric auto-feeders and
 tray feeders or strip feeders, and calibrated absolute
 PartOn and PartOff vacuum measurements.
+
+For automatic board registration before feeding or placing, select
+**Measure fiducials before placing** in the desktop. On the CLI, supply
+`--fiducial-camera-device`, `--fiducial-camera`, `--fiducial-holder`
+(repeatable), `--fiducial-diameter-mm` and `--fiducial-search-radius-mm`
+in place of `--measurements`. Rust measures the selected holders in the same
+controller session and checks the updated job routes before the first pick.
+
 With two nozzles, the runner completes each pick and place before starting the
 next pair. A tray, rotated tray or supported strip feeder starts at its saved pocket count,
 updates `machine.xml` after each confirmed pick and refuses a pocket beyond

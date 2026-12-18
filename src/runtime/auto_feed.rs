@@ -1,4 +1,4 @@
-//! ReferenceAutoFeeder.feed and postPick for qualified actuators.
+//! Fixed-position feeder actuation and post-pick commands.
 use std::{collections::HashMap, path::Path};
 
 use super::actuator::{boolean_actuator_node, numeric_actuator_node, unique};
@@ -13,6 +13,7 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 
 const CLASS: &str = "org.openpnp.machine.reference.feeder.ReferenceAutoFeeder";
+pub(super) const SCHULTZ_FEEDER: &str = "org.openpnp.machine.reference.feeder.SchultzFeeder";
 
 pub(super) enum Action {
     Feed {
@@ -37,12 +38,14 @@ impl Feeder {
         head: Element<'_, '_>,
         gcode: &GcodeConfiguration,
     ) -> Result<Self> {
+        let schultz = node.attribute("class") == Some(SCHULTZ_FEEDER);
         let mode = node.attribute("feed-options").unwrap_or("Normal");
         ensure!(
-            matches!(mode, "Normal" | "Disable" | "SkipNext"),
+            mode == "Normal" || (!schultz && matches!(mode, "Disable" | "SkipNext")),
             "unsupported feed option {mode}"
         );
-        let move_before_feed = if xml::bool_attr(node, "move-before-feed", false)? {
+        // SchultzFeeder always approaches its saved pick location at Safe Z.
+        let move_before_feed = if schultz || xml::bool_attr(node, "move-before-feed", false)? {
             let location =
                 xml::child(node, "location").context("move-before-feed needs a location")?;
             for axis in ["x", "y", "z"] {
@@ -90,6 +93,10 @@ impl Feeder {
             let actuator = unique(owner, "actuators", "name", name)?;
             let value_type = xml::required(actuator, "value-type")?;
             ensure!(
+                !schultz || value_type == "Double",
+                "SchultzFeeder requires a Double actuator, got {value_type} for {name}"
+            );
+            ensure!(
                 node.attribute(type_key)
                     .is_none_or(|legacy| legacy == value_type),
                 "unsupported legacy {type_key} would change the saved value type of actuator {name}"
@@ -118,12 +125,16 @@ impl Feeder {
         {
             Some(resolve(
                 "post-pick-actuator-name",
-                "post-pick-actuator-value",
+                if schultz {
+                    "actuator-value"
+                } else {
+                    "post-pick-actuator-value"
+                },
                 "post-pick-actuator-type",
             )?)
         } else {
             ensure!(
-                xml::number_attr(node, "post-pick-actuator-value", 0.0)? == 0.0,
+                schultz || xml::number_attr(node, "post-pick-actuator-value", 0.0)? == 0.0,
                 "missing post-pick-actuator-name"
             );
             None
@@ -137,7 +148,7 @@ impl Feeder {
     }
 }
 
-// ReferenceAutoFeeder requests its saved X/Y/rotation with Z unspecified.
+// Both supported actuator feeders request their saved X/Y/rotation with Z unspecified.
 // Only reuse the pick approach if the unloaded traverse pose and its controller
 // coordinates actually represent that request.
 fn checked_approach(
@@ -215,7 +226,7 @@ pub(super) fn plan(
             let feeder = match feeders.entry(*feeder_id) {
                 std::collections::hash_map::Entry::Vacant(slot) => {
                     let node = unique(machine, "feeders", "id", feeder_id)?;
-                    if node.attribute("class") != Some(CLASS) {
+                    if !matches!(node.attribute("class"), Some(CLASS | SCHULTZ_FEEDER)) {
                         continue;
                     }
                     slot.insert(

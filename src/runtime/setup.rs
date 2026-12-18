@@ -218,6 +218,17 @@ pub fn measure_fiducials_at_safe_z(
     job: &crate::job::JobPlan,
     holders: &[String],
 ) -> Result<Vec<crate::alignment::FiducialMeasurement>> {
+    let marks = selected_fiducials(job, holders)?;
+    let measured = capture_fiducials_at_safe_z(&options, &marks)?;
+    crate::alignment::Alignment::fit(job, &measured)
+        .context("validating measured fiducial alignment")?;
+    Ok(measured)
+}
+
+pub(super) fn selected_fiducials<'a>(
+    job: &'a crate::job::JobPlan,
+    holders: &[String],
+) -> Result<Vec<&'a crate::job::FiducialTarget>> {
     ensure!(!holders.is_empty(), "select at least one fiducial holder");
     let mut selected = std::collections::HashSet::new();
     for holder in holders {
@@ -246,20 +257,53 @@ pub fn measure_fiducials_at_safe_z(
         .collect::<Vec<_>>();
     crate::alignment::Alignment::fit(job, &nominal)
         .context("validating nominal fiducial geometry")?;
-    let measured = capture_fiducials_at_safe_z(&options, &marks)?;
-    crate::alignment::Alignment::fit(job, &measured)
-        .context("validating measured fiducial alignment")?;
-    Ok(measured)
+    Ok(marks)
 }
 
 fn capture_fiducials_at_safe_z(
     options: &FiducialSetupOptions<'_>,
     marks: &[&crate::job::FiducialTarget],
 ) -> Result<Vec<crate::alignment::FiducialMeasurement>> {
+    let machine = options.machine;
+    let driver_id = options.driver_id;
+    let serial_port = options.serial_port;
+    let query = ControllerQuery::load(machine, driver_id)?;
+    query.validate_live_start()?;
+    let configuration = machine
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut reservation = Reservation::acquire(
+        configuration,
+        Path::new("controller board fiducial measurement"),
+    )?;
+    let mut controller = query.connect(serial_port)?;
+    let before = controller.begin_live()?;
+    let (measurements, _) = capture_fiducials_on_controller(
+        options,
+        marks,
+        &mut controller,
+        &mut reservation,
+        before,
+        || false,
+    )?;
+    drop(controller);
+    reservation.release()?;
+    Ok(measurements)
+}
+
+pub(super) fn capture_fiducials_on_controller(
+    options: &FiducialSetupOptions<'_>,
+    marks: &[&crate::job::FiducialTarget],
+    controller: &mut ConnectedController,
+    reservation: &mut Reservation,
+    mut before: PositionReport,
+    cancelled: impl Fn() -> bool,
+) -> Result<(Vec<crate::alignment::FiducialMeasurement>, PositionReport)> {
     let FiducialSetupOptions {
         machine,
         driver_id,
-        serial_port,
+        serial_port: _,
         device,
         camera_id,
         mark: _,
@@ -295,18 +339,6 @@ fn capture_fiducials_at_safe_z(
             Ok(scale)
         })
         .collect::<Result<Vec<_>>>()?;
-    let query = ControllerQuery::load(machine, driver_id)?;
-    query.validate_live_start()?;
-    let configuration = machine
-        .parent()
-        .filter(|path| !path.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let mut reservation = Reservation::acquire(
-        configuration,
-        Path::new("controller board fiducial measurement"),
-    )?;
-    let mut controller = query.connect(serial_port)?;
-    let mut before = controller.begin_live()?;
     // Check geometry and rendered XY-only commands for all marks before the first move.
     let mut targets = Vec::with_capacity(marks.len());
     for mark in marks {
@@ -332,9 +364,10 @@ fn capture_fiducials_at_safe_z(
 
     let mut measurements = Vec::with_capacity(marks.len());
     for ((mark, scale), target) in marks.iter().zip(scales).zip(targets) {
+        ensure!(!cancelled(), "cancelled before fiducial approach");
         let position = move_xy_at_safe_z(
-            &mut controller,
-            &mut reservation,
+            controller,
+            reservation,
             &kinematics,
             &gcode,
             driver_id,
@@ -344,7 +377,9 @@ fn capture_fiducials_at_safe_z(
         reservation.retain = false;
         let [x, y] = reported_xy(&position)?;
         let xy = [x + camera.offset.x_mm, y + camera.offset.y_mm];
-        let image = camera.capture(&mut controller, &mut reservation, device, &transform)?;
+        ensure!(!cancelled(), "cancelled before fiducial capture");
+        let image = camera.capture(controller, reservation, device, &transform)?;
+        ensure!(!cancelled(), "cancelled after fiducial capture");
         let frame = crate::camera::CameraFrame::new([image.width(), image.height()], scale)?;
         let expected = frame.pixel_at_offset([mark.pose.x_mm - xy[0], mark.pose.y_mm - xy[1]]);
         let center =
@@ -358,9 +393,7 @@ fn capture_fiducials_at_safe_z(
         measurements.push(fiducials::measure(mark, frame, xy, center)?);
         before = position;
     }
-    drop(controller);
-    reservation.release()?;
-    Ok(measurements)
+    Ok((measurements, before))
 }
 
 fn fixed_down_camera_mount(

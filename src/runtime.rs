@@ -23,7 +23,10 @@ pub mod strip_vision;
 mod tip_change;
 mod vacuum;
 #[cfg(feature = "controller")]
-pub use live::{LiveJobOptions, configured_live_driver, execute_live_job, recover_confirmed_job};
+pub use live::{
+    LiveJobOptions, LiveRegistrationOptions, configured_live_driver, execute_live_job,
+    execute_live_job_with_registration, recover_confirmed_job,
+};
 #[cfg(feature = "controller")]
 pub use setup::{
     FiducialSetupOptions, SafeXyOptions, VisualHomeOptions, VisualHomeReport, jog_xy_at_safe_z,

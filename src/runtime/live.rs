@@ -40,6 +40,14 @@ pub struct LiveJobOptions<'a> {
     pub feed_mm_per_min: f64,
 }
 
+pub struct LiveRegistrationOptions<'a> {
+    pub camera_id: &'a str,
+    pub device: &'a str,
+    pub holders: &'a [String],
+    pub diameter_mm: f64,
+    pub search_radius_mm: f64,
+}
+
 /// Return the driver ID of a machine with a single configured driver.
 pub fn configured_live_driver(configuration: &Path) -> Result<String> {
     xml::read(
@@ -65,6 +73,62 @@ pub fn execute_live_job(
     options: LiveJobOptions<'_>,
     cancelled: impl Fn() -> bool,
 ) -> Result<usize> {
+    execute_job(job, options, None, cancelled)
+}
+
+pub fn execute_live_job_with_registration(
+    job: &JobPlan,
+    options: LiveJobOptions<'_>,
+    registration: LiveRegistrationOptions<'_>,
+    cancelled: impl Fn() -> bool,
+) -> Result<usize> {
+    execute_job(job, options, Some(registration), cancelled)
+}
+
+fn validate_live_outputs(
+    plan: &LivePlan,
+    initial: &crate::controller::PositionReport,
+    driver_id: &str,
+) -> Result<()> {
+    let mut boolean_channels = std::collections::HashSet::new();
+    let mut numeric_channels = std::collections::HashSet::new();
+    for action in plan.commands(initial)?.iter().flatten() {
+        use crate::controller::{
+            live_output_channel, validate_live_boolean, validate_live_numeric,
+        };
+        match action {
+            LiveAction::Actuate(action) => {
+                validate_live_boolean(action, driver_id)?;
+                for line in &action.commands {
+                    boolean_channels.insert(live_output_channel(line)?);
+                }
+            }
+            LiveAction::ActuateNumeric(action) => {
+                validate_live_numeric(action, driver_id)?;
+                for line in &action.commands {
+                    numeric_channels.insert(live_output_channel(line)?);
+                }
+            }
+            _ => (),
+        }
+    }
+    ensure!(
+        boolean_channels.is_disjoint(&numeric_channels),
+        "numeric feeder output shares a controller address with a Boolean actuator"
+    );
+    Ok(())
+}
+
+fn execute_job(
+    job: &JobPlan,
+    options: LiveJobOptions<'_>,
+    registration: Option<LiveRegistrationOptions<'_>>,
+    cancelled: impl Fn() -> bool,
+) -> Result<usize> {
+    let marks = registration
+        .as_ref()
+        .map(|settings| super::setup::selected_fiducials(job, settings.holders))
+        .transpose()?;
     let machine = options.configuration.join("machine.xml");
     let mut trays = TrayCursors::load(&machine)?;
     let mut plan = LivePlan::prepare_with_camera(
@@ -137,33 +201,41 @@ pub fn execute_live_job(
     let mut reservation = Reservation::acquire(options.configuration, &journal_path)?;
     trays.ensure_unchanged()?;
     let mut controller = query.connect(options.serial_port)?;
-    let initial = controller.begin_live()?;
-    let mut boolean_channels = std::collections::HashSet::new();
-    let mut numeric_channels = std::collections::HashSet::new();
-    for action in plan.commands(&initial)?.iter().flatten() {
-        use crate::controller::{
-            live_output_channel, validate_live_boolean, validate_live_numeric,
+    let mut initial = controller.begin_live()?;
+    validate_live_outputs(&plan, &initial, options.driver_id)?;
+    if let Some((settings, marks)) = registration.zip(marks) {
+        let registration_options = super::setup::FiducialSetupOptions {
+            machine: &machine,
+            driver_id: options.driver_id,
+            serial_port: options.serial_port,
+            camera_id: settings.camera_id,
+            device: settings.device,
+            mark: marks[0],
+            feed_mm_per_min: options.feed_mm_per_min,
+            diameter_mm: settings.diameter_mm,
+            search_radius_mm: settings.search_radius_mm,
         };
-        match action {
-            LiveAction::Actuate(action) => {
-                validate_live_boolean(action, options.driver_id)?;
-                for line in &action.commands {
-                    boolean_channels.insert(live_output_channel(line)?);
-                }
-            }
-            LiveAction::ActuateNumeric(action) => {
-                validate_live_numeric(action, options.driver_id)?;
-                for line in &action.commands {
-                    numeric_channels.insert(live_output_channel(line)?);
-                }
-            }
-            _ => (),
-        }
+        let (measurements, after) = super::setup::capture_fiducials_on_controller(
+            &registration_options,
+            &marks,
+            &mut controller,
+            &mut reservation,
+            initial,
+            &cancelled,
+        )?;
+        let aligned = crate::alignment::Alignment::fit(job, &measurements)
+            .context("validating pre-run board registration")?
+            .apply(job.clone())?;
+        plan = LivePlan::prepare_with_camera(
+            &aligned,
+            options.configuration,
+            options.driver_id,
+            options.feed_mm_per_min,
+            options.strip_camera_device.is_some(),
+        )?;
+        initial = after;
+        validate_live_outputs(&plan, &initial, options.driver_id)?;
     }
-    ensure!(
-        boolean_channels.is_disjoint(&numeric_channels),
-        "numeric feeder output shares a controller address with a Boolean actuator"
-    );
     let mut motion = plan.start(&initial)?;
     let mut journal = Journal::new(&journal_path)?;
     journal.write(&Record::Run {

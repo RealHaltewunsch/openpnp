@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeSet,
     fs::File,
     path::{Path, PathBuf},
     sync::{
@@ -14,7 +15,10 @@ use eframe::egui;
 use openpnp::{
     alignment::{Alignment, read_measurements},
     job::JobPlan,
-    runtime::{LiveJobOptions, execute_live_job},
+    runtime::{
+        LiveJobOptions, LiveRegistrationOptions, execute_live_job,
+        execute_live_job_with_registration,
+    },
 };
 
 pub(super) struct LiveRun {
@@ -24,6 +28,7 @@ pub(super) struct LiveRun {
     feed: f64,
     prepared: bool,
     measurements: Option<PathBuf>,
+    registration: Registration,
     strip_camera_device: String,
     bottom_camera_device: String,
     vision_port: u16,
@@ -37,6 +42,26 @@ struct Pending {
     result: Receiver<Result<usize>>,
 }
 
+#[derive(Clone)]
+struct Registration {
+    enabled: bool,
+    camera: String,
+    device: String,
+    holders: BTreeSet<String>,
+    diameter_mm: f64,
+    search_radius_mm: f64,
+}
+
+impl Registration {
+    fn ready(&self) -> bool {
+        !self.enabled
+            || (!self.camera.trim().is_empty()
+                && !self.device.trim().is_empty()
+                && !self.holders.is_empty()
+                && self.search_radius_mm > self.diameter_mm / 2.0)
+    }
+}
+
 impl LiveRun {
     pub(super) fn new(source: PathBuf, config: PathBuf, plan: JobPlan) -> Self {
         Self {
@@ -46,6 +71,14 @@ impl LiveRun {
             feed: 120.0,
             prepared: false,
             measurements: None,
+            registration: Registration {
+                enabled: false,
+                camera: String::new(),
+                device: String::new(),
+                holders: BTreeSet::new(),
+                diameter_mm: 1.0,
+                search_radius_mm: 1.5,
+            },
             strip_camera_device: String::new(),
             bottom_camera_device: String::new(),
             vision_port: openpnp::vision::DEFAULT_PORT,
@@ -113,22 +146,43 @@ impl LiveRun {
                     self.cancel();
                 }
             } else {
+                if ui
+                    .add_enabled(
+                        !self.plan.fiducials.is_empty(),
+                        egui::Checkbox::new(
+                            &mut self.registration.enabled,
+                            "Measure fiducials before placing",
+                        ),
+                    )
+                    .changed()
+                {
+                    self.prepared = false;
+                }
                 ui.horizontal(|ui| {
                     ui.label("Feed rate (mm/min)");
                     ui.add(egui::DragValue::new(&mut self.feed).range(1.0..=100_000.0));
                 });
-                ui.horizontal(|ui| {
-                    if ui.button("Use fiducial measurements…").clicked() {
-                        self.measurements = rfd::FileDialog::new()
-                            .add_filter("CSV", &["csv"])
-                            .pick_file();
-                    }
-                    if self.measurements.is_some() && ui.button("Clear").clicked() {
-                        self.measurements = None;
-                    }
+                ui.add_enabled_ui(!self.registration.enabled, |ui| {
+                    ui.horizontal(|ui| {
+                        if ui.button("Use fiducial measurements…").clicked() {
+                            self.measurements = rfd::FileDialog::new()
+                                .add_filter("CSV", &["csv"])
+                                .pick_file();
+                        }
+                        if self.measurements.is_some() && ui.button("Clear").clicked() {
+                            self.measurements = None;
+                        }
+                    })
                 });
-                if let Some(path) = &self.measurements {
+                if let Some(path) = self
+                    .measurements
+                    .as_ref()
+                    .filter(|_| !self.registration.enabled)
+                {
                     ui.small(path.display().to_string());
+                }
+                if self.registration.enabled {
+                    self.registration_controls(ui);
                 }
                 ui.horizontal(|ui| {
                     ui.label("Strip camera device");
@@ -146,10 +200,17 @@ impl LiveRun {
                 }
                 ui.checkbox(
                     &mut self.prepared,
-                    "Controller homed, board registered, nozzle and feeder prepared",
+                    if self.registration.enabled {
+                        "Controller homed, nozzles at Safe Z, board and feeders prepared"
+                    } else {
+                        "Controller homed, board registered, nozzle and feeder prepared"
+                    },
                 );
                 if ui
-                    .add_enabled(self.prepared, egui::Button::new("Choose output and run…"))
+                    .add_enabled(
+                        self.prepared && self.registration.ready(),
+                        egui::Button::new("Choose output and run…"),
+                    )
                     .clicked()
                 {
                     if let Some(output) =
@@ -163,11 +224,63 @@ impl LiveRun {
         open
     }
 
+    fn registration_controls(&mut self, ui: &mut egui::Ui) {
+        let registration = &mut self.registration;
+        egui::Grid::new("job_registration_settings").show(ui, |ui| {
+            ui.label("Fiducial camera ID");
+            ui.text_edit_singleline(&mut registration.camera);
+            ui.end_row();
+            ui.label("Fiducial camera device");
+            ui.text_edit_singleline(&mut registration.device);
+            ui.end_row();
+            ui.label("Pad diameter (mm)");
+            ui.add(
+                egui::DragValue::new(&mut registration.diameter_mm)
+                    .speed(0.01)
+                    .range(0.01..=100.0),
+            );
+            ui.end_row();
+            ui.label("Search radius (mm)");
+            ui.add(
+                egui::DragValue::new(&mut registration.search_radius_mm)
+                    .speed(0.01)
+                    .range(0.01..=100.0),
+            );
+            ui.end_row();
+        });
+        let holders: BTreeSet<_> = self
+            .plan
+            .fiducials
+            .iter()
+            .map(|mark| mark.holder_id.as_str())
+            .collect();
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Boards and panels");
+            for holder in holders {
+                let mut selected = registration.holders.contains(holder);
+                if ui
+                    .checkbox(
+                        &mut selected,
+                        if holder.is_empty() { "Root" } else { holder },
+                    )
+                    .changed()
+                {
+                    if selected {
+                        registration.holders.insert(holder.to_owned());
+                    } else {
+                        registration.holders.remove(holder);
+                    }
+                }
+            }
+        });
+    }
+
     fn start(&mut self, ctx: &egui::Context, output: PathBuf) {
         let source = self.source.clone();
         let config = self.config.clone();
         let plan = self.plan.clone();
         let measurements = self.measurements.clone();
+        let registration = self.registration.clone();
         let camera = self.strip_camera_device.trim().to_owned();
         let bottom = self.bottom_camera_device.trim().to_owned();
         let vision_port = self.vision_port;
@@ -185,6 +298,7 @@ impl LiveRun {
                         run(
                             plan,
                             measurements.as_deref(),
+                            registration,
                             LiveJobOptions {
                                 source: &source,
                                 configuration: &config,
@@ -214,9 +328,25 @@ impl LiveRun {
 fn run(
     plan: JobPlan,
     measurements: Option<&Path>,
+    registration: Registration,
     options: LiveJobOptions<'_>,
     stop: &AtomicBool,
 ) -> Result<usize> {
+    if registration.enabled {
+        let holders: Vec<_> = registration.holders.into_iter().collect();
+        return execute_live_job_with_registration(
+            &plan,
+            options,
+            LiveRegistrationOptions {
+                camera_id: registration.camera.trim(),
+                device: registration.device.trim(),
+                holders: &holders,
+                diameter_mm: registration.diameter_mm,
+                search_radius_mm: registration.search_radius_mm,
+            },
+            || stop.load(Ordering::Relaxed),
+        );
+    }
     let plan = match measurements {
         Some(path) => {
             let reader = File::open(path).with_context(|| format!("opening {}", path.display()))?;

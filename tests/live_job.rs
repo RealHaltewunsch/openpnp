@@ -202,7 +202,7 @@ fn firmware_with_position(
         let response = match line {
             "G21" | "G90" | "M400" | "M150 S1 P192 R255" | "M150 S1 P0" => "ok\n",
             "M114" => report.as_deref().unwrap_or("ok\nX:0 Y:0 Z:-2 C:0\n"),
-            "M42 P3 S3.50" | "M42 P2 S2.25" => {
+            "M42 P3 S3.50" | "M42 P4 S3.50" | "M42 P2 S2.25" => {
                 assert_eq!(z, 0.0, "numeric feeder actuated before safe Z");
                 "ok\n"
             }
@@ -479,6 +479,101 @@ fn live_numeric_auto_feeder_executes_only_qualified_outputs() {
             );
         }
         assert_eq!(fs::read_to_string(&machine).unwrap(), xml);
+    }
+}
+
+#[test]
+fn live_schultz_feeder_approaches_before_feed_and_reuses_the_numeric_address_for_post_pick() {
+    let directory = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let source = fixture_with_feeder(
+        directory.path(),
+        listener.local_addr().unwrap().port(),
+        r#"<feeder class="org.openpnp.machine.reference.feeder.SchultzFeeder" id="F"
+            enabled="true" part-id="P" actuator-name="Advance" actuator-value="3.5"
+            post-pick-actuator-name="Reset">
+            <location units="Millimeters" x="30" y="35" z="-3" rotation="37.5"/>
+        </feeder>"#,
+    );
+    let machine = directory.path().join("machine.xml");
+    let xml = fs::read_to_string(&machine)
+        .unwrap()
+        .replace(
+            "</actuators>",
+            r#"<actuator class="org.openpnp.machine.reference.ReferenceActuator"
+                id="A" name="Advance" driver-id="D" value-type="Double"/>
+                <actuator class="org.openpnp.machine.reference.ReferenceActuator"
+                id="R" name="Reset" driver-id="D" value-type="Double"/></actuators>"#,
+        )
+        .replace(
+            "</driver>",
+            r#"<command type="ACTUATE_DOUBLE_COMMAND" head-mountable-id="A">
+                <text>M42 P3 S{DoubleValue:%.2f}</text></command>
+                <command type="ACTUATE_DOUBLE_COMMAND" head-mountable-id="R">
+                <text>M42 P4 S{DoubleValue:%.2f}</text></command></driver>"#,
+        );
+    fs::write(&machine, &xml).unwrap();
+
+    let output = directory.path().join("schultz-placed.job.xml");
+    let peer = thread::spawn(move || firmware(listener, false));
+    let result = run(&source, &output);
+    let trace = peer.join().unwrap();
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(result.status.success(), "{stderr}");
+    assert_eq!(load_job(&output).unwrap().pending().count(), 0);
+    let events: Vec<_> = trace
+        .iter()
+        .filter_map(|line| {
+            if line == "M42 P3 S3.50" {
+                Some("feed")
+            } else if line == "M42 P4 S3.50" {
+                Some("post-pick")
+            } else if line.split_whitespace().any(|word| word == "X30.0000") {
+                Some("approach")
+            } else if line.split_whitespace().any(|word| word == "Z-3.0000") {
+                Some("pick")
+            } else if line.split_whitespace().any(|word| word == "Z-4.0000") {
+                Some("place")
+            } else {
+                None
+            }
+        })
+        .collect();
+    assert_eq!(
+        events,
+        [
+            "approach",
+            "feed",
+            "pick",
+            "post-pick",
+            "place",
+            "approach",
+            "feed",
+            "pick",
+            "post-pick",
+            "place"
+        ]
+    );
+    assert_eq!(fs::read_to_string(&machine).unwrap(), xml);
+
+    for (invalid, expected) in [
+        (
+            xml.replace("value-type=\"Double\"", "value-type=\"Boolean\""),
+            "requires a Double actuator",
+        ),
+        (
+            xml.replace(
+                "actuator-value=\"3.5\"",
+                "actuator-value=\"3.5\" feed-options=\"SkipNext\"",
+            ),
+            "unsupported feed option SkipNext",
+        ),
+    ] {
+        fs::write(&machine, invalid).unwrap();
+        let result = run(&source, &directory.path().join("invalid-schultz.job.xml"));
+        assert!(!result.status.success());
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(stderr.contains(expected), "{stderr}");
     }
 }
 

@@ -83,11 +83,13 @@ impl Feeder {
             },
         };
         let geometry = match class {
-            Some("ReferenceAutoFeeder" | "ReferenceTubeFeeder") => Geometry::Fixed(
-                xml::child(node, "location")
-                    .map(|_| xml::location(node, "location"))
-                    .transpose()?,
-            ),
+            Some("ReferenceAutoFeeder" | "ReferenceTubeFeeder" | "SchultzFeeder") => {
+                Geometry::Fixed(
+                    xml::child(node, "location")
+                        .map(|_| xml::location(node, "location"))
+                        .transpose()?,
+                )
+            }
             Some("ReferenceTrayFeeder" | "ReferenceRotatedTrayFeeder") => {
                 let rotated = class == Some("ReferenceRotatedTrayFeeder");
                 initial.count = count(node, "feed-count", 0)?;
