@@ -35,6 +35,7 @@ aus der früheren plattformübergreifenden Planung.
 - [ ] Unter Windows die neuen Live-Pfade für `ReferenceSlotAutoFeeder` und `SlotSchultzFeeder` mit gespeicherten Bankzuweisungen im Modus `Normal` prüfen. Teilezuordnung, rotierte Pick-Offsets, Anfahrt und Aktorfolge prüfen. Für `ReferenceSlotAutoFeeder` zusätzlich `Disable` und einmaliges `SkipNext` einschließlich Abbruch vor bestätigtem Pick prüfen.
 - [ ] Fehlende Feeder-, Düsenwechsel-, Kalibrierungs- und Desktop-Abläufe portieren. Bestehende Maschinen-XMLs und Jobs anhand realer Konfigurationen weiter prüfen.
 - [x] **Windows-MSI auf dem Windows-PC prüfen.** Für `21bc57f22` bestanden x64-GNU-Build, Installation, sichtbarer Start über das Startmenü, Upgrade von 2.6.10 auf 2.6.11 und Deinstallation. Maschinenkonfiguration und Jobs blieben bytegenau erhalten. Die MSVC-Auslieferung bleibt separat zu prüfen.
+- [ ] Aktuelles Windows-x64-MSI mit MSVC abnehmen. Der manuelle Workflow verwendet das tatsächliche MSI aus `VERSION.txt` für Upgrade, Datenerhalt und Deinstallation. Desktop-Start und Upgrade von einem früher ausgelieferten MSI separat im interaktiven Windows-Konto prüfen.
 - [ ] JVM-freie Build-, Test-, Start- und Release-Wege durchgängig belegen. Java-Komponenten erst nach Prüfung ihrer Ersatzfunktionen entfernen. Auf dem Branch liegen noch **795 `.java`-Dateien**.
 
 ## OpenPnP Vision – Arbeitsplan

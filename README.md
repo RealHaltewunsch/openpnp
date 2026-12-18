@@ -22,14 +22,12 @@ or come chat with us on [Discord](https://discord.gg/EmsrFVx).
 
 ## Rust port
 
-The Rust desktop application and CLI have native packages for macOS (DMG),
-Windows (MSI), and Linux (DEB and RPM). The repository builds them with
-`packaging/macos/build.sh`, `packaging/windows/build.ps1`,
-`packaging/linux/build-deb.sh`, and `packaging/linux/build-rpm.sh`.
-The **Rust packages** workflow builds the installers and runs their lifecycle
-checks. The release workflow attaches the installers to the published release
-after the Rust suite and package checks pass. See the macOS packaging guide for
-the signing and notarization credentials required by the release workflow.
+The Rust desktop application and CLI are packaged for Windows x64 as an MSI.
+The **Windows Rust installer** workflow builds the package. Run the workflow
+manually to install a baseline MSI, upgrade to the current build, check that
+the installed CLI can read the existing job, and verify data retention after
+uninstall. The release workflow attaches the Windows MSI to the published
+release. [Build and verify the Windows installer](packaging/windows/README.md)
 
 For `simulate`, `preview`, and `check-config`, `--config` selects a machine
 configuration. Otherwise OpenPnP uses `OPENPNP_CONFIG_DIR` and then the existing

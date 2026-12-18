@@ -24,15 +24,17 @@ jobs:
           rustup toolchain install 1.85.0 --profile minimal
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           rustup override set 1.85.0
-      - name: Verify install, upgrade, and removal
+      - name: Build current Windows MSI
+        run: ./packaging/windows/build.ps1 -OutputDirectory dist/windows
+      - name: Verify the current MSI
         if: github.event_name == 'workflow_dispatch'
         run: |
           $smoke = Join-Path $env:RUNNER_TEMP 'installer-test'
+          $candidate = @(Get-ChildItem -LiteralPath 'dist/windows' -Filter '*.msi' -File)
+          if ($candidate.Count -ne 1) { throw "Expected one current MSI, found $($candidate.Count)." }
           ./packaging/windows/build.ps1 -OutputDirectory $smoke -Version 0.0.1
-          ./packaging/windows/build.ps1 -OutputDirectory $smoke -Version 0.0.2
           ./packaging/windows/test.ps1 -PreviousMsi (Join-Path $smoke 'OpenPnP-Rust-0.0.1-windows-x64.msi') `
-              -Msi (Join-Path $smoke 'OpenPnP-Rust-0.0.2-windows-x64.msi') -SkipDesktop
-      - run: ./packaging/windows/build.ps1 -OutputDirectory dist/windows
+              -Msi ($candidate[0].FullName) -SkipDesktop
       - uses: actions/upload-artifact@v4
         with:
           name: OpenPnP-Rust-Windows

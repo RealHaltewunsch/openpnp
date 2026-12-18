@@ -37,3 +37,11 @@ powershell -NoProfile -ExecutionPolicy RemoteSigned -File packaging/windows/test
 Desktop launch needs an interactive Windows login. The test can be invoked
 from SSH while the same Windows account is signed in to the desktop.
 Use `-SkipDesktop` on a headless runner to verify the CLI and installer lifecycle.
+
+
+On GitHub Actions, manually run **Windows Rust installer** to verify the
+current MSVC MSI generated from `VERSION.txt`. The CI baseline is the
+same source packaged as version `0.0.1`. The workflow uploads the current MSI
+after the lifecycle check passes. To verify the desktop and an upgrade from
+a previous release build, use the two release MSIs in an interactive Windows
+account.
