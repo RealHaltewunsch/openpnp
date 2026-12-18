@@ -24,6 +24,61 @@ pub struct CameraDevice {
     pub name: String,
 }
 
+#[derive(Debug, Serialize)]
+pub struct ConfiguredCameraDevice {
+    pub camera_id: String,
+    pub name: String,
+    pub looking: String,
+    pub device: Option<String>,
+}
+
+impl CameraDevices {
+    /// Match saved OpenPnP Capture camera identities to DirectShow device paths.
+    pub fn match_directshow_profiles(
+        &self,
+        machine_xml: &Path,
+    ) -> Result<Vec<ConfiguredCameraDevice>> {
+        ensure!(
+            self.backend == "dshow",
+            "matching saved DirectShow cameras requires Windows"
+        );
+        crate::xml::read(machine_xml, "openpnp-machine", |root| {
+            use crate::xml;
+            let machine = xml::child(root, "machine").context("missing machine definition")?;
+            std::iter::once(machine)
+                .chain(xml::elements(machine, "heads"))
+                .flat_map(|owner| xml::elements(owner, "cameras"))
+                .filter(|camera| {
+                    camera.attribute("class")
+                        == Some("org.openpnp.machine.reference.camera.OpenPnpCaptureCamera")
+                })
+                .map(|camera| {
+                    let camera_id = xml::required(camera, "id")?;
+                    let device = camera.attribute("unique-id").and_then(|saved| {
+                        let mut matches = self.devices.iter().filter(|device| {
+                            let Some(path) = device.device.strip_prefix("@device_pnp_") else {
+                                return false;
+                            };
+                            saved
+                                .strip_prefix(&device.name)
+                                .and_then(|suffix| suffix.strip_prefix(' '))
+                                .is_some_and(|suffix| suffix.eq_ignore_ascii_case(path))
+                        });
+                        let candidate = matches.next()?;
+                        matches.next().is_none().then(|| candidate.device.clone())
+                    });
+                    Ok(ConfiguredCameraDevice {
+                        camera_id: camera_id.to_owned(),
+                        name: camera.attribute("name").unwrap_or(camera_id).to_owned(),
+                        looking: camera.attribute("looking").unwrap_or("Down").to_owned(),
+                        device,
+                    })
+                })
+                .collect()
+        })
+    }
+}
+
 #[cfg(all(windows, feature = "controller"))]
 pub(crate) fn check_live_devices(devices: &[(&str, &str)]) -> Result<()> {
     if devices.is_empty() {

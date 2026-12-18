@@ -275,7 +275,11 @@ enum Command {
         expected_diameter_px: Option<f64>,
     },
     /// List video inputs and their --device values for the current platform.
-    CameraDevices,
+    CameraDevices {
+        /// On Windows, match the saved OpenPnP camera profiles in this machine file.
+        #[arg(long)]
+        machine: Option<PathBuf>,
+    },
     /// Capture one frame with FFmpeg and write the transformed PNG to stdout.
     CameraCapture {
         #[arg(long)]
@@ -1131,9 +1135,22 @@ fn main() -> Result<()> {
             serde_json::to_writer_pretty(io::stdout().lock(), &results)?;
             println!();
         }
-        Command::CameraDevices => {
+        Command::CameraDevices { machine } => {
             let devices = openpnp::capture::discover()?;
-            serde_json::to_writer_pretty(io::stdout().lock(), &devices)?;
+            let stdout = io::stdout().lock();
+            if let Some(machine) = machine {
+                let configured = devices.match_directshow_profiles(&machine)?;
+                serde_json::to_writer_pretty(
+                    stdout,
+                    &serde_json::json!({
+                        "backend": devices.backend,
+                        "devices": devices.devices,
+                        "configured": configured,
+                    }),
+                )?;
+            } else {
+                serde_json::to_writer_pretty(stdout, &devices)?;
+            }
             println!();
         }
         Command::CameraCapture {

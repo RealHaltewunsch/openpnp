@@ -12,6 +12,9 @@ fn main() -> anyhow::Result<()> {
         assert!(args.windows(2).any(|p| p == ["-f", "dshow"]));
         if args.windows(2).any(|p| p == ["-list_devices", "true"]) {
             eprintln!(r#"[dshow @ 0001] "USB Camera (Top)" (video)"#);
+            eprintln!(r#"[dshow @ 0001] Alternative name "@device_pnp_mock-one""#);
+            eprintln!(r#"[dshow @ 0001] "USB Camera (Top)" (video)"#);
+            eprintln!(r#"[dshow @ 0001] Alternative name "@device_pnp_mock-two""#);
             eprintln!(r#"[dshow @ 0001] "Microphone" (audio)"#);
             // FFmpeg exits unsuccessfully after printing its device list.
             std::process::exit(1);
@@ -22,7 +25,7 @@ fn main() -> anyhow::Result<()> {
         }
         assert!(
             args.windows(2)
-                .any(|p| p == ["-i", "video=USB Camera (Top)"])
+                .any(|p| p == ["-i", "video=@device_pnp_mock-one"])
         );
         assert!(args.windows(2).any(|p| p == ["-frames:v", "1"]));
         fs::copy(
@@ -62,7 +65,25 @@ fn main() -> anyhow::Result<()> {
     let listing = run(&["camera-devices"])?;
     let devices: serde_json::Value = serde_json::from_slice(&success(listing)?)?;
     assert_eq!(devices["backend"], "dshow");
-    assert_eq!(devices["devices"].as_array().unwrap().len(), 1);
+    assert_eq!(devices["devices"].as_array().unwrap().len(), 2);
+    let machine = dir.path().join("machine.xml");
+    fs::write(
+        &machine,
+        r#"<openpnp-machine><machine><cameras>
+          <camera class="org.openpnp.machine.reference.camera.OpenPnpCaptureCamera"
+            id="top" name="Top" looking="Down" unique-id="USB Camera (Top) MOCK-TWO"/>
+          <camera class="org.openpnp.machine.reference.camera.OpenPnpCaptureCamera"
+            id="old" name="Old" unique-id="USB Camera (Top) unplugged"/>
+        </cameras></machine></openpnp-machine>"#,
+    )?;
+    let profiles = success(run(&[
+        "camera-devices",
+        "--machine",
+        machine.to_str().unwrap(),
+    ])?)?;
+    let profiles: serde_json::Value = serde_json::from_slice(&profiles)?;
+    assert_eq!(profiles["configured"][0]["device"], "@device_pnp_mock-two");
+    assert!(profiles["configured"][1]["device"].is_null());
     let capture = |device: &str| {
         run(&[
             "camera-capture",

@@ -3,7 +3,7 @@
 mod discovery;
 #[cfg(all(windows, feature = "controller"))]
 pub(crate) use discovery::check_live_devices;
-pub use discovery::{CameraDevice, CameraDevices, discover};
+pub use discovery::{CameraDevice, CameraDevices, ConfiguredCameraDevice, discover};
 
 use crate::{
     camera_image::{CameraImageTransform, write_png},
