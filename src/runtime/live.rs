@@ -248,6 +248,7 @@ fn run_live_job(
     };
     let query = ControllerQuery::load(&machine, options.driver_id)?;
     query.validate_live_start()?;
+    query.validate_connection(options.serial_port)?;
     ensure!(!cancelled(), "job cancelled before connecting");
     if let Some((camera, _, _)) = &bottom {
         camera.check_service()?;
@@ -282,6 +283,23 @@ fn run_live_job(
         crate::capture::check_live_devices(&devices)?;
         ensure!(!cancelled(), "job cancelled during DirectShow preflight");
     }
+    let prepared_registration = if let Some((settings, marks)) = registration.zip(marks) {
+        let options_for_registration = super::setup::FiducialSetupOptions {
+            machine: &machine,
+            driver_id: options.driver_id,
+            serial_port: options.serial_port,
+            camera_id: settings.camera_id,
+            device: settings.device,
+            mark: marks[0],
+            feed_mm_per_min: options.feed_mm_per_min,
+            diameter_mm: settings.diameter_mm,
+            search_radius_mm: settings.search_radius_mm,
+        };
+        let prepared = super::setup::prepare_fiducials(&options_for_registration, &marks)?;
+        Some((options_for_registration, marks, prepared))
+    } else {
+        None
+    };
     if preflight_only {
         trays.ensure_unchanged()?;
         ensure!(
@@ -305,21 +323,11 @@ fn run_live_job(
     let mut controller = query.connect(options.serial_port)?;
     let mut initial = controller.begin_live()?;
     validate_live_outputs(&plan, &initial, options.driver_id)?;
-    if let Some((settings, marks)) = registration.zip(marks) {
-        let registration_options = super::setup::FiducialSetupOptions {
-            machine: &machine,
-            driver_id: options.driver_id,
-            serial_port: options.serial_port,
-            camera_id: settings.camera_id,
-            device: settings.device,
-            mark: marks[0],
-            feed_mm_per_min: options.feed_mm_per_min,
-            diameter_mm: settings.diameter_mm,
-            search_radius_mm: settings.search_radius_mm,
-        };
+    if let Some((registration_options, marks, prepared)) = prepared_registration {
         let (measurements, after) = super::setup::capture_fiducials_on_controller(
             &registration_options,
             &marks,
+            prepared,
             &mut controller,
             &mut reservation,
             initial,

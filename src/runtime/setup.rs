@@ -267,6 +267,7 @@ fn capture_fiducials_at_safe_z(
     let machine = options.machine;
     let driver_id = options.driver_id;
     let serial_port = options.serial_port;
+    let prepared = prepare_fiducials(options, marks)?;
     let query = ControllerQuery::load(machine, driver_id)?;
     query.validate_live_start()?;
     let configuration = machine
@@ -282,6 +283,7 @@ fn capture_fiducials_at_safe_z(
     let (measurements, _) = capture_fiducials_on_controller(
         options,
         marks,
+        prepared,
         &mut controller,
         &mut reservation,
         before,
@@ -292,14 +294,18 @@ fn capture_fiducials_at_safe_z(
     Ok(measurements)
 }
 
-pub(super) fn capture_fiducials_on_controller(
+pub(super) struct FiducialPreparation {
+    transform: CameraImageTransform,
+    kinematics: Kinematics,
+    gcode: GcodeConfiguration,
+    camera: FixedDownCameraMount,
+    scales: Vec<[f64; 2]>,
+}
+
+pub(super) fn prepare_fiducials(
     options: &FiducialSetupOptions<'_>,
     marks: &[&crate::job::FiducialTarget],
-    controller: &mut ConnectedController,
-    reservation: &mut Reservation,
-    mut before: PositionReport,
-    cancelled: impl Fn() -> bool,
-) -> Result<(Vec<crate::alignment::FiducialMeasurement>, PositionReport)> {
+) -> Result<FiducialPreparation> {
     let FiducialSetupOptions {
         machine,
         driver_id,
@@ -339,6 +345,39 @@ pub(super) fn capture_fiducials_on_controller(
             Ok(scale)
         })
         .collect::<Result<Vec<_>>>()?;
+    Ok(FiducialPreparation {
+        transform,
+        kinematics,
+        gcode,
+        camera,
+        scales,
+    })
+}
+
+pub(super) fn capture_fiducials_on_controller(
+    options: &FiducialSetupOptions<'_>,
+    marks: &[&crate::job::FiducialTarget],
+    prepared: FiducialPreparation,
+    controller: &mut ConnectedController,
+    reservation: &mut Reservation,
+    mut before: PositionReport,
+    cancelled: impl Fn() -> bool,
+) -> Result<(Vec<crate::alignment::FiducialMeasurement>, PositionReport)> {
+    let FiducialPreparation {
+        transform,
+        kinematics,
+        gcode,
+        camera,
+        scales,
+    } = prepared;
+    let FiducialSetupOptions {
+        device,
+        driver_id,
+        feed_mm_per_min,
+        diameter_mm,
+        search_radius_mm,
+        ..
+    } = *options;
     // Check geometry and rendered XY-only commands for all marks before the first move.
     let mut targets = Vec::with_capacity(marks.len());
     for mark in marks {

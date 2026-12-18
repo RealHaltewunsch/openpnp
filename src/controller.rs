@@ -526,6 +526,20 @@ impl ControllerQuery {
         self.live.setup_home().map(|_| ())
     }
 
+    pub(crate) fn validate_connection(&self, serial_override: Option<&str>) -> Result<()> {
+        match &self.connection {
+            ConnectionSettings::Serial(settings) => {
+                let port = serial_override.unwrap_or(&settings.port);
+                ensure!(!port.trim().is_empty(), "no serial port configured");
+            }
+            ConnectionSettings::Tcp { .. } => ensure!(
+                serial_override.is_none(),
+                "serial port override applies only to serial drivers"
+            ),
+        }
+        Ok(())
+    }
+
     /// Open the configured connection and send only its position query.
     pub fn read_position(self, serial_override: Option<&str>) -> Result<PositionReport> {
         self.connect(serial_override)?.read_position()
@@ -533,6 +547,7 @@ impl ControllerQuery {
 
     /// Open the configured connection without sending any G-code.
     pub fn connect(self, serial_override: Option<&str>) -> Result<ConnectedController> {
+        self.validate_connection(serial_override)?;
         let wire = match &self.connection {
             ConnectionSettings::Serial(settings) => {
                 let serial = settings.open(serial_override, self.timeout)?;
@@ -543,10 +558,6 @@ impl ControllerQuery {
                 Wire::Serial(serial)
             }
             ConnectionSettings::Tcp { host, port } => {
-                ensure!(
-                    serial_override.is_none(),
-                    "serial port override applies only to serial drivers"
-                );
                 let started = Instant::now();
                 let mut last_error = None;
                 let mut socket = None;
@@ -1592,7 +1603,6 @@ impl SerialSettings {
 
     fn open(&self, override_port: Option<&str>, timeout: Duration) -> Result<Box<dyn SerialPort>> {
         let port = override_port.unwrap_or(&self.port);
-        ensure!(!port.is_empty(), "no serial port configured");
         let mut serial = serialport::new(port, self.baud)
             .timeout(timeout)
             .data_bits(self.data_bits)
