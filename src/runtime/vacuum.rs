@@ -174,12 +174,16 @@ fn valve(
         "tip {tip_id} needs blow-off"
     );
     let expected = if sensed { "Absolute" } else { "None" };
-    for method in ["method-part-on", "method-part-off"] {
-        ensure!(
-            text(tip, method) == Some(expected),
-            "tip {tip_id} requires explicit {method} {expected}"
-        );
-    }
+    ensure!(
+        text(tip, "method-part-on") == Some(expected),
+        "tip {tip_id} requires explicit method-part-on {expected}"
+    );
+    let part_off = text(tip, "method-part-off");
+    ensure!(
+        part_off == Some(expected) || (sensed && part_off == Some("None")),
+        "tip {tip_id} requires explicit method-part-off {expected}{}",
+        if sensed { " or None" } else { "" }
+    );
 
     ensure!(
         nozzle

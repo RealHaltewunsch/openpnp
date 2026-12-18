@@ -747,6 +747,33 @@ fn live_async_driver_requires_reported_retract_before_confirming_placement() {
 }
 
 #[test]
+fn disabled_part_off_does_not_probe_but_still_releases_each_part() {
+    let dir = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let source = fixture(dir.path(), listener.local_addr().unwrap().port());
+    let machine = dir.path().join("machine.xml");
+    let xml = fs::read_to_string(&machine).unwrap().replace(
+        "<method-part-off>Absolute</method-part-off>",
+        "<method-part-off>None</method-part-off>",
+    );
+    fs::write(&machine, xml).unwrap();
+    let output = dir.path().join("placed.job.xml");
+    let peer = thread::spawn(move || firmware(listener, false));
+
+    let result = run(&source, &output);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert_eq!(load_job(&output).unwrap().pending().count(), 0);
+    let trace = peer.join().unwrap();
+    assert_eq!(trace.iter().filter(|line| *line == "M105").count(), 4);
+    assert_eq!(trace.iter().filter(|line| *line == "M42 P1 S1").count(), 2);
+    assert_eq!(trace.iter().filter(|line| *line == "M42 P1 S0").count(), 2);
+}
+
+#[test]
 fn live_cli_confirms_both_placements_and_preserves_the_original_job() {
     let directory = tempfile::tempdir().unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();

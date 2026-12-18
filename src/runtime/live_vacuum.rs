@@ -29,7 +29,11 @@ pub(super) struct LiveVacuum {
     valve: [BooleanActuation; 2],
     pump: Option<[BooleanActuation; 2]>,
     part_on: VacuumRange,
-    part_off: VacuumRange,
+    part_off: Option<PartOff>,
+}
+
+struct PartOff {
+    range: VacuumRange,
     probe: Duration,
     decay: Duration,
 }
@@ -123,18 +127,18 @@ impl LiveVacuum {
             tip.attribute("class") == Some("org.openpnp.machine.reference.ReferenceNozzleTip"),
             "live vacuum confirmation requires a ReferenceNozzleTip"
         );
-        for name in ["method-part-on", "method-part-off"] {
-            ensure!(
-                child_value(tip, name)? == Some("Absolute"),
-                "tip {tip_id} requires {name}=Absolute for live vacuum confirmation"
-            );
-        }
-        for name in [
-            "part-off-check-before-pick",
-            "part-on-check-after-pick",
-            "part-on-check-before-place",
-            "part-off-check-after-place",
-        ] {
+        ensure!(
+            child_value(tip, "method-part-on")? == Some("Absolute"),
+            "tip {tip_id} requires method-part-on=Absolute for live vacuum confirmation"
+        );
+        let check_off = match child_value(tip, "method-part-off")? {
+            Some("Absolute") => true,
+            Some("None") => false,
+            _ => anyhow::bail!(
+                "tip {tip_id} requires method-part-off=Absolute or None for live vacuum confirmation"
+            ),
+        };
+        let require_check = |name| -> Result<()> {
             ensure!(
                 child_value(tip, name)?
                     .map(xml::boolean)
@@ -142,25 +146,40 @@ impl LiveVacuum {
                     .unwrap_or(true),
                 "tip {tip_id} must enable {name} for live vacuum confirmation"
             );
-        }
-        for name in ["establish-part-on-level", "establish-part-off-level"] {
-            ensure!(
-                !xml::bool_attr(tip, name, false)?,
-                "tip {tip_id} uses unsupported {name}"
-            );
-        }
-
+            Ok(())
+        };
+        require_check("part-on-check-after-pick")?;
+        require_check("part-on-check-before-place")?;
+        ensure!(
+            !xml::bool_attr(tip, "establish-part-on-level", false)?,
+            "tip {tip_id} uses unsupported establish-part-on-level"
+        );
         let part_on =
             VacuumRange::load(tip, "vacuum-level-part-on-low", "vacuum-level-part-on-high")?;
-        let part_off = VacuumRange::load(
-            tip,
-            "vacuum-level-part-off-low",
-            "vacuum-level-part-off-high",
-        )?;
-        ensure!(
-            part_on.high < part_off.low || part_off.high < part_on.low,
-            "tip {tip_id} has overlapping PartOn and PartOff vacuum ranges"
-        );
+        let part_off = if check_off {
+            require_check("part-off-check-before-pick")?;
+            require_check("part-off-check-after-place")?;
+            ensure!(
+                !xml::bool_attr(tip, "establish-part-off-level", false)?,
+                "tip {tip_id} uses unsupported establish-part-off-level"
+            );
+            let range = VacuumRange::load(
+                tip,
+                "vacuum-level-part-off-low",
+                "vacuum-level-part-off-high",
+            )?;
+            ensure!(
+                part_on.high < range.low || range.high < part_on.low,
+                "tip {tip_id} has overlapping PartOn and PartOff vacuum ranges"
+            );
+            Some(PartOff {
+                range,
+                probe: tip_duration(tip, "part-off-probing-milliseconds")?,
+                decay: tip_duration(tip, "part-off-dwell-milliseconds")?,
+            })
+        } else {
+            None
+        };
 
         Ok(Self {
             nozzle_id: nozzle_id.to_owned(),
@@ -169,8 +188,6 @@ impl LiveVacuum {
             pump,
             part_on,
             part_off,
-            probe: tip_duration(tip, "part-off-probing-milliseconds")?,
-            decay: tip_duration(tip, "part-off-dwell-milliseconds")?,
         })
     }
 
@@ -181,13 +198,16 @@ impl LiveVacuum {
 
     /// Probe a retracted nozzle with the valve initially closed.
     pub(super) fn check_part_off(&self, controller: &mut ConnectedController) -> Result<()> {
+        let Some(part_off) = &self.part_off else {
+            return Ok(());
+        };
         let probe = (|| {
             if let Some([_, on]) = &self.pump {
                 controller.execute_boolean(on)?;
             }
             controller.execute_boolean(&self.valve[1])?;
-            thread::sleep(self.probe);
-            if self.decay.is_zero() {
+            thread::sleep(part_off.probe);
+            if part_off.decay.is_zero() {
                 self.read(controller).map(Some)
             } else {
                 Ok(None)
@@ -214,12 +234,12 @@ impl LiveVacuum {
         let reading = match probe.context("reading PartOff vacuum")? {
             Some(reading) => reading,
             None => {
-                thread::sleep(self.decay);
+                thread::sleep(part_off.decay);
                 self.read(controller)
                     .context("reading PartOff vacuum after decay")?
             }
         };
-        self.part_off.confirm(reading, &self.nozzle_id, "PartOff")
+        part_off.range.confirm(reading, &self.nozzle_id, "PartOff")
     }
 
     fn read(&self, controller: &mut ConnectedController) -> Result<f64> {
@@ -337,13 +357,14 @@ mod tests {
         let vacuum = load(FIXTURE, "D1").unwrap();
         assert_eq!(vacuum.valve[0].commands, ["M42 P0 S0"]);
         assert_eq!(vacuum.valve[1].commands, ["M42 P0 S255"]);
-        assert_eq!(vacuum.probe, Duration::from_millis(30));
-        assert_eq!(vacuum.decay, Duration::from_millis(20));
+        let part_off = vacuum.part_off.unwrap();
+        assert_eq!(part_off.probe, Duration::from_millis(30));
+        assert_eq!(part_off.decay, Duration::from_millis(20));
         assert!(vacuum.part_on.confirm(45.0, "N1", "PartOn").is_ok());
         assert!(vacuum.part_on.confirm(60.0, "N1", "PartOn").is_ok());
-        assert!(vacuum.part_off.confirm(30.0, "N1", "PartOff").is_ok());
-        assert!(vacuum.part_off.confirm(45.0, "N1", "PartOff").is_err());
-        assert!(vacuum.part_off.confirm(f64::NAN, "N1", "PartOff").is_err());
+        assert!(part_off.range.confirm(30.0, "N1", "PartOff").is_ok());
+        assert!(part_off.range.confirm(45.0, "N1", "PartOff").is_err());
+        assert!(part_off.range.confirm(f64::NAN, "N1", "PartOff").is_err());
     }
 
     #[test]
