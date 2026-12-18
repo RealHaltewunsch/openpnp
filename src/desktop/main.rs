@@ -97,6 +97,8 @@ struct Desktop {
     #[cfg(feature = "controller")]
     setup_jog: Option<setup::SetupJog>,
     config_directory: Option<PathBuf>,
+    #[cfg(feature = "controller")]
+    serial_port: String,
 }
 
 impl Desktop {
@@ -267,6 +269,8 @@ impl Desktop {
             match MachineConfiguration::load(&directory) {
                 Ok(_) => {
                     if self.config_directory.as_ref() != Some(&directory) {
+                        #[cfg(feature = "controller")]
+                        self.serial_port.clear();
                         self.camera
                             .change_configuration(ctx, directory.join("machine.xml"));
                     }
@@ -590,6 +594,7 @@ impl eframe::App for Desktop {
                                         source.clone(),
                                         config.clone(),
                                         plan.clone(),
+                                        self.serial_port.trim().to_owned(),
                                     ));
                                 }
                             }
@@ -615,9 +620,17 @@ impl eframe::App for Desktop {
                         }
                         #[cfg(feature = "controller")]
                         if let Some(directory) = &self.config_directory {
+                            ui.label("Serial port override");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.serial_port)
+                                    .hint_text("Use configured connection"),
+                            );
                             if ui.button("Machine setup…").clicked() {
                                 ui.close_menu();
-                                self.setup_jog = Some(setup::SetupJog::new(directory.clone()));
+                                self.setup_jog = Some(setup::SetupJog::new(
+                                    directory.clone(),
+                                    self.serial_port.trim().to_owned(),
+                                ));
                             }
                         }
                     });

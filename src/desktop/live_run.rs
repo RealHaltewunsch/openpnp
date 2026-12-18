@@ -22,6 +22,7 @@ use openpnp::{
 pub(super) struct LiveRun {
     source: PathBuf,
     config: PathBuf,
+    serial_port: String,
     plan: JobPlan,
     feed: f64,
     prepared: bool,
@@ -64,10 +65,16 @@ impl Registration {
 }
 
 impl LiveRun {
-    pub(super) fn new(source: PathBuf, config: PathBuf, plan: JobPlan) -> Self {
+    pub(super) fn new(
+        source: PathBuf,
+        config: PathBuf,
+        plan: JobPlan,
+        serial_port: String,
+    ) -> Self {
         Self {
             source,
             config,
+            serial_port,
             plan,
             feed: 120.0,
             prepared: false,
@@ -138,6 +145,9 @@ impl LiveRun {
         window.show(ctx, |ui| {
             ui.label(self.source.display().to_string());
             ui.small(self.config.display().to_string());
+            if !self.serial_port.is_empty() {
+                ui.label(format!("Serial port override: {}", self.serial_port));
+            }
             if self.pending.is_some() || self.result.is_some() {
                 let total = self.plan.pending().count();
                 let confirmed = self.confirmed.load(Ordering::Relaxed);
@@ -359,6 +369,7 @@ impl LiveRun {
     fn start(&mut self, ctx: &egui::Context, output: PathBuf) {
         let source = self.source.clone();
         let config = self.config.clone();
+        let serial_port = self.serial_port.clone();
         let plan = self.plan.clone();
         let measurements = self.measurements.clone();
         let registration = self.registration.clone();
@@ -386,7 +397,8 @@ impl LiveRun {
                                 configuration: &config,
                                 output: &output,
                                 driver_id: &driver_id,
-                                serial_port: None,
+                                serial_port: (!serial_port.is_empty())
+                                    .then_some(serial_port.as_str()),
                                 strip_camera_device: (!camera.is_empty())
                                     .then_some(camera.as_str()),
                                 bottom_camera_device: (!bottom.is_empty())

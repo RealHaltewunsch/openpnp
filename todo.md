@@ -36,6 +36,7 @@ aus der früheren plattformübergreifenden Planung.
 - [ ] Im Windows-Desktop die Wiederherstellung bestätigter Platzierungen aus einem unterbrochenen Job abnehmen. Der neue Eintrag im Job-Menü verwendet denselben Journal-Export wie die CLI und lässt die Maschinenreservierung bestehen.
 - [ ] Im Windows-Desktop prüfen, dass der Jobfortschritt erst nach bestätigten und protokollierten Platzierungen steigt und bei einem Abbruch sichtbar bleibt.
 - [ ] Unter Windows prüfen, dass der Live-Lauf fehlende oder mehrdeutige DirectShow-Kameras vor dem Öffnen des Controllers meldet. Bei gleichen Anzeigenamen über „Find cameras“ im Live-Job-Dialog die eindeutige Geräte-ID auswählen.
+- [ ] Unter Windows prüfen, dass ein über das Machine-Menü gewählter COM-Port für Einrichtung und Live-Job gilt und beim Wechsel der Maschinenkonfiguration zurückgesetzt wird.
 - [ ] Einen Bestückungsjob an einer autorisierten Maschine vollständig in Rust abnehmen. Referenzfahrt, Einrichtung, Feeder, Kamera, Aufnahme, Korrektur, Ablage und sichere Fehlerbehandlung prüfen.
 - [ ] Unter Windows die neuen Live-Pfade für `ReferenceSlotAutoFeeder` und `SlotSchultzFeeder` mit gespeicherten Bankzuweisungen im Modus `Normal` prüfen. Teilezuordnung, rotierte Pick-Offsets, Anfahrt und Aktorfolge prüfen. Für `ReferenceSlotAutoFeeder` zusätzlich `Disable` und einmaliges `SkipNext` einschließlich Abbruch vor bestätigtem Pick prüfen.
 - [ ] Fehlende Feeder-, Düsenwechsel-, Kalibrierungs- und Desktop-Abläufe portieren. Bestehende Maschinen-XMLs und Jobs anhand realer Konfigurationen weiter prüfen.

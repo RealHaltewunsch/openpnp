@@ -56,6 +56,7 @@ struct TipChangeSetup {
 
 pub(super) struct SetupJog {
     configuration: PathBuf,
+    serial_port: String,
     x_mm: f64,
     y_mm: f64,
     feed: f64,
@@ -72,9 +73,10 @@ pub(super) struct SetupJog {
 }
 
 impl SetupJog {
-    pub(super) fn new(configuration: PathBuf) -> Self {
+    pub(super) fn new(configuration: PathBuf, serial_port: String) -> Self {
         Self {
             configuration,
+            serial_port,
             x_mm: 0.0,
             y_mm: 0.0,
             feed: 120.0,
@@ -127,6 +129,9 @@ impl SetupJog {
         }
         window.show(ctx, |ui| {
             ui.small(self.configuration.display().to_string());
+            if !self.serial_port.is_empty() {
+                ui.label(format!("Serial port override: {}", self.serial_port));
+            }
             ui.add_enabled_ui(!self.running(), |ui| {
                 egui::Grid::new("safe_z_jog_coordinates").show(ui, |ui| {
                     ui.label("Controller X (mm)");
@@ -341,6 +346,7 @@ impl SetupJog {
 
     fn start(&mut self, ctx: &egui::Context, action: SetupAction) {
         let configuration = self.configuration.clone();
+        let serial_port = self.serial_port.clone();
         let (x_mm, y_mm, feed_mm_per_min, home) = (self.x_mm, self.y_mm, self.feed, self.home);
         let device = self.homing_device.trim().to_owned();
         let vision_port = self.vision_port;
@@ -354,19 +360,20 @@ impl SetupJog {
             .spawn(move || {
                 let result = (|| {
                     let machine = configuration.join("machine.xml");
+                    let serial_port = (!serial_port.is_empty()).then_some(serial_port.as_str());
                     let driver_id = || configured_live_driver(&configuration);
                     let position = match action {
                         SetupAction::Jog => jog_xy_at_safe_z(SafeXyOptions {
                             machine: &machine,
                             driver_id: &driver_id()?,
-                            serial_port: None,
+                            serial_port,
                             x_mm,
                             y_mm,
                             feed_mm_per_min,
                             home,
                         })?,
                         SetupAction::NormalizeRotation => {
-                            rebase_rotation_at_safe_z(&machine, &driver_id()?, None)?
+                            rebase_rotation_at_safe_z(&machine, &driver_id()?, serial_port)?
                         }
                         SetupAction::VisualHome => {
                             let vision =
@@ -374,7 +381,7 @@ impl SetupJog {
                             let report = visual_home_at_safe_z(VisualHomeOptions {
                                 machine: &machine,
                                 driver_id: &driver_id()?,
-                                serial_port: None,
+                                serial_port,
                                 device: &device,
                                 vision: &vision,
                                 max_correction_mm,
@@ -396,7 +403,7 @@ impl SetupJog {
                             execute_passive_tip_change(PassiveTipChangeOptions {
                                 machine: &machine,
                                 driver_id: &driver_id()?,
-                                serial_port: None,
+                                serial_port,
                                 nozzle_id: &nozzle,
                                 tip_id: &tip,
                                 unload,
