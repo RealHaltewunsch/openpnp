@@ -76,7 +76,7 @@ pub fn execute_live_job(
     options: LiveJobOptions<'_>,
     cancelled: impl Fn() -> bool,
 ) -> Result<usize> {
-    execute_job(job, options, None, cancelled)
+    execute_live_job_with_progress(job, options, None, cancelled, |_| {})
 }
 
 pub fn execute_live_job_with_registration(
@@ -85,7 +85,7 @@ pub fn execute_live_job_with_registration(
     registration: LiveRegistrationOptions<'_>,
     cancelled: impl Fn() -> bool,
 ) -> Result<usize> {
-    execute_job(job, options, Some(registration), cancelled)
+    execute_live_job_with_progress(job, options, Some(registration), cancelled, |_| {})
 }
 
 fn validate_live_outputs(
@@ -122,11 +122,13 @@ fn validate_live_outputs(
     Ok(())
 }
 
-fn execute_job(
+/// Report the cumulative placement count after each placement has been journaled.
+pub fn execute_live_job_with_progress(
     job: &JobPlan,
     options: LiveJobOptions<'_>,
     registration: Option<LiveRegistrationOptions<'_>>,
     cancelled: impl Fn() -> bool,
+    mut progress: impl FnMut(usize),
 ) -> Result<usize> {
     let source = options
         .source
@@ -292,6 +294,7 @@ fn execute_job(
     })?;
     sync_directory(&journal_path)?;
     plan.run_mut().start()?;
+    let mut confirmed = 0;
     for index in 0..plan.run().total_operations() {
         ensure!(!cancelled(), "job cancelled before operation {}", index + 1);
         let operations = plan.run().operations();
@@ -463,6 +466,11 @@ fn execute_job(
                     journal_path.display()
                 )
             });
+        }
+        let count = plan.run().placement_changes().len();
+        if count != confirmed {
+            confirmed = count;
+            progress(confirmed);
         }
     }
     ensure!(

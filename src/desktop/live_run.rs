@@ -4,7 +4,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc::{self, Receiver, TryRecvError},
     },
     thread,
@@ -15,10 +15,7 @@ use eframe::egui;
 use openpnp::{
     alignment::{Alignment, read_measurements},
     job::JobPlan,
-    runtime::{
-        LiveJobOptions, LiveRegistrationOptions, execute_live_job,
-        execute_live_job_with_registration,
-    },
+    runtime::{LiveJobOptions, LiveRegistrationOptions, execute_live_job_with_progress},
 };
 
 pub(super) struct LiveRun {
@@ -34,6 +31,7 @@ pub(super) struct LiveRun {
     vision_port: u16,
     output: Option<PathBuf>,
     pending: Option<Pending>,
+    confirmed: Arc<AtomicUsize>,
     result: Option<Result<usize>>,
 }
 
@@ -84,6 +82,7 @@ impl LiveRun {
             vision_port: openpnp::vision::DEFAULT_PORT,
             output: None,
             pending: None,
+            confirmed: Arc::new(AtomicUsize::new(0)),
             result: None,
         }
     }
@@ -121,10 +120,17 @@ impl LiveRun {
         window.show(ctx, |ui| {
             ui.label(self.source.display().to_string());
             ui.small(self.config.display().to_string());
+            if self.pending.is_some() || self.result.is_some() {
+                let total = self.plan.pending().count();
+                let confirmed = self.confirmed.load(Ordering::Relaxed);
+                ui.add(
+                    egui::ProgressBar::new(confirmed as f32 / total.max(1) as f32)
+                        .text(format!("{confirmed} of {total} placements confirmed")),
+                );
+            }
             if let Some(result) = &self.result {
                 match result {
-                    Ok(count) => {
-                        ui.label(format!("{count} confirmed placements"));
+                    Ok(_) => {
                         if let Some(output) = &self.output {
                             ui.label(output.display().to_string());
                         }
@@ -289,6 +295,7 @@ impl LiveRun {
         let stop = Arc::clone(&cancelled);
         let (sender, result) = mpsc::channel();
         let ctx = ctx.clone();
+        let confirmed = Arc::clone(&self.confirmed);
         self.output = Some(output.clone());
         let worker = thread::Builder::new()
             .name("live-job".into())
@@ -313,6 +320,10 @@ impl LiveRun {
                                 feed_mm_per_min: feed,
                             },
                             &stop,
+                            |count| {
+                                confirmed.store(count, Ordering::Relaxed);
+                                ctx.request_repaint();
+                            },
                         )
                     });
                 let _ = sender.send(result);
@@ -331,20 +342,22 @@ fn run(
     registration: Registration,
     options: LiveJobOptions<'_>,
     stop: &AtomicBool,
+    progress: impl FnMut(usize),
 ) -> Result<usize> {
     if registration.enabled {
         let holders: Vec<_> = registration.holders.into_iter().collect();
-        return execute_live_job_with_registration(
+        return execute_live_job_with_progress(
             &plan,
             options,
-            LiveRegistrationOptions {
+            Some(LiveRegistrationOptions {
                 camera_id: registration.camera.trim(),
                 device: registration.device.trim(),
                 holders: &holders,
                 diameter_mm: registration.diameter_mm,
                 search_radius_mm: registration.search_radius_mm,
-            },
+            }),
             || stop.load(Ordering::Relaxed),
+            progress,
         );
     }
     let plan = match measurements {
@@ -354,5 +367,11 @@ fn run(
         }
         None => plan,
     };
-    execute_live_job(&plan, options, || stop.load(Ordering::Relaxed))
+    execute_live_job_with_progress(
+        &plan,
+        options,
+        None,
+        || stop.load(Ordering::Relaxed),
+        progress,
+    )
 }
