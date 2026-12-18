@@ -14,6 +14,7 @@ use anyhow::{Context, Result};
 use eframe::egui;
 use openpnp::{
     alignment::{Alignment, read_measurements},
+    capture::{self, CameraDevices},
     job::JobPlan,
     runtime::{LiveJobOptions, LiveRegistrationOptions, execute_live_job_with_progress},
 };
@@ -28,6 +29,8 @@ pub(super) struct LiveRun {
     registration: Registration,
     strip_camera_device: String,
     bottom_camera_device: String,
+    cameras: Option<Result<CameraDevices>>,
+    camera_scan: Option<Receiver<Result<CameraDevices>>>,
     vision_port: u16,
     output: Option<PathBuf>,
     pending: Option<Pending>,
@@ -79,6 +82,8 @@ impl LiveRun {
             },
             strip_camera_device: String::new(),
             bottom_camera_device: String::new(),
+            cameras: None,
+            camera_scan: None,
             vision_port: openpnp::vision::DEFAULT_PORT,
             output: None,
             pending: None,
@@ -110,6 +115,19 @@ impl LiveRun {
                     self.pending = None;
                 }
                 Err(TryRecvError::Empty) => {}
+            }
+        }
+        if let Some(scan) = &self.camera_scan {
+            let result = match scan.try_recv() {
+                Ok(result) => Some(result),
+                Err(TryRecvError::Disconnected) => {
+                    Some(Err(anyhow::anyhow!("Camera scan did not finish")))
+                }
+                Err(TryRecvError::Empty) => None,
+            };
+            if let Some(result) = result {
+                self.cameras = Some(result);
+                self.camera_scan = None;
             }
         }
         let mut open = true;
@@ -187,17 +205,46 @@ impl LiveRun {
                 {
                     ui.small(path.display().to_string());
                 }
+                if ui
+                    .add_enabled(
+                        self.camera_scan.is_none(),
+                        egui::Button::new("Find cameras"),
+                    )
+                    .clicked()
+                {
+                    self.scan_cameras(ctx);
+                }
+                if self.camera_scan.is_some() {
+                    ui.spinner();
+                } else if let Some(result) = &self.cameras {
+                    match result {
+                        Err(error) => {
+                            ui.colored_label(super::AMBER, format!("{error:#}"));
+                        }
+                        Ok(list) if list.devices.is_empty() => {
+                            ui.label("No cameras found");
+                        }
+                        _ => {}
+                    }
+                }
                 if self.registration.enabled {
                     self.registration_controls(ui);
                 }
-                ui.horizontal(|ui| {
-                    ui.label("Strip camera device");
-                    ui.add(egui::TextEdit::singleline(&mut self.strip_camera_device));
-                });
-                ui.horizontal(|ui| {
-                    ui.label("Bottom camera device");
-                    ui.add(egui::TextEdit::singleline(&mut self.bottom_camera_device));
-                });
+                let cameras = self
+                    .cameras
+                    .as_ref()
+                    .and_then(|result| result.as_ref().ok());
+                for (label, device) in [
+                    ("Strip camera device", &mut self.strip_camera_device),
+                    ("Bottom camera device", &mut self.bottom_camera_device),
+                ] {
+                    ui.horizontal(|ui| {
+                        ui.label(label);
+                        if camera_device_input(ui, label, device, cameras) {
+                            self.prepared = false;
+                        }
+                    });
+                }
                 if !self.bottom_camera_device.trim().is_empty() {
                     ui.horizontal(|ui| {
                         ui.label("Vision service port");
@@ -230,6 +277,21 @@ impl LiveRun {
         open
     }
 
+    fn scan_cameras(&mut self, ctx: &egui::Context) {
+        let (sender, receiver) = mpsc::channel();
+        let ctx = ctx.clone();
+        let worker = thread::Builder::new()
+            .name("live-camera-scan".into())
+            .spawn(move || {
+                let _ = sender.send(capture::discover());
+                ctx.request_repaint();
+            });
+        match worker {
+            Ok(_) => self.camera_scan = Some(receiver),
+            Err(error) => self.cameras = Some(Err(error).context("starting camera scan")),
+        }
+    }
+
     fn registration_controls(&mut self, ui: &mut egui::Ui) {
         let registration = &mut self.registration;
         egui::Grid::new("job_registration_settings").show(ui, |ui| {
@@ -237,7 +299,20 @@ impl LiveRun {
             ui.text_edit_singleline(&mut registration.camera);
             ui.end_row();
             ui.label("Fiducial camera device");
-            ui.text_edit_singleline(&mut registration.device);
+            let cameras = self
+                .cameras
+                .as_ref()
+                .and_then(|result| result.as_ref().ok());
+            ui.horizontal(|ui| {
+                if camera_device_input(
+                    ui,
+                    "Fiducial camera device",
+                    &mut registration.device,
+                    cameras,
+                ) {
+                    self.prepared = false;
+                }
+            });
             ui.end_row();
             ui.label("Pad diameter (mm)");
             ui.add(
@@ -334,6 +409,41 @@ impl LiveRun {
             Err(error) => self.result = Some(Err(error).context("starting live job worker")),
         }
     }
+}
+
+fn camera_device_input(
+    ui: &mut egui::Ui,
+    label: &str,
+    device: &mut String,
+    cameras: Option<&CameraDevices>,
+) -> bool {
+    let mut changed = ui.text_edit_singleline(device).changed();
+    if let Some(cameras) = cameras.filter(|list| !list.devices.is_empty()) {
+        egui::ComboBox::from_id_salt(label)
+            .selected_text("Choose device")
+            .show_ui(ui, |ui| {
+                for (index, camera) in cameras.devices.iter().enumerate() {
+                    let ambiguous = cameras
+                        .devices
+                        .iter()
+                        .any(|other| other.device != camera.device && other.name == camera.name);
+                    let name = if ambiguous {
+                        format!("{} · {}", camera.name, index + 1)
+                    } else {
+                        camera.name.clone()
+                    };
+                    if ui
+                        .selectable_label(*device == camera.device, name)
+                        .on_hover_text(&camera.device)
+                        .clicked()
+                    {
+                        changed |= *device != camera.device;
+                        device.clone_from(&camera.device);
+                    }
+                }
+            });
+    }
+    changed
 }
 
 fn run(
