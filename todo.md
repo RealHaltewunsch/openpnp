@@ -51,7 +51,7 @@ aus der früheren plattformübergreifenden Planung.
 - [x] **Gebündelte Rust-Tests auf dem Windows-PC ausführen.** Für `04bbf2a48` bestanden mit dem x64-GNU-Ziel 158 Rust-Tests und zusätzlich der simulierte DirectShow-/PNG-Test. Dazu gehörten die Ablehnung einer geänderten Jobdatei, die Journal-Wiederherstellung mit geänderter Boarddatei und einmaliges Slot-Feeder-`SkipNext` einschließlich Fehlpick.
 - [x] **Windows-GNU-MSI auf dem Windows-PC prüfen.** Für `04bbf2a48` bestanden Installation, sichtbarer Start über das Startmenü nach Installation und Upgrade, Upgrade von 2.6.10 auf 2.6.11 und Deinstallation. Die installierte CLI simulierte den vorhandenen Job. Konfiguration und Jobs behielten ihre Hashes. Beide MSI-Versionen wurden aus demselben Quellstand gebaut. Ein früherer Lauf für `21bc57f22` hatte denselben Lebenszyklus bestanden.
 - [ ] Aktuelles Windows-x64-MSI mit MSVC abnehmen. Der manuelle Workflow verwendet das tatsächliche MSI aus `VERSION.txt` für Upgrade, Datenerhalt und Deinstallation. Desktop-Start und Upgrade von einem früher ausgelieferten MSI separat im interaktiven Windows-Konto prüfen.
-- [ ] JVM-freie Build-, Test-, Start- und Release-Wege durchgängig belegen. Java-Komponenten erst nach Prüfung ihrer Ersatzfunktionen entfernen. Auf dem Branch liegen noch **795 `.java`-Dateien**.
+- [ ] JVM-freie Build-, Test-, Start- und Release-Wege durchgängig belegen. Java-Komponenten erst nach Prüfung ihrer Ersatzfunktionen entfernen. Auf dem Branch liegen noch **791 `.java`-Dateien**.
 
 ## OpenPnP Vision – Arbeitsplan
 
