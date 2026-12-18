@@ -227,6 +227,10 @@ fn execute_job(
     let query = ControllerQuery::load(&machine, options.driver_id)?;
     query.validate_live_start()?;
     ensure!(!cancelled(), "job cancelled before connecting");
+    if let Some((camera, _, _)) = &bottom {
+        camera.check_service()?;
+        ensure!(!cancelled(), "job cancelled during bottom vision preflight");
+    }
     let mut journal_path = output.as_os_str().to_owned();
     journal_path.push(".run.jsonl");
     let journal_path = PathBuf::from(journal_path);

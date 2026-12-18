@@ -1298,9 +1298,13 @@ fn live_bottom_camera_corrects_placement_and_stops_on_inference_failure() {
         let vision_thread = thread::spawn(move || {
             vision.set_nonblocking(true).unwrap();
             let start = Instant::now();
-            let (mut peer, _) = loop {
+            let accept = || loop {
                 match vision.accept() {
-                    Ok(peer) => break peer,
+                    Ok((peer, _)) => {
+                        peer.set_nonblocking(false).unwrap();
+                        peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                        break peer;
+                    }
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                         assert!(
                             start.elapsed() < Duration::from_secs(8),
@@ -1311,8 +1315,20 @@ fn live_bottom_camera_corrects_placement_and_stops_on_inference_failure() {
                     Err(error) => panic!("vision accept: {error}"),
                 }
             };
-            peer.set_nonblocking(false).unwrap();
-            peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let mut health = accept();
+            let mut reader = BufReader::new(&mut health);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            assert!(line.starts_with("GET /v1/health "));
+            while line != "\r\n" {
+                line.clear();
+                assert!(reader.read_line(&mut line).unwrap() > 0);
+            }
+            let body = r#"{"service":"openpnp-vision","contract_version":1,"encoder_session_id":"mock","heads":{"bottom-vision":{"status":"ok"}}}"#;
+            write!(health, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            drop(health);
+
+            let mut peer = accept();
             let mut reader = BufReader::new(&mut peer);
             let mut line = String::new();
             reader.read_line(&mut line).unwrap();

@@ -134,6 +134,25 @@ impl LiveBottomCamera {
         })
     }
 
+    pub(super) fn check_service(&self) -> Result<()> {
+        let health = self
+            .client
+            .health()
+            .context("checking bottom vision service before the live job")?;
+        ensure!(
+            health["manifest_error"].is_null()
+                && health["encoder_session_id"]
+                    .as_str()
+                    .is_some_and(|id| !id.is_empty())
+                && health["heads"]["bottom-vision"]["status"] == "ok",
+            "bottom vision service is not ready (encoder={}, bottom-vision={}, manifest error={})",
+            health["encoder_session_id"],
+            health["heads"]["bottom-vision"]["status"],
+            health["manifest_error"]
+        );
+        Ok(())
+    }
+
     pub(super) fn camera_pose(&self) -> Pose {
         self.pose
     }
