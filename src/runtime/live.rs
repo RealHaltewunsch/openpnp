@@ -138,6 +138,7 @@ fn execute_job(
         source == snapshot.path && fs::read_to_string(&source)? == source_xml,
         "source job changed since the live plan was loaded"
     );
+    snapshot.ensure_dependencies_unchanged()?;
     let marks = registration
         .as_ref()
         .map(|settings| super::setup::selected_fiducials(job, settings.holders))
@@ -212,6 +213,7 @@ fn execute_job(
         fs::read_to_string(&source)? == source_xml,
         "source job changed during live preflight"
     );
+    snapshot.ensure_dependencies_unchanged()?;
     let mut controller = query.connect(options.serial_port)?;
     let mut initial = controller.begin_live()?;
     validate_live_outputs(&plan, &initial, options.driver_id)?;
@@ -252,6 +254,7 @@ fn execute_job(
         fs::read_to_string(&source)? == source_xml,
         "source job changed before live execution"
     );
+    snapshot.ensure_dependencies_unchanged()?;
     let mut motion = plan.start(&initial)?;
     let mut journal = Journal::new(&journal_path)?;
     journal.write(&Record::Run {

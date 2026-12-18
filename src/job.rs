@@ -66,6 +66,23 @@ pub struct JobPlan {
 pub(crate) struct JobSource {
     pub path: PathBuf,
     pub xml: String,
+    pub dependencies: HashMap<PathBuf, String>,
+}
+
+#[cfg(feature = "controller")]
+impl JobSource {
+    pub fn ensure_dependencies_unchanged(&self) -> Result<()> {
+        for (path, xml) in &self.dependencies {
+            let current = std::fs::read_to_string(path)
+                .with_context(|| format!("checking job dependency {}", path.display()))?;
+            ensure!(
+                current == *xml,
+                "job dependency changed since the live plan was loaded: {}",
+                path.display()
+            );
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -99,6 +116,11 @@ pub fn load_job(path: impl AsRef<Path>) -> Result<JobPlan> {
             files::is_simulated(root.document()),
         ))
     })?;
+    #[cfg(feature = "controller")]
+    let mut dependencies = HashMap::new();
+    #[cfg(feature = "controller")]
+    let mut plan = build_plan_tracking(path, job, Some(&mut dependencies))?;
+    #[cfg(not(feature = "controller"))]
     let mut plan = build_plan(path, job)?;
     plan.simulated = simulated;
     #[cfg(feature = "controller")]
@@ -106,14 +128,24 @@ pub fn load_job(path: impl AsRef<Path>) -> Result<JobPlan> {
         plan.source = Some(std::sync::Arc::new(JobSource {
             path: source_path,
             xml: source,
+            dependencies,
         }));
     }
     Ok(plan)
 }
 
 fn build_plan(path: &Path, job: JobDefinition) -> Result<JobPlan> {
+    build_plan_tracking(path, job, None)
+}
+
+fn build_plan_tracking(
+    path: &Path,
+    job: JobDefinition,
+    dependencies: Option<&mut HashMap<PathBuf, String>>,
+) -> Result<JobPlan> {
     let mut builder = PlanBuilder {
         job_directory: directory(path),
+        dependencies,
         boards: HashMap::new(),
         panels_in_progress: HashSet::new(),
         targets: Targets {
@@ -417,12 +449,34 @@ impl Scope {
 
 struct PlanBuilder<'a> {
     job_directory: &'a Path,
+    dependencies: Option<&'a mut HashMap<PathBuf, String>>,
     boards: HashMap<PathBuf, Placements>,
     panels_in_progress: HashSet<PathBuf>,
     targets: Targets,
 }
 
 impl PlanBuilder<'_> {
+    fn read_dependency<T>(
+        dependencies: Option<&mut HashMap<PathBuf, String>>,
+        path: &Path,
+        root: &str,
+        parse: impl FnOnce(Element<'_, '_>) -> Result<T>,
+    ) -> Result<T> {
+        let Some(dependencies) = dependencies else {
+            return xml::read(path, root, parse);
+        };
+        let path = std::path::absolute(path)?;
+        let source = match dependencies.entry(path.clone()) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let source = std::fs::read_to_string(entry.key())
+                    .with_context(|| format!("reading {}", entry.key().display()))?;
+                entry.insert(source)
+            }
+        };
+        xml::parse_source(&path, source, root, parse)
+    }
+
     fn walk(&mut self, children: &[Instance], parent: &Scope, source: &Path) -> Result<()> {
         for instance in children {
             let id = parent.id_for(&instance.id);
@@ -435,8 +489,12 @@ impl PlanBuilder<'_> {
                     let placements = match self.boards.entry(path) {
                         std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
                         std::collections::hash_map::Entry::Vacant(entry) => {
-                            let board =
-                                xml::read(entry.key(), "openpnp-board", Placements::parse_board)?;
+                            let board = Self::read_dependency(
+                                self.dependencies.as_deref_mut(),
+                                entry.key(),
+                                "openpnp-board",
+                                Placements::parse_board,
+                            )?;
                             entry.insert(board)
                         }
                     };
@@ -466,10 +524,12 @@ impl PlanBuilder<'_> {
                         self.panels_in_progress.len() <= 128,
                         "panel nesting exceeds 128 levels at {id}"
                     );
-                    let ((placements, pseudo), children) =
-                        xml::read(&path, "openpnp-panel", |root| {
-                            Ok((parse_panel_placements(root)?, parse_children(root)?))
-                        })?;
+                    let ((placements, pseudo), children) = Self::read_dependency(
+                        self.dependencies.as_deref_mut(),
+                        &path,
+                        "openpnp-panel",
+                        |root| Ok((parse_panel_placements(root)?, parse_children(root)?)),
+                    )?;
                     let scope = parent.child(instance, id, placements.width_mm, enabled);
                     self.targets.plan.panel_count += 1;
                     self.targets.add(&scope, &placements, HolderKind::Panel)?;
@@ -494,7 +554,12 @@ impl PlanBuilder<'_> {
         );
         let root = &boards[0];
         let path = self.resolve(&root.file, source)?;
-        let definition = xml::read(&path, "openpnp-board", Placements::parse_board)?;
+        let definition = Self::read_dependency(
+            self.dependencies.as_deref_mut(),
+            &path,
+            "openpnp-board",
+            Placements::parse_board,
+        )?;
         let step_x = definition.width_mm + array.x_gap_mm;
         let step_y = definition.height_mm + array.y_gap_mm;
         let panel_width = step_x * array.columns as f64 - array.x_gap_mm;
