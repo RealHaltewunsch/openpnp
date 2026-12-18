@@ -33,7 +33,8 @@ Funktionsumfang als auch die Prüfung. Sie misst keinen Anteil an Quellcode.
 - [ ] Einen Bestückungsjob an einer autorisierten Maschine vollständig in Rust abnehmen. Referenzfahrt, Einrichtung, Feeder, Kamera, Aufnahme, Korrektur, Ablage und sichere Fehlerbehandlung prüfen.
 - [ ] Fehlende Feeder-, Düsenwechsel-, Kalibrierungs- und Desktop-Abläufe portieren. Bestehende Maschinen-XMLs und Jobs anhand realer Konfigurationen weiter prüfen.
 - [x] **Java-App-Bundle auf macOS ARM64 durch Rust ersetzen.** Das vorhandene Java-Bundle 2.6.0 wurde in einem isolierten Installationsordner durch das Rust-DMG von `8460ed193` ersetzt. Rust-CLI und Desktop starteten. Konfigurationen und Jobs blieben bis nach der Deinstallation bytegenau erhalten. Die Java-App wurde als Ausgangsinstallation bereitgestellt.
-- [ ] Windows-MSI mit sichtbarem Start, Upgrade und Deinstallation prüfen. Für macOS und Linux die unterstützten Architekturen sowie den aktuellen RPM-Stand abdecken. Den Wechsel von installierten Java-Versionen auf Rust auf den übrigen Plattformen prüfen und Benutzerdaten bytegenau vergleichen.
+- [x] **Windows-MSI auf dem Windows-PC prüfen.** Für `21bc57f22` bestanden x64-GNU-Build, Installation, sichtbarer Start über das Startmenü, Upgrade von 2.6.10 auf 2.6.11 und Deinstallation. Maschinenkonfiguration und Jobs blieben bytegenau erhalten. Die MSVC-Auslieferung bleibt separat zu prüfen.
+- [ ] Für macOS und Linux die unterstützten Architekturen sowie den aktuellen RPM-Stand abdecken. Den Wechsel von installierten Java-Versionen auf Rust auf den übrigen Plattformen prüfen und Benutzerdaten bytegenau vergleichen.
 - [ ] JVM-freie Build-, Test-, Start- und Release-Wege durchgängig belegen. Java-Komponenten erst nach Prüfung ihrer Ersatzfunktionen entfernen. Auf dem Branch liegen noch **795 `.java`-Dateien**.
 
 ## OpenPnP Vision – Arbeitsplan
