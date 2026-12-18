@@ -10,12 +10,12 @@ use crate::geometry::{Frame, Pose, Side};
 use crate::xml::{self, Element};
 
 mod files;
-#[cfg(feature = "controller")]
-pub(crate) use files::write_new_job;
 pub use files::{
     JobMount, MountKind, PlacementStateChange, create_job, update_placement_xml, write_edited_job,
     write_simulated_job,
 };
+#[cfg(feature = "controller")]
+pub(crate) use files::{update_placement_snapshot, write_new_job};
 
 pub(crate) const ID_SEPARATOR: &str = "⇒";
 
@@ -48,6 +48,9 @@ pub struct FiducialTarget {
 
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct JobPlan {
+    #[cfg(feature = "controller")]
+    #[serde(skip)]
+    pub(crate) source: Option<std::sync::Arc<JobSource>>,
     /// This file contains offline placement results, not verified machine state.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub simulated: bool,
@@ -56,6 +59,13 @@ pub struct JobPlan {
     pub boards: Vec<BoardInstance>,
     pub placements: Vec<PlacementTarget>,
     pub fiducials: Vec<FiducialTarget>,
+}
+
+#[cfg(feature = "controller")]
+#[derive(Debug)]
+pub(crate) struct JobSource {
+    pub path: PathBuf,
+    pub xml: String,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -77,7 +87,13 @@ impl JobPlan {
 /// Read project files without modifying them. Returned poses use nominal job coordinates.
 pub fn load_job(path: impl AsRef<Path>) -> Result<JobPlan> {
     let path = path.as_ref();
-    let (job, simulated) = xml::read(path, "openpnp-job", |root| {
+    #[cfg(feature = "controller")]
+    let source_path = path
+        .canonicalize()
+        .with_context(|| format!("resolving {}", path.display()))?;
+    let source =
+        std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    let (job, simulated) = xml::parse_source(path, &source, "openpnp-job", |root| {
         Ok((
             JobDefinition::parse(root)?,
             files::is_simulated(root.document()),
@@ -85,6 +101,13 @@ pub fn load_job(path: impl AsRef<Path>) -> Result<JobPlan> {
     })?;
     let mut plan = build_plan(path, job)?;
     plan.simulated = simulated;
+    #[cfg(feature = "controller")]
+    {
+        plan.source = Some(std::sync::Arc::new(JobSource {
+            path: source_path,
+            xml: source,
+        }));
+    }
     Ok(plan)
 }
 

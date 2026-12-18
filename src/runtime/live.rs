@@ -22,7 +22,7 @@ use super::{
 };
 use crate::{
     controller::{ConnectedController, ControllerQuery},
-    job::{JobPlan, PlacementStateChange, update_placement_xml, write_new_job},
+    job::{JobPlan, PlacementStateChange, update_placement_snapshot, write_new_job},
     machine::MachineConfiguration,
     simulation::OwnedOperation,
     xml,
@@ -125,6 +125,19 @@ fn execute_job(
     registration: Option<LiveRegistrationOptions<'_>>,
     cancelled: impl Fn() -> bool,
 ) -> Result<usize> {
+    let source = options
+        .source
+        .canonicalize()
+        .context("resolving source job")?;
+    let snapshot = job
+        .source
+        .as_deref()
+        .context("live execution requires a plan loaded from a job file")?;
+    let source_xml = snapshot.xml.as_str();
+    ensure!(
+        source == snapshot.path && fs::read_to_string(&source)? == source_xml,
+        "source job changed since the live plan was loaded"
+    );
     let marks = registration
         .as_ref()
         .map(|settings| super::setup::selected_fiducials(job, settings.holders))
@@ -142,11 +155,6 @@ fn execute_job(
         return Ok(0);
     }
     let output = new_output(options.source, options.output)?;
-    let source = options
-        .source
-        .canonicalize()
-        .context("resolving source job")?;
-    let source_xml = fs::read_to_string(&source).context("reading source job")?;
     let placements = job
         .pending()
         .map(|target| PlacementStateChange {
@@ -156,7 +164,7 @@ fn execute_job(
             placed: Some(true),
         })
         .collect::<Vec<_>>();
-    let completed_xml = update_placement_xml(&source, &placements)?;
+    let completed_xml = update_placement_snapshot(&source, source_xml.to_owned(), &placements)?;
     let position_confirmation = plan.position_confirmation();
     let vacuum = LiveVacuum::load_all(&machine, plan.nozzle_ids(), options.driver_id)?;
     let mut strip_vision = plan
@@ -200,6 +208,10 @@ fn execute_job(
     let journal_path = PathBuf::from(journal_path);
     let mut reservation = Reservation::acquire(options.configuration, &journal_path)?;
     trays.ensure_unchanged()?;
+    ensure!(
+        fs::read_to_string(&source)? == source_xml,
+        "source job changed during live preflight"
+    );
     let mut controller = query.connect(options.serial_port)?;
     let mut initial = controller.begin_live()?;
     validate_live_outputs(&plan, &initial, options.driver_id)?;
@@ -236,11 +248,15 @@ fn execute_job(
         initial = after;
         validate_live_outputs(&plan, &initial, options.driver_id)?;
     }
+    ensure!(
+        fs::read_to_string(&source)? == source_xml,
+        "source job changed before live execution"
+    );
     let mut motion = plan.start(&initial)?;
     let mut journal = Journal::new(&journal_path)?;
     journal.write(&Record::Run {
         source: source.clone(),
-        source_xml: source_xml.clone(),
+        source_xml: source_xml.to_owned(),
         driver: options.driver_id.to_owned(),
     })?;
     sync_directory(&journal_path)?;
@@ -680,7 +696,7 @@ pub fn recover_confirmed_job(journal: &Path, output: &Path) -> Result<usize> {
     let content = if changes.is_empty() {
         source_xml
     } else {
-        update_placement_xml(&source, &changes)?
+        update_placement_snapshot(&source, source_xml, &changes)?
     };
     write_new_job(&output, content.as_bytes())?;
     Ok(changes.len())

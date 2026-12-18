@@ -15,8 +15,17 @@ pub(crate) fn read<T>(
     parse: impl FnOnce(Element<'_, '_>) -> Result<T>,
 ) -> Result<T> {
     let source = fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    parse_source(path, &source, root_name, parse)
+}
+
+pub(crate) fn parse_source<T>(
+    path: &Path,
+    source: &str,
+    root_name: &str,
+    parse: impl FnOnce(Element<'_, '_>) -> Result<T>,
+) -> Result<T> {
     let document =
-        Document::parse(&source).with_context(|| format!("parsing {}", path.display()))?;
+        Document::parse(source).with_context(|| format!("parsing {}", path.display()))?;
     let root = document.root_element();
     ensure!(
         root.has_tag_name(root_name),

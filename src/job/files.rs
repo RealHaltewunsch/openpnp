@@ -126,13 +126,20 @@ pub fn update_placement_xml(
     changes: &[PlacementStateChange],
 ) -> Result<String> {
     let source = source.as_ref();
+    let text =
+        fs::read_to_string(source).with_context(|| format!("reading {}", source.display()))?;
+    update_placement_snapshot(source, text, changes)
+}
+
+pub(crate) fn update_placement_snapshot(
+    source: &Path,
+    mut text: String,
+    changes: &[PlacementStateChange],
+) -> Result<String> {
     ensure!(
         !changes.is_empty(),
         "specify at least one placement state change"
     );
-
-    let mut text =
-        fs::read_to_string(source).with_context(|| format!("reading {}", source.display()))?;
     let doc = Document::parse(&text).with_context(|| format!("parsing {}", source.display()))?;
     let root = doc.root_element();
     ensure!(root.has_tag_name("openpnp-job"), "expected <openpnp-job>");

@@ -13,7 +13,38 @@ use std::{
 use openpnp::{
     geometry::{Pose, Side},
     job::{JobMount, MountKind, create_job, load_job},
+    runtime::{LiveJobOptions, execute_live_job},
 };
+
+#[test]
+fn rejects_an_edited_source_before_live_preflight() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source.job.xml");
+    let output = dir.path().join("completed.job.xml");
+    let original = "<openpnp-job><root-panel/></openpnp-job>";
+    fs::write(&source, original).unwrap();
+    let plan = load_job(&source).unwrap();
+    fs::write(&source, format!("{original}<!-- edited -->")).unwrap();
+
+    let error = execute_live_job(
+        &plan,
+        LiveJobOptions {
+            source: &source,
+            output: &output,
+            configuration: dir.path(),
+            driver_id: "D",
+            serial_port: None,
+            strip_camera_device: None,
+            bottom_camera_device: None,
+            vision_port: 0,
+            feed_mm_per_min: 100.0,
+        },
+        || false,
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("source job changed since"));
+    assert!(!output.exists());
+}
 
 const MACHINE: &str = r#"<openpnp-machine>
 <machine class="org.openpnp.machine.reference.ReferenceMachine">
