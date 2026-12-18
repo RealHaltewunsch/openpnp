@@ -32,17 +32,21 @@ fn main() -> anyhow::Result<()> {
         return Ok(());
     }
 
-    // Windows searches the application directory before PATH. Keep both
-    // executables together so the test cannot open an installed FFmpeg.
+    // Keep the mock outside the application directory and PATH so only the
+    // configured executable can handle the capture request.
     let dir = tempfile::tempdir()?;
     let raw = dir.path().join("Prüfbild oben.png");
     RgbImage::from_pixel(8, 6, Rgb([80, 40, 20])).save(&raw)?;
     let cli = dir.path().join("openpnp.exe");
     fs::copy(env!("CARGO_BIN_EXE_openpnp"), &cli)?;
-    fs::copy(exe, dir.path().join("ffmpeg.exe"))?;
+    let tools = dir.path().join("Camera tools");
+    fs::create_dir(&tools)?;
+    let ffmpeg = tools.join("ffmpeg.exe");
+    fs::copy(exe, &ffmpeg)?;
     let run = |args: &[&str]| {
         Command::new(&cli)
             .env("PATH", dir.path())
+            .env("OPENPNP_FFMPEG", &ffmpeg)
             .env("MOCK_CAPTURE_FRAME", &raw)
             .args(args)
             .output()

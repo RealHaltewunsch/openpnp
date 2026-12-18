@@ -20,7 +20,14 @@ OpenPnP package is still distributed. Install a newer MSI to upgrade the Rust
 application and use Windows Settings to uninstall it. Both applications can
 read the existing `%USERPROFILE%\.openpnp2` configuration. The MSI installs
 no machine configuration or job data. The camera backend requires a separate
-FFmpeg installation with DirectShow support.
+FFmpeg executable with DirectShow support. Put it on the Windows user PATH
+or set `OPENPNP_FFMPEG` to its absolute path before starting the CLI or desktop.
+For example, to check a portable copy from PowerShell:
+
+```powershell
+$env:OPENPNP_FFMPEG = 'C:\Tools\FFmpeg\bin\ffmpeg.exe'
+& "$env:LOCALAPPDATA\OpenPnP Rust\openpnp.exe" camera-devices
+```
 
 ## Verify the installer lifecycle
 

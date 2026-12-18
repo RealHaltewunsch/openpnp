@@ -102,7 +102,7 @@ fn ffmpeg_devices(backend: &str) -> Result<Vec<CameraDevice>> {
     // Listing writes diagnostics to stderr and normally exits nonzero. A file
     // avoids blocking on a full pipe while the parent enforces the timeout.
     let mut log = tempfile::tempfile()?;
-    let mut ffmpeg = ffmpeg_command();
+    let mut ffmpeg = ffmpeg_command()?;
     ffmpeg
         .args([
             "-nostdin",

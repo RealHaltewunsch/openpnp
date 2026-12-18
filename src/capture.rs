@@ -58,7 +58,7 @@ pub fn capture_raw_rgb(device: &str) -> Result<RgbImage> {
     let dir = tempfile::tempdir()?;
     let frame = dir.path().join("frame.png");
     let mut log = tempfile::tempfile()?;
-    let mut ffmpeg = ffmpeg_command();
+    let mut ffmpeg = ffmpeg_command()?;
     ffmpeg.args(["-nostdin", "-loglevel", "error", "-f", backend]);
     if backend == "avfoundation" {
         ffmpeg.args(["-framerate", "30"]);
@@ -88,7 +88,16 @@ pub fn capture_raw_rgb(device: &str) -> Result<RgbImage> {
     load_rgb(&frame)
 }
 
-fn ffmpeg_command() -> Command {
+fn ffmpeg_command() -> Result<Command> {
+    if let Some(executable) = std::env::var_os("OPENPNP_FFMPEG") {
+        let path = std::path::PathBuf::from(executable);
+        ensure!(
+            path.is_absolute() && path.is_file(),
+            "OPENPNP_FFMPEG must point to an existing executable file: {}",
+            path.display()
+        );
+        return Ok(Command::new(path));
+    }
     let mut command = Command::new("ffmpeg");
     if cfg!(target_os = "macos") {
         use std::{env, path::PathBuf};
@@ -103,7 +112,7 @@ fn ffmpeg_command() -> Command {
             command.env("PATH", path);
         }
     }
-    command
+    Ok(command)
 }
 
 fn run(command: &mut Command, timeout: Duration) -> Result<ExitStatus> {
@@ -113,9 +122,12 @@ fn run(command: &mut Command, timeout: Duration) -> Result<ExitStatus> {
         // CREATE_NO_WINDOW avoids a console flash on each desktop snapshot.
         command.creation_flags(0x0800_0000);
     }
-    let mut child = command
-        .spawn()
-        .context("starting ffmpeg for camera access")?;
+    let mut child = command.spawn().with_context(|| {
+        format!(
+            "starting {} for camera access; install FFmpeg or set OPENPNP_FFMPEG",
+            command.get_program().to_string_lossy()
+        )
+    })?;
     let start = Instant::now();
     loop {
         match child.try_wait() {
