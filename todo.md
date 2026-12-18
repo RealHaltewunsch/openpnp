@@ -2,9 +2,60 @@
 
 ## Rust-Port
 
-Aktives Ziel ist ein vollständiger Windows-x64-Port in Rust mit MSI-Auslieferung.
-Automatische Testläufe sind vorerst ausgesetzt. Die folgende Schätzung stammt
-aus der früheren plattformübergreifenden Planung.
+Ziel ist ein vollständiger Windows-x64-Port in Rust mit MSI-Auslieferung und
+**0 Java-Dateien im Branch**. Bestehende Maschinenkonfigurationen, Jobs und
+Benutzerdaten müssen weiter funktionieren. Der Ausgangscommit hatte 795
+Java-Dateien. Der aktuelle Stand hat 791 nach vier Löschungen ungenutzter
+Klassen. Die ältere Funktionsschätzung unten misst diesen Abbau nicht.
+
+### Nächste Schritte in dieser Reihenfolge
+
+1. **Windows-Start und -Auslieferung auf Rust umstellen.** `openpnp.bat`
+   als Einstieg prüfen. Wenn es noch als Einstieg gebraucht wird, auf die
+   Rust-Anwendung umstellen, andernfalls entfernen. `scripts/build-windows.ps1`
+   durch `packaging/windows/build.ps1` ablösen und alte Windows-Aufrufer,
+   Dokumentation und Release-Verweise bereinigen. Vor dem Löschen prüfen,
+   ob die alte Paketierung noch Vision-Runtime oder Modelle liefert, und
+   diese Bereitstellung im Rust-Weg nachweisen. Abnahme unter Windows mit
+   dem aktuellen MSVC-MSI: Installation, Startmenü, CLI, Upgrade von einem
+   früher ausgelieferten Paket und Deinstallation. Maschinenkonfiguration
+   und Jobs müssen dieselben Hashes behalten. Der GNU-Lebenszyklus ist
+   geprüft. Die MSVC-Abnahme und der Wechsel vom alten Windows-Paket sind offen.
+2. **Produktiven Blade10-Bestückungsablauf in Rust abnehmen.** Den Vorabcheck
+   für U1 mit unveränderter Maschinenkonfiguration wiederholen. DirectShow
+   mit den gespeicherten Kamera-IDs und den Vision-Dienst mit produktiven
+   Modellen prüfen. Die Compact-Abfragen `M3427 T1` und `M3427 T2` am
+   Controller bestätigen. Danach bei freigegebenem Testaufbau den Ablauf
+   vom Homing bis zur bestätigten Ablage samt Fehlerabbruch prüfen.
+   `ReferencePnpJobProcessor.java` und die verwendeten Java-Feeder dürfen
+   erst entfallen, wenn auch ihre übrigen unterstützten Abläufe ersetzt
+   und ihre Aufrufer umgestellt sind. Die Abnahme eines Jobs allein reicht
+   dafür nicht.
+3. **Java nach Funktionsbereichen abbauen.** Für Controller, Feeder,
+   Kamera/Vision, Maschineneinrichtung und Desktop jeweils die konkreten
+   Java-Dateien mit Rust-Ersatz, verbleibenden Aufrufern und Prüfnachweis
+   hier festhalten. Erste Kandidaten sind `GcodeDriver.java`,
+   `GcodeAsyncDriver.java`, `ReferenceSlotAutoFeeder.java`,
+   `SlotSchultzFeeder.java`, `OpenPnpCaptureCamera.java`,
+   `ReferenceBottomVision.java` und `VisionServiceController.java`.
+   Beim Entfernen die Java-Aufrufer, Registrierung und ersetzte Tests mit
+   umstellen. Legacy-Klassennamen in gespeicherten XML-Dateien müssen
+   weiterhin von Rust gelesen werden können.
+4. **Java vollständig herauslösen und den Endstand prüfen.** Java-Einstiege
+   wie `Main.java` und `MainFrame.java` sowie Maven und die alte
+   Installer-Kette entfernen, sobald ihre restlichen Aufgaben abgedeckt
+   sind. Abnahme erst bei leerer Ausgabe von `git ls-files '*.java'` und
+   nachgewiesen JVM-freiem Windows-Build, Tests, Installation, Start und
+   produktivem Bestückungsablauf.
+
+**Nach jedem zusammenhängenden Arbeitspaket diese Liste aktualisieren.**
+Pro Paket die tatsächlich entfernten Java-Dateien, die verbleibende Anzahl
+aus `git ls-files '*.java'`, Commit, Prüfnachweis und den nächsten offenen
+Schritt festhalten. Rust-Code ohne Java-Löschung als Portierung oder
+Vorbereitung verbuchen, nicht als Java-Abbau. Tests bei Bedarf gebündelt
+unter Windows ausführen. macOS und Linux liegen außerhalb dieses Port-Auftrags.
+
+### Bisheriger Funktionsstand
 
 | Bereich | Gewicht | Ausgangsstand | Aktuell | Geprüfter Stand und nächste Abnahme |
 | --- | ---: | ---: | ---: | --- |
