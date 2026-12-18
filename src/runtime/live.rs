@@ -195,12 +195,32 @@ fn execute_job(
         let camera =
             LiveBottomCamera::load(&machine, options.driver_id, device, options.vision_port)?;
         let config = MachineConfiguration::load(options.configuration)?;
+        let mut inspection_poses = HashMap::new();
+        for operation in plan.run().operations() {
+            if let OwnedOperation::Place { part_id, .. } = operation {
+                if let std::collections::hash_map::Entry::Vacant(entry) =
+                    inspection_poses.entry(part_id.clone())
+                {
+                    let height = config
+                        .parts
+                        .get(part_id)
+                        .and_then(|part| part.height_mm)
+                        .with_context(|| {
+                            format!("bottom vision requires a calibrated part height for {part_id}")
+                        })?;
+                    let pose = camera
+                        .nozzle_pose(height, 0.0)
+                        .with_context(|| format!("checking bottom vision focus for {part_id}"))?;
+                    entry.insert((height, pose));
+                }
+            }
+        }
         let tolerances = plan
             .nozzle_ids()
             .iter()
             .map(|id| Ok((id.clone(), max_pick_tolerance(&machine, id)?)))
             .collect::<Result<HashMap<_, _>>>()?;
-        Some((camera, config, tolerances))
+        Some((camera, inspection_poses, tolerances))
     } else {
         None
     };
@@ -345,19 +365,13 @@ fn execute_job(
             }
             let correction = if let (
                 Some((nozzle_id, part_id)),
-                Some((camera, config, tolerances)),
+                Some((camera, inspection_poses, tolerances)),
             ) = (&bottom_part, &bottom)
             {
-                let part_height = config
-                    .parts
-                    .get(part_id)
-                    .and_then(|part| part.height_mm)
-                    .context("bottom vision requires a calibrated part height")?;
-                let inspection = plan.bottom_inspection(
-                    index,
-                    &mut motion,
-                    camera.nozzle_pose(part_height, 0.0)?,
-                )?;
+                let &(part_height, focus) = inspection_poses.get(part_id).with_context(|| {
+                    format!("missing preflighted bottom vision focus for {part_id}")
+                })?;
+                let inspection = plan.bottom_inspection(index, &mut motion, focus)?;
                 for action in &inspection.approach {
                     ensure!(!cancelled(), "job cancelled before bottom camera motion");
                     dispatch(&mut controller, &vacuum, action, position_confirmation)?;
