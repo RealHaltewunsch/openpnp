@@ -32,6 +32,9 @@ pub enum LiveAction {
     },
     Actuate(BooleanActuation),
     ActuateNumeric(NumericActuation),
+    CheckVacuumBeforePlace {
+        nozzle_id: String,
+    },
     CheckVacuum {
         nozzle_id: String,
         holding: bool,
@@ -511,7 +514,9 @@ impl LivePlan {
                         holding.as_deref() == Some(nozzle),
                         "live place nozzle does not hold a part"
                     );
-                    actions.push(vacuum_check(nozzle, true));
+                    actions.push(LiveAction::CheckVacuumBeforePlace {
+                        nozzle_id: nozzle.to_owned(),
+                    });
                     *holding = None;
                 }
             }
@@ -1879,7 +1884,7 @@ mod tests {
         assert_eq!(place.len(), 6);
         assert!(matches!(
             place[0],
-            LiveAction::CheckVacuum { holding: true, .. }
+            LiveAction::CheckVacuumBeforePlace { .. }
         ));
         check_move(&place[1], &[("C", 0.0), ("X", 100.0), ("Y", 90.0)]);
         check_move(&place[2], &[("Z", -4.0)]);

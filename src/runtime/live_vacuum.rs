@@ -29,6 +29,7 @@ pub(super) struct LiveVacuum {
     valve: [BooleanActuation; 2],
     pump: Option<[BooleanActuation; 2]>,
     part_on: VacuumRange,
+    check_before_place: bool,
     part_off: Option<PartOff>,
 }
 
@@ -149,7 +150,10 @@ impl LiveVacuum {
             Ok(())
         };
         require_check("part-on-check-after-pick")?;
-        require_check("part-on-check-before-place")?;
+        let check_before_place = child_value(tip, "part-on-check-before-place")?
+            .map(xml::boolean)
+            .transpose()?
+            .unwrap_or(true);
         ensure!(
             !xml::bool_attr(tip, "establish-part-on-level", false)?,
             "tip {tip_id} uses unsupported establish-part-on-level"
@@ -187,6 +191,7 @@ impl LiveVacuum {
             valve,
             pump,
             part_on,
+            check_before_place,
             part_off,
         })
     }
@@ -194,6 +199,16 @@ impl LiveVacuum {
     pub(super) fn check_part_on(&self, controller: &mut ConnectedController) -> Result<()> {
         let reading = self.read(controller).context("reading PartOn vacuum")?;
         self.part_on.confirm(reading, &self.nozzle_id, "PartOn")
+    }
+
+    pub(super) fn check_part_on_before_place(
+        &self,
+        controller: &mut ConnectedController,
+    ) -> Result<()> {
+        if self.check_before_place {
+            self.check_part_on(controller)?;
+        }
+        Ok(())
     }
 
     /// Probe a retracted nozzle with the valve initially closed.
@@ -392,8 +407,8 @@ mod tests {
             ),
             (
                 "<method-part-on>Absolute",
-                "<part-on-check-before-place>false</part-on-check-before-place><method-part-on>Absolute",
-                "part-on-check-before-place",
+                "<part-on-check-before-place>invalid</part-on-check-before-place><method-part-on>Absolute",
+                "invalid boolean",
             ),
         ] {
             let fixture = FIXTURE.replace(old, new);

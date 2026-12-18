@@ -610,6 +610,10 @@ fn dispatch(
         }
         LiveAction::Actuate(action) => controller.execute_boolean(action),
         LiveAction::ActuateNumeric(action) => controller.execute_numeric(action),
+        LiveAction::CheckVacuumBeforePlace { nozzle_id } => vacuum
+            .get(nozzle_id)
+            .context("missing preflighted nozzle vacuum configuration")?
+            .check_part_on_before_place(controller),
         LiveAction::CheckVacuum { nozzle_id, holding } => {
             let vacuum = vacuum
                 .get(nozzle_id)
