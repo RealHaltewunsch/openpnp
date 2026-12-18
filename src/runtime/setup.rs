@@ -6,7 +6,10 @@ use anyhow::{Context, Result, ensure};
 
 use super::{actuator::CameraLight, live::Reservation};
 use crate::{
-    camera::homing::{HomeMeasurement, VisualHome},
+    camera::{
+        CameraCalibration, fiducial_circle, fiducials,
+        homing::{HomeMeasurement, VisualHome},
+    },
     camera_image::CameraImageTransform,
     capture::capture_rgb,
     controller::{ConnectedController, ControllerQuery, PositionReport, validate_live_move_axes},
@@ -71,7 +74,7 @@ pub fn visual_home_at_safe_z(options: VisualHomeOptions<'_>) -> Result<VisualHom
     let transform = CameraImageTransform::load(machine, home.camera_id())?;
     let kinematics = Kinematics::load(machine)?;
     let gcode = GcodeConfiguration::load(machine)?;
-    let camera = homing_camera_mount(machine, home.camera_id(), driver_id, &gcode)?;
+    let camera = fixed_down_camera_mount(machine, home.camera_id(), driver_id, &gcode)?;
     let query = ControllerQuery::load(machine, driver_id)?;
     query.validate_live_start()?;
     if raw_home {
@@ -124,21 +127,7 @@ pub fn visual_home_at_safe_z(options: VisualHomeOptions<'_>) -> Result<VisualHom
         (xy[0] - nominal_x).hypot(xy[1] - nominal_y) <= max_correction_mm,
         "position the camera within {max_correction_mm} mm of the configured homing fiducial"
     );
-    if let Some(on) = &camera.light.on {
-        reservation.retain = true;
-        controller.execute_camera_light(on)?;
-        reservation.retain = false;
-    }
-    std::thread::sleep(camera.settle);
-    let frame = capture_rgb(device, &transform);
-    if let Some(off) = &camera.light.off {
-        reservation.retain = true;
-        controller
-            .execute_camera_light(off)
-            .context("switching off the homing camera light")?;
-        reservation.retain = false;
-    }
-    let frame = frame?;
+    let frame = camera.capture(&mut controller, &mut reservation, device, &transform)?;
     let detection = vision.infer_rgb(VisionTask::Homing, &frame, &VisionHints::default())?;
     let measurement = home.measure(&detection, xy, Some(camera.offset.z_mm))?;
     let [dx, dy] = measurement.coordinate_shift_mm;
@@ -170,25 +159,147 @@ fn reported_xy(position: &PositionReport) -> Result<[f64; 2]> {
     Ok([coordinate("X")?, coordinate("Y")?])
 }
 
-struct HomingCameraMount {
+struct FixedDownCameraMount {
     xy_ids: [String; 2],
     offset: crate::geometry::Pose,
     settle: Duration,
     light: CameraLight,
 }
 
-fn homing_camera_mount(
+impl FixedDownCameraMount {
+    fn capture(
+        &self,
+        controller: &mut ConnectedController,
+        reservation: &mut Reservation,
+        device: &str,
+        transform: &CameraImageTransform,
+    ) -> Result<image::RgbImage> {
+        if let Some(on) = &self.light.on {
+            reservation.retain = true;
+            controller.execute_camera_light(on)?;
+            reservation.retain = false;
+        }
+        std::thread::sleep(self.settle);
+        let frame = capture_rgb(device, transform);
+        if let Some(off) = &self.light.off {
+            reservation.retain = true;
+            controller
+                .execute_camera_light(off)
+                .context("switching off the setup camera light")?;
+            reservation.retain = false;
+        }
+        frame
+    }
+}
+
+pub struct FiducialSetupOptions<'a> {
+    pub machine: &'a Path,
+    pub driver_id: &'a str,
+    pub serial_port: Option<&'a str>,
+    pub device: &'a str,
+    pub camera_id: &'a str,
+    pub mark: &'a crate::job::FiducialTarget,
+    pub feed_mm_per_min: f64,
+    pub diameter_mm: f64,
+    pub search_radius_mm: f64,
+}
+
+/// Approach a nominal board mark at Safe Z and measure from the confirmed exposure position.
+pub fn measure_fiducial_at_safe_z(
+    options: FiducialSetupOptions<'_>,
+) -> Result<crate::alignment::FiducialMeasurement> {
+    let FiducialSetupOptions {
+        machine,
+        driver_id,
+        serial_port,
+        device,
+        camera_id,
+        mark,
+        feed_mm_per_min,
+        diameter_mm,
+        search_radius_mm,
+    } = options;
+    ensure!(
+        !device.trim().is_empty() && feed_mm_per_min.is_finite() && feed_mm_per_min > 0.0,
+        "select a camera device and a positive finite approach feed"
+    );
+    ensure!(
+        diameter_mm.is_finite()
+            && diameter_mm > 0.0
+            && search_radius_mm.is_finite()
+            && search_radius_mm > diameter_mm / 2.0,
+        "invalid board fiducial search dimensions"
+    );
+    let transform = CameraImageTransform::load(machine, camera_id)?;
+    let calibration = CameraCalibration::load(machine, camera_id)?;
+    let kinematics = Kinematics::load(machine)?;
+    let gcode = GcodeConfiguration::load(machine)?;
+    let camera = fixed_down_camera_mount(machine, camera_id, driver_id, &gcode)?;
+    let scale = calibration.scale_mm_per_px(Some(mark.pose.z_mm), Some(camera.offset.z_mm))?;
+    ensure!(
+        diameter_mm / scale[0].max(scale[1]) >= 6.0,
+        "fiducial diameter must span at least six pixels"
+    );
+    let query = ControllerQuery::load(machine, driver_id)?;
+    query.validate_live_start()?;
+    let configuration = machine
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut reservation = Reservation::acquire(
+        configuration,
+        Path::new("controller board fiducial measurement"),
+    )?;
+    let mut controller = query.connect(serial_port)?;
+    let before = controller.begin_live()?;
+    let target = [
+        mark.pose.x_mm - camera.offset.x_mm,
+        mark.pose.y_mm - camera.offset.y_mm,
+    ];
+    let (_, axes) = kinematics.checked_xy_at_safe_z(driver_id, &before, target[0], target[1])?;
+    ensure!(
+        axes.iter()
+            .map(|axis| axis.id.as_str())
+            .eq(camera.xy_ids.iter().map(String::as_str)),
+        "camera must use the nozzles' direct X/Y controller axes"
+    );
+    let position = move_xy_at_safe_z(
+        &mut controller,
+        &mut reservation,
+        &kinematics,
+        &gcode,
+        driver_id,
+        &before,
+        (target, feed_mm_per_min),
+    )?;
+    reservation.retain = false;
+    let [x, y] = reported_xy(&position)?;
+    let xy = [x + camera.offset.x_mm, y + camera.offset.y_mm];
+    let image = camera.capture(&mut controller, &mut reservation, device, &transform)?;
+    drop(controller);
+    reservation.release()?;
+    let frame = crate::camera::CameraFrame::new([image.width(), image.height()], scale)?;
+    let expected = frame.pixel_at_offset([mark.pose.x_mm - xy[0], mark.pose.y_mm - xy[1]]);
+    let center = fiducial_circle::detect(&image, frame, expected, diameter_mm, search_radius_mm)?;
+    fiducials::measure(mark, frame, xy, center)
+}
+
+fn fixed_down_camera_mount(
     machine: &Path,
     camera_id: &str,
     driver_id: &str,
     gcode: &GcodeConfiguration,
-) -> Result<HomingCameraMount> {
+) -> Result<FixedDownCameraMount> {
     xml::read(machine, "openpnp-machine", |root| {
         let machine = xml::child(root, "machine").context("missing machine")?;
         let head = xml::elements(machine, "heads")
             .next()
             .context("missing default head")?;
         let camera = super::actuator::unique(head, "cameras", "id", camera_id)?;
+        ensure!(
+            camera.attribute("looking").unwrap_or("Down") == "Down",
+            "setup needs a downward-looking head camera"
+        );
         let xy_ids = [
             xml::required(camera, "axis-X-id")?.to_owned(),
             xml::required(camera, "axis-Y-id")?.to_owned(),
@@ -220,7 +331,7 @@ fn homing_camera_mount(
                     .context("invalid homing camera settle timeout")?,
             )
         };
-        Ok(HomingCameraMount {
+        Ok(FixedDownCameraMount {
             xy_ids,
             offset,
             settle: Duration::from_millis(settle),

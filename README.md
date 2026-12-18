@@ -78,6 +78,16 @@ openpnp measure-fiducial path/to/job.xml frame.png --machine path/to/machine.xml
   --camera-y-mm 33.76 --diameter-mm 1 --search-radius-mm 1.5
 ```
 
+For live setup, `controller-measure-fiducial` approaches the nominal mark at
+Safe Z and uses the reported position at capture. This requires a fixed
+downward camera sharing the direct X/Y axes with the nozzles.
+
+```sh
+openpnp controller-measure-fiducial path/to/job.xml --machine path/to/machine.xml \
+  --driver DRIVER_ID --camera TOP --device 0 --holder Brd1 --fiducial FID1 \
+  --diameter-mm 1 --search-radius-mm 1.5 --feed-mm-per-min 120 --confirm-prepared
+```
+
 Run a job offline against a matching OpenPnP configuration:
 
 ```sh

@@ -26,8 +26,8 @@ mod vacuum;
 pub use live::{LiveJobOptions, configured_live_driver, execute_live_job, recover_confirmed_job};
 #[cfg(feature = "controller")]
 pub use setup::{
-    SafeXyOptions, VisualHomeOptions, VisualHomeReport, jog_xy_at_safe_z,
-    rebase_rotation_at_safe_z, visual_home_at_safe_z,
+    FiducialSetupOptions, SafeXyOptions, VisualHomeOptions, VisualHomeReport, jog_xy_at_safe_z,
+    measure_fiducial_at_safe_z, rebase_rotation_at_safe_z, visual_home_at_safe_z,
 };
 #[cfg(feature = "controller")]
 pub use tip_change::{

@@ -436,3 +436,123 @@ fn visual_home(approach: bool, raw_home: bool) {
     assert!((shift[0].as_f64().unwrap() + 0.99996).abs() < 1e-10);
     assert_eq!(shift[1], 1.0);
 }
+
+#[cfg(unix)]
+#[test]
+fn board_fiducial_capture_follows_verified_safe_z_approach() {
+    use openpnp::{
+        geometry::{Pose, Side},
+        job::{JobMount, MountKind, create_job},
+    };
+    use std::os::unix::fs::PermissionsExt;
+
+    let config = tempfile::tempdir().unwrap();
+    let dir = config.path();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let machine = dir.join("machine.xml");
+    let xml = MACHINE.replace("@PORT@", &listener.local_addr().unwrap().port().to_string())
+        .replace("</head>", r#"<cameras><camera id="C1" looking="Down" axis-X-id="x" axis-Y-id="y" settle-time-ms="0">
+          <head-offsets units="Millimeters" x="2" y="3" z="0"/>
+          <units-per-pixel units="Millimeters" x="0.05" y="0.05"/>
+        </camera></cameras></head>"#);
+    fs::write(&machine, xml).unwrap();
+    let board = dir.join("board.xml");
+    fs::write(&board, r#"<openpnp-board><dimensions units="Millimeters" x="40" y="40"/><placements>
+      <placement id="F1" side="Top" type="Fiducial"><location units="Millimeters" x="10" y="20"/></placement>
+    </placements></openpnp-board>"#).unwrap();
+    let job = dir.join("board.job.xml");
+    create_job(
+        &job,
+        &[JobMount {
+            id: "B1".into(),
+            source: board,
+            kind: MountKind::Board,
+            side: Side::Top,
+            nominal_pose: Pose::default(),
+            enabled: true,
+            check_fiducials: true,
+        }],
+    )
+    .unwrap();
+    let frame = dir.join("frame.png");
+    image::RgbImage::from_fn(96, 80, |x, y| {
+        let pad = (f64::from(x) - 52.0).hypot(f64::from(y) - 37.0) <= 8.0;
+        image::Rgb([if pad { 220 } else { 40 }; 3])
+    })
+    .save(&frame)
+    .unwrap();
+    let stub = dir.join("ffmpeg");
+    fs::write(&stub, "#!/bin/sh\nfor dest do :; done\n[ -f \"$AT_TARGET\" ] || exit 98\n/bin/cp \"$FRAME\" \"$dest\"\n").unwrap();
+    fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+    let marker = dir.join("at-target");
+    let peer_marker = marker.clone();
+    let firmware = thread::spawn(move || {
+        let mut firmware = BufReader::new(await_connection(listener));
+        for (command, response) in [
+            ("G21", "ok\n"),
+            ("G90", "ok\n"),
+            ("M400", "ok\n"),
+            ("M114", "ok\nX:1 Y:2 Z:1.5 C:12\n"),
+            ("G1 X8.0000 Y17.0000 F120.00", "ok\n"),
+            ("M400", "ok\n"),
+        ] {
+            reply(&mut firmware, command, response);
+        }
+        let mut line = String::new();
+        firmware.read_line(&mut line).unwrap();
+        assert_eq!(line.trim(), "M114");
+        fs::write(peer_marker, "").unwrap();
+        firmware
+            .get_mut()
+            .write_all(b"ok\nX:8 Y:17 Z:1.5 C:12\n")
+            .unwrap();
+        line.clear();
+        firmware.read_line(&mut line).unwrap();
+        assert!(line.is_empty(), "unexpected command {line:?}");
+    });
+    let device = if cfg!(target_os = "linux") {
+        "/dev/video0"
+    } else {
+        "0"
+    };
+    let output = Command::new(env!("CARGO_BIN_EXE_openpnp"))
+        .arg("controller-measure-fiducial")
+        .arg(&job)
+        .arg("--machine")
+        .arg(&machine)
+        .args([
+            "--driver",
+            "D",
+            "--camera",
+            "C1",
+            "--device",
+            device,
+            "--holder",
+            "B1",
+            "--fiducial",
+            "F1",
+            "--diameter-mm",
+            "0.8",
+            "--search-radius-mm",
+            "1.3",
+            "--feed-mm-per-min",
+            "120",
+            "--confirm-prepared",
+        ])
+        .env("PATH", dir)
+        .env("FRAME", frame)
+        .env("AT_TARGET", marker)
+        .output()
+        .unwrap();
+    firmware.join().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let measured = openpnp::alignment::read_measurements(output.stdout.as_slice()).unwrap();
+    assert_eq!(measured.len(), 1);
+    assert!((measured[0].x_mm - 10.2).abs() < 1e-10);
+    assert!((measured[0].y_mm - 20.15).abs() < 1e-10);
+    assert!(!dir.join(".openpnp-rust-live.lock").exists());
+}
