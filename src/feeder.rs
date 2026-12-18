@@ -7,6 +7,8 @@ use crate::{
     xml::{self, Element},
 };
 
+#[cfg(feature = "controller")]
+pub(crate) const AUTO_FEEDER: &str = "org.openpnp.machine.reference.feeder.ReferenceAutoFeeder";
 pub(crate) const SLOT_AUTO_FEEDER: &str =
     "org.openpnp.machine.reference.feeder.ReferenceSlotAutoFeeder";
 pub(crate) const SLOT_SCHULTZ_FEEDER: &str =

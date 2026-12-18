@@ -3,7 +3,7 @@ use std::{collections::HashMap, path::Path};
 
 use super::actuator::{boolean_actuator_node, numeric_actuator_node, unique};
 use crate::{
-    feeder::{SLOT_AUTO_FEEDER, SLOT_SCHULTZ_FEEDER, slot_assignment, slot_pick_pose},
+    feeder::{AUTO_FEEDER, SLOT_AUTO_FEEDER, SLOT_SCHULTZ_FEEDER, slot_assignment, slot_pick_pose},
     gcode::GcodeConfiguration,
     geometry::Pose,
     motion::Kinematics,
@@ -13,7 +13,6 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 
-const CLASS: &str = "org.openpnp.machine.reference.feeder.ReferenceAutoFeeder";
 pub(super) const SCHULTZ_FEEDER: &str = "org.openpnp.machine.reference.feeder.SchultzFeeder";
 
 pub(super) enum Action {
@@ -44,7 +43,7 @@ impl Feeder {
         let slot = matches!(class, Some(SLOT_AUTO_FEEDER | SLOT_SCHULTZ_FEEDER));
         let mode = node.attribute("feed-options").unwrap_or("Normal");
         ensure!(
-            mode == "Normal" || (!schultz && !slot && matches!(mode, "Disable" | "SkipNext")),
+            mode == "Normal" || (!schultz && matches!(mode, "Disable" | "SkipNext")),
             "unsupported feed option {mode}"
         );
         // SchultzFeeder always approaches its saved pick location at Safe Z.
@@ -237,7 +236,7 @@ pub(super) fn plan(
                     let node = unique(machine, "feeders", "id", feeder_id)?;
                     if !matches!(
                         node.attribute("class"),
-                        Some(CLASS | SCHULTZ_FEEDER | SLOT_AUTO_FEEDER | SLOT_SCHULTZ_FEEDER)
+                        Some(AUTO_FEEDER | SCHULTZ_FEEDER | SLOT_AUTO_FEEDER | SLOT_SCHULTZ_FEEDER)
                     ) {
                         continue;
                     }

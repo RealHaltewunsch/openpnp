@@ -11,7 +11,7 @@ use anyhow::{Context, Result, ensure};
 use roxmltree::Document;
 
 use crate::{
-    feeder::Feeder,
+    feeder::{AUTO_FEEDER, Feeder, SLOT_AUTO_FEEDER},
     xml::{self, Element},
 };
 
@@ -70,8 +70,10 @@ impl TrayCursors {
             xml::child(doc.root_element(), "machine").context("missing machine definition")?;
         let feeder = super::actuator::unique(machine, "feeders", "id", feeder_id)?;
         ensure!(
-            feeder.attribute("class")
-                == Some("org.openpnp.machine.reference.feeder.ReferenceAutoFeeder"),
+            matches!(
+                feeder.attribute("class"),
+                Some(AUTO_FEEDER | SLOT_AUTO_FEEDER)
+            ),
             "skip confirmation requires a reference auto-feeder"
         );
         let option = feeder

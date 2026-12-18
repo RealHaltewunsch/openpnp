@@ -610,19 +610,28 @@ fn live_schultz_feeder_approaches_before_feed_and_reuses_the_numeric_address_for
 
 #[test]
 fn live_auto_feeder_skip_next_is_consumed_only_after_confirmed_pick() {
-    for fail_pick in [false, true] {
+    for (slot, fail_pick) in [(false, false), (false, true), (true, false), (true, true)] {
         let directory = tempfile::tempdir().unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut feeder = r#"<feeder class="org.openpnp.machine.reference.feeder.ReferenceAutoFeeder" id="F"
+            enabled="true" part-id="P" feed-options="SkipNext" actuator-name="Advance" actuator-value="1">
+            <location units="Millimeters" x="30" y="35" z="-3" rotation="37.5"/>
+        </feeder>"#.to_owned();
+        if slot {
+            feeder = feeder
+                .replace(".ReferenceAutoFeeder", ".ReferenceSlotAutoFeeder")
+                .replace(
+                    r#"part-id="P""#,
+                    r#"part-id="" bank-id="B" feeder-id="Installed""#,
+                );
+        }
         let source = fixture_with_feeder(
             directory.path(),
             listener.local_addr().unwrap().port(),
-            r#"<feeder class="org.openpnp.machine.reference.feeder.ReferenceAutoFeeder" id="F"
-                enabled="true" part-id="P" feed-options="SkipNext" actuator-name="Advance" actuator-value="1">
-                <location units="Millimeters" x="30" y="35" z="-3" rotation="37.5"/>
-            </feeder>"#,
+            &feeder,
         );
         let machine = directory.path().join("machine.xml");
-        let before = fs::read_to_string(&machine)
+        let mut before = fs::read_to_string(&machine)
             .unwrap()
             .replace(
                 "</actuators>",
@@ -634,6 +643,17 @@ fn live_auto_feeder_skip_next_is_consumed_only_after_confirmed_pick() {
                 r#"<command type="ACTUATE_BOOLEAN_COMMAND" head-mountable-id="A">
                 <text>{True:M42 P3 S1}{False:M42 P3 S0}</text></command></driver>"#,
             );
+        if slot {
+            before = before.replace(
+                "</machine>",
+                r#"<properties><entry>
+                <string>ReferenceAutoFeederSlot.banks</string>
+                <object><banks><bank id="B"><feeders><feeder id="Installed" part-id="P">
+                    <offsets units="Millimeters"/>
+                </feeder></feeders></bank></banks></object>
+            </entry></properties></machine>"#,
+            );
+        }
         fs::write(&machine, &before).unwrap();
         let output = directory.path().join("skip-placed.job.xml");
         let peer = thread::spawn(move || {

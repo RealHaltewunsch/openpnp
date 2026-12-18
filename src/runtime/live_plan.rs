@@ -10,6 +10,7 @@ use anyhow::{Context, Result, bail, ensure};
 use super::{JobRun, PreviewEvent, PreviewOptions, actuator::unique, auto_feed::SCHULTZ_FEEDER};
 use crate::{
     controller::{PositionReport, rendered_live_axis_values, validate_live_sneak_up},
+    feeder::{AUTO_FEEDER, SLOT_AUTO_FEEDER, SLOT_SCHULTZ_FEEDER},
     gcode::{DriverMove, GcodeConfiguration},
     job::JobPlan,
     motion::{AxisCoordinate, AxisType, Kinematics},
@@ -18,7 +19,6 @@ use crate::{
     xml::{self, Element},
 };
 
-const AUTO_FEEDER: &str = "org.openpnp.machine.reference.feeder.ReferenceAutoFeeder";
 const TUBE_FEEDER: &str = "org.openpnp.machine.reference.feeder.ReferenceTubeFeeder";
 const TRAY_FEEDER: &str = "org.openpnp.machine.reference.feeder.ReferenceTrayFeeder";
 const ROTATED_TRAY_FEEDER: &str = "org.openpnp.machine.reference.feeder.ReferenceRotatedTrayFeeder";
@@ -203,7 +203,10 @@ impl LivePlan {
                 ensure!(
                     mode == "Normal"
                         || (matches!(mode, "Disable" | "SkipNext")
-                            && feeder.attribute("class") == Some(AUTO_FEEDER)),
+                            && matches!(
+                                feeder.attribute("class"),
+                                Some(AUTO_FEEDER | SLOT_AUTO_FEEDER)
+                            )),
                     "feeder {feeder_id} needs unsupported mutable feed state"
                 );
                 let location = xml::child(feeder, "location")
@@ -214,8 +217,7 @@ impl LivePlan {
                 ensure!(
                     matches!(
                         feeder.attribute("class"),
-                        Some(crate::feeder::SLOT_AUTO_FEEDER | crate::feeder::SLOT_SCHULTZ_FEEDER)
-                            | Some(AUTO_FEEDER)
+                        Some(AUTO_FEEDER | SLOT_AUTO_FEEDER | SLOT_SCHULTZ_FEEDER)
                             | Some(SCHULTZ_FEEDER)
                             | Some(TUBE_FEEDER)
                             | Some(TRAY_FEEDER)
