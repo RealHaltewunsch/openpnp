@@ -147,17 +147,13 @@ impl ActuatorQuery {
         if self.driver_id != other.driver_id {
             return Ok(false);
         }
-        let channel = |line: &str| -> Result<_> {
-            let (opcode, words) = live_words(line)?;
-            Ok((opcode, words.get(&'P').copied().unwrap_or_default()))
-        };
         let channels = self
             .commands
             .iter()
-            .map(|line| channel(line))
+            .map(|line| live_sensor_channel(line))
             .collect::<Result<Vec<_>>>()?;
         for line in &other.commands {
-            if channels.contains(&channel(line)?) {
+            if channels.contains(&live_sensor_channel(line)?) {
                 return Ok(true);
             }
         }
@@ -173,14 +169,12 @@ impl ActuatorQuery {
             self.driver_id
         );
         for line in &self.commands {
-            let (opcode, words) = live_words(line)?;
-            ensure!(
-                matches!(opcode, ('M', 105) | ('M', 119))
-                    && (words.is_empty()
-                        || (opcode == ('M', 105) && words.len() == 1 && words.contains_key(&'P'))),
-                "unsupported live sensor query {line:?} for actuator {}",
-                self.actuator_id
-            );
+            live_sensor_channel(line).with_context(|| {
+                format!(
+                    "unsupported live sensor query {line:?} for actuator {}",
+                    self.actuator_id
+                )
+            })?;
         }
         Ok(())
     }
@@ -1192,6 +1186,24 @@ fn live_command_code(line: &str) -> Result<&str> {
 
 type GcodeWords = BTreeMap<char, f64>;
 
+fn live_sensor_channel(line: &str) -> Result<((char, u16), f64)> {
+    let (opcode, words) = live_words(line)?;
+    let channel = match (opcode, words.len()) {
+        (('M', 105 | 119), 0) => Some(0.0),
+        (('M', 105), 1) => words.get(&'P').copied(),
+        // The Compact machine config assigns its two vacuum reads to T1 and T2.
+        (('M', 3427), 1) => words
+            .get(&'T')
+            .copied()
+            .filter(|channel| matches!(channel, 1.0 | 2.0)),
+        _ => None,
+    };
+    Ok((
+        opcode,
+        channel.context("unsupported sensor opcode or selector")?,
+    ))
+}
+
 fn live_words(line: &str) -> Result<((char, u16), GcodeWords)> {
     static WORD: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"([a-zA-Z])([+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+))").unwrap());
@@ -1695,6 +1707,16 @@ impl Write for DeadlineTransport {
 #[cfg(test)]
 mod illumination_tests {
     use super::*;
+
+    #[test]
+    fn compact_vacuum_queries_use_distinct_read_only_selectors() {
+        let left = live_sensor_channel("M3427 T1").unwrap();
+        let right = live_sensor_channel("M3427 T2").unwrap();
+        assert_ne!(left, right);
+        for rejected in ["M3427", "M3427 T0", "M3427 T3", "M3427 P1", "M3427 T1 S1"] {
+            assert!(live_sensor_channel(rejected).is_err(), "{rejected}");
+        }
+    }
 
     #[test]
     fn rgb_output_requires_camera_context_and_valid_parameters() {
