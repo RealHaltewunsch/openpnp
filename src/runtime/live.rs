@@ -233,6 +233,35 @@ pub fn execute_live_job_with_progress(
         camera.check_service()?;
         ensure!(!cancelled(), "job cancelled during bottom vision preflight");
     }
+    #[cfg(windows)]
+    {
+        let devices = [
+            (
+                camera
+                    .is_some()
+                    .then_some(options.strip_camera_device)
+                    .flatten(),
+                "strip",
+            ),
+            (
+                bottom
+                    .is_some()
+                    .then_some(options.bottom_camera_device)
+                    .flatten(),
+                "bottom vision",
+            ),
+            (
+                registration.as_ref().map(|settings| settings.device),
+                "fiducial",
+            ),
+        ];
+        let devices = devices
+            .into_iter()
+            .filter_map(|(device, role)| device.map(|device| (role, device)))
+            .collect::<Vec<_>>();
+        crate::capture::check_live_devices(&devices)?;
+        ensure!(!cancelled(), "job cancelled during DirectShow preflight");
+    }
     let mut journal_path = output.as_os_str().to_owned();
     journal_path.push(".run.jsonl");
     let journal_path = PathBuf::from(journal_path);

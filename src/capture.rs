@@ -1,6 +1,8 @@
 //! Camera discovery and single-frame acquisition using FFmpeg.
 
 mod discovery;
+#[cfg(all(windows, feature = "controller"))]
+pub(crate) use discovery::check_live_devices;
 pub use discovery::{CameraDevice, CameraDevices, discover};
 
 use crate::{

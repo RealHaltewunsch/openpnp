@@ -24,6 +24,37 @@ pub struct CameraDevice {
     pub name: String,
 }
 
+#[cfg(all(windows, feature = "controller"))]
+pub(crate) fn check_live_devices(devices: &[(&str, &str)]) -> Result<()> {
+    if devices.is_empty() {
+        return Ok(());
+    }
+    let cameras = discover().context("listing DirectShow cameras before the live job")?;
+    for (role, requested) in devices {
+        if cameras
+            .devices
+            .iter()
+            .any(|camera| camera.device == *requested && camera.device != camera.name)
+        {
+            continue;
+        }
+        let matches = cameras
+            .devices
+            .iter()
+            .filter(|camera| camera.name == *requested)
+            .count();
+        ensure!(
+            matches != 0,
+            "{role} camera {requested:?} was not found in DirectShow"
+        );
+        ensure!(
+            matches == 1,
+            "{role} camera name {requested:?} is ambiguous in DirectShow. Select its device ID."
+        );
+    }
+    Ok(())
+}
+
 /// List candidate inputs without taking a frame.
 pub fn discover() -> Result<CameraDevices> {
     let backend = backend(std::env::consts::OS)?;
