@@ -260,9 +260,12 @@ configured G-code driver. For a `GcodeAsyncDriver`, reported location
 confirmation must be enabled. Rust verifies the reported endpoint after each
 move before dispatching the next action. Supported head layouts include one
 reference nozzle or two opposing reference nozzles sharing a bounded Z axis,
-one millimeter G-code controller, fixed tube, supported Boolean or numeric auto-feeders and
-tray feeders or strip feeders, and calibrated absolute
-PartOn and PartOff vacuum measurements.
+one millimeter G-code controller, fixed tube feeders, supported Boolean or
+numeric auto-feeders, Schultz feeders, and supported tray and strip feeders.
+Slot auto-feeders and slot Schultz feeders use the installed feeder's part ID
+and rotated pick offset from the saved bank assignment. Slot auto-feeders
+also support `Disable` and `SkipNext`. A confirmed pick consumes `SkipNext`.
+The live runner uses calibrated absolute PartOn and PartOff vacuum measurements.
 
 For automatic board registration before feeding or placing, select
 **Measure fiducials before placing** in the desktop. On the CLI, supply
