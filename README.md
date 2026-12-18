@@ -71,6 +71,9 @@ calibrated downward-facing camera. Provide the actual camera XY position at
 exposure, the pad diameter and the search radius around the nominal mark.
 Each call writes a CSV header and one measurement. Combine the rows under one
 header to align a job.
+In the desktop camera window, enter the exposure coordinates under
+**Measure job fiducials**, then use **Find circular fiducial** to propose the
+center. Review the marked pixel before recording its coordinates.
 
 ```sh
 openpnp measure-fiducial path/to/job.xml frame.png --machine path/to/machine.xml \

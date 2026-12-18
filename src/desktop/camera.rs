@@ -56,6 +56,7 @@ enum Update {
     Frame(RgbImage, egui::ColorImage, Option<String>),
     Saved(PathBuf),
     Analysis(inference::Analysis),
+    Fiducial([f64; 2]),
 }
 
 impl CameraWindow {
@@ -194,6 +195,13 @@ impl CameraWindow {
             Ok(Update::Analysis(result)) => {
                 if let Some(snapshot) = &mut self.preview {
                     snapshot.analysis = Some(result);
+                }
+            }
+            Ok(Update::Fiducial(point)) => {
+                if self.visible && !discard_frame {
+                    if let Some(snapshot) = &mut self.preview {
+                        snapshot.mark.point = Some(point);
+                    }
                 }
             }
             Err(error) => {
@@ -531,13 +539,20 @@ impl CameraWindow {
                         ui.add_enabled_ui(self.pending.is_none(), |ui| {
                             ui.checkbox(&mut self.measurements.active, "Measure job fiducials");
                             if self.measurements.active {
-                                self.measurements.controls(
+                                let detection = self.measurements.controls(
                                     ui,
                                     job,
                                     self.preview.as_mut(),
                                     scale,
                                     down,
                                 );
+                                if let Some(detection) = detection {
+                                    self.start(
+                                        ui.ctx(),
+                                        "Finding circular fiducial…",
+                                        move || detection.detect().map(Update::Fiducial),
+                                    );
+                                }
                                 marking = down
                                     && scale.is_some()
                                     && self.pending.is_none()

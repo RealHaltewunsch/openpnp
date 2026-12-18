@@ -1,12 +1,12 @@
 //! Manual fiducial measurements on a prepared camera frame.
-use std::path::PathBuf;
+use std::{path::PathBuf, sync::Arc};
 
 use anyhow::{Context, Result};
 use eframe::egui;
 use openpnp::{
     alignment::{Alignment, FiducialMeasurement},
     camera::{
-        CameraFrame,
+        CameraFrame, fiducial_circle,
         fiducials::{export_csv, measure},
     },
     job::{FiducialTarget, JobPlan},
@@ -22,6 +22,16 @@ pub(super) struct MarkInput {
 }
 
 impl MarkInput {
+    fn camera_xy(&self) -> Result<[f64; 2]> {
+        let [x, y] = self.camera_xy.each_ref().map(|value| {
+            value
+                .trim()
+                .parse::<f64>()
+                .context("Enter both camera coordinates in mm.")
+        });
+        Ok([x?, y?])
+    }
+
     fn measurement(
         &self,
         mark: &FiducialTarget,
@@ -30,13 +40,7 @@ impl MarkInput {
         let point = self
             .point
             .context("Click the center of the fiducial in the image.")?;
-        let [x, y] = self.camera_xy.each_ref().map(|value| {
-            value
-                .trim()
-                .parse::<f64>()
-                .context("Enter both camera coordinates in mm.")
-        });
-        measure(mark, frame, [x?, y?], point)
+        measure(mark, frame, self.camera_xy()?, point)
     }
 
     fn controls(&mut self, ui: &mut egui::Ui, size: [u32; 2]) {
@@ -64,13 +68,48 @@ impl MarkInput {
     }
 }
 
-#[derive(Default)]
 pub(super) struct Measurements {
     pub active: bool,
     selected: usize,
     rows: Vec<FiducialMeasurement>,
     fit: Option<Result<String>>,
     export: Option<Result<PathBuf>>,
+    diameter_mm: f64,
+    search_radius_mm: f64,
+}
+
+impl Default for Measurements {
+    fn default() -> Self {
+        Self {
+            active: false,
+            selected: 0,
+            rows: Vec::new(),
+            fit: None,
+            export: None,
+            diameter_mm: 1.0,
+            search_radius_mm: 1.5,
+        }
+    }
+}
+
+pub(super) struct DetectionRequest {
+    image: Arc<image::RgbImage>,
+    frame: CameraFrame,
+    expected: [f64; 2],
+    diameter_mm: f64,
+    search_radius_mm: f64,
+}
+
+impl DetectionRequest {
+    pub(super) fn detect(self) -> Result<[f64; 2]> {
+        fiducial_circle::detect(
+            &self.image,
+            self.frame,
+            self.expected,
+            self.diameter_mm,
+            self.search_radius_mm,
+        )
+    }
 }
 
 impl Measurements {
@@ -130,12 +169,13 @@ impl Measurements {
         mut snapshot: Option<&mut Snapshot>,
         scale: Option<[f64; 2]>,
         down: bool,
-    ) {
+    ) -> Option<DetectionRequest> {
         let marks = &job.fiducials;
         if marks.is_empty() {
             ui.colored_label(MUTED, "This job has no active fiducials.");
-            return;
+            return None;
         }
+        let mut detection = None;
         let previous = self.selected;
         let label = |mark: &FiducialTarget| {
             let holder = if mark.holder_id.is_empty() {
@@ -193,8 +233,34 @@ impl Measurements {
                 let size = [snapshot.frame.width(), snapshot.frame.height()];
                 let mark = &marks[self.selected];
                 snapshot.mark.controls(ui, size);
-                let measured = CameraFrame::new(size, scale)
-                    .and_then(|frame| snapshot.mark.measurement(mark, frame));
+                let calibration = CameraFrame::new(size, scale);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Pad diameter (mm)");
+                    ui.add(
+                        egui::DragValue::new(&mut self.diameter_mm)
+                            .speed(0.01)
+                            .range(0.01..=100.0),
+                    );
+                    ui.label("Search radius (mm)");
+                    ui.add(
+                        egui::DragValue::new(&mut self.search_radius_mm)
+                            .speed(0.01)
+                            .range(0.01..=100.0),
+                    );
+                    if let (Ok(frame), Ok([x, y])) = (&calibration, snapshot.mark.camera_xy()) {
+                        if ui.button("Find circular fiducial").clicked() {
+                            detection = Some(DetectionRequest {
+                                image: snapshot.frame.clone(),
+                                frame: *frame,
+                                expected: frame
+                                    .pixel_at_offset([mark.pose.x_mm - x, mark.pose.y_mm - y]),
+                                diameter_mm: self.diameter_mm,
+                                search_radius_mm: self.search_radius_mm,
+                            });
+                        }
+                    }
+                });
+                let measured = calibration.and_then(|frame| snapshot.mark.measurement(mark, frame));
                 match measured {
                     Ok(row) => {
                         ui.horizontal_wrapped(|ui| {
@@ -248,6 +314,7 @@ impl Measurements {
             }
             None => {}
         }
+        detection
     }
 }
 
