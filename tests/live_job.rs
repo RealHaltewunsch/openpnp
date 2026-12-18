@@ -818,13 +818,12 @@ fn establishes_absolute_part_on_at_pick_height_before_retracting() {
         .collect();
     assert_eq!(openings.len(), 2);
     for (index, _) in openings {
-        assert_eq!(&trace[index + 1], "M105 P0");
-        assert!(
-            trace[index + 2..]
-                .iter()
-                .take_while(|line| line.as_str() != "M105 P0")
-                .any(|line| line.contains("Z0.0000"))
-        );
+        let before_retract: Vec<_> = trace[index + 1..]
+            .iter()
+            .take_while(|line| !line.contains("Z0.0000"))
+            .map(String::as_str)
+            .collect();
+        assert_eq!(before_retract, ["M400", "M105 P0"]);
     }
 }
 
