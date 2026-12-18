@@ -22,7 +22,10 @@ use super::{
 };
 use crate::{
     controller::{ConnectedController, ControllerQuery},
-    job::{JobPlan, PlacementStateChange, update_placement_snapshot, write_new_job},
+    job::{
+        JobPlan, PlacementStateChange, check_job_dependencies, update_placement_snapshot,
+        write_new_job,
+    },
     machine::MachineConfiguration,
     simulation::OwnedOperation,
     xml,
@@ -138,7 +141,7 @@ fn execute_job(
         source == snapshot.path && fs::read_to_string(&source)? == source_xml,
         "source job changed since the live plan was loaded"
     );
-    snapshot.ensure_dependencies_unchanged()?;
+    check_job_dependencies(&snapshot.dependencies)?;
     let marks = registration
         .as_ref()
         .map(|settings| super::setup::selected_fiducials(job, settings.holders))
@@ -213,7 +216,7 @@ fn execute_job(
         fs::read_to_string(&source)? == source_xml,
         "source job changed during live preflight"
     );
-    snapshot.ensure_dependencies_unchanged()?;
+    check_job_dependencies(&snapshot.dependencies)?;
     let mut controller = query.connect(options.serial_port)?;
     let mut initial = controller.begin_live()?;
     validate_live_outputs(&plan, &initial, options.driver_id)?;
@@ -254,12 +257,13 @@ fn execute_job(
         fs::read_to_string(&source)? == source_xml,
         "source job changed before live execution"
     );
-    snapshot.ensure_dependencies_unchanged()?;
+    check_job_dependencies(&snapshot.dependencies)?;
     let mut motion = plan.start(&initial)?;
     let mut journal = Journal::new(&journal_path)?;
     journal.write(&Record::Run {
         source: source.clone(),
         source_xml: source_xml.to_owned(),
+        dependencies: snapshot.dependencies.clone(),
         driver: options.driver_id.to_owned(),
     })?;
     sync_directory(&journal_path)?;
@@ -453,6 +457,12 @@ fn execute_job(
         "source job changed during execution; confirmed operations are in {}",
         journal_path.display()
     );
+    check_job_dependencies(&snapshot.dependencies).with_context(|| {
+        format!(
+            "job inputs changed during execution; journal {}",
+            journal_path.display()
+        )
+    })?;
     write_new_job(&output, completed_xml.as_bytes())?;
     journal.write(&Record::Finished)?;
     drop(controller);
@@ -526,6 +536,8 @@ enum Record {
     Run {
         source: PathBuf,
         source_xml: String,
+        #[serde(default)]
+        dependencies: HashMap<PathBuf, String>,
         driver: String,
     },
     Started {
@@ -660,7 +672,10 @@ pub fn recover_confirmed_job(journal: &Path, output: &Path) -> Result<usize> {
         ))
     };
     let Some(Record::Run {
-        source, source_xml, ..
+        source,
+        source_xml,
+        dependencies,
+        ..
     }) = next_record()?
     else {
         anyhow::bail!("missing run journal header");
@@ -696,11 +711,13 @@ pub fn recover_confirmed_job(journal: &Path, output: &Path) -> Result<usize> {
         fs::read_to_string(&source)? == source_xml,
         "source job changed since the recorded run"
     );
+    check_job_dependencies(&dependencies)?;
     let content = if changes.is_empty() {
         source_xml
     } else {
         update_placement_snapshot(&source, source_xml, &changes)?
     };
+    check_job_dependencies(&dependencies)?;
     write_new_job(&output, content.as_bytes())?;
     Ok(changes.len())
 }

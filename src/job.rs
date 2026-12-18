@@ -70,19 +70,17 @@ pub(crate) struct JobSource {
 }
 
 #[cfg(feature = "controller")]
-impl JobSource {
-    pub fn ensure_dependencies_unchanged(&self) -> Result<()> {
-        for (path, xml) in &self.dependencies {
-            let current = std::fs::read_to_string(path)
-                .with_context(|| format!("checking job dependency {}", path.display()))?;
-            ensure!(
-                current == *xml,
-                "job dependency changed since the live plan was loaded: {}",
-                path.display()
-            );
-        }
-        Ok(())
+pub(crate) fn check_job_dependencies(dependencies: &HashMap<PathBuf, String>) -> Result<()> {
+    for (path, xml) in dependencies {
+        let current = std::fs::read_to_string(path)
+            .with_context(|| format!("checking job dependency {}", path.display()))?;
+        ensure!(
+            current == *xml,
+            "job dependency changed: {}",
+            path.display()
+        );
     }
+    Ok(())
 }
 
 #[derive(Clone, Debug, Serialize)]

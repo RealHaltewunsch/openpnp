@@ -777,7 +777,7 @@ fn live_cli_stops_on_second_retract_and_recovers_only_the_confirmed_placement() 
     let recovered = directory.path().join("recovered.job.xml");
     let result = Command::new(env!("CARGO_BIN_EXE_openpnp"))
         .arg("recover-run")
-        .arg(journal)
+        .arg(&journal)
         .arg("--output")
         .arg(&recovered)
         .output()
@@ -803,6 +803,19 @@ fn live_cli_stops_on_second_retract_and_recovers_only_the_confirmed_placement() 
         reservation.is_file(),
         "recovery cannot clear the reservation"
     );
+    let board = directory.path().join("live.board.xml");
+    fs::write(board, format!("{BOARD}<!-- changed after the run -->")).unwrap();
+    let refused = directory.path().join("refused.job.xml");
+    let result = Command::new(env!("CARGO_BIN_EXE_openpnp"))
+        .arg("recover-run")
+        .arg(&journal)
+        .arg("--output")
+        .arg(&refused)
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("job dependency changed"));
+    assert!(!refused.exists());
     assert_eq!(fs::read(source).unwrap(), original);
 }
 
