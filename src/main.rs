@@ -86,6 +86,9 @@ enum Command {
         /// Require mock Boolean commands for selected ReferenceAutoFeeders.
         #[arg(long)]
         auto_feed: bool,
+        /// Include saved passive nozzle-tip rack waypoints for planned changes.
+        #[arg(long)]
+        tip_change_paths: bool,
         /// Align placement coordinates to measured fiducials in this CSV.
         #[arg(long)]
         measurements: Option<PathBuf>,
@@ -611,6 +614,8 @@ struct ReportStep<'a> {
     #[serde(flatten)]
     operation: &'a OwnedOperation,
     events: Vec<PreviewEvent<'a>>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    tip_change_path: Vec<openpnp::runtime::TipChangePoint>,
 }
 
 fn load_job_with_measurements(job: PathBuf, measurements: Option<PathBuf>) -> Result<JobPlan> {
@@ -673,25 +678,46 @@ fn main() -> Result<()> {
             gcode_feed_mm_per_min,
             vacuum,
             auto_feed,
+            tip_change_paths,
             measurements,
         } => {
             let job = load_job_with_measurements(job, measurements)?;
             let mock_outputs = PreviewOptions { vacuum, auto_feed };
-            let run = JobRun::preview(
-                &job,
-                config_directory(config)?,
-                gcode_feed_mm_per_min,
-                mock_outputs,
-            )?;
+            let configuration = config_directory(config)?;
+            let machine = configuration.join("machine.xml");
+            let run = JobRun::preview(&job, configuration, gcode_feed_mm_per_min, mock_outputs)?;
             let mut steps = Vec::with_capacity(run.total_operations());
             for operation_index in 0..run.total_operations() {
                 let step = run
                     .step_preview(operation_index)
                     .context("missing preview step")?;
+                let tip_change_path = match step.operation {
+                    OwnedOperation::LoadTip { nozzle_id, tip_id }
+                    | OwnedOperation::UnloadTip { nozzle_id, tip_id }
+                        if tip_change_paths =>
+                    {
+                        let unload = matches!(step.operation, OwnedOperation::UnloadTip { .. });
+                        openpnp::runtime::preview_tip_change(
+                            &machine,
+                            nozzle_id,
+                            tip_id,
+                            unload,
+                            gcode_feed_mm_per_min,
+                        )
+                        .with_context(|| {
+                            format!(
+                                "previewing tip {tip_id} on nozzle {nozzle_id} at operation {}",
+                                operation_index + 1
+                            )
+                        })?
+                    }
+                    _ => Vec::new(),
+                };
                 steps.push(ReportStep {
                     operation_index,
                     operation: step.operation,
                     events: step.events().collect(),
+                    tip_change_path,
                 });
             }
             let report = PreviewReport {

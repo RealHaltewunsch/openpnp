@@ -122,6 +122,19 @@ impl LivePlan {
                 auto_feed: true,
             },
         )?;
+        if let Some((index, operation)) =
+            run.operations().iter().enumerate().find(|(_, operation)| {
+                matches!(
+                    operation,
+                    OwnedOperation::LoadTip { .. } | OwnedOperation::UnloadTip { .. }
+                )
+            })
+        {
+            bail!(
+                "live jobs cannot change nozzle tips: operation {} requires {operation:?}",
+                index + 1
+            );
+        }
         let active_feeders = run
             .operations()
             .iter()
