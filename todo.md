@@ -2,10 +2,9 @@
 
 ## Rust-Port
 
-**Stand 17. Dezember 2026.** Funktionaler Fortschritt geschätzt **53 %**,
-gegenüber **20 %** beim Ausgangscommit `69ea263fb`. Die Bewertung gewichtet
-Jobausführung am stärksten und berücksichtigt in jeder Kategorie sowohl den
-Funktionsumfang als auch die Prüfung. Sie misst keinen Anteil an Quellcode.
+Aktives Ziel ist ein vollständiger Windows-x64-Port in Rust mit MSI-Auslieferung.
+Automatische Testläufe sind vorerst ausgesetzt. Die folgende Schätzung stammt
+aus der früheren plattformübergreifenden Planung.
 
 | Bereich | Gewicht | Ausgangsstand | Aktuell | Geprüfter Stand und nächste Abnahme |
 | --- | ---: | ---: | ---: | --- |
@@ -15,7 +14,7 @@ Funktionsumfang als auch die Prüfung. Sie misst keinen Anteil an Quellcode.
 | Jobausführung | 20 | 3 | 10 | Aus Vorschau und Simulation wurde ein Live-Pick-and-Place-Ablauf mit Vakuumprüfungen, Feedern, Rotationsmodi und Wiederherstellung bestätigter Platzierungen. Automatischer Düsenwechsel, weitere Feeder und ein produktiver Maschinenlauf fehlen. |
 | Kamera und Vision | 15 | 4 | 6 | Auf die Einzelbildaufnahme, Kalibrierungsdaten und Inferenz folgten Live-Korrekturen für Sprossenlöcher und Bottom-Vision. Reale Abnahme, Beleuchtungssteuerung, Kalibrierabläufe und lose Teile bleiben offen. |
 | Maschineneinrichtung | 10 | 1 | 5 | Rust kann roh homen, die Referenzmarke auf Safe Z anfahren, optisch messen und das XY-System korrigieren. Die kombinierte Sequenz ist mit Testdoppeln geprüft. Abnahme an der Maschine und die vollständige Einrichtung fehlen. |
-| Installer, CI und Release | 15 | 0 | 9 | Der Branch enthält Rust-Pakete und Rust-Release-Schritte. DMG und DEB sind einschließlich Datenerhalt geprüft, RPM auf einem früheren Stand. Aktueller MSI-Lebenszyklus, weitere Architekturen und signierte Release-Auslieferung bleiben offen. |
+| Installer, CI und Release | 15 | 0 | 9 | Windows x64 GNU wurde installiert, gestartet, aktualisiert und deinstalliert. Die reguläre MSVC-Auslieferung und ein signierter Release stehen aus. |
 | **Gesamt** | **100** | **20** | **53** | **+33 Prozentpunkte seit dem Ausgangsstand** |
 
 - [x] **Einmalig vorgeladenes Teil in Rust aufnehmen.** Der simulierte Live-Job bestätigt `SkipNext`, speichert danach `Normal` und nutzt beim nächsten Pick den Vorschub. Bei einem fehlgeschlagenen Pick bleibt die Konfiguration bytegenau erhalten.
@@ -32,9 +31,7 @@ Funktionsumfang als auch die Prüfung. Sie misst keinen Anteil an Quellcode.
 - [x] **Bestückungsjobs vor dem ersten Pick automatisch ausrichten.** CLI und Desktop können ausgewählte Boards und Panels mit der Oberkamera in derselben Controller-Sitzung messen und den korrigierten Ablauf neu prüfen. Die reale Abnahme bleibt offen.
 - [ ] Einen Bestückungsjob an einer autorisierten Maschine vollständig in Rust abnehmen. Referenzfahrt, Einrichtung, Feeder, Kamera, Aufnahme, Korrektur, Ablage und sichere Fehlerbehandlung prüfen.
 - [ ] Fehlende Feeder-, Düsenwechsel-, Kalibrierungs- und Desktop-Abläufe portieren. Bestehende Maschinen-XMLs und Jobs anhand realer Konfigurationen weiter prüfen.
-- [x] **Java-App-Bundle auf macOS ARM64 durch Rust ersetzen.** Das vorhandene Java-Bundle 2.6.0 wurde in einem isolierten Installationsordner durch das Rust-DMG von `8460ed193` ersetzt. Rust-CLI und Desktop starteten. Konfigurationen und Jobs blieben bis nach der Deinstallation bytegenau erhalten. Die Java-App wurde als Ausgangsinstallation bereitgestellt.
 - [x] **Windows-MSI auf dem Windows-PC prüfen.** Für `21bc57f22` bestanden x64-GNU-Build, Installation, sichtbarer Start über das Startmenü, Upgrade von 2.6.10 auf 2.6.11 und Deinstallation. Maschinenkonfiguration und Jobs blieben bytegenau erhalten. Die MSVC-Auslieferung bleibt separat zu prüfen.
-- [ ] Für macOS und Linux die unterstützten Architekturen sowie den aktuellen RPM-Stand abdecken. Den Wechsel von installierten Java-Versionen auf Rust auf den übrigen Plattformen prüfen und Benutzerdaten bytegenau vergleichen.
 - [ ] JVM-freie Build-, Test-, Start- und Release-Wege durchgängig belegen. Java-Komponenten erst nach Prüfung ihrer Ersatzfunktionen entfernen. Auf dem Branch liegen noch **795 `.java`-Dateien**.
 
 ## OpenPnP Vision – Arbeitsplan

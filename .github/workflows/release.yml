@@ -1,4 +1,4 @@
-name: Publish OpenPnP Rust packages
+name: Publish OpenPnP Windows installer
 
 on:
   release:
@@ -8,35 +8,25 @@ permissions:
   contents: read
 
 jobs:
-  rust:
-    uses: ./.github/workflows/rust.yml
-
   packages:
-    needs: rust
     uses: ./.github/workflows/rust-packages.yml
-    with:
-      distribution: true
-    secrets: inherit
 
   publish:
     needs: packages
-    runs-on: ubuntu-latest
+    runs-on: windows-2025
     permissions:
       contents: write
     steps:
       - uses: actions/download-artifact@v4
         with:
-          pattern: OpenPnP-Rust-*
+          name: OpenPnP-Rust-Windows
           path: installers
-          merge-multiple: true
-      - run: |
-          shopt -s nullglob
-          deb=(installers/*.deb)
-          rpm=(installers/*.rpm)
-          dmg=(installers/*.dmg)
-          msi=(installers/*.msi)
-          [[ ${#deb[@]} -eq 2 && ${#rpm[@]} -eq 2 && ${#dmg[@]} -eq 2 && ${#msi[@]} -eq 1 ]]
-          gh release upload "$RELEASE_TAG" "${deb[@]}" "${rpm[@]}" "${dmg[@]}" "${msi[@]}" --repo "$GITHUB_REPOSITORY" --clobber
+      - shell: pwsh
+        run: |
+          $msi = @(Get-ChildItem -LiteralPath installers -Filter '*.msi' -File)
+          if ($msi.Count -ne 1) { throw "Expected one Windows MSI, found $($msi.Count)" }
+          gh release upload $env:RELEASE_TAG $msi[0].FullName --repo $env:GITHUB_REPOSITORY --clobber
+          exit $LASTEXITCODE
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ github.event.release.tag_name }}

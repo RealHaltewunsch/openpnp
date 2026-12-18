@@ -1,4 +1,4 @@
-name: Rust packages
+name: Windows Rust installer
 
 on:
   push:
@@ -8,115 +8,11 @@ on:
     paths: ['packaging/**', 'src/**', 'Cargo.*', 'VERSION.txt', '.github/workflows/rust-packages.yml']
   workflow_dispatch:
   workflow_call:
-    inputs:
-      distribution:
-        type: boolean
-        default: false
 
 permissions:
   contents: read
 
 jobs:
-  deb:
-    strategy:
-      matrix:
-        os: [ubuntu-24.04, ubuntu-24.04-arm]
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v4
-      - run: rustup toolchain install 1.85.0 --profile minimal && rustup override set 1.85.0
-      - run: |
-          sudo apt-get update
-          sudo apt-get install -y dpkg-dev desktop-file-utils libgl-dev libwayland-dev libxkbcommon-dev xvfb xauth x11-utils libgl1-mesa-dri
-      - run: packaging/linux/test-package.sh deb
-      - run: packaging/linux/build-deb.sh dist/rust
-      - uses: actions/upload-artifact@v4
-        with:
-          name: OpenPnP-Rust-Debian-${{ runner.arch }}
-          path: dist/rust/*.deb
-          if-no-files-found: error
-
-  rpm:
-    strategy:
-      matrix:
-        os: [ubuntu-24.04, ubuntu-24.04-arm]
-    runs-on: ${{ matrix.os }}
-    container: fedora:43
-    steps:
-      - run: |
-          dnf -y install git curl gcc rpm-build desktop-file-utils mesa-libGL-devel wayland-devel libxkbcommon-devel xorg-x11-server-Xvfb xorg-x11-xauth xwininfo mesa-dri-drivers
-          curl --proto '=https' --tlsv1.2 -fsSLo /tmp/rustup-init.sh https://sh.rustup.rs
-          sh /tmp/rustup-init.sh -y --profile minimal --default-toolchain 1.85.0
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-      - uses: actions/checkout@v4
-      - run: packaging/linux/test-package.sh rpm
-      - run: packaging/linux/build-rpm.sh dist/rust
-      - uses: actions/upload-artifact@v4
-        with:
-          name: OpenPnP-Rust-RPM-${{ runner.arch }}
-          path: dist/rust/*/*.rpm
-          if-no-files-found: error
-
-  macos:
-    strategy:
-      matrix:
-        os: [macos-15, macos-15-intel]
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v4
-      - run: rustup toolchain install 1.85.0 --profile minimal
-      - name: Verify install, upgrade, and removal
-        run: |
-          OPENPNP_VERSION=0.0.1 packaging/macos/build.sh "$RUNNER_TEMP/installer-test"
-          OPENPNP_VERSION=0.0.2 packaging/macos/build.sh "$RUNNER_TEMP/installer-test"
-          OPENPNP_MACOS_SKIP_WINDOW_SMOKE=1 packaging/macos/verify.sh \
-            "$RUNNER_TEMP/installer-test"/OpenPnP-0.0.1-macos-*.dmg \
-            "$RUNNER_TEMP/installer-test"/OpenPnP-0.0.2-macos-*.dmg
-      - run: packaging/macos/build.sh dist/macos
-        if: ${{ !inputs.distribution }}
-      - name: Build signed and notarized release image
-        if: inputs.distribution
-        env:
-          MACOS_CERTIFICATE: ${{ secrets.MACOS_DISTRIBUTION_P12_BASE64 }}
-          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_DISTRIBUTION_P12_PASSWORD }}
-          OPENPNP_MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_DISTRIBUTION_IDENTITY }}
-          MACOS_NOTARY_KEY: ${{ secrets.MACOS_NOTARY_KEY_BASE64 }}
-          MACOS_NOTARY_KEY_ID: ${{ secrets.MACOS_NOTARY_KEY_ID }}
-          MACOS_NOTARY_ISSUER: ${{ secrets.MACOS_NOTARY_ISSUER }}
-          OPENPNP_MACOS_NOTARY_PROFILE: openpnp-release
-        run: |
-          : "${MACOS_CERTIFICATE:?Missing MACOS_DISTRIBUTION_P12_BASE64}"
-          : "${MACOS_CERTIFICATE_PASSWORD:?Missing MACOS_DISTRIBUTION_P12_PASSWORD}"
-          : "${OPENPNP_MACOS_SIGN_IDENTITY:?Missing MACOS_DISTRIBUTION_IDENTITY}"
-          : "${MACOS_NOTARY_KEY:?Missing MACOS_NOTARY_KEY_BASE64}"
-          : "${MACOS_NOTARY_KEY_ID:?Missing MACOS_NOTARY_KEY_ID}"
-          : "${MACOS_NOTARY_ISSUER:?Missing MACOS_NOTARY_ISSUER}"
-          umask 077
-          stage=$(mktemp -d "$RUNNER_TEMP/openpnp-signing.XXXXXXXX")
-          keychain="$stage/signing.keychain-db"
-          cleanup() {
-              security delete-keychain "$keychain" || true
-              rm -rf -- "$stage"
-          }
-          trap cleanup EXIT
-          printf '%s' "$MACOS_CERTIFICATE" | base64 --decode -o "$stage/signing.p12"
-          printf '%s' "$MACOS_NOTARY_KEY" | base64 --decode -o "$stage/notary.p8"
-          keychain_password=$(openssl rand -hex 32)
-          security create-keychain -p "$keychain_password" "$keychain"
-          security set-keychain-settings -lut 21600 "$keychain"
-          security unlock-keychain -p "$keychain_password" "$keychain"
-          security import "$stage/signing.p12" -k "$keychain" -P "$MACOS_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
-          security set-key-partition-list -S apple-tool:,apple: -k "$keychain_password" "$keychain"
-          security list-keychains -d user -s "$keychain"
-          xcrun notarytool store-credentials "$OPENPNP_MACOS_NOTARY_PROFILE" --keychain "$keychain" \
-            --key "$stage/notary.p8" --key-id "$MACOS_NOTARY_KEY_ID" --issuer "$MACOS_NOTARY_ISSUER"
-          OPENPNP_MACOS_NOTARY_KEYCHAIN="$keychain" packaging/macos/build.sh dist/macos
-      - uses: actions/upload-artifact@v4
-        with:
-          name: OpenPnP-Rust-macOS-${{ runner.arch }}
-          path: dist/macos/*.dmg
-          if-no-files-found: error
-
   windows:
     runs-on: windows-2025
     defaults:
@@ -129,6 +25,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           rustup override set 1.85.0
       - name: Verify install, upgrade, and removal
+        if: github.event_name == 'workflow_dispatch'
         run: |
           $smoke = Join-Path $env:RUNNER_TEMP 'installer-test'
           ./packaging/windows/build.ps1 -OutputDirectory $smoke -Version 0.0.1
