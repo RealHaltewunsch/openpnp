@@ -25,7 +25,8 @@ mod vacuum;
 #[cfg(feature = "controller")]
 pub use live::{
     LiveJobOptions, LiveRegistrationOptions, configured_live_driver, execute_live_job,
-    execute_live_job_with_progress, execute_live_job_with_registration, recover_confirmed_job,
+    execute_live_job_with_progress, execute_live_job_with_registration, preflight_live_job,
+    recover_confirmed_job,
 };
 #[cfg(feature = "controller")]
 pub use setup::{

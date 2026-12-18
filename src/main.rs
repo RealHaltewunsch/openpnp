@@ -129,6 +129,9 @@ enum Command {
         /// New job file beside the source for confirmed placement state.
         #[arg(long)]
         output: PathBuf,
+        /// Check live inputs and dependencies without opening the controller or saving files.
+        #[arg(long, conflicts_with = "confirm_prepared")]
+        preflight_only: bool,
         /// Confirm homing, board registration, a clear work area and a prepared feeder.
         #[arg(long)]
         confirm_prepared: bool,
@@ -750,10 +753,11 @@ fn main() -> Result<()> {
             vision_port,
             output,
             confirm_prepared,
+            preflight_only,
         } => {
             use openpnp::runtime::{
-                LiveJobOptions, LiveRegistrationOptions, execute_live_job,
-                execute_live_job_with_registration,
+                LiveJobOptions, LiveRegistrationOptions, execute_live_job_with_progress,
+                preflight_live_job,
             };
             use std::sync::{
                 Arc,
@@ -761,7 +765,7 @@ fn main() -> Result<()> {
             };
 
             ensure!(
-                confirm_prepared,
+                confirm_prepared || preflight_only,
                 "live execution requires --confirm-prepared; home the machine and verify registration, tool and feeder first"
             );
             let plan = load_job_with_measurements(job.clone(), measurements)?;
@@ -781,26 +785,35 @@ fn main() -> Result<()> {
                 feed_mm_per_min: gcode_feed_mm_per_min,
             };
             let stop_requested = || cancelled.load(Ordering::Relaxed);
-            let count = if let Some(device) = fiducial_camera_device.as_deref() {
-                execute_live_job_with_registration(
+            let registration = if let Some(device) = fiducial_camera_device.as_deref() {
+                Some(LiveRegistrationOptions {
+                    camera_id: fiducial_camera
+                        .as_deref()
+                        .context("missing fiducial camera ID")?,
+                    device,
+                    holders: &fiducial_holder,
+                    diameter_mm: fiducial_diameter_mm.context("missing fiducial diameter")?,
+                    search_radius_mm: fiducial_search_radius_mm
+                        .context("missing fiducial search radius")?,
+                })
+            } else {
+                None
+            };
+            if preflight_only {
+                let count = preflight_live_job(&plan, options, registration, stop_requested)?;
+                println!(
+                    "Live preflight passed for {count} pending placements. Controller was not opened."
+                );
+            } else {
+                let count = execute_live_job_with_progress(
                     &plan,
                     options,
-                    LiveRegistrationOptions {
-                        camera_id: fiducial_camera
-                            .as_deref()
-                            .context("missing fiducial camera ID")?,
-                        device,
-                        holders: &fiducial_holder,
-                        diameter_mm: fiducial_diameter_mm.context("missing fiducial diameter")?,
-                        search_radius_mm: fiducial_search_radius_mm
-                            .context("missing fiducial search radius")?,
-                    },
+                    registration,
                     stop_requested,
-                )?
-            } else {
-                execute_live_job(&plan, options, stop_requested)?
-            };
-            println!("Confirmed placements: {count}");
+                    |_| {},
+                )?;
+                println!("Confirmed placements: {count}");
+            }
         }
         #[cfg(feature = "controller")]
         Command::RecoverRun { journal, output } => {

@@ -122,13 +122,34 @@ fn validate_live_outputs(
     Ok(())
 }
 
+/// Validate live job inputs without opening the controller or writing a run journal.
+pub fn preflight_live_job(
+    job: &JobPlan,
+    options: LiveJobOptions<'_>,
+    registration: Option<LiveRegistrationOptions<'_>>,
+    cancelled: impl Fn() -> bool,
+) -> Result<usize> {
+    run_live_job(job, options, registration, cancelled, |_| {}, true)
+}
+
 /// Report the cumulative placement count after each placement has been journaled.
 pub fn execute_live_job_with_progress(
     job: &JobPlan,
     options: LiveJobOptions<'_>,
     registration: Option<LiveRegistrationOptions<'_>>,
     cancelled: impl Fn() -> bool,
+    progress: impl FnMut(usize),
+) -> Result<usize> {
+    run_live_job(job, options, registration, cancelled, progress, false)
+}
+
+fn run_live_job(
+    job: &JobPlan,
+    options: LiveJobOptions<'_>,
+    registration: Option<LiveRegistrationOptions<'_>>,
+    cancelled: impl Fn() -> bool,
     mut progress: impl FnMut(usize),
+    preflight_only: bool,
 ) -> Result<usize> {
     let source = options
         .source
@@ -261,6 +282,15 @@ pub fn execute_live_job_with_progress(
             .collect::<Vec<_>>();
         crate::capture::check_live_devices(&devices)?;
         ensure!(!cancelled(), "job cancelled during DirectShow preflight");
+    }
+    if preflight_only {
+        trays.ensure_unchanged()?;
+        ensure!(
+            fs::read_to_string(&source)? == source_xml,
+            "source job changed during live preflight"
+        );
+        check_job_dependencies(&snapshot.dependencies)?;
+        return Ok(placements.len());
     }
     let mut journal_path = output.as_os_str().to_owned();
     journal_path.push(".run.jsonl");
