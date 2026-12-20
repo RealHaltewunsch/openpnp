@@ -559,6 +559,37 @@ Java-Dateien entfernt: 0; verbleibend: **791** (`git ls-files '*.java'`).
   Maschinenkonfigurationen portieren, Düsenspitzen-Wechsel und
   Vision-Pipeline-Ausführung anbinden sowie weitere Java-Bereiche abbauen.
 
+**Arbeitspaket 20. Dezember 2026 (Auto-/Tube-Feeder, ReferenceNozzle-Modell und Desktop-Modellansichten, Commit/Push nach Abschluss):**
+Java-Dateien entfernt: 0; verbleibend: **791** (`git ls-files '*.java'`).
+- `src/feeder.rs`, `src/runtime/auto_feed.rs`, `tests/auto_tube_feeder.rs`:
+  `ReferenceAutoFeeder` und `ReferenceTubeFeeder` mit gespeicherten Feldern,
+  Retry-Version-Migration, Feed-Optionen, Aktor-Auflösung und
+  Offline-Vorschauen portiert. Slot-Auto-Feeder nutzen das gespeicherte
+  Slot-Offset als Pick-Position. `SkipNext`/`Disable` überspringen die
+  Aktorbewegung, ohne den Post-Pick-Aktor zu verlieren. Tests in
+  `tests/auto_tube_feeder.rs`.
+- `src/model/nozzle.rs`, `src/model/mod.rs`, `src/machine.rs`,
+  `src/configuration.rs`, `tests/nozzle_model.rs`: `ReferenceNozzle` als
+  Konfigurationsmodell mit Head-Offsets, Achsen, Dwell-Zeiten, Düsenwechsel,
+  Vakuum-/Ausblasaktoren, Rotationsmodi, Artikulationswinkeln,
+  kompatiblen Spitzen und Bottom-Camera-Offsets portiert. `MachineConfiguration`
+  lädt alle Köpfe und validiert IDs sowie geladene Spitzen; `Configuration`
+  bietet Zugriffe auf die Referenzmodelle. Tests in `tests/nozzle_model.rs`.
+- `src/desktop/shell.rs`: Vision-Panel zeigt Typ und Pipeline-Stufen mit
+  aufklappbarer Stufenliste; Feeder-Panel und Machine Setup zeigen
+  konfigurierte Feeder mit Retry-Zählern; Machine Setup zeigt Düsenspitzen mit
+  Wechselgeometrie, Teileerkennung und Kalibrierungszusammenfassung.
+- Bekannte Grenzen: Die neuen Vorschauen für Auto-/Tube-Feeder sind offline;
+  die Live-Ausführung von Drag-/Lever-Zuführungen bleibt abgelehnt.
+  Aktor-Typ-Migrationen aus Legacy-XML werden validiert statt automatisch
+  umgeschrieben. Desktop nicht visuell geprüft, Windows nicht erneut geprüft.
+- Prüfung: `cargo test --locked --all-features`, Clippy mit `-D warnings`,
+  `cargo fmt --all --check` und `git diff --check` bestanden. Kein Java-Abbau.
+  Commit `0dff8401` und Push auf `codex/rust-port`.
+- Nächster offener Schritt: Kamera- und Kopfkonfiguration portieren,
+  weitere Feeder-Typen modellieren, Vision-Stufenkatalog ausbauen und danach
+  Java-Aufrufer schrittweise ersetzen.
+
 ### Bisheriger Funktionsstand
 
 | Bereich | Gewicht | Ausgangsstand | Aktuell | Geprüfter Stand und nächste Abnahme |
