@@ -18,7 +18,7 @@ use crate::{
         NozzleTip, ReferenceActuator, ReferenceHead, ReferenceNozzle, VacuumMeasurementMethod,
     },
     routes::BooleanActuation,
-    xml::{self, Element},
+    xml,
 };
 
 use super::{
@@ -128,9 +128,8 @@ impl LiveVacuum {
                         "nozzle {nozzle_id} shares a vacuum valve output with the pump"
                     );
                 }
-                let vacuum =
-                    Self::load_nozzle(tip_node, &tip, nozzle_id, sensor, valve, pump.clone())
-                        .with_context(|| format!("vacuum configuration for nozzle {nozzle_id}"))?;
+                let vacuum = Self::load_nozzle(&tip, nozzle_id, sensor, valve, pump.clone())
+                    .with_context(|| format!("vacuum configuration for nozzle {nozzle_id}"))?;
                 nozzles.insert(nozzle_id.clone(), vacuum);
             }
             Ok(nozzles)
@@ -221,17 +220,11 @@ impl LiveVacuum {
                     let tip_node = unique(machine, "nozzle-tips", "id", tip_id)?;
                     let tip = NozzleTip::parse(tip_node)?;
                     let tip_sensor = ActuatorQuery::load(machine_xml, &sensor_id)?;
-                    let vacuum = Self::load_nozzle(
-                        tip_node,
-                        &tip,
-                        nozzle_id,
-                        tip_sensor,
-                        valve.clone(),
-                        pump.clone(),
-                    )
-                    .with_context(|| {
-                        format!("vacuum configuration for nozzle {nozzle_id} tip {tip_id}")
-                    })?;
+                    let vacuum =
+                        Self::load_nozzle(&tip, nozzle_id, tip_sensor, valve.clone(), pump.clone())
+                            .with_context(|| {
+                                format!("vacuum configuration for nozzle {nozzle_id} tip {tip_id}")
+                            })?;
                     result.insert((nozzle_id.clone(), tip_id.clone()), vacuum);
                 }
                 configured.push((nozzle_id.clone(), sensor, valve));
@@ -241,7 +234,6 @@ impl LiveVacuum {
     }
 
     fn load_nozzle(
-        tip_node: Element<'_, '_>,
         tip: &NozzleTip,
         nozzle_id: &str,
         sensor: ActuatorQuery,
@@ -275,11 +267,12 @@ impl LiveVacuum {
         let check_before_place = tip.part_on_check_before_place;
         let establish_part_on = tip.establish_part_on_level;
         let part_on = VacuumRange::load(
-            tip_node,
             "vacuum-level-part-on-low",
             "vacuum-level-part-on-high",
             tip.vacuum_level_part_on_low,
             tip.vacuum_level_part_on_high,
+            tip.vacuum_level_part_on_low_count,
+            tip.vacuum_level_part_on_high_count,
         )?;
         let part_off = if check_off {
             require_check("part-off-check-before-pick", tip.part_off_check_before_pick)?;
@@ -289,11 +282,12 @@ impl LiveVacuum {
                 "tip {tip_id} uses unsupported establish-part-off-level"
             );
             let range = VacuumRange::load(
-                tip_node,
                 "vacuum-level-part-off-low",
                 "vacuum-level-part-off-high",
                 tip.vacuum_level_part_off_low,
                 tip.vacuum_level_part_off_high,
+                tip.vacuum_level_part_off_low_count,
+                tip.vacuum_level_part_off_high_count,
             )?;
             ensure!(
                 part_on.high < range.low || range.high < part_on.low,
@@ -438,18 +432,16 @@ struct VacuumRange {
 
 impl VacuumRange {
     fn load(
-        tip: Element<'_, '_>,
         low_field: &str,
         high_field: &str,
         low: f64,
         high: f64,
+        low_count: usize,
+        high_count: usize,
     ) -> Result<Self> {
-        for field in [low_field, high_field] {
-            ensure_no_duplicate_children(tip, field)?;
-            ensure!(
-                tip.children().any(|child| child.has_tag_name(field)),
-                "tip requires {field}"
-            );
+        for (field, count) in [(low_field, low_count), (high_field, high_count)] {
+            ensure!(count <= 1, "duplicate {field}");
+            ensure!(count == 1, "tip requires {field}");
         }
         ensure!(low.is_finite(), "non-finite {low_field}");
         ensure!(high.is_finite(), "non-finite {high_field}");
@@ -471,17 +463,6 @@ impl VacuumRange {
         );
         Ok(())
     }
-}
-
-fn ensure_no_duplicate_children(node: Element<'_, '_>, field: &str) -> Result<()> {
-    ensure!(
-        node.children()
-            .filter(|child| child.has_tag_name(field))
-            .count()
-            <= 1,
-        "duplicate {field}"
-    );
-    Ok(())
 }
 
 fn tip_duration(milliseconds: i32, field: &str) -> Result<Duration> {
@@ -551,6 +532,28 @@ mod tests {
         assert!(part_off.range.confirm(30.0, "N1", "PartOff").is_ok());
         assert!(part_off.range.confirm(45.0, "N1", "PartOff").is_err());
         assert!(part_off.range.confirm(f64::NAN, "N1", "PartOff").is_err());
+    }
+
+    #[test]
+    fn vacuum_level_fields_require_one_saved_value() {
+        let duplicate = FIXTURE.replace(
+            "<vacuum-level-part-on-high>60</vacuum-level-part-on-high>",
+            "<vacuum-level-part-on-high>60</vacuum-level-part-on-high><vacuum-level-part-on-high>61</vacuum-level-part-on-high>",
+        );
+        let error = load(&duplicate, "D1").err().unwrap();
+        assert!(
+            format!("{error:#}").contains("duplicate vacuum-level-part-on-high"),
+            "{error:#}"
+        );
+        let missing = FIXTURE.replace(
+            "<vacuum-level-part-on-low>45</vacuum-level-part-on-low>",
+            "",
+        );
+        let error = load(&missing, "D1").err().unwrap();
+        assert!(
+            format!("{error:#}").contains("tip requires vacuum-level-part-on-low"),
+            "{error:#}"
+        );
     }
 
     #[test]

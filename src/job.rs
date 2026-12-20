@@ -8,8 +8,8 @@ use serde::Serialize;
 
 use crate::geometry::{Frame, Pose, Side};
 use crate::model::{
-    Board, HolderKind as ModelHolderKind, HolderLocation, Job, LegacyJobLocation, LengthUnit,
-    Location, Panel, Placement,
+    Board, ErrorHandling, HolderKind as ModelHolderKind, HolderLocation, Job, JobErrorHandling,
+    LegacyJobLocation, LengthUnit, Location, Panel, Placement,
 };
 use crate::xml::{self, Element};
 
@@ -63,6 +63,12 @@ pub struct JobPlan {
     pub boards: Vec<BoardInstance>,
     pub placements: Vec<PlacementTarget>,
     pub fiducials: Vec<FiducialTarget>,
+    /// Job-wide error handling from the saved job model.
+    #[serde(skip)]
+    pub error_handling: JobErrorHandling,
+    /// Per-placement error-handling overrides keyed by the composite job ID.
+    #[serde(skip)]
+    placement_error_handling: HashMap<String, ErrorHandling>,
 }
 
 #[cfg(feature = "controller")]
@@ -100,6 +106,24 @@ impl JobPlan {
         self.placements
             .iter()
             .filter(|target| target.enabled && !target.already_placed)
+    }
+
+    /// Resolve a placement's effective error handling like Java's
+    /// `Placement.getEffectiveErrorHandling(Job)`.
+    pub fn effective_error_handling(&self, board_id: &str, placement_id: &str) -> ErrorHandling {
+        let key = format!("{board_id}{ID_SEPARATOR}{placement_id}");
+        match self
+            .placement_error_handling
+            .get(&key)
+            .copied()
+            .unwrap_or_default()
+        {
+            ErrorHandling::Default => match self.error_handling {
+                JobErrorHandling::Defer => ErrorHandling::Defer,
+                JobErrorHandling::Alert => ErrorHandling::Alert,
+            },
+            override_value => override_value,
+        }
     }
 }
 
@@ -191,6 +215,7 @@ fn build_plan_tracking(
             ..Targets::default()
         },
     };
+    builder.targets.plan.error_handling = job.error_handling;
 
     if let Some(array) = legacy_array {
         builder.walk_legacy_array(array, &children, path)?;
@@ -657,6 +682,9 @@ impl Targets {
                 }
                 self.fiducials_by_id.insert(id, target);
             } else if matches!(kind, HolderKind::Board) {
+                self.plan
+                    .placement_error_handling
+                    .insert(id.clone(), entry.error_handling);
                 self.plan.placements.push(PlacementTarget {
                     board_id: scope.id.clone(),
                     placement_id: entry.id.clone(),

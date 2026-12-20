@@ -379,6 +379,10 @@ pub struct NozzleTip {
     pub part_off_check_before_pick: bool,
     pub vacuum_level_part_off_low: f64,
     pub vacuum_level_part_off_high: f64,
+    pub(crate) vacuum_level_part_on_low_count: usize,
+    pub(crate) vacuum_level_part_on_high_count: usize,
+    pub(crate) vacuum_level_part_off_low_count: usize,
+    pub(crate) vacuum_level_part_off_high_count: usize,
     pub vacuum_difference_part_off_low: f64,
     pub vacuum_difference_part_off_high: f64,
     pub part_off_probing_milliseconds: i32,
@@ -593,6 +597,22 @@ impl NozzleTip {
             &["establish-part-on-level", "establishPartOnLevel"],
             false,
         )?;
+        let count_children = |names: &[&str]| {
+            entry
+                .children()
+                .filter(|node| {
+                    node.is_element() && names.iter().any(|name| node.has_tag_name(*name))
+                })
+                .count()
+        };
+        let vacuum_level_part_on_low_count =
+            count_children(&["vacuum-level-part-on-low", "vacuumLevelPartOnLow"]);
+        let vacuum_level_part_on_high_count =
+            count_children(&["vacuum-level-part-on-high", "vacuumLevelPartOnHigh"]);
+        let vacuum_level_part_off_low_count =
+            count_children(&["vacuum-level-part-off-low", "vacuumLevelPartOffLow"]);
+        let vacuum_level_part_off_high_count =
+            count_children(&["vacuum-level-part-off-high", "vacuumLevelPartOffHigh"]);
         let vacuum_level_part_on_low = child_number_any(
             entry,
             &["vacuum-level-part-on-low", "vacuumLevelPartOnLow"],
@@ -787,6 +807,10 @@ impl NozzleTip {
             part_off_check_before_pick,
             vacuum_level_part_off_low,
             vacuum_level_part_off_high,
+            vacuum_level_part_on_low_count,
+            vacuum_level_part_on_high_count,
+            vacuum_level_part_off_low_count,
+            vacuum_level_part_off_high_count,
             vacuum_difference_part_off_low,
             vacuum_difference_part_off_high,
             part_off_probing_milliseconds,
@@ -851,6 +875,10 @@ impl NozzleTip {
             part_off_check_before_pick: true,
             vacuum_level_part_off_low: 0.0,
             vacuum_level_part_off_high: 0.0,
+            vacuum_level_part_on_low_count: 0,
+            vacuum_level_part_on_high_count: 0,
+            vacuum_level_part_off_low_count: 0,
+            vacuum_level_part_off_high_count: 0,
             vacuum_difference_part_off_low: 0.0,
             vacuum_difference_part_off_high: 0.0,
             part_off_probing_milliseconds: 0,

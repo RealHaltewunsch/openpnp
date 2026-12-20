@@ -4,6 +4,7 @@ use std::collections::HashSet;
 use std::io::{BufRead, Read, Write};
 
 use anyhow::{Context, Result, bail, ensure};
+use roxmltree::{Document, ParsingOptions};
 use serde::Deserialize;
 
 use crate::{
@@ -32,6 +33,12 @@ pub struct ImportedPlacement {
     pub value: String,
     pub side: Side,
     pub pose: Pose,
+    /// Optional part height parsed from imports that provide a height column.
+    pub height_mm: Option<f64>,
+    /// Optional placement comments parsed from imports that provide one.
+    pub comments: Option<String>,
+    /// Marker references such as `FID1` or `REF2` become fiducials like Java.
+    pub fiducial: bool,
 }
 
 #[derive(Deserialize)]
@@ -419,8 +426,409 @@ impl ImportedPlacement {
             value,
             side,
             pose,
+            height_mm: None,
+            comments: None,
+            fiducial: false,
         })
     }
+}
+
+/// Read a Reference CSV file, matching Java's `ReferenceCsvImporter`.
+///
+/// Finds the first header row within the first 50 lines, using comma, tab or
+/// semicolon separators and the Java header aliases. Coordinates with `(MIL)`
+/// headers or value suffixes are converted to millimeters. Optional side,
+/// height and comment columns are honored, and rotations are normalized to
+/// [-180, 180].
+pub fn reference_csv(mut reader: impl Read) -> Result<Vec<ImportedPlacement>> {
+    let mut bytes = Vec::new();
+    reader.read_to_end(&mut bytes)?;
+    let text = decode_reference_csv(&bytes)?;
+    let lines: Vec<&str> = text.lines().collect();
+    let mut header = None;
+    for (index, raw) in lines.iter().take(50).enumerate() {
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let uppercase = line.to_ascii_uppercase();
+        let candidate = uppercase.strip_prefix('#').unwrap_or(&uppercase);
+        for delimiter in [',', '\t', ';'] {
+            let Ok(fields) = parse_csv_line(candidate, delimiter) else {
+                continue;
+            };
+            if fields.len() < 6 {
+                continue;
+            }
+            if let Some(columns) = reference_columns(&fields) {
+                header = Some((index, delimiter, columns));
+                break;
+            }
+        }
+        if header.is_some() {
+            break;
+        }
+    }
+    let (header_line, delimiter, columns) = header.context(
+        "unable to find relevant headers' names in the first 50 lines; required columns are reference/designator, value, footprint/package, X, Y and rotation",
+    )?;
+
+    let mut placements = Vec::new();
+    for (index, raw) in lines.iter().enumerate().skip(header_line + 1) {
+        if raw.trim().is_empty() {
+            continue;
+        }
+        let line = index + 1;
+        let fields =
+            parse_csv_line(raw, delimiter).with_context(|| format!("reference CSV line {line}"))?;
+        if fields.len() <= columns.length {
+            continue;
+        }
+        let reference = fields[columns.reference].clone();
+        let footprint = fields[columns.package].clone();
+        let value = fields[columns.value].clone();
+        let x = reference_value(&fields[columns.x], line, "X", columns.x_mil, true)?;
+        let y = reference_value(&fields[columns.y], line, "Y", columns.y_mil, true)?;
+        let rotation = normalize_reference_angle(reference_value(
+            &fields[columns.rotation],
+            line,
+            "rotation",
+            false,
+            false,
+        )?);
+        let height = columns
+            .height
+            .map(|index| reference_value(&fields[index], line, "height", columns.height_mil, true))
+            .transpose()?;
+        let side = columns
+            .side
+            .map(|index| {
+                let first = fields[index]
+                    .chars()
+                    .next()
+                    .unwrap_or(' ')
+                    .to_ascii_uppercase();
+                if first == 'B' || first == 'Y' {
+                    Side::Bottom
+                } else {
+                    Side::Top
+                }
+            })
+            .unwrap_or(Side::Top);
+        let mut placement =
+            ImportedPlacement::new(reference, footprint, value, side, x, y, rotation)
+                .with_context(|| format!("reference CSV line {line}"))?;
+        placement.height_mm = height;
+        placement.comments = columns.comment.map(|index| fields[index].clone());
+        let upper = placement.reference.to_ascii_uppercase();
+        placement.fiducial = (upper.starts_with("FID") || upper.starts_with("REF"))
+            && upper.as_bytes().get(3).is_some_and(u8::is_ascii_digit);
+        placements.push(placement);
+    }
+    Ok(placements)
+}
+
+struct ReferenceColumns {
+    reference: usize,
+    value: usize,
+    package: usize,
+    x: usize,
+    y: usize,
+    rotation: usize,
+    side: Option<usize>,
+    height: Option<usize>,
+    comment: Option<usize>,
+    length: usize,
+    x_mil: bool,
+    y_mil: bool,
+    height_mil: bool,
+}
+
+fn reference_columns(headers: &[String]) -> Option<ReferenceColumns> {
+    let find = |patterns: &[&str]| {
+        patterns
+            .iter()
+            .find_map(|pattern| headers.iter().position(|header| header == pattern))
+    };
+    let reference = find(&["DESIGNATOR", "PART", "COMPONENT", "REFDES", "REF"])?;
+    let value = find(&["VALUE", "VAL", "COMMENT", "COMP_VALUE"])?;
+    let package = find(&["FOOTPRINT", "PACKAGE", "PATTERN", "COMP_PACKAGE"])?;
+    let x = find(&[
+        "X",
+        "X (MM)",
+        "REF X",
+        "POSX",
+        "REF-X(MM)",
+        "REF-X(MIL)",
+        "SYM_X",
+    ])?;
+    let y = find(&[
+        "Y",
+        "Y (MM)",
+        "REF Y",
+        "POSY",
+        "REF-Y(MM)",
+        "REF-Y(MIL)",
+        "SYM_Y",
+    ])?;
+    let rotation = find(&["ROTATION", "ROT", "ROTATE", "SYM_ROTATE"])?;
+    let side = find(&["LAYER", "SIDE", "TB", "SYM_MIRROR"]);
+    let height = find(&["HEIGHT", "HEIGHT(MIL)", "HEIGHT(MM)"]);
+    let comment = find(&["ADDCOMMENT"]);
+    let indexes = [
+        Some(reference),
+        Some(value),
+        Some(package),
+        Some(x),
+        Some(y),
+        Some(rotation),
+        side,
+        height,
+        comment,
+    ];
+    let length = indexes.into_iter().flatten().max().unwrap_or(0);
+    Some(ReferenceColumns {
+        reference,
+        value,
+        package,
+        x,
+        y,
+        rotation,
+        side,
+        height,
+        comment,
+        length,
+        x_mil: headers[x].ends_with("(MIL)"),
+        y_mil: headers[y].ends_with("(MIL)"),
+        height_mil: height.is_some_and(|index| headers[index].ends_with("(MIL)")),
+    })
+}
+
+fn decode_reference_csv(bytes: &[u8]) -> Result<String> {
+    if let Some(rest) = bytes.strip_prefix(&[0xff, 0xfe]) {
+        return decode_utf16(rest, true);
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xfe, 0xff]) {
+        return decode_utf16(rest, false);
+    }
+    let bytes = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes);
+    match std::str::from_utf8(bytes) {
+        Ok(text) => Ok(text.to_owned()),
+        Err(_) => Ok(bytes.iter().map(|byte| char::from(*byte)).collect()),
+    }
+}
+
+fn decode_utf16(bytes: &[u8], little_endian: bool) -> Result<String> {
+    ensure!(bytes.len() % 2 == 0, "truncated UTF-16 CSV data");
+    let units = bytes.chunks_exact(2).map(|pair| {
+        if little_endian {
+            u16::from_le_bytes([pair[0], pair[1]])
+        } else {
+            u16::from_be_bytes([pair[0], pair[1]])
+        }
+    });
+    char::decode_utf16(units)
+        .map(|unit| unit.map_err(|error| anyhow::anyhow!("invalid UTF-16 CSV data: {error}")))
+        .collect()
+}
+
+fn parse_csv_line(line: &str, delimiter: char) -> Result<Vec<String>> {
+    let mut fields = Vec::new();
+    let mut field = String::new();
+    let mut chars = line.chars().peekable();
+    let mut quoted = false;
+    let mut finished_quoted = false;
+    while let Some(character) = chars.next() {
+        if quoted {
+            if character == '"' {
+                if chars.peek() == Some(&'"') {
+                    chars.next();
+                    field.push('"');
+                } else {
+                    quoted = false;
+                    finished_quoted = true;
+                }
+            } else {
+                field.push(character);
+            }
+        } else if character == delimiter {
+            fields.push(field.trim().to_owned());
+            field.clear();
+            finished_quoted = false;
+        } else if character == '"' && field.trim().is_empty() && !finished_quoted {
+            field.clear();
+            quoted = true;
+        } else if finished_quoted {
+            if !character.is_whitespace() {
+                bail!("unexpected character {character:?} after quoted field");
+            }
+        } else {
+            field.push(character);
+        }
+    }
+    if quoted {
+        bail!("unterminated quoted field");
+    }
+    fields.push(field.trim().to_owned());
+    Ok(fields)
+}
+
+fn reference_value(
+    raw: &str,
+    line: usize,
+    field: &str,
+    units_in_mil: bool,
+    lengths: bool,
+) -> Result<f64> {
+    let mut cleaned: String = raw
+        .chars()
+        .filter(|character| !character.is_whitespace())
+        .map(|character| if character == ',' { '.' } else { character })
+        .collect();
+    if lengths {
+        let lower = cleaned.to_ascii_lowercase();
+        if let Some(prefix) = lower.strip_suffix("mil") {
+            cleaned.truncate(prefix.len());
+        } else if let Some(prefix) = lower.strip_suffix("mm") {
+            cleaned.truncate(prefix.len());
+        }
+    }
+    let mut value = cleaned
+        .parse::<f64>()
+        .with_context(|| format!("reference CSV line {line} has invalid {field} {raw:?}"))?;
+    ensure!(
+        value.is_finite(),
+        "reference CSV line {line} has non-finite {field} {raw:?}"
+    );
+    if units_in_mil {
+        value *= 0.0254;
+    }
+    Ok(value)
+}
+
+fn normalize_reference_angle(mut value: f64) -> f64 {
+    while value.abs() > 180.0 {
+        value += if value < 0.0 { 360.0 } else { -360.0 };
+    }
+    value
+}
+
+/// Read a CadSoft EAGLE `.brd` file, matching Java's `EagleBoardImporter`
+/// placement extraction.
+///
+/// Top placements come from unmirrored elements and bottom placements from
+/// elements whose rotation starts with `M`. The rotation number keeps the
+/// Java behavior of stripping letters and spaces. Optional side filtering and
+/// the library-prefix package naming are supported.
+pub fn eagle_board(
+    mut reader: impl Read,
+    add_library_prefix: bool,
+    side: Option<Side>,
+) -> Result<Vec<ImportedPlacement>> {
+    let mut source = String::new();
+    reader
+        .read_to_string(&mut source)
+        .context("reading Eagle board XML as UTF-8")?;
+    let source = source.trim_start_matches('\u{feff}');
+    let document = Document::parse_with_options(
+        source,
+        ParsingOptions {
+            allow_dtd: true,
+            ..Default::default()
+        },
+    )
+    .context("parsing Eagle board XML")?;
+    let root = document.root_element();
+    ensure!(
+        root.has_tag_name("eagle"),
+        "expected <eagle>, found <{}>",
+        root.tag_name().name()
+    );
+    let board = root
+        .descendants()
+        .find(|node| node.has_tag_name("board"))
+        .context("Eagle file has no <board> element")?;
+    let Some(elements) = board.children().find(|node| node.has_tag_name("elements")) else {
+        return Ok(Vec::new());
+    };
+    let mut placements = Vec::new();
+    for element in elements
+        .children()
+        .filter(|node| node.has_tag_name("element"))
+    {
+        let reference = element
+            .attribute("name")
+            .filter(|value| !value.trim().is_empty())
+            .context("Eagle element needs name")?;
+        let library = element
+            .attribute("library")
+            .filter(|value| !value.trim().is_empty())
+            .with_context(|| format!("Eagle element {reference} needs library"))?;
+        let package = element
+            .attribute("package")
+            .filter(|value| !value.trim().is_empty())
+            .with_context(|| format!("Eagle element {reference} needs package"))?;
+        let value = element.attribute("value").unwrap_or("");
+        let coordinate = |name: &str| -> Result<f64> {
+            let raw = element
+                .attribute(name)
+                .with_context(|| format!("Eagle element {reference} needs {name}"))?;
+            let value = raw
+                .trim()
+                .parse::<f64>()
+                .with_context(|| format!("Eagle element {reference} has invalid {name} {raw:?}"))?;
+            ensure!(
+                value.is_finite(),
+                "Eagle element {reference} has non-finite {name} {raw:?}"
+            );
+            Ok(value)
+        };
+        let x = coordinate("x")?;
+        let y = coordinate("y")?;
+        let rotation_raw = element.attribute("rot").unwrap_or("R0");
+        let element_side = if rotation_raw.trim().to_ascii_uppercase().starts_with('M') {
+            Side::Bottom
+        } else {
+            Side::Top
+        };
+        if side.is_some_and(|wanted| wanted != element_side) {
+            continue;
+        }
+        let rotation_number: String = rotation_raw
+            .chars()
+            .filter(|character| !character.is_ascii_alphabetic() && !character.is_whitespace())
+            .collect();
+        let rotation = if rotation_number.is_empty() {
+            0.0
+        } else {
+            rotation_number.parse::<f64>().with_context(|| {
+                format!("Eagle element {reference} has invalid rotation {rotation_raw:?}")
+            })?
+        };
+        let footprint = if add_library_prefix {
+            format!("{library}-{package}")
+        } else {
+            package.to_owned()
+        };
+        let value = if value.trim().is_empty() {
+            String::new()
+        } else {
+            value.to_owned()
+        };
+        placements.push(
+            ImportedPlacement::new(
+                reference.to_owned(),
+                footprint,
+                value,
+                element_side,
+                x,
+                y,
+                rotation,
+            )
+            .with_context(|| format!("Eagle element {reference}"))?,
+        );
+    }
+    Ok(placements)
 }
 
 /// Write a board accepted by OpenPnP's Java and Rust readers.
@@ -465,6 +873,7 @@ pub fn write_board(
     for placement in placements {
         let reference = xml::attribute_value(&placement.reference)?;
         let part_id = match ids {
+            PartIds::FootprintAndValue if placement.value.is_empty() => placement.footprint.clone(),
             PartIds::FootprintAndValue => format!("{}-{}", placement.footprint, placement.value),
             PartIds::ValueOnly => placement.value.clone(),
         };
@@ -485,14 +894,30 @@ pub fn write_board(
                 .all(|n| n.is_finite()),
             "non-finite coordinates for {reference}"
         );
+        let placement_type = if placement.fiducial {
+            "Fiducial"
+        } else {
+            "Placement"
+        };
         writeln!(
             xml,
-            "      <placement version=\"1.4\" id=\"{reference}\" side=\"{side}\" part-id=\"{part_id}\" type=\"Placement\">"
+            "      <placement version=\"1.4\" id=\"{reference}\" side=\"{side}\" part-id=\"{part_id}\" type=\"{placement_type}\">"
         )?;
         writeln!(
             xml,
             "         <location units=\"Millimeters\" x=\"{x_mm}\" y=\"{y_mm}\" z=\"{z_mm}\" rotation=\"{rotation_deg}\"/>"
         )?;
+        if let Some(comments) = placement
+            .comments
+            .as_deref()
+            .filter(|text| !text.is_empty())
+        {
+            writeln!(
+                xml,
+                "         <comments>{}</comments>",
+                xml::attribute_value(comments)?
+            )?;
+        }
         writeln!(xml, "      </placement>")?;
     }
     writeln!(xml, "   </placements>\n</openpnp-board>")?;

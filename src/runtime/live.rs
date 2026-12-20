@@ -595,12 +595,21 @@ fn run_live_job(
                 index,
                 message: format!("{error:#}"),
             });
+            let deferred_retry = plan.run().deferred_retry_pending();
             return Err(error).with_context(|| {
-                format!(
-                    "live job stopped; reconcile the machine before clearing {} (journal {})",
-                    reservation.path.display(),
-                    journal_path.display()
-                )
+                if deferred_retry {
+                    format!(
+                        "live job stopped with a deferred placement retry pending; live execution does not replay failed controller actions, reconcile the machine before clearing {} (journal {})",
+                        reservation.path.display(),
+                        journal_path.display()
+                    )
+                } else {
+                    format!(
+                        "live job stopped; reconcile the machine before clearing {} (journal {})",
+                        reservation.path.display(),
+                        journal_path.display()
+                    )
+                }
             });
         }
         let count = plan.run().placement_changes().len();

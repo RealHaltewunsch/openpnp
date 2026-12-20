@@ -132,7 +132,7 @@ impl Playback {
             let can_start = matches!(state, RunState::Ready | RunState::Paused);
             if state == RunState::Running {
                 if ui.button("Pause").clicked() {
-                    self.run.pause()?;
+                    self.run.request_pause()?;
                 }
             } else {
                 let label = if state == RunState::Paused {

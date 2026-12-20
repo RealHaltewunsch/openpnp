@@ -9,13 +9,13 @@ use anyhow::{Context, Result, bail, ensure};
 
 use super::{
     JobRun, PreviewEvent, PreviewOptions, TipChangePoint, actuator::unique,
-    auto_feed::SCHULTZ_FEEDER, tip_change::preview_tip_change,
+    tip_change::preview_tip_change,
 };
 use crate::{
     controller::{
         PositionReport, rendered_live_axis_values, validate_live_move_axes, validate_live_sneak_up,
     },
-    feeder::{AUTO_FEEDER, SLOT_AUTO_FEEDER, SLOT_SCHULTZ_FEEDER},
+    feeder::parse_live_feeder,
     gcode::{DriverMove, GcodeConfiguration},
     job::JobPlan,
     machine::MachineConfiguration,
@@ -28,11 +28,6 @@ use crate::{
     simulation::OwnedOperation,
     xml::{self, Element},
 };
-
-const TUBE_FEEDER: &str = "org.openpnp.machine.reference.feeder.ReferenceTubeFeeder";
-const TRAY_FEEDER: &str = "org.openpnp.machine.reference.feeder.ReferenceTrayFeeder";
-const ROTATED_TRAY_FEEDER: &str = "org.openpnp.machine.reference.feeder.ReferenceRotatedTrayFeeder";
-const STRIP_FEEDER: &str = "org.openpnp.machine.reference.feeder.ReferenceStripFeeder";
 
 #[derive(Debug)]
 pub enum LiveAction {
@@ -74,6 +69,8 @@ pub struct LivePlan {
     /// Saved starting pocket and capacity of every feeder that advances pockets.
     pockets: HashMap<String, (u64, u64)>,
     vision_feeders: Vec<String>,
+    /// True when the saved job processor enables nozzle pre-rotation.
+    pre_rotate_all_nozzles: bool,
     initial_tips: HashMap<String, Option<String>>,
     required_tips: BTreeMap<String, BTreeSet<String>>,
     tip_changes: HashMap<usize, Vec<TipChangePoint>>,
@@ -148,10 +145,14 @@ impl LivePlan {
                 auto_feed: true,
             },
         )?;
-        let machine_class = MachineConfiguration::load(directory)?
-            .structure()
-            .class_name
-            .clone();
+        let machine_config = MachineConfiguration::load(directory)?;
+        let machine_class = machine_config.structure().class_name.clone();
+        // Legacy fixtures have no job processor element and keep the blended
+        // rotation moves. A saved pre-rotation setting adds a separate
+        // rotation-only move before the pick or place traverse.
+        let pre_rotate_all_nozzles = machine_config
+            .job_processor()
+            .is_some_and(|processor| processor.pre_rotate_all_nozzles);
         let active_feeders = run
             .operations()
             .iter()
@@ -253,38 +254,11 @@ impl LivePlan {
             let mut vision_feeders = Vec::new();
             for feeder_id in &active_feeders {
                 let feeder = unique(machine, "feeders", "id", feeder_id)?;
-                let mode = feeder.attribute("feed-options").unwrap_or("Normal");
-                ensure!(
-                    mode == "Normal"
-                        || (matches!(mode, "Disable" | "SkipNext")
-                            && matches!(
-                                feeder.attribute("class"),
-                                Some(AUTO_FEEDER | SLOT_AUTO_FEEDER)
-                            )),
-                    "feeder {feeder_id} needs unsupported mutable feed state"
-                );
-                let location = xml::child(feeder, "location")
-                    .with_context(|| format!("feeder {feeder_id} has no fixed pick location"))?;
-                for axis in ["x", "y", "z"] {
-                    xml::required(location, axis)?;
-                }
-                ensure!(
-                    matches!(
-                        feeder.attribute("class"),
-                        Some(AUTO_FEEDER | SLOT_AUTO_FEEDER | SLOT_SCHULTZ_FEEDER)
-                            | Some(SCHULTZ_FEEDER)
-                            | Some(TUBE_FEEDER)
-                            | Some(TRAY_FEEDER)
-                            | Some(ROTATED_TRAY_FEEDER)
-                            | Some(STRIP_FEEDER)
-                    ),
-                    "feeder {feeder_id} requires unsupported live feeder behavior"
-                );
-                let definition = crate::feeder::Feeder::parse(feeder, feeder_id)?;
-                if let Some(range) = definition.live_pockets_with_vision(camera_available)? {
+                let live = parse_live_feeder(feeder, feeder_id, camera_available)?;
+                if let Some(range) = live.pockets {
                     pockets.insert((*feeder_id).to_owned(), range);
                 }
-                if definition.requires_live_vision() {
+                if live.requires_vision {
                     vision_feeders.push((*feeder_id).to_owned());
                 }
             }
@@ -421,6 +395,7 @@ impl LivePlan {
             backlash,
             pockets,
             vision_feeders,
+            pre_rotate_all_nozzles,
             position_confirmation,
             initial_tips,
             required_tips,
@@ -835,14 +810,14 @@ impl LivePlan {
                 PreviewEvent::Approach(point) => {
                     let z = point.axes[z_index(&point.axes)?].coordinate;
                     self.move_to_clearance(nozzle, current, z, false, &mut actions)?;
-                    self.plan_move(
-                        nozzle,
-                        current,
-                        &point_axes(point)?,
-                        &mut actions,
-                        false,
-                        backlash,
-                    )?;
+                    let target = point_axes(point)?;
+                    if matches!(
+                        step.operation,
+                        OwnedOperation::Pick { .. } | OwnedOperation::Place { .. }
+                    ) {
+                        self.pre_rotate(nozzle, current, &target, &mut actions)?;
+                    }
+                    self.plan_move(nozzle, current, &target, &mut actions, false, backlash)?;
                 }
                 PreviewEvent::Contact(point) => {
                     if matches!(step.operation, OwnedOperation::Pick { .. }) {
@@ -1146,6 +1121,48 @@ impl LivePlan {
             )?;
         }
         self.check_clearance(current[index].coordinate)
+    }
+
+    /// Turn the nozzle to its pick/place angle before the horizontal traverse.
+    ///
+    /// Java's `PrerotateAllNozzlesStep` uses a subordinate rotation movement so
+    /// the nozzle rotation axis can finish while XY still holds the previous
+    /// position. Only axes that actually change get a separate move.
+    fn pre_rotate(
+        &self,
+        nozzle: &str,
+        current: &mut [AxisCoordinate],
+        target: &[AxisCoordinate],
+        actions: &mut Vec<LiveAction>,
+    ) -> Result<()> {
+        if !self.pre_rotate_all_nozzles {
+            return Ok(());
+        }
+        let rotation = target
+            .iter()
+            .filter(|axis| matches!(axis.axis_type, AxisType::Rotation))
+            .cloned()
+            .collect::<Vec<_>>();
+        if rotation.is_empty() {
+            return Ok(());
+        }
+        let changed = rotation.iter().any(|end| {
+            current
+                .iter()
+                .find(|start| start.id == end.id)
+                .is_some_and(|start| (start.coordinate - end.coordinate).abs() > 1e-8)
+        });
+        if !changed {
+            return Ok(());
+        }
+        self.emit_move(
+            nozzle,
+            current,
+            rotation,
+            self.feed_mm_per_min,
+            1e-8,
+            actions,
+        )
     }
 
     fn plan_move(
@@ -1739,25 +1756,23 @@ mod tests {
             r#"<openpnp-packages><package id="PK"><compatible-nozzle-tip-ids><string>T</string></compatible-nozzle-tip-ids></package></openpnp-packages>"#,
         )
         .unwrap();
-        let job = JobPlan {
-            placements: vec![PlacementTarget {
-                board_id: "B".into(),
-                placement_id: "P1".into(),
-                part_id: Some("P".into()),
-                side: Side::Top,
-                enabled: true,
-                already_placed: false,
-                rank: 0,
-                frame_rotation_deg: 0.0,
-                pose: Pose {
-                    x_mm: 100.0,
-                    y_mm: 90.0,
-                    z_mm: -5.0,
-                    rotation_deg: 90.0,
-                },
-            }],
-            ..JobPlan::default()
-        };
+        let mut job = JobPlan::default();
+        job.placements = vec![PlacementTarget {
+            board_id: "B".into(),
+            placement_id: "P1".into(),
+            part_id: Some("P".into()),
+            side: Side::Top,
+            enabled: true,
+            already_placed: false,
+            rank: 0,
+            frame_rotation_deg: 0.0,
+            pose: Pose {
+                x_mm: 100.0,
+                y_mm: 90.0,
+                z_mm: -5.0,
+                rotation_deg: 90.0,
+            },
+        }];
         (config, job)
     }
 
@@ -2190,6 +2205,48 @@ mod tests {
             place[5],
             LiveAction::CheckVacuum { holding: false, .. }
         ));
+    }
+
+    #[test]
+    fn prerotates_nozzle_before_traverse_only_when_saved_job_processor_enables_it() {
+        let processor = |value: &str| {
+            MACHINE.replace(
+                r#"<machine class="org.openpnp.machine.reference.ReferenceMachine">"#,
+                &format!(
+                    r#"<machine class="org.openpnp.machine.reference.ReferenceMachine"><pnp-job-processor pre-rotate-all-nozzles="{value}"/>"#
+                ),
+            )
+        };
+
+        let (config, job) = fixture(&processor("true"));
+        let plan = LivePlan::prepare(&job, config.path(), "D", 120.0).unwrap();
+        let steps = plan.commands(&reported()).unwrap();
+        let pick = &steps[1];
+        assert_eq!(pick.len(), 7);
+        check_move(&pick[0], &[("C", -52.5)]);
+        check_move(&pick[1], &[("C", -52.5), ("X", 30.0), ("Y", 35.0)]);
+        assert!(matches!(
+            pick[2],
+            LiveAction::CheckVacuum { holding: false, .. }
+        ));
+        let place = &steps[2];
+        assert_eq!(place.len(), 7);
+        check_move(&place[1], &[("C", 0.0)]);
+        check_move(&place[2], &[("C", 0.0), ("X", 100.0), ("Y", 90.0)]);
+
+        for machine in [processor("false"), MACHINE.to_owned()] {
+            let (config, job) = fixture(&machine);
+            let plan = LivePlan::prepare(&job, config.path(), "D", 120.0).unwrap();
+            let steps = plan.commands(&reported()).unwrap();
+            assert_eq!(steps[1].len(), 6);
+            check_move(&steps[1][0], &[("C", -52.5), ("X", 30.0), ("Y", 35.0)]);
+            assert_eq!(steps[2].len(), 6);
+            assert!(matches!(
+                steps[2][0],
+                LiveAction::CheckVacuumBeforePlace { .. }
+            ));
+            check_move(&steps[2][1], &[("C", 0.0), ("X", 100.0), ("Y", 90.0)]);
+        }
     }
 
     #[test]

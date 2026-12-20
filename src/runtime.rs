@@ -44,9 +44,13 @@ pub use tip_change::{
     preview_tip_change_with_saved_vision_and_start, preview_tip_change_with_start,
 };
 
-use std::{collections::HashMap, path::Path};
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    fmt,
+    path::Path,
+};
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use serde::Serialize;
 
 use crate::{
@@ -54,7 +58,7 @@ use crate::{
     gcode::GcodeConfiguration,
     job::{JobPlan, PlacementStateChange},
     machine::MachineConfiguration,
-    model::ReferencePnpJobProcessor,
+    model::{ErrorHandling, ReferencePnpJobProcessor},
     motion::Kinematics,
     routes::{
         BooleanActuation, FeederActuation, RoutePoint, RoutePreview, preview_routes_with_mode,
@@ -77,6 +81,38 @@ pub enum RunState {
 pub struct PreviewOptions {
     pub vacuum: bool,
     pub auto_feed: bool,
+}
+
+/// Error that must stop a job even when its placement is set to defer errors.
+///
+/// Mirror Java's interrupting `JobProcessorException`: the job processor does
+/// not retry the placement and does not record a feeder fault.
+#[derive(Debug)]
+pub struct InterruptingJobError(pub String);
+
+impl fmt::Display for InterruptingJobError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for InterruptingJobError {}
+
+/// Build an interrupting job error for use with deferred error handling.
+pub fn interrupting(message: impl Into<String>) -> anyhow::Error {
+    anyhow::Error::new(InterruptingJobError(message.into()))
+}
+
+fn is_interrupting(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        if cause.downcast_ref::<InterruptingJobError>().is_some() {
+            return true;
+        }
+        // Live cancellation paths report that the job was cancelled. A cancel
+        // must stop the job instead of recording a feeder fault or retrying.
+        let message = cause.to_string().to_ascii_lowercase();
+        message.contains("cancelled") || message.contains("canceled")
+    })
 }
 
 #[derive(Debug, Serialize)]
@@ -130,10 +166,18 @@ impl<'a> StepPreview<'a> {
     }
 }
 
+#[derive(Clone, Debug)]
+struct StepContext {
+    effective_error_handling: ErrorHandling,
+    feeder_id: Option<String>,
+    placement: Option<(String, String)>,
+}
+
 pub struct JobRun {
     configured_machine: ConfigMachine,
     job_processor: ReferencePnpJobProcessor,
     steps: Vec<OwnedOperation>,
+    step_contexts: Vec<StepContext>,
     feeders: HashMap<usize, auto_feed::Action>,
     routes: Vec<RoutePreview>,
     state: RunState,
@@ -141,6 +185,11 @@ pub struct JobRun {
     changes: Vec<PlacementStateChange>,
     tip_changes: usize,
     placements: usize,
+    placement_processing_count: HashMap<(String, String), i32>,
+    feeder_faults: HashMap<String, VecDeque<bool>>,
+    disabled_feeders: HashSet<String>,
+    pause_pending: bool,
+    retry_pending: bool,
 }
 
 impl JobRun {
@@ -149,6 +198,7 @@ impl JobRun {
         let configured_machine = ConfigMachine::from_machine_configuration(config);
         let job_processor = config.job_processor().cloned().unwrap_or_default();
         Ok(Self::from_plan(
+            job,
             configured_machine,
             job_processor,
             simulate_ordered(job, config)?,
@@ -234,7 +284,14 @@ impl JobRun {
         } else {
             HashMap::new()
         };
-        let run = Self::from_plan(configured_machine, job_processor, plan, routes, feeders);
+        let run = Self::from_plan(
+            job,
+            configured_machine,
+            job_processor,
+            plan,
+            routes,
+            feeders,
+        );
         if options.vacuum {
             actuator::check_roles(&run)?;
         }
@@ -242,31 +299,42 @@ impl JobRun {
     }
 
     fn from_plan(
+        job: &JobPlan,
         configured_machine: ConfigMachine,
         job_processor: ReferencePnpJobProcessor,
         plan: Simulation<'_>,
         routes: Vec<RoutePreview>,
         feeders: HashMap<usize, auto_feed::Action>,
     ) -> Self {
+        let placements = plan.placements;
+        let tip_changes = plan.tip_changes;
+        let steps: Vec<OwnedOperation> = plan
+            .operations
+            .into_iter()
+            .map(Operation::into_owned)
+            .collect();
+        let step_contexts = analyze_steps(job, &steps);
         Self {
             configured_machine,
             job_processor,
             feeders,
             routes,
-            state: if plan.operations.is_empty() {
+            state: if steps.is_empty() {
                 RunState::Completed
             } else {
                 RunState::Ready
             },
             next: 0,
-            changes: Vec::with_capacity(plan.placements),
-            steps: plan
-                .operations
-                .into_iter()
-                .map(Operation::into_owned)
-                .collect(),
-            placements: plan.placements,
-            tip_changes: plan.tip_changes,
+            changes: Vec::with_capacity(placements),
+            steps,
+            step_contexts,
+            placements,
+            tip_changes,
+            placement_processing_count: HashMap::new(),
+            feeder_faults: HashMap::new(),
+            disabled_feeders: HashSet::new(),
+            pause_pending: false,
+            retry_pending: false,
         }
     }
 
@@ -341,13 +409,35 @@ impl JobRun {
             self.state
         );
         self.state = RunState::Running;
+        self.pause_pending = false;
+        self.retry_pending = false;
         Ok(())
     }
 
+    /// Pause immediately at the current operation boundary.
     pub fn pause(&mut self) -> Result<()> {
         ensure!(self.state == RunState::Running, "job is not running");
         self.state = RunState::Paused;
+        self.pause_pending = false;
+        self.retry_pending = false;
         Ok(())
+    }
+
+    /// Request an interactive pause, mirroring Java's JobPanel pause loop.
+    ///
+    /// With `stepping-to-next-motion` enabled, pending logical operations that
+    /// do not move the machine (such as a fixed feeder actuation) finish first
+    /// and the run pauses before the next motion. With it disabled, the run
+    /// pauses immediately at the current operation boundary. The live desktop
+    /// runner has no pause control; it only cancels.
+    pub fn request_pause(&mut self) -> Result<()> {
+        ensure!(self.state == RunState::Running, "job is not running");
+        if self.job_processor.stepping_to_next_motion && !self.step_has_motion(self.next) {
+            self.pause_pending = true;
+            Ok(())
+        } else {
+            self.pause()
+        }
     }
 
     pub fn abort(&mut self) -> Result<()> {
@@ -359,7 +449,35 @@ impl JobRun {
             "job has already ended"
         );
         self.state = RunState::Aborted;
+        self.pause_pending = false;
+        self.retry_pending = false;
         Ok(())
+    }
+
+    /// True after a deferred operation failure left the step pending for retry.
+    /// The caller may call `step` again when it is safe to retry.
+    pub fn deferred_retry_pending(&self) -> bool {
+        self.retry_pending
+    }
+
+    /// True when a feeder reached `feeder-fault-limit` faults in the window.
+    pub fn feeder_disabled(&self, feeder_id: &str) -> bool {
+        self.disabled_feeders.contains(feeder_id)
+    }
+
+    /// Recent feeder outcomes, newest first (`true` is a fault).
+    pub fn feeder_faults(&self, feeder_id: &str) -> Option<Vec<bool>> {
+        self.feeder_faults
+            .get(feeder_id)
+            .map(|faults| faults.iter().copied().collect())
+    }
+
+    /// Failed processing attempts for a placement in this run.
+    pub fn placement_processing_count(&self, board_id: &str, placement_id: &str) -> i32 {
+        self.placement_processing_count
+            .get(&(board_id.to_owned(), placement_id.to_owned()))
+            .copied()
+            .unwrap_or(0)
     }
 
     /// Dispatch one operation. Return Ok only after its completion is confirmed.
@@ -370,34 +488,235 @@ impl JobRun {
 
     /// Supply the matching preview to an offline executor. Returning an error at
     /// any waypoint fails the operation before a placement can be recorded.
+    ///
+    /// With deferred error handling (`<error-handling>Defer</error-handling>`),
+    /// a failure tied to a feeder records a rolling feeder fault and leaves the
+    /// operation pending while processing count is below
+    /// `max-placement-retries`; the run stays `Running` with
+    /// [`Self::deferred_retry_pending`] set. The caller decides whether the
+    /// failed action is safe to retry. Live execution stops and asks for
+    /// reconciliation instead of replaying controller actions.
     pub fn step_with_preview(
         &mut self,
         execute: impl FnOnce(StepPreview<'_>) -> Result<()>,
     ) -> Result<()> {
         ensure!(self.state == RunState::Running, "job is not running");
-        self.state = RunState::Failed;
-        let operation = &self.steps[self.next];
-        execute(self.step_preview(self.next).context("missing operation")?)
-            .with_context(|| format!("operation {}: {operation:?}", self.next + 1))?;
-        if let OwnedOperation::Place {
-            board_id,
-            placement_id,
-            ..
-        } = operation
-        {
-            self.changes.push(PlacementStateChange {
-                board_id: board_id.clone(),
-                placement_id: placement_id.clone(),
-                enabled: None,
-                placed: Some(true),
-            });
+        let index = self.next;
+        ensure!(index < self.steps.len(), "missing operation");
+        if self.pause_pending && self.step_has_motion(index) {
+            self.state = RunState::Paused;
+            self.pause_pending = false;
+            self.retry_pending = false;
+            bail!("job is paused before the next motion");
         }
-        self.next += 1;
-        self.state = if self.next == self.total_operations() {
-            RunState::Completed
-        } else {
-            RunState::Running
+        if let Some(feeder_id) = &self.step_contexts[index].feeder_id {
+            if self.disabled_feeders.contains(feeder_id) {
+                self.state = RunState::Failed;
+                self.pause_pending = false;
+                self.retry_pending = false;
+                bail!(
+                    "operation {}: feeder {feeder_id} is disabled after reaching the feeder fault limit: {:?}",
+                    index + 1,
+                    self.steps[index]
+                );
+            }
+        }
+        let operation_text = format!("{:?}", self.steps[index]);
+        let placement_change = match &self.steps[index] {
+            OwnedOperation::Place {
+                board_id,
+                placement_id,
+                ..
+            } => Some((board_id.clone(), placement_id.clone())),
+            _ => None,
         };
-        Ok(())
+        let result = {
+            let preview = self.step_preview(index).context("missing operation")?;
+            execute(preview)
+        };
+        match result {
+            Ok(()) => {
+                let feeder = self.step_contexts[index].feeder_id.clone();
+                if let Some((board_id, placement_id)) = placement_change {
+                    self.changes.push(PlacementStateChange {
+                        board_id,
+                        placement_id,
+                        enabled: None,
+                        placed: Some(true),
+                    });
+                    // Java records feeder success when a placement completes.
+                    if let Some(feeder_id) = feeder {
+                        self.record_feeder_outcome(&feeder_id, false);
+                    }
+                }
+                self.next += 1;
+                self.retry_pending = false;
+                if self.next == self.total_operations() {
+                    self.state = RunState::Completed;
+                    self.pause_pending = false;
+                } else if self.pause_pending && self.step_has_motion(self.next) {
+                    self.state = RunState::Paused;
+                    self.pause_pending = false;
+                } else {
+                    self.state = RunState::Running;
+                }
+                Ok(())
+            }
+            Err(error) => {
+                let error = error.context(format!("operation {}: {operation_text}", index + 1));
+                let retry = self.defer_failure(index, &error);
+                self.retry_pending = retry;
+                self.state = if retry {
+                    RunState::Running
+                } else {
+                    RunState::Failed
+                };
+                Err(error)
+            }
+        }
     }
+
+    fn step_has_motion(&self, index: usize) -> bool {
+        match self.steps.get(index) {
+            Some(
+                OwnedOperation::Pick { .. }
+                | OwnedOperation::Place { .. }
+                | OwnedOperation::LoadTip { .. }
+                | OwnedOperation::UnloadTip { .. },
+            ) => true,
+            Some(OwnedOperation::Feed { .. }) => self.step_preview(index).is_some_and(|step| {
+                step.events().any(|event| {
+                    matches!(
+                        event,
+                        PreviewEvent::Approach(_)
+                            | PreviewEvent::Contact(_)
+                            | PreviewEvent::Retract(_)
+                    )
+                })
+            }),
+            None => false,
+        }
+    }
+
+    fn defer_failure(&mut self, index: usize, error: &anyhow::Error) -> bool {
+        let (handling, feeder_id, placement) = {
+            let context = &self.step_contexts[index];
+            (
+                context.effective_error_handling,
+                context.feeder_id.clone(),
+                context.placement.clone(),
+            )
+        };
+        if handling != ErrorHandling::Defer || is_interrupting(error) {
+            return false;
+        }
+        let Some(feeder_id) = feeder_id else {
+            return false;
+        };
+        self.record_feeder_outcome(&feeder_id, true);
+        let Some(placement) = placement else {
+            return false;
+        };
+        let count = self
+            .placement_processing_count
+            .entry(placement)
+            .or_insert(0);
+        *count += 1;
+        *count < self.job_processor.max_placement_retries
+    }
+
+    fn record_feeder_outcome(&mut self, feeder_id: &str, fault: bool) {
+        let window = self.job_processor.feeder_fault_window_size.max(1) as usize;
+        let limit = self.job_processor.feeder_fault_limit;
+        let faults = self.feeder_faults.entry(feeder_id.to_owned()).or_default();
+        faults.push_front(fault);
+        while faults.len() > window {
+            faults.pop_back();
+        }
+        if fault && limit > 0 {
+            let count = faults.iter().filter(|&&fault| fault).count() as i32;
+            if count >= limit {
+                self.disabled_feeders.insert(feeder_id.to_owned());
+            }
+        }
+    }
+}
+
+/// Attach effective error handling and responsible feeder to each operation.
+///
+/// Feed and pick operations belong to the next place operation of the same
+/// sequential cycle; place operations belong to their own placement. Tip
+/// changes stay on Alert handling.
+fn analyze_steps(job: &JobPlan, steps: &[OwnedOperation]) -> Vec<StepContext> {
+    let mut next_place = vec![None; steps.len()];
+    let mut upcoming = None;
+    for (index, operation) in steps.iter().enumerate().rev() {
+        if matches!(operation, OwnedOperation::Place { .. }) {
+            upcoming = Some(index);
+        }
+        next_place[index] = upcoming;
+    }
+    let mut contexts = steps
+        .iter()
+        .enumerate()
+        .map(|(index, operation)| {
+            let placement = if matches!(
+                operation,
+                OwnedOperation::LoadTip { .. } | OwnedOperation::UnloadTip { .. }
+            ) {
+                None
+            } else {
+                next_place[index].and_then(|place| match &steps[place] {
+                    OwnedOperation::Place {
+                        board_id,
+                        placement_id,
+                        ..
+                    } => Some((board_id.clone(), placement_id.clone())),
+                    _ => None,
+                })
+            };
+            let effective_error_handling = placement
+                .as_ref()
+                .map(|(board_id, placement_id)| {
+                    job.effective_error_handling(board_id, placement_id)
+                })
+                .unwrap_or(ErrorHandling::Alert);
+            StepContext {
+                effective_error_handling,
+                feeder_id: None,
+                placement,
+            }
+        })
+        .collect::<Vec<_>>();
+    let mut held: HashMap<String, (String, String)> = HashMap::new();
+    for (index, operation) in steps.iter().enumerate() {
+        match operation {
+            OwnedOperation::Feed { feeder_id, .. } => {
+                contexts[index].feeder_id = Some(feeder_id.clone());
+            }
+            OwnedOperation::Pick {
+                nozzle_id,
+                feeder_id,
+                part_id,
+                ..
+            } => {
+                contexts[index].feeder_id = Some(feeder_id.clone());
+                held.insert(nozzle_id.clone(), (part_id.clone(), feeder_id.clone()));
+            }
+            OwnedOperation::Place {
+                nozzle_id, part_id, ..
+            } => {
+                if let Some((held_part, feeder_id)) = held.remove(nozzle_id) {
+                    if held_part == *part_id {
+                        contexts[index].feeder_id = Some(feeder_id);
+                    }
+                }
+            }
+            OwnedOperation::UnloadTip { nozzle_id, .. } => {
+                held.remove(nozzle_id);
+            }
+            OwnedOperation::LoadTip { .. } => {}
+        }
+    }
+    contexts
 }

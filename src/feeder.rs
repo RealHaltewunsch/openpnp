@@ -23,10 +23,80 @@ pub(crate) const SLOT_AUTO_FEEDER: &str =
     "org.openpnp.machine.reference.feeder.ReferenceSlotAutoFeeder";
 pub(crate) const SLOT_SCHULTZ_FEEDER: &str =
     "org.openpnp.machine.reference.feeder.SlotSchultzFeeder";
+pub(crate) const SCHULTZ_FEEDER: &str = "org.openpnp.machine.reference.feeder.SchultzFeeder";
+pub(crate) const TUBE_FEEDER: &str = "org.openpnp.machine.reference.feeder.ReferenceTubeFeeder";
+pub(crate) const TRAY_FEEDER: &str = "org.openpnp.machine.reference.feeder.ReferenceTrayFeeder";
+pub(crate) const ROTATED_TRAY_FEEDER: &str =
+    "org.openpnp.machine.reference.feeder.ReferenceRotatedTrayFeeder";
+pub(crate) const STRIP_FEEDER: &str = "org.openpnp.machine.reference.feeder.ReferenceStripFeeder";
 pub(crate) const DRAG_FEEDER: &str = "org.openpnp.machine.reference.feeder.ReferenceDragFeeder";
 pub(crate) const LEVER_FEEDER: &str = "org.openpnp.machine.reference.feeder.ReferenceLeverFeeder";
 pub(crate) const PUSH_PULL_FEEDER: &str =
     "org.openpnp.machine.reference.feeder.ReferencePushPullFeeder";
+
+/// Check that a feeder location has explicit X, Y and Z attributes.
+///
+/// Java's move-before-feed checks presence separately from the parsed pose so
+/// that omitted axes are not silently treated as zero.
+pub(crate) fn require_location_axes(node: Element<'_, '_>, message: &str) -> Result<()> {
+    let location = xml::child(node, "location").with_context(|| message.to_owned())?;
+    for axis in ["x", "y", "z"] {
+        xml::required(location, axis)?;
+    }
+    Ok(())
+}
+
+/// Result of validating a feeder for live job planning.
+#[cfg(feature = "controller")]
+#[derive(Debug)]
+pub(crate) struct LiveFeeder {
+    pub pockets: Option<(u64, u64)>,
+    pub requires_vision: bool,
+}
+
+/// Validate and parse one active feeder from `machine.xml` for a live job.
+///
+/// Java's `ReferencePnpJobProcessor` rejects feeders that cannot expose a
+/// fixed pick location, mutable feed state or an unsupported live behavior.
+/// This keeps those checks next to the saved feeder model.
+#[cfg(feature = "controller")]
+pub(crate) fn parse_live_feeder(
+    node: Element<'_, '_>,
+    id: &str,
+    camera_available: bool,
+) -> Result<LiveFeeder> {
+    let class = node.attribute("class");
+    let mode = node.attribute("feed-options").unwrap_or("Normal");
+    ensure!(
+        mode == "Normal"
+            || (matches!(mode, "Disable" | "SkipNext")
+                && matches!(class, Some(AUTO_FEEDER | SLOT_AUTO_FEEDER))),
+        "feeder {id} needs unsupported mutable feed state"
+    );
+    let location = xml::child(node, "location")
+        .with_context(|| format!("feeder {id} has no fixed pick location"))?;
+    for axis in ["x", "y", "z"] {
+        xml::required(location, axis)?;
+    }
+    ensure!(
+        matches!(
+            class,
+            Some(AUTO_FEEDER | SLOT_AUTO_FEEDER | SLOT_SCHULTZ_FEEDER | SCHULTZ_FEEDER)
+                | Some(TUBE_FEEDER)
+                | Some(TRAY_FEEDER)
+                | Some(ROTATED_TRAY_FEEDER)
+                | Some(STRIP_FEEDER)
+        ),
+        "feeder {id} requires unsupported live feeder behavior"
+    );
+    let definition = Feeder::parse(node, id)?;
+    let pockets = definition.live_pockets_with_vision(camera_available)?;
+    let requires_vision = definition.requires_live_vision();
+    Ok(LiveFeeder {
+        pockets,
+        requires_vision,
+    })
+}
 
 pub(crate) fn slot_assignment<'a, 'input>(
     machine: Element<'a, 'input>,
@@ -4687,6 +4757,58 @@ mod tests {
             conflict
                 .to_string()
                 .contains("conflicting standard-eia-481")
+        );
+    }
+
+    #[test]
+    fn live_feeder_model_validates_mutable_state_location_and_behavior() {
+        let live = |source: &str| {
+            let doc = Document::parse(source).unwrap();
+            parse_live_feeder(doc.root_element(), "F", true)
+        };
+        let auto = r#"<feeder class="org.openpnp.machine.reference.feeder.ReferenceAutoFeeder" id="F" actuator-name="A" actuator-value="1"><location units="Millimeters" x="30" y="35" z="-3"/></feeder>"#;
+        let result = live(auto).unwrap();
+        assert_eq!(result.pockets, None);
+        assert!(!result.requires_vision);
+
+        let disabled = auto.replace("actuator-name", r#"feed-options="Disable" actuator-name"#);
+        assert_eq!(live(&disabled).unwrap().pockets, None);
+        let tube = r#"<feeder class="org.openpnp.machine.reference.feeder.ReferenceTubeFeeder" id="F" feed-options="Disable"><location units="Millimeters" x="30" y="35" z="-3"/></feeder>"#;
+        assert!(
+            format!("{:#}", live(tube).unwrap_err())
+                .contains("needs unsupported mutable feed state")
+        );
+
+        let no_location =
+            r#"<feeder class="org.openpnp.machine.reference.feeder.ReferenceTubeFeeder" id="F"/>"#;
+        assert!(
+            format!("{:#}", live(no_location).unwrap_err())
+                .contains("feeder F has no fixed pick location")
+        );
+        let no_z = r#"<feeder class="org.openpnp.machine.reference.feeder.ReferenceTubeFeeder" id="F"><location units="Millimeters" x="30" y="35"/></feeder>"#;
+        assert!(format!("{:#}", live(no_z).unwrap_err()).contains("<location> requires z"));
+        let unsupported = r#"<feeder class="org.openpnp.machine.reference.feeder.ReferenceDragFeeder" id="F"><location units="Millimeters" x="30" y="35" z="-3"/></feeder>"#;
+        assert!(
+            format!("{:#}", live(unsupported).unwrap_err())
+                .contains("feeder F requires unsupported live feeder behavior")
+        );
+    }
+
+    #[test]
+    fn move_before_feed_requires_explicit_location_axes_from_the_model() {
+        let doc =
+            Document::parse(r#"<feeder><location units="Millimeters" x="1" y="2"/></feeder>"#)
+                .unwrap();
+        let error = require_location_axes(doc.root_element(), "move-before-feed needs a location")
+            .unwrap_err();
+        assert!(error.to_string().contains("<location> requires z"));
+        let doc = Document::parse(r#"<feeder/>"#).unwrap();
+        let error = require_location_axes(doc.root_element(), "move-before-feed needs a location")
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("move-before-feed needs a location")
         );
     }
 

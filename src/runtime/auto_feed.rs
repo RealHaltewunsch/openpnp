@@ -76,11 +76,7 @@ impl Feeder {
         let move_before_feed_configured = auto.as_ref().is_some_and(|auto| auto.move_before_feed);
         // SchultzFeeder always approaches its saved pick location at Safe Z.
         let move_before_feed = if schultz || move_before_feed_configured {
-            let location_node =
-                xml::child(node, "location").context("move-before-feed needs a location")?;
-            for axis in ["x", "y", "z"] {
-                xml::required(location_node, axis)?;
-            }
+            crate::feeder::require_location_axes(node, "move-before-feed needs a location")?;
             let location = auto
                 .as_ref()
                 .and_then(|auto| auto.location)

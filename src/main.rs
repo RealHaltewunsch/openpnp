@@ -185,6 +185,15 @@ enum Command {
         /// Proteus PKP files include a stock-code column before Layer.
         #[arg(long)]
         stock_codes: bool,
+        /// Eagle package IDs include the library name.
+        #[arg(long)]
+        library_prefix: bool,
+        /// Import only top-side Eagle elements.
+        #[arg(long, conflicts_with = "bottom_only")]
+        top_only: bool,
+        /// Import only bottom-side Eagle elements.
+        #[arg(long, conflicts_with = "top_only")]
+        bottom_only: bool,
         /// Use the component value as the part ID.
         #[arg(long)]
         value_only: bool,
@@ -615,6 +624,8 @@ enum ImportFormat {
     AltiumCsv,
     DipTraceCsv,
     ProteusPkp,
+    ReferenceCsv,
+    EagleBoard,
 }
 
 #[derive(Args)]
@@ -959,6 +970,9 @@ fn main() -> Result<()> {
             inches,
             unmirrored_bottom_x,
             stock_codes,
+            library_prefix,
+            top_only,
+            bottom_only,
             value_only,
         } => {
             ensure!(
@@ -974,6 +988,14 @@ fn main() -> Result<()> {
                 !stock_codes || format == ImportFormat::ProteusPkp,
                 "--stock-codes applies to Proteus PKP"
             );
+            ensure!(
+                !library_prefix || format == ImportFormat::EagleBoard,
+                "--library-prefix applies to Eagle board imports"
+            );
+            ensure!(
+                !(top_only || bottom_only) || format == ImportFormat::EagleBoard,
+                "--top-only and --bottom-only apply to Eagle board imports"
+            );
             let reader = BufReader::new(
                 File::open(&input).with_context(|| format!("opening {}", input.display()))?,
             );
@@ -988,6 +1010,17 @@ fn main() -> Result<()> {
                 ImportFormat::AltiumCsv => import::altium_csv(reader),
                 ImportFormat::DipTraceCsv => import::diptrace_csv(reader),
                 ImportFormat::ProteusPkp => import::proteus_pkp(reader, stock_codes),
+                ImportFormat::ReferenceCsv => import::reference_csv(reader),
+                ImportFormat::EagleBoard => {
+                    let side = if top_only {
+                        Some(Side::Top)
+                    } else if bottom_only {
+                        Some(Side::Bottom)
+                    } else {
+                        None
+                    };
+                    import::eagle_board(reader, library_prefix, side)
+                }
             }
             .with_context(|| format!("importing {}", input.display()))?;
             let part_ids = if value_only {
