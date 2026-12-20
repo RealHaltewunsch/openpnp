@@ -1,6 +1,7 @@
 //! Client for OpenPnP's local versioned vision service.
 
 pub mod pipeline;
+pub mod pipeline_exec;
 
 use std::{io::Read, time::Duration};
 

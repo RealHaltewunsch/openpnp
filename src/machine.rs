@@ -12,7 +12,8 @@ use crate::xml::{self, Element};
 
 pub use crate::feeder::{DragAxis, DragFeedPreview, DragFeedStep, preview_drag_feeder};
 pub use crate::model::{
-    NozzleRotationMode, NozzleTip, Package, Part, ReferenceCamera, ReferenceHead, ReferenceNozzle,
+    NozzleRotationMode, NozzleTip, Package, Part, ReferenceActuator, ReferenceCamera,
+    ReferenceHead, ReferenceNozzle,
 };
 
 const STARTER_FILES: [(&str, &[u8]); 3] = [
@@ -87,6 +88,7 @@ pub struct MachineConfiguration {
     pub(crate) reference_nozzles: HashMap<String, ReferenceNozzle>,
     pub(crate) reference_cameras: HashMap<String, ReferenceCamera>,
     pub(crate) reference_heads: HashMap<String, ReferenceHead>,
+    pub(crate) reference_actuators: HashMap<String, ReferenceActuator>,
     pub(crate) nozzle_tips: HashMap<String, NozzleTip>,
     pub(crate) structure: MachineStructure,
 }
@@ -216,6 +218,14 @@ impl MachineConfiguration {
         self.reference_heads.get(id)
     }
 
+    pub fn reference_actuators(&self) -> &HashMap<String, ReferenceActuator> {
+        &self.reference_actuators
+    }
+
+    pub fn reference_actuator(&self, id: &str) -> Option<&ReferenceActuator> {
+        self.reference_actuators.get(id)
+    }
+
     pub fn nozzle_tips(&self) -> &HashMap<String, NozzleTip> {
         &self.nozzle_tips
     }
@@ -290,6 +300,7 @@ impl MachineConfiguration {
             let (nozzles, reference_nozzles) = load_nozzles(machine, &nozzle_tips)?;
             let reference_cameras = load_reference_cameras(machine)?;
             let reference_heads = load_reference_heads(machine)?;
+            let reference_actuators = load_reference_actuators(machine)?;
             Ok(Self {
                 parts,
                 packages,
@@ -299,6 +310,7 @@ impl MachineConfiguration {
                 reference_nozzles,
                 reference_cameras,
                 reference_heads,
+                reference_actuators,
                 nozzle_tips,
                 structure: parse_machine_structure(machine),
             })
@@ -384,6 +396,42 @@ fn load_reference_heads(machine: Element<'_, '_>) -> Result<HashMap<String, Refe
         heads.insert(id, parsed);
     }
     Ok(heads)
+}
+
+fn load_reference_actuators(
+    machine: Element<'_, '_>,
+) -> Result<HashMap<String, ReferenceActuator>> {
+    let mut actuators = HashMap::new();
+    for actuator in xml::elements(machine, "actuators") {
+        let id = xml::required(actuator, "id")?.trim().to_owned();
+        ensure!(!id.is_empty(), "actuator requires an ID");
+        ensure!(
+            !actuators.contains_key(&id),
+            "ambiguous actuator ID {id:?}: duplicate actuator ID"
+        );
+        let parsed = ReferenceActuator::parse_with_head(actuator, None)
+            .with_context(|| format!("actuator {id}"))?;
+        actuators.insert(id, parsed);
+    }
+    for head in xml::elements(machine, "heads") {
+        let head_id = head
+            .attribute("id")
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned);
+        for actuator in xml::elements(head, "actuators") {
+            let id = xml::required(actuator, "id")?.trim().to_owned();
+            ensure!(!id.is_empty(), "actuator requires an ID");
+            ensure!(
+                !actuators.contains_key(&id),
+                "ambiguous actuator ID {id:?}: duplicate actuator ID"
+            );
+            let parsed = ReferenceActuator::parse_with_head(actuator, head_id.clone())
+                .with_context(|| format!("actuator {id}"))?;
+            actuators.insert(id, parsed);
+        }
+    }
+    Ok(actuators)
 }
 
 fn load_nozzle_tips(machine: Element<'_, '_>) -> Result<HashMap<String, NozzleTip>> {

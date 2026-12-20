@@ -1043,6 +1043,556 @@ impl BlindsFeeder {
     }
 }
 
+const LOOSE_PART_DEFAULT_PIPELINE: &str = include_str!(
+    "main/resources/org/openpnp/machine/reference/feeder/ReferenceLoosePartFeeder-DefaultPipeline.xml"
+);
+const ADVANCED_LOOSE_PART_DEFAULT_PIPELINE: &str = include_str!(
+    "main/resources/org/openpnp/machine/reference/feeder/AdvancedLoosePartFeeder-DefaultPipeline.xml"
+);
+const ADVANCED_LOOSE_PART_DEFAULT_TRAINING_PIPELINE: &str = include_str!(
+    "main/resources/org/openpnp/machine/reference/feeder/AdvancedLoosePartFeeder-DefaultTrainingPipeline.xml"
+);
+const HEAP_DEFAULT_PART_PIPELINE: &str = include_str!(
+    "main/resources/org/openpnp/machine/reference/feeder/HeapFeeder-Part-GREEN-Pipeline.xml"
+);
+const HEAP_DEFAULT_TRAINING_PIPELINE: &str = include_str!(
+    "main/resources/org/openpnp/machine/reference/feeder/HeapFeeder-Training-GREEN-Pipeline.xml"
+);
+
+/// Saved `ReferenceLoosePartFeeder` configuration.
+///
+/// The Java feeder detects parts from a camera pipeline during feed and falls
+/// back to the saved location for the initial pick. `pipeline` always holds a
+/// parsed pipeline: a saved one when present, otherwise the Java default
+/// pipeline resource.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LoosePartFeeder {
+    pub location: Option<Pose>,
+    pub pipeline: CvPipeline,
+    pub feed_options: FeedOptions,
+    pub retries: FeederRetries,
+}
+
+impl LoosePartFeeder {
+    pub fn from_xml(source: &str) -> Result<Self> {
+        xml::parse_source(
+            Path::new("loose-part-feeder.xml"),
+            source,
+            "feeder",
+            |node| {
+                let class = node
+                    .attribute("class")
+                    .and_then(|class| class.rsplit('.').next());
+                ensure!(
+                    matches!(class, None | Some("ReferenceLoosePartFeeder")),
+                    "expected a ReferenceLoosePartFeeder"
+                );
+                Self::parse(node, node.attribute("id").unwrap_or("loose-part"))
+            },
+        )
+    }
+
+    pub(crate) fn parse(node: Element<'_, '_>, id: &str) -> Result<Self> {
+        let kind = "ReferenceLoosePartFeeder";
+        let location = optional_vision_feeder_location(node, id, kind, &["location"])?;
+        let pipeline =
+            vision_feeder_pipeline(node, id, kind, &["pipeline"], LOOSE_PART_DEFAULT_PIPELINE)?;
+        Ok(Self {
+            location,
+            pipeline,
+            feed_options: FeedOptions::parse(node.attribute("feed-options").unwrap_or("Normal"))?,
+            retries: FeederRetries::parse(node, id)?,
+        })
+    }
+
+    /// Initial pick location before a vision feed has found a part.
+    pub fn pick_location(&self) -> Option<Pose> {
+        self.location
+    }
+
+    pub fn supports_feed_options(&self) -> bool {
+        false
+    }
+
+    /// Java `isPartHeightAbovePickLocation`: loose parts sit above the saved Z.
+    pub fn part_height_above_pick_location(&self) -> bool {
+        true
+    }
+
+    /// Java `canTakeBackPart` depends on runtime pick state: only after a
+    /// vision feed found a part location can a part be returned.
+    pub fn can_take_back_part(&self, has_vision_pick_location: bool) -> bool {
+        has_vision_pick_location
+    }
+}
+
+/// Saved `AdvancedLoosePartFeeder` configuration.
+///
+/// Extends the loose-part feeder with a training pipeline and repeated vision
+/// centering passes. No pipeline execution is done by this model.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AdvancedLoosePartFeeder {
+    pub location: Option<Pose>,
+    pub pipeline: CvPipeline,
+    pub training_pipeline: CvPipeline,
+    pub feed_options: FeedOptions,
+    pub retries: FeederRetries,
+}
+
+impl AdvancedLoosePartFeeder {
+    pub const MAX_FEED_PASSES: usize = 3;
+
+    pub fn from_xml(source: &str) -> Result<Self> {
+        xml::parse_source(
+            Path::new("advanced-loose-part-feeder.xml"),
+            source,
+            "feeder",
+            |node| {
+                let class = node
+                    .attribute("class")
+                    .and_then(|class| class.rsplit('.').next());
+                ensure!(
+                    matches!(class, None | Some("AdvancedLoosePartFeeder")),
+                    "expected an AdvancedLoosePartFeeder"
+                );
+                Self::parse(node, node.attribute("id").unwrap_or("advanced-loose-part"))
+            },
+        )
+    }
+
+    pub(crate) fn parse(node: Element<'_, '_>, id: &str) -> Result<Self> {
+        let kind = "AdvancedLoosePartFeeder";
+        let location = optional_vision_feeder_location(node, id, kind, &["location"])?;
+        let pipeline = vision_feeder_pipeline(
+            node,
+            id,
+            kind,
+            &["pipeline"],
+            ADVANCED_LOOSE_PART_DEFAULT_PIPELINE,
+        )?;
+        let training_pipeline = vision_feeder_pipeline(
+            node,
+            id,
+            kind,
+            &["training-pipeline", "trainingPipeline"],
+            ADVANCED_LOOSE_PART_DEFAULT_TRAINING_PIPELINE,
+        )?;
+        Ok(Self {
+            location,
+            pipeline,
+            training_pipeline,
+            feed_options: FeedOptions::parse(node.attribute("feed-options").unwrap_or("Normal"))?,
+            retries: FeederRetries::parse(node, id)?,
+        })
+    }
+
+    pub fn pick_location(&self) -> Option<Pose> {
+        self.location
+    }
+
+    pub fn supports_feed_options(&self) -> bool {
+        false
+    }
+
+    pub fn part_height_above_pick_location(&self) -> bool {
+        true
+    }
+
+    pub fn can_take_back_part(&self, has_vision_pick_location: bool) -> bool {
+        has_vision_pick_location
+    }
+
+    /// Java `checkIfInInitialView`: reject a vision result that moved more than
+    /// half a camera field of view away from the saved feeder location.
+    pub fn check_if_in_initial_view(
+        &self,
+        test_location: Pose,
+        units_per_pixel_x_mm: f64,
+        units_per_pixel_y_mm: f64,
+        camera_width: u32,
+        camera_height: u32,
+    ) -> Result<Option<Pose>> {
+        let location = self
+            .location
+            .context("AdvancedLoosePartFeeder requires location")?;
+        ensure!(
+            [
+                test_location.x_mm,
+                test_location.y_mm,
+                test_location.z_mm,
+                test_location.rotation_deg,
+                units_per_pixel_x_mm,
+                units_per_pixel_y_mm,
+            ]
+            .into_iter()
+            .all(f64::is_finite),
+            "AdvancedLoosePartFeeder initial-view inputs must be finite"
+        );
+        ensure!(
+            units_per_pixel_x_mm > 0.0
+                && units_per_pixel_y_mm > 0.0
+                && camera_width > 0
+                && camera_height > 0,
+            "AdvancedLoosePartFeeder requires positive camera geometry"
+        );
+        let dx = (location.x_mm - test_location.x_mm).abs();
+        let dy = (location.y_mm - test_location.y_mm).abs();
+        if dx > units_per_pixel_x_mm * f64::from(camera_width) / 2.0
+            || dy > units_per_pixel_y_mm * f64::from(camera_height) / 2.0
+        {
+            Ok(None)
+        } else {
+            Ok(Some(test_location))
+        }
+    }
+}
+
+/// Saved `ReferenceHeapFeeder` configuration.
+///
+/// A heap feeder stores its drop-box association, scoop/waypoint geometry,
+/// retry limits and vision pipelines. Sorting, flipping and drop-box handling
+/// remain runtime behavior and are not executed offline.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HeapFeeder {
+    pub location: Option<Pose>,
+    pub drop_box_id: Option<String>,
+    pub box_depth_mm: f64,
+    pub last_feed_depth_mm: f64,
+    pub way1: Pose,
+    pub way2: Pose,
+    pub way3: Pose,
+    pub throw_away_drop_box_content_after_failed_feeds: i32,
+    pub required_vacuum_difference: i32,
+    pub feeder_pipeline: CvPipeline,
+    pub training_pipeline: CvPipeline,
+    pub poke_for_parts: bool,
+    pub feed_options: FeedOptions,
+    pub retries: FeederRetries,
+}
+
+impl HeapFeeder {
+    pub fn from_xml(source: &str) -> Result<Self> {
+        xml::parse_source(Path::new("heap-feeder.xml"), source, "feeder", |node| {
+            let class = node
+                .attribute("class")
+                .and_then(|class| class.rsplit('.').next());
+            ensure!(
+                matches!(class, None | Some("ReferenceHeapFeeder")),
+                "expected a ReferenceHeapFeeder"
+            );
+            Self::parse(node, node.attribute("id").unwrap_or("heap"))
+        })
+    }
+
+    pub(crate) fn parse(node: Element<'_, '_>, id: &str) -> Result<Self> {
+        let kind = "ReferenceHeapFeeder";
+        let location = optional_vision_feeder_location(node, id, kind, &["location"])?;
+        let way1 = optional_vision_feeder_location(node, id, kind, &["way1"])?.unwrap_or_default();
+        let way2 = optional_vision_feeder_location(node, id, kind, &["way2"])?.unwrap_or_default();
+        let way3 = optional_vision_feeder_location(node, id, kind, &["way3"])?.unwrap_or_default();
+        let drop_box_id = vision_feeder_optional_string(node, &["drop-box-id", "dropBoxId"]);
+        let box_depth_mm = alias_number_attr(
+            node,
+            &["box-depth", "boxDepth"],
+            -25.0,
+            id,
+            kind,
+            "box-depth",
+        )?;
+        let last_feed_depth_mm = alias_number_attr(
+            node,
+            &["last-feed-depth", "lastFeedDepth"],
+            0.0,
+            id,
+            kind,
+            "last-feed-depth",
+        )?;
+        let throw_away_drop_box_content_after_failed_feeds = alias_int_attr(
+            node,
+            &[
+                "throw-away-drop-box-content-after-failed-feeds",
+                "throwAwayDropBoxContentAfterFailedFeeds",
+            ],
+            9,
+            kind,
+            "throw-away-drop-box-content-after-failed-feeds",
+        )?;
+        ensure!(
+            throw_away_drop_box_content_after_failed_feeds >= 0,
+            "{kind} {id} throw-away-drop-box-content-after-failed-feeds must not be negative"
+        );
+        let required_vacuum_difference = alias_int_attr(
+            node,
+            &["required-vacuum-difference", "requiredVacuumDifference"],
+            150,
+            kind,
+            "required-vacuum-difference",
+        )?;
+        ensure!(
+            required_vacuum_difference >= 0,
+            "{kind} {id} required-vacuum-difference must not be negative"
+        );
+        let feeder_pipeline = vision_feeder_pipeline(
+            node,
+            id,
+            kind,
+            &["feeder-pipeline", "feederPipeline"],
+            HEAP_DEFAULT_PART_PIPELINE,
+        )?;
+        let training_pipeline = vision_feeder_pipeline(
+            node,
+            id,
+            kind,
+            &["training-pipeline", "trainingPipeline"],
+            HEAP_DEFAULT_TRAINING_PIPELINE,
+        )?;
+        let poke_for_parts = vision_feeder_bool_element(
+            node,
+            &["poke-for-parts", "pokeForParts"],
+            &["poke-for-parts"],
+            false,
+            kind,
+            id,
+        )?;
+        Ok(Self {
+            location,
+            drop_box_id,
+            box_depth_mm,
+            last_feed_depth_mm,
+            way1,
+            way2,
+            way3,
+            throw_away_drop_box_content_after_failed_feeds,
+            required_vacuum_difference,
+            feeder_pipeline,
+            training_pipeline,
+            poke_for_parts,
+            feed_options: FeedOptions::parse(node.attribute("feed-options").unwrap_or("Normal"))?,
+            retries: FeederRetries::parse(node, id)?,
+        })
+    }
+
+    pub fn pick_location(&self) -> Option<Pose> {
+        self.location
+    }
+
+    pub fn supports_feed_options(&self) -> bool {
+        false
+    }
+
+    /// Java `canTakeBackPart`: a heap can always accept a returned part.
+    pub fn can_take_back_part(&self) -> bool {
+        true
+    }
+}
+
+/// Saved `PhotonFeeder` configuration.
+///
+/// The runtime slot address and bus state are not saved in the feeder entry.
+/// The saved offset is applied to the runtime slot location by
+/// [`Self::pick_location_from_slot`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct PhotonFeeder {
+    pub location: Option<Pose>,
+    pub hardware_id: Option<String>,
+    pub part_pitch: i32,
+    pub offset: Option<Pose>,
+    pub move_while_feeding: bool,
+    pub feed_options: FeedOptions,
+    pub retries: FeederRetries,
+}
+
+impl PhotonFeeder {
+    pub fn from_xml(source: &str) -> Result<Self> {
+        xml::parse_source(Path::new("photon-feeder.xml"), source, "feeder", |node| {
+            let class = node
+                .attribute("class")
+                .and_then(|class| class.rsplit('.').next());
+            ensure!(
+                matches!(class, None | Some("PhotonFeeder")),
+                "expected a PhotonFeeder"
+            );
+            Self::parse(node, node.attribute("id").unwrap_or("photon"))
+        })
+    }
+
+    pub(crate) fn parse(node: Element<'_, '_>, id: &str) -> Result<Self> {
+        let kind = "PhotonFeeder";
+        let location = optional_vision_feeder_location(node, id, kind, &["location"])?;
+        let offset = optional_vision_feeder_location(node, id, kind, &["offset"])?;
+        let hardware_id = vision_feeder_optional_string(node, &["hardware-id", "hardwareId"]);
+        let part_pitch = alias_int_attr(node, &["part-pitch", "partPitch"], 4, kind, "part-pitch")?;
+        ensure!(part_pitch > 0, "{kind} {id} part-pitch must be positive");
+        let move_while_feeding = vision_feeder_bool_element(
+            node,
+            &["move-while-feeding", "moveWhileFeeding"],
+            &["move-while-feeding", "moveWhileFeeding"],
+            true,
+            kind,
+            id,
+        )?;
+        Ok(Self {
+            location,
+            hardware_id,
+            part_pitch,
+            offset,
+            move_while_feeding,
+            feed_options: FeedOptions::parse(node.attribute("feed-options").unwrap_or("Normal"))?,
+            retries: FeederRetries::parse(node, id)?,
+        })
+    }
+
+    pub fn supports_feed_options(&self) -> bool {
+        false
+    }
+
+    /// Java `getPickLocation`: apply the saved feeder offset to the runtime slot
+    /// location with rotation. Offline simulation falls back to the saved
+    /// location/offset because the slot table is runtime state.
+    pub fn pick_location_from_slot(&self, slot_location: Pose) -> Result<Pose> {
+        let offset = self
+            .offset
+            .context("PhotonFeeder has no saved location offset")?;
+        ensure!(
+            [
+                slot_location.x_mm,
+                slot_location.y_mm,
+                slot_location.z_mm,
+                slot_location.rotation_deg,
+            ]
+            .into_iter()
+            .all(f64::is_finite),
+            "PhotonFeeder slot location must be finite"
+        );
+        let base = crate::model::Location::from_pose(slot_location);
+        let offset = crate::model::Location::from_pose(offset);
+        offset.offset_with_rotation_from(base)?.to_pose()
+    }
+}
+
+fn optional_vision_feeder_location(
+    node: Element<'_, '_>,
+    id: &str,
+    kind: &str,
+    names: &[&str],
+) -> Result<Option<Pose>> {
+    let Some(name) = names
+        .iter()
+        .find(|name| xml::child(node, name).is_some())
+        .copied()
+    else {
+        return Ok(None);
+    };
+    let pose = xml::location(node, name).with_context(|| format!("{kind} {id} {name}"))?;
+    ensure!(
+        [pose.x_mm, pose.y_mm, pose.z_mm, pose.rotation_deg,]
+            .into_iter()
+            .all(f64::is_finite),
+        "{kind} {id} {name} must be finite"
+    );
+    Ok(Some(pose))
+}
+
+fn vision_feeder_pipeline(
+    node: Element<'_, '_>,
+    id: &str,
+    kind: &str,
+    names: &[&str],
+    default: &str,
+) -> Result<CvPipeline> {
+    if let Some(child) = names.iter().find_map(|name| xml::child(node, name)) {
+        // SimpleXML names the pipeline element after the Java field
+        // (`pipeline`, `trainingPipeline`, `feederPipeline`, ...). Re-root the
+        // same element slice as `<cv-pipeline>` so attributes and nested
+        // stages are preserved while using the canonical parser.
+        let source = child.document().input_text();
+        let raw = &source[child.range()];
+        let name_end = raw[1..]
+            .find(|character: char| {
+                character.is_whitespace() || character == '>' || character == '/'
+            })
+            .map_or(raw.len(), |offset| offset + 1);
+        let open_end = raw
+            .find('>')
+            .with_context(|| format!("{kind} {id} {} has no closing bracket", names[0]))?;
+        let self_closing = open_end > 1 && raw.as_bytes()[open_end - 1] == b'/';
+        let attributes = &raw[name_end..open_end - usize::from(self_closing)];
+        let rewritten = if self_closing {
+            format!("<cv-pipeline{attributes}/>")
+        } else {
+            let close_start = raw
+                .rfind("</")
+                .with_context(|| format!("{kind} {id} {} has no closing tag", names[0]))?;
+            format!(
+                "<cv-pipeline{attributes}>{}</cv-pipeline>",
+                &raw[open_end + 1..close_start]
+            )
+        };
+        CvPipeline::from_xml_str(&rewritten).with_context(|| format!("{kind} {id} {}", names[0]))
+    } else {
+        CvPipeline::from_xml_str(default).with_context(|| format!("{kind} {id} default pipeline"))
+    }
+}
+
+fn vision_feeder_optional_string(node: Element<'_, '_>, names: &[&str]) -> Option<String> {
+    names.iter().find_map(|name| {
+        node.attribute(*name)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+    })
+}
+
+fn alias_number_attr(
+    node: Element<'_, '_>,
+    names: &[&str],
+    fallback: f64,
+    id: &str,
+    kind: &str,
+    label: &str,
+) -> Result<f64> {
+    let Some(name) = names.iter().find(|name| node.attribute(**name).is_some()) else {
+        return Ok(fallback);
+    };
+    let value =
+        xml::number_attr(node, name, fallback).with_context(|| format!("{kind} {id} {label}"))?;
+    ensure!(value.is_finite(), "{kind} {id} {label} must be finite");
+    Ok(value)
+}
+
+fn alias_int_attr(
+    node: Element<'_, '_>,
+    names: &[&str],
+    fallback: i32,
+    kind: &str,
+    label: &str,
+) -> Result<i32> {
+    let Some(raw) = names.iter().find_map(|name| node.attribute(*name)) else {
+        return Ok(fallback);
+    };
+    raw.trim()
+        .parse::<i32>()
+        .with_context(|| format!("{kind} invalid {label} {raw:?}"))
+}
+
+fn vision_feeder_bool_element(
+    node: Element<'_, '_>,
+    names: &[&str],
+    attr_names: &[&str],
+    fallback: bool,
+    kind: &str,
+    id: &str,
+) -> Result<bool> {
+    if let Some(child) = names.iter().find_map(|name| xml::child(node, name)) {
+        let text = child.text().map(str::trim).unwrap_or("");
+        return xml::boolean(text).with_context(|| format!("{kind} {id} {}", names[0]));
+    }
+    if let Some(raw) = attr_names.iter().find_map(|name| node.attribute(*name)) {
+        return xml::boolean(raw).with_context(|| format!("{kind} {id} {}", attr_names[0]));
+    }
+    Ok(fallback)
+}
+
 /// Java `FeederVisionHelper.PipelineType` used by the push-pull feeder.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
 pub enum PushPullPipelineType {
@@ -1630,6 +2180,10 @@ enum Geometry {
     Auto(AutoFeeder),
     Schultz(Box<SchultzFeeder>),
     Blinds(Box<BlindsFeeder>),
+    LoosePart(Box<LoosePartFeeder>),
+    AdvancedLoosePart(Box<AdvancedLoosePartFeeder>),
+    Heap(Box<HeapFeeder>),
+    Photon(Box<PhotonFeeder>),
     PushPull(Box<PushPullFeeder>),
     Drag(Drag),
     Lever(Lever),
@@ -1729,6 +2283,26 @@ impl Feeder {
                 initial.count = blinds.feed_count;
                 initial.mode = blinds.feed_options;
                 Geometry::Blinds(Box::new(blinds))
+            }
+            Some("ReferenceLoosePartFeeder") => {
+                let loose = LoosePartFeeder::parse(node, id)?;
+                initial.mode = loose.feed_options;
+                Geometry::LoosePart(Box::new(loose))
+            }
+            Some("AdvancedLoosePartFeeder") => {
+                let loose = AdvancedLoosePartFeeder::parse(node, id)?;
+                initial.mode = loose.feed_options;
+                Geometry::AdvancedLoosePart(Box::new(loose))
+            }
+            Some("ReferenceHeapFeeder") => {
+                let heap = HeapFeeder::parse(node, id)?;
+                initial.mode = heap.feed_options;
+                Geometry::Heap(Box::new(heap))
+            }
+            Some("PhotonFeeder") => {
+                let photon = PhotonFeeder::parse(node, id)?;
+                initial.mode = photon.feed_options;
+                Geometry::Photon(Box::new(photon))
             }
             Some("ReferenceTrayFeeder" | "ReferenceRotatedTrayFeeder") => {
                 let rotated = class == Some("ReferenceRotatedTrayFeeder");
@@ -1871,6 +2445,44 @@ impl Feeder {
                 return Ok(Some(FeedSlot {
                     pocket: Some(pocket),
                     pick_pose: Some(pick_pose),
+                }));
+            }
+            Geometry::LoosePart(loose) => {
+                if cursor.mode == FeedOptions::SkipNext {
+                    cursor.mode = FeedOptions::Normal;
+                }
+                return Ok(Some(FeedSlot {
+                    pocket: None,
+                    pick_pose: loose.pick_location(),
+                }));
+            }
+            Geometry::AdvancedLoosePart(loose) => {
+                if cursor.mode == FeedOptions::SkipNext {
+                    cursor.mode = FeedOptions::Normal;
+                }
+                return Ok(Some(FeedSlot {
+                    pocket: None,
+                    pick_pose: loose.pick_location(),
+                }));
+            }
+            Geometry::Heap(heap) => {
+                if cursor.mode == FeedOptions::SkipNext {
+                    cursor.mode = FeedOptions::Normal;
+                }
+                return Ok(Some(FeedSlot {
+                    pocket: None,
+                    pick_pose: heap.pick_location(),
+                }));
+            }
+            Geometry::Photon(photon) => {
+                if cursor.mode == FeedOptions::SkipNext {
+                    cursor.mode = FeedOptions::Normal;
+                }
+                // The Photon slot table is runtime state; use the saved
+                // location, or the saved slot offset as an offline fallback.
+                return Ok(Some(FeedSlot {
+                    pocket: None,
+                    pick_pose: photon.location.or(photon.offset),
                 }));
             }
             Geometry::PushPull(push_pull) => {
@@ -2424,6 +3036,141 @@ pub struct BlindsFeederPreview {
     pub pick_rotation_in_tape: f64,
     pub vision_calibration_required: bool,
     pub pipeline_stages: usize,
+}
+
+/// Offline pick preview for vision-based loose-part and heap feeders. Vision
+/// execution is not run offline; only the saved initial pick location and
+/// pipeline shape are reported.
+#[derive(Clone, Debug, Serialize)]
+pub struct VisionFeederPreview {
+    pub feeder_id: String,
+    pub class_name: String,
+    pub pick_location: Option<Pose>,
+    pub feed_options: FeedOptions,
+    pub vision_required: bool,
+    pub pipeline_stages: usize,
+    pub training_pipeline_stages: Option<usize>,
+}
+
+/// Offline configuration preview for a `PhotonFeeder`. The runtime slot
+/// location is not available without a connected machine.
+#[derive(Clone, Debug, Serialize)]
+pub struct PhotonFeederPreview {
+    pub feeder_id: String,
+    pub hardware_id: Option<String>,
+    pub part_pitch: i32,
+    pub location: Option<Pose>,
+    pub offset: Option<Pose>,
+    pub move_while_feeding: bool,
+    pub feed_options: FeedOptions,
+}
+
+/// Preview one saved `ReferenceLoosePartFeeder`.
+pub fn preview_loose_part_feeder(
+    machine_xml: impl AsRef<Path>,
+    feeder_id: &str,
+) -> Result<VisionFeederPreview> {
+    let path = machine_xml.as_ref();
+    xml::read(path, "openpnp-machine", |root| {
+        let machine = xml::child(root, "machine").context("missing <machine> element")?;
+        let feeder = unique_feeder_node(
+            machine,
+            feeder_id,
+            "org.openpnp.machine.reference.feeder.ReferenceLoosePartFeeder",
+            "ReferenceLoosePartFeeder",
+        )?;
+        let loose = LoosePartFeeder::parse(feeder, feeder_id)?;
+        Ok(VisionFeederPreview {
+            feeder_id: feeder_id.to_owned(),
+            class_name: "ReferenceLoosePartFeeder".to_owned(),
+            pick_location: loose.pick_location(),
+            feed_options: loose.feed_options,
+            vision_required: true,
+            pipeline_stages: loose.pipeline.stages.len(),
+            training_pipeline_stages: None,
+        })
+    })
+}
+
+/// Preview one saved `AdvancedLoosePartFeeder`.
+pub fn preview_advanced_loose_part_feeder(
+    machine_xml: impl AsRef<Path>,
+    feeder_id: &str,
+) -> Result<VisionFeederPreview> {
+    let path = machine_xml.as_ref();
+    xml::read(path, "openpnp-machine", |root| {
+        let machine = xml::child(root, "machine").context("missing <machine> element")?;
+        let feeder = unique_feeder_node(
+            machine,
+            feeder_id,
+            "org.openpnp.machine.reference.feeder.AdvancedLoosePartFeeder",
+            "AdvancedLoosePartFeeder",
+        )?;
+        let loose = AdvancedLoosePartFeeder::parse(feeder, feeder_id)?;
+        Ok(VisionFeederPreview {
+            feeder_id: feeder_id.to_owned(),
+            class_name: "AdvancedLoosePartFeeder".to_owned(),
+            pick_location: loose.pick_location(),
+            feed_options: loose.feed_options,
+            vision_required: true,
+            pipeline_stages: loose.pipeline.stages.len(),
+            training_pipeline_stages: Some(loose.training_pipeline.stages.len()),
+        })
+    })
+}
+
+/// Preview one saved `ReferenceHeapFeeder`.
+pub fn preview_heap_feeder(
+    machine_xml: impl AsRef<Path>,
+    feeder_id: &str,
+) -> Result<VisionFeederPreview> {
+    let path = machine_xml.as_ref();
+    xml::read(path, "openpnp-machine", |root| {
+        let machine = xml::child(root, "machine").context("missing <machine> element")?;
+        let feeder = unique_feeder_node(
+            machine,
+            feeder_id,
+            "org.openpnp.machine.reference.feeder.ReferenceHeapFeeder",
+            "ReferenceHeapFeeder",
+        )?;
+        let heap = HeapFeeder::parse(feeder, feeder_id)?;
+        Ok(VisionFeederPreview {
+            feeder_id: feeder_id.to_owned(),
+            class_name: "ReferenceHeapFeeder".to_owned(),
+            pick_location: heap.pick_location(),
+            feed_options: heap.feed_options,
+            vision_required: true,
+            pipeline_stages: heap.feeder_pipeline.stages.len(),
+            training_pipeline_stages: Some(heap.training_pipeline.stages.len()),
+        })
+    })
+}
+
+/// Preview one saved `PhotonFeeder` configuration.
+pub fn preview_photon_feeder(
+    machine_xml: impl AsRef<Path>,
+    feeder_id: &str,
+) -> Result<PhotonFeederPreview> {
+    let path = machine_xml.as_ref();
+    xml::read(path, "openpnp-machine", |root| {
+        let machine = xml::child(root, "machine").context("missing <machine> element")?;
+        let feeder = unique_feeder_node(
+            machine,
+            feeder_id,
+            "org.openpnp.machine.photon.PhotonFeeder",
+            "PhotonFeeder",
+        )?;
+        let photon = PhotonFeeder::parse(feeder, feeder_id)?;
+        Ok(PhotonFeederPreview {
+            feeder_id: feeder_id.to_owned(),
+            hardware_id: photon.hardware_id.clone(),
+            part_pitch: photon.part_pitch,
+            location: photon.location,
+            offset: photon.offset,
+            move_while_feeding: photon.move_while_feeding,
+            feed_options: photon.feed_options,
+        })
+    })
 }
 
 /// Preview one saved `SchultzFeeder` or `SlotSchultzFeeder`. The slot pick

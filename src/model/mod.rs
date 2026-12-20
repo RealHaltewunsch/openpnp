@@ -6,6 +6,7 @@
 //! with millimeter values; [`Length`] keeps the unit of a value until a caller
 //! explicitly converts it, matching Java's `org.openpnp.model.Length`.
 
+mod actuator;
 mod area;
 mod board;
 mod camera;
@@ -25,6 +26,11 @@ mod rectangle;
 mod units;
 mod vision_settings;
 
+pub use actuator::{
+    ActuatorCoordination, ActuatorInterlockMonitor, ActuatorInterlockType, ActuatorProfile,
+    ActuatorProfileValue, ActuatorProfiles, ActuatorState, ActuatorValueType,
+    MachineStateActuation, ReferenceActuator,
+};
 pub use area::{Area, AreaUnit};
 pub use board::Board;
 pub use camera::{

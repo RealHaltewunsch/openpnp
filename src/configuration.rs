@@ -12,7 +12,8 @@ use anyhow::{Context, Result, ensure};
 
 use crate::machine::{MachineConfiguration, MachineStructure, Nozzle, Package, Part};
 use crate::model::{
-    Board, NozzleTip, Panel, ReferenceCamera, ReferenceHead, ReferenceNozzle, VisionSettings,
+    Board, NozzleTip, Panel, ReferenceActuator, ReferenceCamera, ReferenceHead, ReferenceNozzle,
+    VisionSettings,
 };
 use crate::xml;
 
@@ -153,6 +154,14 @@ impl Configuration {
 
     pub fn reference_head(&self, id: &str) -> Option<&ReferenceHead> {
         self.machine.reference_head(id)
+    }
+
+    pub fn reference_actuators(&self) -> &std::collections::HashMap<String, ReferenceActuator> {
+        self.machine.reference_actuators()
+    }
+
+    pub fn reference_actuator(&self, id: &str) -> Option<&ReferenceActuator> {
+        self.machine.reference_actuator(id)
     }
 
     pub fn nozzle_tips(&self) -> &std::collections::HashMap<String, NozzleTip> {
