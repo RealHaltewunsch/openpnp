@@ -6,7 +6,7 @@ Ziel ist ein vollständiger Windows-x64-Port von OpenPnP in Rust mit
 MSI-Auslieferung und **0 Java-Dateien im Branch**. Bestehende
 Maschinenkonfigurationen, Jobs, Bauteil- und Paketdaten müssen weiter
 funktionieren. Der Ausgangscommit hatte 795 Java-Dateien. Der aktuelle Stand
-hat 791 nach vier Löschungen ungenutzter Klassen.
+hat 774 nach 21 Löschungen ungenutzter Klassen.
 
 **Fokus:** Es geht um den allgemeinen OpenPnP-Port, nicht um Blade10, eine
 einzelne Leiterplatte oder eine bestimmte Maschine. Zuerst wird die Struktur
@@ -84,16 +84,14 @@ unter Windows ausführen. macOS und Linux liegen außerhalb dieses Port-Auftrags
 
 ### Java-Abbau nach Funktionsbereichen (Stand 20. Dezember 2026)
 
-`git ls-files '*.java' | wc -l` ergibt **791** Java-Dateien (722 unter
+`git ls-files '*.java' | wc -l` ergibt **774** Java-Dateien (707 unter
 `src/main/java`, 62 unter `src/test/java`, 6 Skript-Beispiele unter
 `src/test/resources/config/ScriptingTest`, 1
-`vision-service/scripts/nozzle/NozzleReplay.java`). Bisher wurde keine
-Java-Datei in diesem Portierungsschritt entfernt. Eine statische Namenssuche
-fand 76 Klassen ohne direkte Erwähnung außerhalb der eigenen Datei; das sind
-überwiegend JUnit-Testklassen und GUI-, Util- oder Pipeline-Klassen, die auch
-per Reflection, Bean-Konvention oder XML geladen werden können. Keine davon
-ist heute nachweislich sicher entfernbar. Alle sieben Erstkandidaten haben
-aktive Java-Aufrufer.
+`vision-service/scripts/nozzle/NozzleReplay.java`). Am 20. Dezember 2026
+wurden 17 nachweislich ungenutzte Klassen entfernt (siehe Arbeitspaket
+unten). Die übrigen Klassen ohne direkte Erwähnung sind überwiegend
+JUnit-Testklassen sowie Importer-, JAXB- oder Pipeline-Klassen, die per
+Reflection, Paket-Scan, JAXB oder XML-Klassenname geladen werden.
 
 Legacy-Klassennamen in gespeicherten XML-Dateien bleiben lesbar:
 `GcodeDriver`/`GcodeAsyncDriver` in `src/controller.rs:378`, `src/gcode.rs:55`,
@@ -798,6 +796,90 @@ Java-Dateien entfernt: 0; verbleibend: **791** (`git ls-files '*.java'`).
 - Nächster offener Schritt: Jobprozessor-Einstellungen in Planung/Ausführung
   anbinden, Pipeline-Ergebnisse in Vision-Abläufe einbinden und weitere
   Java-Aufrufer durch Rust ersetzen.
+
+**Arbeitspaket 20. Dezember 2026 (Modellanbindung in Laufzeitpfaden und Entfernung doppelter XML-Parser, Commit/Push nach Abschluss):**
+Java-Dateien entfernt: 0; verbleibend: **791** (`git ls-files '*.java'`).
+- `src/simulation.rs`, `src/runtime.rs`, `src/runtime/live.rs`,
+  `src/runtime/live_plan.rs`, `tests/job_processor_runtime.rs`: Jobplanung
+  nutzt `ReferencePnpJobProcessor` (`simulate_ordered` mit den allgemeinen
+  Job-Reihenfolgen Part, PartHeight, PartBoard, HeightPartBoard, BoardPart,
+  PickLocation, PickPlaceLocation und Unsorted; Tipp-Reihenfolgen behalten
+  die Rangfolge). `JobRun::new` und die Live-Planung nutzen die gespeicherte
+  Reihenfolge, die Offline-Vorschau behält die bisherige Rangfolge.
+  `fiducial_level` ordnet Fiduzialmarken nach Verschachtelungsebene.
+  Planner-Strategie, Retry-Grenzen, Feeder-Fault-Werte, Stepping,
+  Mehrdüsen-Optimierung und Vorrotation werden geladen und angeboten, haben
+  aber noch keine Laufzeitwirkung.
+- `src/runtime/live_plan.rs`, `src/runtime/live.rs`: Treiber-, Kopf-, Düsen-
+  und Achsdaten für die Live-Ausführung kommen aus `ReferenceDriver`,
+  `ReferenceHead`, `ReferenceNozzle` und `ReferenceAxis` statt aus doppelten
+  XML-Feldzugriffen. Rohes XML bleibt für Maschinenklasse, Feeder-Elemente
+  und Legacy-Erkennung der fehlenden `max-feed-rate`.
+- `src/model/camera.rs`, `src/camera.rs`, `src/camera_image.rs`,
+  `src/camera/homing.rs`, `src/capture/discovery.rs`,
+  `src/runtime/live_bottom_camera.rs`, `src/runtime/live_strip_camera.rs`,
+  `tests/camera_runtime_model.rs`: Kamera-Kalibrierung, Bildtransformation,
+  Homing, DirectShow-Profilzuordnung und Live-Kameras nutzen
+  `ReferenceCamera` einschließlich erweiterter Kalibrierungsvektoren,
+  Settle-Zeiten, Lichtdaten und gespeicherter Offsets. `strip_vision` blieb
+  unverändert, weil es Feeder-Felder liest.
+- `src/model/head.rs`, `src/model/actuator.rs`, `src/model/axis.rs`,
+  `src/runtime/actuator.rs`, `src/runtime/vacuum.rs`,
+  `src/runtime/live_vacuum.rs`, `src/runtime/tip_change.rs`,
+  `src/runtime/setup.rs`, `src/controller.rs`, `src/gcode.rs`,
+  `src/motion.rs`, `tests/head_actuator_axis_runtime.rs`: Kopf-, Aktor-,
+  Düsen- und Achsdaten in Vakuumprüfung, Düsenwechsel, Einrichtung,
+  Controller-Abfragen, G-code und Kinematik kommen aus den Modellen;
+  doppelte Feldparser wurden entfernt. `routes.rs` enthielt keinen XML-Parser.
+  Rohes XML bleibt für G-code-Verbindungs-/Befehlselemente in Teilpfaden des
+  Controllers und für die explizite Achslängen-Syntaxprüfung in `SetupHome`.
+  Die strukturelle Prüfung doppelter `vacuum-actuator-name`-Elemente bleibt,
+  weil `ReferenceNozzle` sie noch nicht validiert.
+- Prüfung: `cargo test --locked --all-features` (391 Tests), Clippy mit
+  `-D warnings`, `cargo fmt --all --check` und `git diff --check` bestanden.
+  Kein Java-Abbau. Commit `add2710` und Push auf `codex/rust-port`.
+
+**Arbeitspaket 20. Dezember 2026 (17 ungenutzte Java-Klassen entfernt und restliche XML-Duplikate bereinigt, Commit/Push nach Abschluss):**
+Java-Dateien entfernt: **17**; verbleibend: **774** (`git ls-files '*.java'`:
+707 unter `src/main/java`, 62 unter `src/test/java`, 6 Skript-Beispiele,
+1 Vision-Skript).
+- Entfernte Java-Klassen (jeweils repo-weit ohne Referenz, Test,
+  Reflection-, JAXB-, Importer- oder Pipeline-Ladepfad):
+  `gui/ScriptAction.java`, `gui/components/SeparatorComboBox.java`,
+  `gui/support/{AreaCellValue,BoundProperty,PartConverter,PropertyEdit,VolumeCellValue,VolumeConverter}.java`,
+  `gui/tablemodel/{HeadsTableModel,PadsTableModel}.java`,
+  `model/{GeometricArea,MassUnit}.java`,
+  `util/{CameraLatencyTest,CaptureTest,FiniteStateMachine,IconViewer}.java`,
+  `vision/pipeline/ui/StandaloneEditor.java`.
+- Bewusst behalten: Importer-Klassen (Laden per Paket-Scan),
+  `model/eagle/xml/ObjectFactory.java` (JAXB) und Pipeline-Stufen
+  (XML-Klassenname).
+- `src/model/driver.rs`, `src/controller.rs`, `src/runtime/live_plan.rs`,
+  `tests/runtime_model_cleanup.rs`: Treiberverbindung, Timeout, Einheiten,
+  Buchstabenvariablen, Befehlsvorlagen und Setup-Homing nutzen
+  `ReferenceDriver`/`DriverCommand`. Gespeicherte Anwesenheitsflags erhalten
+  die Legacy-Unterscheidung für fehlende `max-feed-rate` und optionale
+  Kommunikationsabschnitte; die Maschinenklassenprüfung nutzt
+  `MachineStructure`. Rohes XML bleibt für die Treiberelementsuche und
+  -bearbeitung in `gcode_driver` sowie die explizite Achslängen-Syntaxprüfung.
+- `src/feeder.rs`, `src/runtime/strip_vision.rs`: Das Strip-Modell trägt
+  Klasse, `vision-enabled`, Parallaxdurchmesser, Extrapolationsdistanz und
+  gespeicherte Referenzlochdaten; Strip-Vision liest diese Felder aus dem
+  Modell. Die Live-Planung liest Feeder-Elemente weiterhin roh, weil
+  feeder-spezifische Live-Prüfungen kein gemeinsames Modell nutzen.
+- Maven/Java-Compile war auf dem Windows-PC nicht verfügbar (`mvn` fehlt);
+  die Java-Prüfung erfolgte repo-weit per `git grep` auf Namen und
+  Reflection-Pfade.
+- Prüfung: `cargo test --locked --all-features` (inkl.
+  `job_processor_runtime`, `camera_runtime_model`,
+  `head_actuator_axis_runtime`, `runtime_model_cleanup`), Clippy mit
+  `-D warnings`, `cargo fmt --all --check` und `git diff --check` bestanden.
+  Commit `700adaf` und Push auf `codex/rust-port`.
+- Nächster offener Schritt: Java-Aufrufer vollständig ersetzter Bereiche
+  umstellen und weitere Java-Klassen nach jeweiligem Bereich entfernen;
+  verbleibende Laufzeit-XML-Pfade (Feeder-Live-Prüfungen, G-code-
+  Treiberelement-Bearbeitung) und nicht umgesetzte Jobprozessor-Einstellungen
+  schrittweise anbinden.
 
 ### Bisheriger Funktionsstand
 
