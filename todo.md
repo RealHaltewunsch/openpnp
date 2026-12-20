@@ -590,6 +590,34 @@ Java-Dateien entfernt: 0; verbleibend: **791** (`git ls-files '*.java'`).
   weitere Feeder-Typen modellieren, Vision-Stufenkatalog ausbauen und danach
   Java-Aufrufer schrittweise ersetzen.
 
+**Arbeitspaket 20. Dezember 2026 (ReferenceCamera-Modell, ReferencePushPullFeeder und Vision-Stufenkatalog, Commit/Push nach Abschluss):**
+Java-Dateien entfernt: 0; verbleibend: **791** (`git ls-files '*.java'`).
+- `src/model/camera.rs`, `src/model/mod.rs`, `src/machine.rs`,
+  `src/configuration.rs`, `tests/camera_model.rs`: `ReferenceCamera` als
+  Konfigurationsmodell mit Blickrichtung, Achsen, Head-Offsets, Units-per-Pixel,
+  Bildgeometrie, Lichtverhalten, Transformationen, Weißabgleich/Gamma,
+  Retry-/Fokus-/Settling-Einstellungen, Objektiv-/Kalibrierungsmetadaten und
+  Capture-Eigenschaften portiert. Maschinen- und Head-Kameras werden geladen
+  und auf doppelte oder fehlende IDs geprüft; `Configuration` bietet Zugriffe.
+- `src/feeder.rs`, `src/runtime/auto_feed.rs`, `tests/pushpull_feeder.rs`:
+  `ReferencePushPullFeeder` als Modell mit Pick-Geometrie, Teilungs- und
+  Zuführwerten, Precision-Statistik, Pipeline, OCR-Region und
+  Kalibrierungsauslöser portiert. Offline-Vorschau und Simulation berücksichtigen
+  Feedanzähler, `SkipNext` und `Disable`; die Live-Vorprüfung lehnt Push-Pull-
+  Zuführungen klar ab.
+- `src/vision/pipeline.rs`, `src/vision.rs`, `tests/pipeline_stages.rs`:
+  Katalog von 35 bekannten Java-Vision-Stufen mit Eigenschaftstypen,
+  Vorgabewerten, Enum-/Bereichsprüfung, Stufenreferenzen und tolerantem Umgang
+  mit unbekannten Klassen. Keine Stufe führt Bilder aus; der Ausführungsstatus
+  wird ausgewiesen.
+- Prüfung: `cargo test --locked --all-features`, Clippy mit `-D warnings`,
+  `cargo fmt --all --check` und `git diff --check` bestanden. Desktop nicht
+  visuell geprüft, Windows nicht erneut geprüft. Kein Java-Abbau. Commit
+  `0f4a6c38` und Push auf `codex/rust-port`.
+- Nächster offener Schritt: Head-Konfiguration, weitere Feeder-Modelle und
+  Desktop-Ansichten für Düsen/Kameras portieren; danach Java-Aufrufer schrittweise
+  durch die Rust-Modelle ersetzen.
+
 ### Bisheriger Funktionsstand
 
 | Bereich | Gewicht | Ausgangsstand | Aktuell | Geprüfter Stand und nächste Abnahme |
