@@ -712,6 +712,35 @@ Java-Dateien entfernt: 0; verbleibend: **791** (`git ls-files '*.java'`).
   G-code-Konfiguration einbinden, Desktop-Treiberansichten ergänzen und danach
   Java-Aufrufer schrittweise ersetzen.
 
+**Arbeitspaket 20. Dezember 2026 (ReferenceAxis, G-code-Modellanbindung und Desktop-Treiberansichten, Commit/Push nach Abschluss):**
+Java-Dateien entfernt: 0; verbleibend: **791** (`git ls-files '*.java'`).
+- `src/model/axis.rs`, `src/model/mod.rs`, `src/machine.rs`,
+  `src/configuration.rs`, `tests/axis_model.rs`: `ReferenceAxis` für
+  Controller-, Linear-Transform-, virtuelle, gemappte und Cam-Achsen mit
+  Typ, Treiber, Buchstabe, Auflösung, Einheiten, Grenzwerten, Beschleunigung,
+  Ruck, Soft-Limits, Homing/Backlash, Transformkoeffizienten und Legacy-
+  Migrationen portiert. Achsen werden in `MachineConfiguration` geladen,
+  auf doppelte/fehlende IDs geprüft und über `Configuration` angeboten.
+- `src/gcode.rs`, `tests/gcode_model.rs`: Die G-code-Konfiguration leitet
+  Einheiten, Buchstaben-/Pre-Move-Flags, Feedrate-Begrenzung, Kommentar-
+  behandlung und Kommandovorlagen aus `ReferenceDriver` ab. Legacy-Verhalten
+  für fehlende `max-feed-rate` und den Konflikt aus Buchstabenvariablen plus
+  Pre-Move bleibt erhalten.
+- `src/desktop/shell.rs`: Machine Setup zeigt Referenztreiber mit Klasse,
+  Kommunikations-/Serien-/TCP-/Simulationsdaten, Bewegungs-/Async-Werten,
+  Kommandoliste und Achsenbindungen; die Feeder-Zusammenfassung zeigt Klasse,
+  Feed-Optionen, Pick-Position und gespeicherte Aktor-/Retry-Details.
+- Bekannte Grenzen: Laufzeit-Kinematik und Controller nutzen weiterhin ihre
+  bestehende XML-Auswertung; Achsen-Treiber-/Input-Referenzen werden erfasst,
+  nicht auf Existenz geprüft. Desktop nicht visuell geprüft, Windows nicht
+  erneut geprüft.
+- Prüfung: `cargo test --locked --all-features`, Clippy mit `-D warnings`,
+  `cargo fmt --all --check` und `git diff --check` bestanden. Kein Java-Abbau.
+  Commit `628b9da0` und Push auf `codex/rust-port`.
+- Nächster offener Schritt: Achsenmodell in Bewegungs-/Controller-Auswertung
+  einbinden, weitere Pipeline-Stufen ausführen, Desktop-Achsenansicht ergänzen
+  und danach Java-Aufrufer schrittweise ersetzen.
+
 ### Bisheriger Funktionsstand
 
 | Bereich | Gewicht | Ausgangsstand | Aktuell | Geprüfter Stand und nächste Abnahme |
