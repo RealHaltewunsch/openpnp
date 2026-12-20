@@ -11,7 +11,7 @@ use crate::feeder::Feeder;
 use crate::xml::{self, Element};
 
 pub use crate::feeder::{DragAxis, DragFeedPreview, DragFeedStep, preview_drag_feeder};
-pub use crate::model::{NozzleTip, Package, Part};
+pub use crate::model::{NozzleRotationMode, NozzleTip, Package, Part, ReferenceNozzle};
 
 const STARTER_FILES: [(&str, &[u8]); 3] = [
     (
@@ -82,6 +82,7 @@ pub struct MachineConfiguration {
     pub(crate) package_tips: HashMap<String, HashSet<String>>,
     pub(crate) feeders: HashMap<String, Vec<Feeder>>,
     pub(crate) nozzles: Vec<Nozzle>,
+    pub(crate) reference_nozzles: HashMap<String, ReferenceNozzle>,
     pub(crate) nozzle_tips: HashMap<String, NozzleTip>,
     pub(crate) structure: MachineStructure,
 }
@@ -187,6 +188,14 @@ impl MachineConfiguration {
         &self.nozzles
     }
 
+    pub fn reference_nozzles(&self) -> &HashMap<String, ReferenceNozzle> {
+        &self.reference_nozzles
+    }
+
+    pub fn reference_nozzle(&self, id: &str) -> Option<&ReferenceNozzle> {
+        self.reference_nozzles.get(id)
+    }
+
     pub fn nozzle_tips(&self) -> &HashMap<String, NozzleTip> {
         &self.nozzle_tips
     }
@@ -258,12 +267,14 @@ impl MachineConfiguration {
         xml::read(&directory.join("machine.xml"), "openpnp-machine", |root| {
             let machine = xml::child(root, "machine").context("missing <machine> element")?;
             let nozzle_tips = load_nozzle_tips(machine)?;
+            let (nozzles, reference_nozzles) = load_nozzles(machine, &nozzle_tips)?;
             Ok(Self {
                 parts,
                 packages,
                 package_tips,
                 feeders: feeders(machine)?,
-                nozzles: default_head_nozzles(machine, &nozzle_tips)?,
+                nozzles,
+                reference_nozzles,
                 nozzle_tips,
                 structure: parse_machine_structure(machine),
             })
@@ -324,44 +335,57 @@ fn load_nozzle_tips(machine: Element<'_, '_>) -> Result<HashMap<String, NozzleTi
     Ok(tips)
 }
 
-fn default_head_nozzles(
+fn load_nozzles(
     machine: Element<'_, '_>,
     nozzle_tips: &HashMap<String, NozzleTip>,
-) -> Result<Vec<Nozzle>> {
+) -> Result<(Vec<Nozzle>, HashMap<String, ReferenceNozzle>)> {
     let mut nozzle_ids = HashSet::new();
+    let mut reference_nozzles = HashMap::new();
     let mut loaded = HashSet::new();
     let mut reserved = HashSet::new();
     let mut nozzles = Vec::new();
     // Java plans with the first head. A tip on any other head is unavailable
     // to its changer for the entire job.
     for (index, head) in xml::elements(machine, "heads").enumerate() {
+        let head_id = head
+            .attribute("id")
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned);
         for element in xml::elements(head, "nozzles") {
             let id = xml::required(element, "id")?;
-            ensure!(nozzle_ids.insert(id), "duplicate nozzle ID {id:?}");
-            let loaded_tip = element
-                .attribute("current-nozzle-tip-id")
-                .filter(|tip| !tip.is_empty());
-            if let Some(tip) = loaded_tip {
+            ensure!(
+                nozzle_ids.insert(id.to_owned()),
+                "duplicate nozzle ID {id:?}"
+            );
+            let model = ReferenceNozzle::parse_for_head(element, head_id.clone())
+                .with_context(|| format!("nozzle {id}"))?;
+            let loaded_tip = model.current_nozzle_tip_id.clone();
+            if let Some(tip) = loaded_tip.as_deref() {
                 ensure!(
                     nozzle_tips.contains_key(tip),
                     "nozzle {id} has unknown loaded tip {tip:?}"
                 );
                 ensure!(
-                    loaded.insert(tip),
+                    loaded.insert(tip.to_owned()),
                     "tip {tip:?} is loaded on multiple nozzles"
                 );
                 if index != 0 {
-                    reserved.insert(tip);
+                    reserved.insert(tip.to_owned());
                 }
             }
             if index == 0 {
                 nozzles.push(Nozzle {
                     id: id.into(),
-                    compatible_tips: compatible_tips(element)?,
-                    loaded_tip: loaded_tip.map(str::to_owned),
-                    changer_enabled: xml::bool_attr(element, "changer-enabled", false)?,
+                    compatible_tips: model.compatible_nozzle_tip_ids.clone(),
+                    loaded_tip,
+                    changer_enabled: model.changer_enabled,
                 });
             }
+            ensure!(
+                reference_nozzles.insert(id.to_owned(), model).is_none(),
+                "duplicate nozzle ID {id:?}"
+            );
         }
     }
     for nozzle in &mut nozzles {
@@ -369,19 +393,7 @@ fn default_head_nozzles(
             nozzle_tips.contains_key(tip.as_str()) && !reserved.contains(tip.as_str())
         });
     }
-    Ok(nozzles)
-}
-
-fn compatible_tips(element: Element<'_, '_>) -> Result<Vec<String>> {
-    xml::elements(element, "compatible-nozzle-tip-ids")
-        .map(|tip| {
-            tip.text()
-                .map(str::trim)
-                .filter(|id| !id.is_empty())
-                .map(str::to_owned)
-                .context("empty compatible nozzle tip ID")
-        })
-        .collect()
+    Ok((nozzles, reference_nozzles))
 }
 
 fn parse_machine_structure(machine: Element<'_, '_>) -> MachineStructure {

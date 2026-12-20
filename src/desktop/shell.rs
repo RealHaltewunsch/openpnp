@@ -4,10 +4,15 @@ use eframe::egui::{self, RichText};
 use openpnp::{
     configuration::Configuration,
     geometry::Side,
-    model::{HolderKind, LengthUnit, Location, Panel, Placement},
+    model::{
+        BackgroundCalibrationMethod, HolderKind, LengthUnit, Location, NozzleTip, Panel, Placement,
+        RecalibrationTrigger, RunoutCompensationAlgorithm, VacuumMeasurementMethod,
+        VisionCalibration, VisionCalibrationTrigger, VisionSettings, VisionSettingsKind,
+        ZCalibrationTrigger,
+    },
     spi::{
         AxisType, Looking,
-        concrete::{ConfigActuator, ConfigCamera, ConfigHead, ConfigMachine},
+        concrete::{ConfigActuator, ConfigCamera, ConfigFeeder, ConfigHead, ConfigMachine},
     },
 };
 
@@ -307,7 +312,7 @@ impl Desktop {
             };
             let machine = ConfigMachine::from_configuration(configuration);
             egui::ScrollArea::both().show(ui, |ui| {
-                show_configured_machine(ui, &machine);
+                show_configured_machine(ui, &machine, configuration);
             });
             ui.add_space(12.0);
             ui.label(
@@ -535,28 +540,101 @@ impl Desktop {
                 egui::ScrollArea::both().show(ui, |ui| {
                     egui::Grid::new("vision_settings_table")
                         .striped(true)
-                        .num_columns(4)
+                        .num_columns(6)
                         .show(ui, |ui| {
-                            ui.label(RichText::new("ID").strong());
-                            ui.label(RichText::new("Name").strong());
-                            ui.label(RichText::new("Enabled").strong());
-                            ui.label(RichText::new("Class").strong());
+                            for header in [
+                                "ID",
+                                "Name",
+                                "Enabled",
+                                "Kind",
+                                "Class",
+                                "Pipeline stages",
+                            ] {
+                                ui.label(RichText::new(header).strong());
+                            }
                             ui.end_row();
                             for settings in configuration.vision_settings() {
                                 ui.label(&settings.id);
                                 ui.label(settings.name.as_deref().unwrap_or("-"));
                                 ui.label(if settings.enabled { "yes" } else { "no" });
+                                ui.label(vision_settings_kind_label(&settings.kind));
                                 ui.label(settings.class_name.as_deref().unwrap_or("-"));
+                                ui.label(vision_stage_count(settings).to_string());
                                 ui.end_row();
                             }
                         });
                 });
+                ui.add_space(8.0);
+                for (index, settings) in configuration.vision_settings().iter().enumerate() {
+                    ui.push_id(("vision_settings_details", index), |ui| {
+                        let title = format!(
+                            "{} — {} stage(s), {} parameter assignment(s)",
+                            settings.id,
+                            vision_stage_count(settings),
+                            settings.pipeline_parameter_assignments.len()
+                        );
+                        egui::CollapsingHeader::new(title)
+                            .default_open(false)
+                            .show(ui, |ui| {
+                                ui.label(format_vision_pipeline_summary(settings));
+                                match &settings.pipeline {
+                                    None => {
+                                        ui.label(
+                                            RichText::new("No pipeline is saved for this setting.")
+                                                .color(MUTED),
+                                        );
+                                    }
+                                    Some(pipeline) if pipeline.stages.is_empty() => {
+                                        ui.label(
+                                            RichText::new("The saved pipeline has no stages.")
+                                                .color(MUTED),
+                                        );
+                                    }
+                                    Some(pipeline) => {
+                                        egui::Grid::new(format!(
+                                            "vision_pipeline_stages_{index}"
+                                        ))
+                                        .striped(true)
+                                        .num_columns(5)
+                                        .show(ui, |ui| {
+                                            for header in [
+                                                "#",
+                                                "Stage name",
+                                                "Enabled",
+                                                "Class",
+                                                "Properties",
+                                            ] {
+                                                ui.label(RichText::new(header).strong());
+                                            }
+                                            ui.end_row();
+                                            for (stage_index, stage) in
+                                                pipeline.stages.iter().enumerate()
+                                            {
+                                                ui.label(stage_index.to_string());
+                                                ui.label(&stage.name);
+                                                ui.label(if stage.enabled {
+                                                    "yes"
+                                                } else {
+                                                    "no"
+                                                });
+                                                ui.label(&stage.class_name);
+                                                ui.label(stage.properties.len().to_string());
+                                                ui.end_row();
+                                            }
+                                        });
+                                    }
+                                }
+                            });
+                    });
+                }
             }
             show_warnings(ui, configuration);
             ui.add_space(8.0);
             ui.label(
-                RichText::new("Vision pipeline editing and bottom-vision settings are not ported to Rust yet.")
-                    .color(MUTED),
+                RichText::new(
+                    "Saved vision pipelines are shown read-only. Pipeline editing, OpenCV execution and bottom-vision calibration are not ported to Rust yet.",
+                )
+                .color(MUTED),
             );
         });
         if select_config {
@@ -583,7 +661,8 @@ impl Desktop {
                 show_no_configuration(ui, self.config_directory.as_deref(), &mut select_config);
                 return;
             };
-            let feeders = sorted_feeders(configuration);
+            let machine = ConfigMachine::from_configuration(configuration);
+            let feeders = sorted_configured_feeders(&machine);
             ui.label(format!("{} enabled feeder(s)", feeders.len()));
             if feeders.is_empty() {
                 ui.label(RichText::new("No enabled feeders are configured.").color(MUTED));
@@ -591,14 +670,30 @@ impl Desktop {
                 egui::ScrollArea::both().show(ui, |ui| {
                     egui::Grid::new("feeders_table")
                         .striped(true)
-                        .num_columns(2)
+                        .num_columns(6)
                         .show(ui, |ui| {
-                            ui.label(RichText::new("Feeder ID").strong());
-                            ui.label(RichText::new("Part ID").strong());
+                            for header in [
+                                "Feeder ID",
+                                "Name",
+                                "Part ID",
+                                "Enabled",
+                                "Feed retries",
+                                "Pick retries",
+                            ] {
+                                ui.label(RichText::new(header).strong());
+                            }
                             ui.end_row();
-                            for (feeder_id, part_id) in feeders {
-                                ui.label(feeder_id);
-                                ui.label(part_id);
+                            for feeder in feeders {
+                                ui.label(feeder.configured_id());
+                                ui.label(feeder.configured_name());
+                                ui.label(or_dash(feeder.configured_part_id()));
+                                ui.label(if feeder.configured_enabled() {
+                                    "yes"
+                                } else {
+                                    "no"
+                                });
+                                ui.label(feeder.feed_retry_count().to_string());
+                                ui.label(feeder.pick_retry_count().to_string());
                                 ui.end_row();
                             }
                         });
@@ -606,8 +701,10 @@ impl Desktop {
             }
             ui.add_space(8.0);
             ui.label(
-                RichText::new("Feeder configuration and editing are not ported to Rust yet.")
-                    .color(MUTED),
+                RichText::new(
+                    "Feeder configuration is shown read-only. Feeder editing and live feeding are not ported to Rust yet.",
+                )
+                .color(MUTED),
             );
         });
         if select_config {
@@ -697,7 +794,22 @@ impl Desktop {
     }
 }
 
+/// Configured enabled feeders sorted by feeder ID.
+fn sorted_configured_feeders(machine: &ConfigMachine) -> Vec<&ConfigFeeder> {
+    let mut feeders: Vec<_> = machine.configured_feeders().iter().collect();
+    feeders.sort_unstable_by(|left, right| left.configured_id().cmp(right.configured_id()));
+    feeders
+}
+
+/// Configured nozzle tips sorted by tip ID.
+fn sorted_nozzle_tips(configuration: &Configuration) -> Vec<&NozzleTip> {
+    let mut tips: Vec<_> = configuration.nozzle_tips().values().collect();
+    tips.sort_unstable_by(|left, right| left.id.cmp(&right.id));
+    tips
+}
+
 /// Enabled feeders as `(feeder_id, part_id)`, sorted by feeder ID.
+#[cfg(test)]
 fn sorted_feeders(configuration: &Configuration) -> Vec<(&str, &str)> {
     let mut feeders: Vec<_> = configuration
         .feeder_ids()
@@ -707,7 +819,11 @@ fn sorted_feeders(configuration: &Configuration) -> Vec<(&str, &str)> {
     feeders
 }
 
-fn show_configured_machine(ui: &mut egui::Ui, machine: &ConfigMachine) {
+fn show_configured_machine(
+    ui: &mut egui::Ui,
+    machine: &ConfigMachine,
+    configuration: &Configuration,
+) {
     ui.heading("Machine structure");
     ui.small(format!(
         "Machine: {} ({}){}",
@@ -817,6 +933,8 @@ fn show_configured_machine(ui: &mut egui::Ui, machine: &ConfigMachine) {
     show_actuators(ui, "machine_actuators", machine.configured_actuators());
     ui.add_space(10.0);
     show_feeder_summary(ui, machine);
+    ui.add_space(10.0);
+    show_nozzle_tips(ui, configuration);
 }
 
 fn show_head_nozzles(ui: &mut egui::Ui, index: usize, head: &ConfigHead) {
@@ -915,24 +1033,291 @@ fn show_actuators(ui: &mut egui::Ui, id: &str, actuators: &[ConfigActuator]) {
 
 fn show_feeder_summary(ui: &mut egui::Ui, machine: &ConfigMachine) {
     ui.label(RichText::new("Feeders").strong());
-    if machine.configured_feeders().is_empty() {
+    let feeders = sorted_configured_feeders(machine);
+    if feeders.is_empty() {
         ui.label(RichText::new("No enabled feeders are configured.").color(MUTED));
     } else {
         egui::Grid::new("structure_feeders")
             .striped(true)
-            .num_columns(3)
+            .num_columns(6)
             .show(ui, |ui| {
-                for header in ["ID", "Name", "Part"] {
+                for header in [
+                    "ID",
+                    "Name",
+                    "Part",
+                    "Enabled",
+                    "Feed retries",
+                    "Pick retries",
+                ] {
                     ui.label(RichText::new(header).strong());
                 }
                 ui.end_row();
-                for feeder in machine.configured_feeders() {
+                for feeder in feeders {
                     ui.label(feeder.configured_id());
                     ui.label(feeder.configured_name());
                     ui.label(or_dash(feeder.configured_part_id()));
+                    ui.label(if feeder.configured_enabled() {
+                        "yes"
+                    } else {
+                        "no"
+                    });
+                    ui.label(feeder.feed_retry_count().to_string());
+                    ui.label(feeder.pick_retry_count().to_string());
                     ui.end_row();
                 }
             });
+    }
+}
+
+fn show_nozzle_tips(ui: &mut egui::Ui, configuration: &Configuration) {
+    ui.label(RichText::new("Nozzle tips").strong());
+    let tips = sorted_nozzle_tips(configuration);
+    if tips.is_empty() {
+        ui.label(RichText::new("No nozzle tips are configured.").color(MUTED));
+        return;
+    }
+    ui.small(format!("{} nozzle tip(s) in machine.xml", tips.len()));
+    for (index, tip) in tips.iter().enumerate() {
+        ui.push_id(("nozzle_tip", index), |ui| {
+            let name = tip.name.as_deref().unwrap_or("-");
+            let title = format!("{} ({}) — {}", name, tip.id, format_nozzle_tip_summary(tip));
+            egui::CollapsingHeader::new(title)
+                .default_open(false)
+                .show(ui, |ui| {
+                    ui.label(format!("Class: {}", or_dash(tip.class_name.as_deref())));
+                    ui.label(format!("Changer: {}", format_nozzle_tip_changer(tip)));
+                    ui.label(format!(
+                        "Part detection: {}",
+                        format_nozzle_tip_part_detection(tip)
+                    ));
+                    ui.label(format!(
+                        "Calibration: {}",
+                        format_nozzle_tip_calibration(tip)
+                    ));
+                    match tip.vision_calibration_location() {
+                        Some(location) => ui.label(format!(
+                            "Vision calibration location: {}",
+                            format_model_location(location)
+                        )),
+                        None => ui
+                            .label(RichText::new("Vision calibration location: none").color(MUTED)),
+                    };
+                });
+        });
+    }
+}
+
+fn vision_settings_kind_label(kind: &VisionSettingsKind) -> &'static str {
+    match kind {
+        VisionSettingsKind::Bottom(_) => "Bottom",
+        VisionSettingsKind::Fiducial(_) => "Fiducial",
+        VisionSettingsKind::Unknown => "Unknown",
+    }
+}
+
+fn vision_stage_count(settings: &VisionSettings) -> usize {
+    settings
+        .pipeline
+        .as_ref()
+        .map_or(0, |pipeline| pipeline.stages.len())
+}
+
+fn format_vision_pipeline_summary(settings: &VisionSettings) -> String {
+    let mut parts = vec![format!(
+        "kind {}",
+        vision_settings_kind_label(&settings.kind)
+    )];
+    if let Some(class_name) = &settings.class_name {
+        parts.push(format!("class {class_name}"));
+    }
+    if settings.is_onnx() {
+        parts.push("ONNX settings ignore the OpenCV pipeline".to_owned());
+    }
+    parts.push(format!(
+        "{} stage(s), {} parameter assignment(s)",
+        vision_stage_count(settings),
+        settings.pipeline_parameter_assignments.len()
+    ));
+    parts.join("; ")
+}
+
+fn format_nozzle_tip_summary(tip: &NozzleTip) -> String {
+    let mut parts = Vec::new();
+    parts.push(format!(
+        "pick/place dwell {} / {} ms",
+        tip.pick_dwell_milliseconds, tip.place_dwell_milliseconds
+    ));
+    parts.push(format!(
+        "part diameter {} to {}, max height {}, pick tolerance {}",
+        tip.min_part_diameter, tip.max_part_diameter, tip.max_part_height, tip.max_pick_tolerance
+    ));
+    if tip.push_and_drag_allowed {
+        parts.push("push and drag allowed".to_owned());
+    }
+    if tip.calibration.enabled {
+        parts.push(format!(
+            "calibration enabled ({})",
+            runout_compensation_label(tip.calibration.runout_compensation_algorithm)
+        ));
+    } else {
+        parts.push("calibration disabled".to_owned());
+    }
+    if let Some(pipeline) = &tip.calibration.pipeline {
+        parts.push(format!("{} calibration stage(s)", pipeline.stages.len()));
+    }
+    if !tip.calibration.runout_compensation_lookup.is_empty() {
+        parts.push(format!(
+            "{} runout record(s)",
+            tip.calibration.runout_compensation_lookup.len()
+        ));
+    }
+    parts.join("; ")
+}
+
+fn format_nozzle_tip_changer(tip: &NozzleTip) -> String {
+    let mut actuators = Vec::new();
+    for (step, name) in [
+        ("1", &tip.changer_actuator_post_step_one),
+        ("2", &tip.changer_actuator_post_step_two),
+        ("3", &tip.changer_actuator_post_step_three),
+    ] {
+        if let Some(name) = name {
+            actuators.push(format!("step {step} {name}"));
+        }
+    }
+    let post_steps = if actuators.is_empty() {
+        "none".to_owned()
+    } else {
+        actuators.join(", ")
+    };
+    format!(
+        "speeds {:.2}x / {:.2}x / {:.2}x; start {}; mid {}; mid 2 {}; end {}; touch {}; post-step actuators {post_steps}",
+        tip.changer_start_to_mid_speed,
+        tip.changer_mid_to_mid2_speed,
+        tip.changer_mid2_to_end_speed,
+        format_model_location(tip.changer_start_location),
+        format_model_location(tip.changer_mid_location),
+        format_model_location(tip.changer_mid_location_2),
+        format_model_location(tip.changer_end_location),
+        format_model_location(tip.touch_location)
+    )
+}
+
+fn format_nozzle_tip_part_detection(tip: &NozzleTip) -> String {
+    format!(
+        "part on {} (after pick {}, align {}, before place {}); part off {} (after place {}, before pick {}); blow-off level {:.3}; probing {} ms; dwell {} ms",
+        vacuum_method_label(tip.method_part_on),
+        yes_no(tip.part_on_check_after_pick),
+        yes_no(tip.part_on_check_align),
+        yes_no(tip.part_on_check_before_place),
+        vacuum_method_label(tip.method_part_off),
+        yes_no(tip.part_off_check_after_place),
+        yes_no(tip.part_off_check_before_pick),
+        tip.place_blow_off_level,
+        tip.part_off_probing_milliseconds,
+        tip.part_off_dwell_milliseconds
+    )
+}
+
+fn format_nozzle_tip_calibration(tip: &NozzleTip) -> String {
+    let calibration = &tip.calibration;
+    let mut parts = vec![format!(
+        "{}; algorithm {}; recalibration {}; background {}",
+        yes_no(calibration.enabled),
+        runout_compensation_label(calibration.runout_compensation_algorithm),
+        recalibration_trigger_label(calibration.recalibration_trigger),
+        background_calibration_label(calibration.background_calibration_method)
+    )];
+    parts.push(format!(
+        "angle {} to {} in {} step(s), {} misdetection(s) allowed",
+        calibration.angle_start,
+        calibration.angle_stop,
+        calibration.angle_subdivisions,
+        calibration.allow_misdetections
+    ));
+    parts.push(format!(
+        "vision calibration {} (trigger {}, z trigger {}, max passes {}, tolerance {}, z adjust {})",
+        vision_calibration_label(tip.vision_calibration),
+        vision_calibration_trigger_label(tip.vision_calibration_trigger),
+        z_calibration_trigger_label(tip.z_calibration_trigger),
+        tip.vision_calibration_max_passes,
+        tip.vision_calibration_tolerance,
+        tip.vision_calibration_z_adjust
+    ));
+    if let Some(pipeline) = &calibration.pipeline {
+        parts.push(format!(
+            "{} calibration pipeline stage(s)",
+            pipeline.stages.len()
+        ));
+    }
+    parts.join("; ")
+}
+
+fn yes_no(value: bool) -> &'static str {
+    if value { "yes" } else { "no" }
+}
+
+fn vacuum_method_label(method: VacuumMeasurementMethod) -> &'static str {
+    match method {
+        VacuumMeasurementMethod::None => "None",
+        VacuumMeasurementMethod::Absolute => "Absolute",
+        VacuumMeasurementMethod::Difference => "Difference",
+    }
+}
+
+fn runout_compensation_label(algorithm: RunoutCompensationAlgorithm) -> &'static str {
+    match algorithm {
+        RunoutCompensationAlgorithm::Model => "Model",
+        RunoutCompensationAlgorithm::ModelAffine => "ModelAffine",
+        RunoutCompensationAlgorithm::ModelNoOffset => "ModelNoOffset",
+        RunoutCompensationAlgorithm::ModelNoOffsetAffine => "ModelNoOffsetAffine",
+        RunoutCompensationAlgorithm::ModelCameraOffset => "ModelCameraOffset",
+        RunoutCompensationAlgorithm::ModelCameraOffsetAffine => "ModelCameraOffsetAffine",
+        RunoutCompensationAlgorithm::Table => "Table",
+    }
+}
+
+fn recalibration_trigger_label(trigger: RecalibrationTrigger) -> &'static str {
+    match trigger {
+        RecalibrationTrigger::NozzleTipChange => "NozzleTipChange",
+        RecalibrationTrigger::NozzleTipChangeInJob => "NozzleTipChangeInJob",
+        RecalibrationTrigger::MachineHome => "MachineHome",
+        RecalibrationTrigger::Manual => "Manual",
+    }
+}
+
+fn background_calibration_label(method: BackgroundCalibrationMethod) -> &'static str {
+    match method {
+        BackgroundCalibrationMethod::None => "None",
+        BackgroundCalibrationMethod::Brightness => "Brightness",
+        BackgroundCalibrationMethod::BrightnessAndKeyColor => "BrightnessAndKeyColor",
+    }
+}
+
+fn vision_calibration_label(calibration: VisionCalibration) -> &'static str {
+    match calibration {
+        VisionCalibration::None => "None",
+        VisionCalibration::FirstLocation => "FirstLocation",
+        VisionCalibration::SecondLocation => "SecondLocation",
+        VisionCalibration::ThirdLocation => "ThirdLocation",
+        VisionCalibration::LastLocation => "LastLocation",
+        VisionCalibration::TouchLocation => "TouchLocation",
+    }
+}
+
+fn vision_calibration_trigger_label(trigger: VisionCalibrationTrigger) -> &'static str {
+    match trigger {
+        VisionCalibrationTrigger::Manual => "Manual",
+        VisionCalibrationTrigger::MachineHome => "MachineHome",
+        VisionCalibrationTrigger::NozzleTipChange => "NozzleTipChange",
+    }
+}
+
+fn z_calibration_trigger_label(trigger: ZCalibrationTrigger) -> &'static str {
+    match trigger {
+        ZCalibrationTrigger::Manual => "Manual",
+        ZCalibrationTrigger::MachineHome => "MachineHome",
+        ZCalibrationTrigger::NozzleTipChange => "NozzleTipChange",
     }
 }
 
@@ -1210,9 +1595,15 @@ fn holder_kind_label(kind: HolderKind) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::{MainPanel, format_dimensions, format_model_location, sorted_feeders};
+    use super::{
+        MainPanel, format_dimensions, format_model_location, format_nozzle_tip_calibration,
+        format_nozzle_tip_changer, format_nozzle_tip_part_detection, format_nozzle_tip_summary,
+        format_vision_pipeline_summary, sorted_configured_feeders, sorted_feeders,
+        sorted_nozzle_tips, vision_stage_count,
+    };
     use openpnp::configuration::Configuration;
-    use openpnp::model::{LengthUnit, Location};
+    use openpnp::model::{LengthUnit, Location, NozzleTip, VisionSettings};
+    use openpnp::spi::concrete::ConfigMachine;
     use std::path::Path;
 
     #[test]
@@ -1224,6 +1615,91 @@ mod tests {
         assert!(!feeders.is_empty());
         assert!(feeders.windows(2).all(|pair| pair[0].0 <= pair[1].0));
         assert!(feeders.contains(&("f0805-1k", "R0805-1K")));
+    }
+
+    #[test]
+    fn formats_nozzle_tip_summary_without_panicking() {
+        let tip = NozzleTip::from_xml(
+            r#"<nozzle-tip class="org.openpnp.machine.reference.ReferenceNozzleTip"
+                id="NT1" name="Tip 1" pick-dwell-milliseconds="25"
+                place-dwell-milliseconds="40" is-push-and-drag-allowed="true">
+                <changer-start-to-mid-speed>1.5</changer-start-to-mid-speed>
+                <changer-actuator-post-step-one>Release</changer-actuator-post-step-one>
+                <calibration enabled="true" version="2.1"
+                    runout-compensation-algorithm="ModelAffine"
+                    recalibration-trigger="Manual">
+                    <pipeline><stages>
+                        <cv-stage class="example.Threshold" name="0"/>
+                        <cv-stage class="example.DetectCircles" name="results"/>
+                    </stages></pipeline>
+                    <runout-compensation-lookup>
+                        <entry><string>N1</string>
+                            <runout-compensation class="example.Model" center-x="0" center-y="0" radius="0.1" phase-shift="0" units="Millimeters"/>
+                        </entry>
+                    </runout-compensation-lookup>
+                </calibration>
+                <method-part-on>Absolute</method-part-on>
+                <method-part-off>Difference</method-part-off>
+            </nozzle-tip>"#,
+        )
+        .unwrap();
+        let summary = format_nozzle_tip_summary(&tip);
+        assert!(summary.contains("pick/place dwell 25 / 40 ms"));
+        assert!(summary.contains("push and drag allowed"));
+        assert!(summary.contains("calibration enabled (ModelAffine)"));
+        assert!(summary.contains("2 calibration stage(s)"));
+        assert!(summary.contains("1 runout record(s)"));
+        let changer = format_nozzle_tip_changer(&tip);
+        assert!(changer.contains("speeds 1.50x"));
+        assert!(changer.contains("step 1 Release"));
+        let detection = format_nozzle_tip_part_detection(&tip);
+        assert!(detection.contains("part on Absolute"));
+        assert!(detection.contains("part off Difference"));
+        let calibration = format_nozzle_tip_calibration(&tip);
+        assert!(calibration.contains("algorithm ModelAffine"));
+        assert!(calibration.contains("recalibration Manual"));
+        assert!(calibration.contains("2 calibration pipeline stage(s)"));
+
+        let minimal = NozzleTip::from_xml(r#"<nozzle-tip id="Bare"/>"#).unwrap();
+        assert!(!format_nozzle_tip_summary(&minimal).is_empty());
+        assert!(!format_nozzle_tip_changer(&minimal).is_empty());
+        assert!(!format_nozzle_tip_part_detection(&minimal).is_empty());
+        assert!(!format_nozzle_tip_calibration(&minimal).is_empty());
+    }
+
+    #[test]
+    fn summarizes_saved_vision_pipelines_and_sorts_tips() {
+        let settings = VisionSettings::from_xml(
+            r#"<openpnp-vision-settings>
+                <visionSettings class="org.openpnp.model.BottomVisionSettings" id="B" enabled="true">
+                    <cv-pipeline><stages>
+                        <cv-stage class="example.A" name="one"/>
+                        <cv-stage class="example.B" name="two" enabled="false"/>
+                    </stages></cv-pipeline>
+                </visionSettings>
+            </openpnp-vision-settings>"#,
+        )
+        .unwrap();
+        assert_eq!(vision_stage_count(&settings[0]), 2);
+        let summary = format_vision_pipeline_summary(&settings[0]);
+        assert!(summary.contains("kind Bottom"));
+        assert!(summary.contains("2 stage(s)"));
+
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("src/test/resources/config/JobProcessorTest");
+        let configuration = Configuration::load(fixtures).unwrap();
+        let tips = sorted_nozzle_tips(&configuration);
+        assert_eq!(tips.len(), 3);
+        assert_eq!(tips[0].id, "NT1");
+        assert!(tips.windows(2).all(|pair| pair[0].id <= pair[1].id));
+
+        let machine = ConfigMachine::from_configuration(&configuration);
+        let feeders = sorted_configured_feeders(&machine);
+        assert!(
+            feeders
+                .windows(2)
+                .all(|pair| { pair[0].configured_id() <= pair[1].configured_id() })
+        );
     }
 
     #[test]

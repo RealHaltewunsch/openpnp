@@ -12,6 +12,7 @@ mod fiducial;
 mod footprint;
 mod job;
 mod location;
+mod nozzle;
 mod nozzle_tip;
 mod package;
 mod panel;
@@ -29,6 +30,7 @@ pub use footprint::{Footprint, Pad};
 pub(crate) use job::ID_SEPARATOR;
 pub use job::{Job, JobErrorHandling, LegacyJobLocation};
 pub use location::Location;
+pub use nozzle::{NozzleRotationMode, ReferenceNozzle};
 pub use nozzle_tip::{
     BackgroundCalibrationMethod, CalibrationPipeline, CalibrationPipelineStage, NozzleTip,
     NozzleTipCalibration, RecalibrationTrigger, RunoutCompensationAlgorithm,

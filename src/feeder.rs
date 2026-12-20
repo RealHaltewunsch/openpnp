@@ -8,6 +8,7 @@ use serde::Serialize;
 use crate::{
     gcode::GcodeConfiguration,
     geometry::Pose,
+    routes::{BooleanActuation, FeederActuation, NumericActuation},
     xml::{self, Element},
 };
 
@@ -107,20 +108,259 @@ pub(crate) struct Feeder {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Cursor {
     count: u64,
-    mode: FeedMode,
+    mode: FeedOptions,
     feeded_count: u64,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum FeedMode {
+/// Saved `feed-options` value from `ReferenceFeeder`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
+pub enum FeedOptions {
+    #[default]
     Normal,
     SkipNext,
-    Disabled,
+    Disable,
+}
+
+impl FeedOptions {
+    pub fn parse(value: &str) -> Result<Self> {
+        match value {
+            "Normal" => Ok(Self::Normal),
+            "SkipNext" => Ok(Self::SkipNext),
+            "Disable" => Ok(Self::Disable),
+            option => bail!("unknown feed option {option:?}"),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Normal => "Normal",
+            Self::SkipNext => "SkipNext",
+            Self::Disable => "Disable",
+        }
+    }
+}
+
+/// Retry attributes shared by `AbstractFeeder` and its reference feeders.
+///
+/// Java migrates version 1.0 entries on load: `retry-count` becomes
+/// `feed-retry-count` and `pick-retry-count` is reset to zero.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct FeederRetries {
+    pub version: f64,
+    pub feed_retry_count: i32,
+    pub pick_retry_count: i32,
+}
+
+impl FeederRetries {
+    fn parse(node: Element<'_, '_>, id: &str) -> Result<Self> {
+        let version = node
+            .attribute("version")
+            .map(|value| {
+                value
+                    .trim()
+                    .parse::<f64>()
+                    .with_context(|| format!("feeder {id} invalid version {value:?}"))
+            })
+            .transpose()?
+            .unwrap_or(1.0);
+        ensure!(version.is_finite(), "feeder {id} version must be finite");
+        let int = |name: &str| -> Result<Option<i32>> {
+            node.attribute(name)
+                .map(|value| {
+                    value
+                        .trim()
+                        .parse::<i32>()
+                        .with_context(|| format!("feeder {id} invalid {name} {value:?}"))
+                })
+                .transpose()
+        };
+        if version == 1.0 {
+            Ok(Self {
+                version: 1.1,
+                feed_retry_count: int("retry-count")?.unwrap_or(3),
+                pick_retry_count: 0,
+            })
+        } else {
+            Ok(Self {
+                version,
+                feed_retry_count: int("feed-retry-count")?.unwrap_or(3),
+                pick_retry_count: int("pick-retry-count")?.unwrap_or(3),
+            })
+        }
+    }
+}
+
+/// Saved `ReferenceTubeFeeder`: always picks at the saved location and has no
+/// feed action. The Java feeder deliberately keeps `supportsFeedOptions()`
+/// false, but an existing `feed-options` attribute is retained when parsed.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct TubeFeeder {
+    pub location: Option<Pose>,
+    pub feed_options: FeedOptions,
+    pub retries: FeederRetries,
+}
+
+impl TubeFeeder {
+    pub fn from_xml(source: &str) -> Result<Self> {
+        xml::parse_source(Path::new("tube-feeder.xml"), source, "feeder", |node| {
+            ensure!(
+                matches!(
+                    node.attribute("class")
+                        .and_then(|class| class.rsplit('.').next()),
+                    None | Some("ReferenceTubeFeeder")
+                ),
+                "expected a ReferenceTubeFeeder"
+            );
+            Self::parse(node, node.attribute("id").unwrap_or("tube"))
+        })
+    }
+
+    pub(crate) fn parse(node: Element<'_, '_>, id: &str) -> Result<Self> {
+        let location = xml::child(node, "location")
+            .map(|_| xml::location(node, "location"))
+            .transpose()
+            .with_context(|| format!("tube feeder {id} location"))?;
+        if let Some(location) = location {
+            ensure!(
+                [
+                    location.x_mm,
+                    location.y_mm,
+                    location.z_mm,
+                    location.rotation_deg,
+                ]
+                .into_iter()
+                .all(f64::is_finite),
+                "tube feeder {id} location must be finite"
+            );
+        }
+        Ok(Self {
+            location,
+            feed_options: FeedOptions::parse(node.attribute("feed-options").unwrap_or("Normal"))?,
+            retries: FeederRetries::parse(node, id)?,
+        })
+    }
+
+    pub fn supports_feed_options(&self) -> bool {
+        false
+    }
+}
+
+/// Saved `ReferenceAutoFeeder` configuration.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct AutoFeeder {
+    pub location: Option<Pose>,
+    pub actuator_name: Option<String>,
+    pub actuator_value: f64,
+    pub legacy_actuator_type: Option<String>,
+    pub post_pick_actuator_name: Option<String>,
+    pub post_pick_actuator_value: f64,
+    pub legacy_post_pick_actuator_type: Option<String>,
+    pub move_before_feed: bool,
+    pub recycle_support: bool,
+    pub feed_options: FeedOptions,
+    pub retries: FeederRetries,
+}
+
+impl AutoFeeder {
+    pub fn from_xml(source: &str) -> Result<Self> {
+        xml::parse_source(Path::new("auto-feeder.xml"), source, "feeder", |node| {
+            ensure!(
+                matches!(
+                    node.attribute("class")
+                        .and_then(|class| class.rsplit('.').next()),
+                    None | Some("ReferenceAutoFeeder")
+                ),
+                "expected a ReferenceAutoFeeder"
+            );
+            Self::parse(node, node.attribute("id").unwrap_or("auto"))
+        })
+    }
+
+    pub(crate) fn parse(node: Element<'_, '_>, id: &str) -> Result<Self> {
+        let location = xml::child(node, "location")
+            .map(|_| xml::location(node, "location"))
+            .transpose()
+            .with_context(|| format!("auto feeder {id} location"))?;
+        if let Some(location) = location {
+            ensure!(
+                [
+                    location.x_mm,
+                    location.y_mm,
+                    location.z_mm,
+                    location.rotation_deg,
+                ]
+                .into_iter()
+                .all(f64::is_finite),
+                "auto feeder {id} location must be finite"
+            );
+        }
+        let name = |attribute: &str| -> Result<Option<String>> {
+            Ok(node
+                .attribute(attribute)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned))
+        };
+        let legacy_type = |attribute: &str| -> Result<Option<String>> {
+            let Some(value) = node
+                .attribute(attribute)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            else {
+                return Ok(None);
+            };
+            ensure!(
+                matches!(value, "Double" | "Boolean" | "String" | "Profile"),
+                "auto feeder {id} invalid legacy {attribute} {value:?}"
+            );
+            Ok(Some(value.to_owned()))
+        };
+        let feed_options = FeedOptions::parse(node.attribute("feed-options").unwrap_or("Normal"))?;
+        Ok(Self {
+            location,
+            actuator_name: name("actuator-name")?,
+            actuator_value: xml::number_attr(node, "actuator-value", 0.0)
+                .with_context(|| format!("auto feeder {id} actuator-value"))?,
+            legacy_actuator_type: legacy_type("actuator-type")?,
+            post_pick_actuator_name: name("post-pick-actuator-name")?,
+            post_pick_actuator_value: xml::number_attr(node, "post-pick-actuator-value", 0.0)
+                .with_context(|| format!("auto feeder {id} post-pick-actuator-value"))?,
+            legacy_post_pick_actuator_type: legacy_type("post-pick-actuator-type")?,
+            move_before_feed: xml::bool_attr(node, "move-before-feed", false)
+                .with_context(|| format!("auto feeder {id} move-before-feed"))?,
+            recycle_support: xml::bool_attr(node, "recycle-support", false)
+                .with_context(|| format!("auto feeder {id} recycle-support"))?,
+            feed_options,
+            retries: FeederRetries::parse(node, id)?,
+        })
+    }
+
+    /// True when the one-based feed call skips actuator movement. Java resets
+    /// `SkipNext` to `Normal` after the first call; `Disable` persists.
+    pub fn feed_is_skipped(&self, feed_number: u64) -> bool {
+        match self.feed_options {
+            FeedOptions::Normal => false,
+            FeedOptions::SkipNext => feed_number == 1,
+            FeedOptions::Disable => true,
+        }
+    }
+
+    /// Java allows recycling a picked part back to the feeder unless the next
+    /// feed is already skipped or recycling is disabled.
+    pub fn can_take_back_part(&self) -> bool {
+        self.recycle_support && self.feed_options != FeedOptions::SkipNext
+    }
+
+    pub fn supports_feed_options(&self) -> bool {
+        true
+    }
 }
 
 #[derive(Debug)]
 enum Geometry {
     Fixed(Option<Pose>),
+    Tube(TubeFeeder),
+    Auto(AutoFeeder),
     Drag(Drag),
     Lever(Lever),
     Tray(Tray),
@@ -196,26 +436,29 @@ impl Feeder {
         let mut initial = Cursor {
             count: 0,
             feeded_count: 0,
-            mode: match node.attribute("feed-options").unwrap_or("Normal") {
-                "Normal" => FeedMode::Normal,
-                "SkipNext" => FeedMode::SkipNext,
-                "Disable" => FeedMode::Disabled,
-                option => bail!("unknown feed option {option:?}"),
-            },
+            mode: FeedOptions::parse(node.attribute("feed-options").unwrap_or("Normal"))?,
         };
         let geometry = match class {
-            Some("ReferenceAutoFeeder" | "ReferenceTubeFeeder" | "SchultzFeeder") => {
-                Geometry::Fixed(
-                    xml::child(node, "location")
-                        .map(|_| xml::location(node, "location"))
-                        .transpose()?,
-                )
+            Some("ReferenceAutoFeeder") => {
+                let auto = AutoFeeder::parse(node, id)?;
+                initial.mode = auto.feed_options;
+                Geometry::Auto(auto)
             }
+            Some("ReferenceTubeFeeder") => {
+                let tube = TubeFeeder::parse(node, id)?;
+                initial.mode = tube.feed_options;
+                Geometry::Tube(tube)
+            }
+            Some("SchultzFeeder") => Geometry::Fixed(
+                xml::child(node, "location")
+                    .map(|_| xml::location(node, "location"))
+                    .transpose()?,
+            ),
             Some("ReferenceTrayFeeder" | "ReferenceRotatedTrayFeeder") => {
                 let rotated = class == Some("ReferenceRotatedTrayFeeder");
                 initial.count = count(node, "feed-count", 0)?;
                 if rotated {
-                    initial.mode = FeedMode::Normal; // The rotated tray always advances.
+                    initial.mode = FeedOptions::Normal; // The rotated tray always advances.
                 }
                 Geometry::Tray(Tray::parse(node, rotated, &mut initial.count)?)
             }
@@ -236,7 +479,15 @@ impl Feeder {
 
     pub fn parse_slot(slot: Element<'_, '_>, id: &str, feeder: Element<'_, '_>) -> Result<Self> {
         let mut definition = Self::parse(slot, id)?;
-        definition.geometry = Geometry::Fixed(Some(slot_pick_pose(slot, feeder)?));
+        let pose = slot_pick_pose(slot, feeder)?;
+        if slot.attribute("class") == Some(SLOT_AUTO_FEEDER) {
+            let mut auto = AutoFeeder::parse(slot, id)?;
+            auto.location = Some(pose);
+            definition.initial.mode = auto.feed_options;
+            definition.geometry = Geometry::Auto(auto);
+        } else {
+            definition.geometry = Geometry::Fixed(Some(pose));
+        }
         Ok(definition)
     }
 
@@ -295,6 +546,23 @@ impl Feeder {
                     pick_pose: *pose,
                 }));
             }
+            Geometry::Tube(tube) => {
+                return Ok(Some(FeedSlot {
+                    pocket: None,
+                    pick_pose: tube.location,
+                }));
+            }
+            Geometry::Auto(auto) => {
+                // The physical feed can be skipped, but the fixed pick
+                // location stays the same and Java still lets the pick run.
+                if cursor.mode == FeedOptions::SkipNext {
+                    cursor.mode = FeedOptions::Normal;
+                }
+                return Ok(Some(FeedSlot {
+                    pocket: None,
+                    pick_pose: auto.location,
+                }));
+            }
             Geometry::Drag(drag) => {
                 return Ok(Some(FeedSlot {
                     pocket: None,
@@ -348,8 +616,8 @@ impl Feeder {
             self.id
         );
         cursor.count = pocket;
-        if cursor.mode == FeedMode::SkipNext {
-            cursor.mode = FeedMode::Normal;
+        if cursor.mode == FeedOptions::SkipNext {
+            cursor.mode = FeedOptions::Normal;
         }
         Ok(Some(FeedSlot {
             pocket: Some(pocket),
@@ -360,7 +628,7 @@ impl Feeder {
 
 impl Cursor {
     fn next_pocket(self) -> Result<u64> {
-        if self.count == 0 || self.mode == FeedMode::Normal {
+        if self.count == 0 || self.mode == FeedOptions::Normal {
             self.count.checked_add(1).context("feed count overflow")
         } else {
             Ok(self.count)
@@ -754,6 +1022,267 @@ pub struct DragAxis {
 pub type LeverFeedPreview = DragFeedPreview;
 pub type LeverFeedStep = DragFeedStep;
 pub type LeverFeedAxis = DragAxis;
+
+/// Deterministic offline preview for one `ReferenceAutoFeeder` feed cycle.
+/// `feed_number` is one-based and drives the legacy `SkipNext` state.
+#[derive(Clone, Debug, Serialize)]
+pub struct AutoFeederPreview {
+    pub feeder_id: String,
+    pub location: Option<Pose>,
+    pub feed_options: FeedOptions,
+    pub skipped: bool,
+    pub move_before_feed: bool,
+    pub recycle_support: bool,
+    pub feed: Option<FeederActuation>,
+    pub post_pick: Option<FeederActuation>,
+}
+
+/// Saved pick data for one `ReferenceTubeFeeder`.
+#[derive(Clone, Debug, Serialize)]
+pub struct TubeFeederPreview {
+    pub feeder_id: String,
+    pub location: Option<Pose>,
+    pub feed_options: FeedOptions,
+}
+
+/// Preview one saved `ReferenceAutoFeeder` feed without opening a controller.
+///
+/// Feed and post-pick actuations resolve the same head-then-machine actuator
+/// lookup as the Java feeder. `feed-options`, `move-before-feed` and
+/// `recycle-support` are returned as saved state; the nozzle approach belongs
+/// to the caller's route preview.
+pub fn preview_auto_feeder(
+    machine_xml: impl AsRef<Path>,
+    feeder_id: &str,
+    feed_number: u64,
+) -> Result<AutoFeederPreview> {
+    ensure!(feed_number >= 1, "feed number must be one-based");
+    let path = machine_xml.as_ref();
+    let gcode = GcodeConfiguration::load(path)?;
+    xml::read(path, "openpnp-machine", |root| {
+        let machine = xml::child(root, "machine").context("missing <machine> element")?;
+        let head = xml::elements(machine, "heads")
+            .next()
+            .context("missing default head")?;
+        let feeder = unique_feeder_node(machine, feeder_id, AUTO_FEEDER, "ReferenceAutoFeeder")?;
+        let auto = AutoFeeder::parse(feeder, feeder_id)?;
+        let skipped = auto.feed_is_skipped(feed_number);
+        let feed = if skipped {
+            None
+        } else {
+            let name = auto
+                .actuator_name
+                .as_deref()
+                .context("requires actuator-name")?;
+            Some(resolve_auto_actuator(
+                feeder,
+                machine,
+                head,
+                &gcode,
+                name,
+                auto.actuator_value,
+                auto.legacy_actuator_type
+                    .as_deref()
+                    .map(|legacy| (legacy, "actuator-type")),
+            )?)
+        };
+        let post_pick = if let Some(name) = auto.post_pick_actuator_name.as_deref() {
+            Some(resolve_auto_actuator(
+                feeder,
+                machine,
+                head,
+                &gcode,
+                name,
+                auto.post_pick_actuator_value,
+                auto.legacy_post_pick_actuator_type
+                    .as_deref()
+                    .map(|legacy| (legacy, "post-pick-actuator-type")),
+            )?)
+        } else {
+            ensure!(
+                auto.post_pick_actuator_value == 0.0,
+                "missing post-pick-actuator-name"
+            );
+            None
+        };
+        Ok(AutoFeederPreview {
+            feeder_id: feeder_id.to_owned(),
+            location: auto.location,
+            feed_options: auto.feed_options,
+            skipped,
+            move_before_feed: auto.move_before_feed,
+            recycle_support: auto.recycle_support,
+            feed,
+            post_pick,
+        })
+    })
+}
+
+/// Load one saved `ReferenceTubeFeeder` for an offline pick preview.
+pub fn preview_tube_feeder(
+    machine_xml: impl AsRef<Path>,
+    feeder_id: &str,
+) -> Result<TubeFeederPreview> {
+    let path = machine_xml.as_ref();
+    xml::read(path, "openpnp-machine", |root| {
+        let machine = xml::child(root, "machine").context("missing <machine> element")?;
+        let feeder = unique_feeder_node(
+            machine,
+            feeder_id,
+            "org.openpnp.machine.reference.feeder.ReferenceTubeFeeder",
+            "ReferenceTubeFeeder",
+        )?;
+        let tube = TubeFeeder::parse(feeder, feeder_id)?;
+        Ok(TubeFeederPreview {
+            feeder_id: feeder_id.to_owned(),
+            location: tube.location,
+            feed_options: tube.feed_options,
+        })
+    })
+}
+
+fn unique_feeder_node<'a, 'input>(
+    machine: Element<'a, 'input>,
+    feeder_id: &str,
+    class: &str,
+    class_name: &str,
+) -> Result<Element<'a, 'input>> {
+    let mut feeders =
+        xml::elements(machine, "feeders").filter(|node| node.attribute("id") == Some(feeder_id));
+    let node = feeders
+        .next()
+        .with_context(|| format!("missing feeder entry with id {feeder_id:?}"))?;
+    ensure!(
+        feeders.next().is_none(),
+        "duplicate feeder ID {feeder_id:?}"
+    );
+    ensure!(
+        node.attribute("class") == Some(class),
+        "feeder {feeder_id:?} is not a {class_name}"
+    );
+    Ok(node)
+}
+
+fn resolve_auto_actuator(
+    feeder: Element<'_, '_>,
+    machine: Element<'_, '_>,
+    head: Element<'_, '_>,
+    gcode: &GcodeConfiguration,
+    name: &str,
+    value: f64,
+    legacy: Option<(&str, &str)>,
+) -> Result<FeederActuation> {
+    let owner = if xml::elements(head, "actuators").any(|a| a.attribute("name") == Some(name)) {
+        let assigned = |node: Element<'_, '_>, field| {
+            xml::child(node, field)
+                .and_then(|n| n.text())
+                .is_some_and(|text| text.trim() == name)
+        };
+        ensure!(
+            !assigned(head, "pump-actuator-name")
+                || head.attribute("vacuum-pump-control") == Some("None"),
+            "actuator {name} assigned to both feeder and pump"
+        );
+        for nozzle in xml::elements(head, "nozzles") {
+            ensure!(
+                !assigned(nozzle, "vacuum-actuator-name"),
+                "actuator {name} assigned to both feeder and vacuum valve"
+            );
+            ensure!(
+                !assigned(nozzle, "blow-off-actuator-name")
+                    && !assigned(nozzle, "vacuum-sense-actuator-name"),
+                "actuator {name} assigned to both feeder and nozzle"
+            );
+        }
+        head
+    } else {
+        machine
+    };
+    let actuator = unique_by_name(owner, "actuators", name)?;
+    let actuator_class = actuator.attribute("class");
+    ensure!(
+        actuator_class == Some("org.openpnp.machine.reference.ReferenceActuator"),
+        "auto feeder {} actuator {name:?} must be a ReferenceActuator",
+        feeder.attribute("id").unwrap_or("?")
+    );
+    ensure!(
+        !xml::bool_attr(actuator, "interlock-actuator", false)?,
+        "auto feeder {} actuator {name:?} uses unsupported interlock",
+        feeder.attribute("id").unwrap_or("?")
+    );
+    let id = xml::required(actuator, "id")?;
+    let actuator_name = xml::required(actuator, "name")?;
+    let occurrences = std::iter::once(machine)
+        .chain(xml::elements(machine, "heads"))
+        .flat_map(|owner| xml::elements(owner, "actuators"))
+        .filter(|candidate| candidate.attribute("id") == Some(id))
+        .count();
+    ensure!(
+        occurrences == 1,
+        "auto feeder {} has ambiguous actuator ID {id:?} across machine and heads",
+        feeder.attribute("id").unwrap_or("?")
+    );
+    let value_type = xml::required(actuator, "value-type")?;
+    if let Some((legacy_type, legacy_key)) = legacy {
+        ensure!(
+            legacy_type == value_type,
+            "unsupported legacy {legacy_key} would change the saved value type of actuator {name}"
+        );
+    }
+    let driver_id = xml::required(actuator, "driver-id")?;
+    let index = actuator
+        .attribute("index")
+        .unwrap_or("0")
+        .parse::<i32>()
+        .with_context(|| format!("invalid index on actuator {name:?}"))?;
+    match value_type {
+        "Boolean" => {
+            let [off, on] = gcode.boolean_commands(driver_id, id, actuator_name, index)?;
+            let (on, commands) = if value != 0.0 {
+                (true, on)
+            } else {
+                (false, off)
+            };
+            Ok(FeederActuation::Boolean(BooleanActuation {
+                driver_id: driver_id.to_owned(),
+                actuator_id: id.to_owned(),
+                on,
+                commands,
+                dwell_ms: 0,
+            }))
+        }
+        "Double" => Ok(FeederActuation::Numeric(NumericActuation {
+            driver_id: driver_id.to_owned(),
+            actuator_id: id.to_owned(),
+            value,
+            commands: gcode.numeric_actuator_commands(
+                driver_id,
+                id,
+                actuator_name,
+                index,
+                value,
+            )?,
+        })),
+        _ => bail!("unsupported feeder actuator value type {value_type}"),
+    }
+}
+
+fn unique_by_name<'a, 'input>(
+    parent: Element<'a, 'input>,
+    group: &str,
+    name: &str,
+) -> Result<Element<'a, 'input>> {
+    let mut matches =
+        xml::elements(parent, group).filter(|node| node.attribute("name") == Some(name));
+    let node = matches
+        .next()
+        .with_context(|| format!("missing {group} entry with name {name:?}"))?;
+    ensure!(
+        matches.next().is_none(),
+        "ambiguous {group} entry with name {name:?}"
+    );
+    Ok(node)
+}
 
 #[derive(Clone, Debug)]
 struct ActuatorAxis {

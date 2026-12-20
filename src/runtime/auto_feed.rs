@@ -4,7 +4,7 @@ use std::{collections::HashMap, path::Path};
 use super::actuator::{boolean_actuator_node, numeric_actuator_node, unique};
 use crate::{
     feeder::{
-        AUTO_FEEDER, DRAG_FEEDER, LEVER_FEEDER, SLOT_AUTO_FEEDER, SLOT_SCHULTZ_FEEDER,
+        AUTO_FEEDER, AutoFeeder, DRAG_FEEDER, LEVER_FEEDER, SLOT_AUTO_FEEDER, SLOT_SCHULTZ_FEEDER,
         preview_drag_feed_for_node, preview_lever_feed_for_node, slot_assignment, slot_pick_pose,
     },
     gcode::GcodeConfiguration,
@@ -44,6 +44,10 @@ impl Feeder {
         let class = node.attribute("class");
         let schultz = matches!(class, Some(SCHULTZ_FEEDER | SLOT_SCHULTZ_FEEDER));
         let slot = matches!(class, Some(SLOT_AUTO_FEEDER | SLOT_SCHULTZ_FEEDER));
+        if matches!(class, Some(AUTO_FEEDER | SLOT_AUTO_FEEDER)) {
+            AutoFeeder::parse(node, node.attribute("id").unwrap_or("?"))
+                .context("validating ReferenceAutoFeeder")?;
+        }
         let mode = node.attribute("feed-options").unwrap_or("Normal");
         ensure!(
             mode == "Normal" || (!schultz && matches!(mode, "Disable" | "SkipNext")),
