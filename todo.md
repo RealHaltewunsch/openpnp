@@ -648,6 +648,40 @@ Java-Dateien entfernt: 0; verbleibend: **791** (`git ls-files '*.java'`).
   portieren, Vision-Stufenausführung ausbauen und Java-Aufrufer schrittweise
   durch die Rust-Modelle ersetzen.
 
+**Arbeitspaket 20. Dezember 2026 (ReferenceActuator, weitere Feeder-Modelle und reine Rust-Pipeline-Ausführung, Commit/Push nach Abschluss):**
+Java-Dateien entfernt: 0; verbleibend: **791** (`git ls-files '*.java'`).
+- `src/model/actuator.rs`, `src/model/mod.rs`, `src/machine.rs`,
+  `src/configuration.rs`, `tests/actuator_model.rs`: `ReferenceActuator` mit
+  Werttypen, Ein-/Aus-Vorgaben, Treiber-/Indexzuordnung, Koordination,
+  Interlock-Monitor, Profilen, Maschinenzustands-Aktuierung, Achsen und
+  Head-Offsets portiert. Maschinen- und Head-Aktoren werden geladen und auf
+  doppelte oder leere IDs geprüft; `Configuration` bietet Zugriffe.
+- `src/feeder.rs`, `tests/other_feeders.rs`: `ReferenceLoosePartFeeder`,
+  `AdvancedLoosePartFeeder`, `ReferenceHeapFeeder` und `PhotonFeeder` mit
+  gespeicherter Konfiguration, Standard-Pipelines, Vorschauen und
+  Simulations-Pick-Positionen portiert. Live-Zuführungen bleiben für nicht
+  unterstützte Feeder abgelehnt.
+- `src/vision/pipeline_exec.rs`, `src/vision.rs`,
+  `tests/pipeline_execution.rs`: reine Rust-Ausführung für Kernstufen wie
+  `ConvertColor` (Grau/BGR/RGB), `Threshold`, `ThresholdAdaptive`,
+  `BlurGaussian`, `BlurMedian`, `MaskCircle`, `MaskPolygon`, `SetColor`,
+  `Normalize`, `Rotate` und `DrawImageCenter`. Deaktivierte Stufen werden
+  übersprungen; nicht unterstützte Stufen oder Eigenschaften liefern klare
+  Fehler. Die bestehende Katalogzusammenfassung bleibt unverändert.
+- Bekannte Grenzen: Laufzeit-Aktuierung und Treiberverhalten sind nicht an das
+  Aktuormodell angebunden; Treiber-/Achsenreferenzen werden erfasst, nicht auf
+  Existenz geprüft. HSV/HLS-Konvertierung, Histogramme, Detektor-/Modellstufen,
+  Bilddatei-Ein-/Ausgabe und Skriptstufen bleiben nicht portiert. Desktop
+  nicht visuell geprüft, Windows nicht erneut geprüft.
+- Prüfung: `cargo test --locked --all-features`, Clippy mit `-D warnings`,
+  `cargo fmt --all --check` und `git diff --check` bestanden (nach Korrektur
+  der bestehenden Fehlermeldungstexte für Pumpen- und Aktor-IDs gezielt
+  `routes`/`actuator_model` wiederholt). Kein Java-Abbau. Commit `407fd9b2`
+  und Push auf `codex/rust-port`.
+- Nächster offener Schritt: Treiber- und Maschinenkonfiguration portieren,
+  weitere Pipeline-Stufen ausführen, Desktop-Ansichten für Kopf/Aktoren
+  ergänzen und danach Java-Aufrufer schrittweise ersetzen.
+
 ### Bisheriger Funktionsstand
 
 | Bereich | Gewicht | Ausgangsstand | Aktuell | Geprüfter Stand und nächste Abnahme |
