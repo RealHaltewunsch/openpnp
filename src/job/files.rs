@@ -11,9 +11,10 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use roxmltree::Document;
 
-use super::{HolderKind, ID_SEPARATOR, JobDefinition, build_plan};
+use super::{ID_SEPARATOR, build_plan, legacy_board_location_keys};
 use crate::{
     geometry::{Pose, Side},
+    model::Job,
     xml::{self, Element},
 };
 
@@ -107,7 +108,8 @@ pub fn create_job(path: impl AsRef<Path>, mounts: &[JobMount]) -> Result<()> {
         "      </children>\n   </root-panel>\n</openpnp-job>"
     )?;
     let doc = Document::parse(&output).context("validating job XML")?;
-    build_plan(path, JobDefinition::parse(doc.root_element())?)?;
+    let job = Job::parse_root(doc.root_element())?;
+    build_plan(path, &job)?;
     write_new_job(path, output.as_bytes())
 }
 
@@ -143,26 +145,12 @@ pub(crate) fn update_placement_snapshot(
     let doc = Document::parse(&text).with_context(|| format!("parsing {}", source.display()))?;
     let root = doc.root_element();
     ensure!(root.has_tag_name("openpnp-job"), "expected <openpnp-job>");
-    let job = JobDefinition::parse(root)?;
-    let legacy_ids: HashMap<_, _> = if xml::child(root, "root-panel").is_none() {
-        job.children
-            .iter()
-            .enumerate()
-            .filter(|(_, instance)| matches!(instance.kind, HolderKind::Board))
-            .map(|(index, instance)| {
-                let key = if job.legacy_array.is_some() {
-                    format!("Pnl1{ID_SEPARATOR}{}", instance.id)
-                } else {
-                    instance.id.clone()
-                };
-                (key, index)
-            })
-            .collect()
-    } else {
-        HashMap::new()
-    };
-
-    let plan = build_plan(source, job)?;
+    let job = Job::parse_root(root)?;
+    let plan = build_plan(source, &job)?;
+    let legacy_ids: HashMap<_, _> = legacy_board_location_keys(&job)?
+        .into_iter()
+        .map(|(index, key)| (key, index))
+        .collect();
     let available: HashSet<_> = plan
         .placements
         .iter()

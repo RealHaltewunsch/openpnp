@@ -8,7 +8,8 @@ use serde::Serialize;
 
 use crate::geometry::{Frame, Pose, Side};
 use crate::model::{
-    Board, HolderKind as ModelHolderKind, HolderLocation, LengthUnit, Location, Panel, Placement,
+    Board, HolderKind as ModelHolderKind, HolderLocation, Job, LegacyJobLocation, LengthUnit,
+    Location, Panel, Placement,
 };
 use crate::xml::{self, Element};
 
@@ -20,7 +21,7 @@ pub use files::{
 #[cfg(feature = "controller")]
 pub(crate) use files::{update_placement_snapshot, write_new_job};
 
-pub(crate) const ID_SEPARATOR: &str = "⇒";
+pub(crate) use crate::model::ID_SEPARATOR;
 
 #[derive(Clone, Debug, Serialize)]
 pub struct PlacementTarget {
@@ -112,17 +113,14 @@ pub fn load_job(path: impl AsRef<Path>) -> Result<JobPlan> {
     let source =
         std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
     let (job, simulated) = xml::parse_source(path, &source, "openpnp-job", |root| {
-        Ok((
-            JobDefinition::parse(root)?,
-            files::is_simulated(root.document()),
-        ))
+        Ok((Job::parse_root(root)?, files::is_simulated(root.document())))
     })?;
     #[cfg(feature = "controller")]
     let mut dependencies = HashMap::new();
     #[cfg(feature = "controller")]
-    let mut plan = build_plan_tracking(path, job, Some(&mut dependencies))?;
+    let mut plan = build_plan_tracking(path, &job, Some(&mut dependencies))?;
     #[cfg(not(feature = "controller"))]
-    let mut plan = build_plan(path, job)?;
+    let mut plan = build_plan(path, &job)?;
     plan.simulated = simulated;
     #[cfg(feature = "controller")]
     {
@@ -135,32 +133,70 @@ pub fn load_job(path: impl AsRef<Path>) -> Result<JobPlan> {
     Ok(plan)
 }
 
-fn build_plan(path: &Path, job: JobDefinition) -> Result<JobPlan> {
+fn build_plan(path: &Path, job: &Job) -> Result<JobPlan> {
     build_plan_tracking(path, job, None)
 }
 
 fn build_plan_tracking(
     path: &Path,
-    job: JobDefinition,
+    job: &Job,
     dependencies: Option<&mut HashMap<PathBuf, String>>,
 ) -> Result<JobPlan> {
+    let legacy_array = job
+        .legacy_panels
+        .first()
+        .cloned()
+        .map(LegacyArray::from_panel)
+        .transpose()?;
+    let bottom = job
+        .legacy_board_locations
+        .first()
+        .is_some_and(|location| location.side == Side::Bottom);
+    let mut placed = job.placed_status_map.clone();
+    let mut children = Vec::new();
+    if let Some(panel) = &job.root_panel {
+        children = panel
+            .children
+            .iter()
+            .map(Instance::from_holder)
+            .collect::<Result<Vec<_>>>()?;
+    } else {
+        for (index, location) in job.legacy_board_locations.iter().enumerate() {
+            let id = match &legacy_array {
+                Some(array) => array.board_id(index, bottom),
+                None => format!("Brd{}", index + 1),
+            };
+            let status_holder = if legacy_array.is_some() {
+                format!("Pnl1{ID_SEPARATOR}{id}")
+            } else {
+                id.clone()
+            };
+            for (placement_id, value) in &location.placed {
+                placed.insert(
+                    format!("{status_holder}{ID_SEPARATOR}{placement_id}"),
+                    *value,
+                );
+            }
+            children.push(Instance::from_legacy(location, id)?);
+        }
+    }
     let mut builder = PlanBuilder {
         job_directory: directory(path),
         dependencies,
         boards: HashMap::new(),
         panels_in_progress: HashSet::new(),
         targets: Targets {
-            enabled: job.enabled,
-            placed: job.placed,
+            enabled: job.enabled_state_map.clone(),
+            placed,
             ..Targets::default()
         },
     };
 
-    if let Some(array) = job.legacy_array {
-        builder.walk_legacy_array(array, &job.children, path)?;
+    if let Some(array) = legacy_array {
+        builder.walk_legacy_array(array, &children, path)?;
     } else {
-        builder.walk(&job.children, &Scope::ROOT, path)?;
-        if let Some(panel) = job.root_panel {
+        builder.walk(&children, &Scope::ROOT, path)?;
+        if let Some(panel) = &job.root_panel {
             builder
                 .targets
                 .add(&Scope::ROOT, &panel.placements, HolderKind::Panel)?;
@@ -172,70 +208,38 @@ fn build_plan_tracking(
     Ok(builder.targets.plan)
 }
 
-struct JobDefinition {
-    children: Vec<Instance>,
-    legacy_array: Option<LegacyArray>,
-    root_panel: Option<Panel>,
-    enabled: HashMap<String, bool>,
-    placed: HashMap<String, bool>,
-}
-
-impl JobDefinition {
-    fn parse(root: Element<'_, '_>) -> Result<Self> {
-        let mut arrays = xml::elements(root, "panels");
-        let legacy_array = arrays.next().map(LegacyArray::parse).transpose()?;
-        ensure!(
-            arrays.next().is_none(),
-            "legacy jobs support one array panel"
-        );
-        let first = xml::elements(root, "board-locations").next();
-        let bottom = first.map(xml::side).transpose()? == Some(Side::Bottom);
-        let mut placed = xml::bool_map(root, "placed-status-map")?;
-        let root_panel_element = xml::child(root, "root-panel");
-        let mut root_panel = None;
-        let children = if let Some(element) = root_panel_element {
-            ensure!(
-                first.is_none() && legacy_array.is_none(),
-                "job contains both root-panel and legacy board-locations or panels"
-            );
-            let panel = parse_panel_model(element)?;
-            let children = panel
-                .children
-                .iter()
-                .map(Instance::from_holder)
-                .collect::<Result<Vec<_>>>()?;
-            root_panel = Some(panel);
-            children
-        } else {
-            xml::elements(root, "board-locations")
-                .enumerate()
-                .map(|(index, element)| {
-                    let mut instance = Instance::parse(element)?;
-                    instance.id = if let Some(array) = &legacy_array {
-                        array.board_id(index, bottom)
-                    } else {
-                        format!("Brd{}", index + 1)
-                    };
-                    let status_holder = if legacy_array.is_some() {
-                        format!("Pnl1{ID_SEPARATOR}{}", instance.id)
-                    } else {
-                        instance.id.clone()
-                    };
-                    for (id, value) in xml::bool_map(element, "placed")? {
-                        placed.insert(format!("{status_holder}{ID_SEPARATOR}{id}"), value);
-                    }
-                    Ok(instance)
-                })
-                .collect::<Result<_>>()?
-        };
-        Ok(Self {
-            children,
-            legacy_array,
-            root_panel,
-            enabled: xml::bool_map(root, "enabled-state-map")?,
-            placed,
-        })
+/// Effective job IDs of legacy board locations, keyed by their XML index.
+pub(crate) fn legacy_board_location_keys(job: &Job) -> Result<Vec<(usize, String)>> {
+    if job.root_panel.is_some() {
+        return Ok(Vec::new());
     }
+    let array = job
+        .legacy_panels
+        .first()
+        .cloned()
+        .map(LegacyArray::from_panel)
+        .transpose()?;
+    let bottom = job
+        .legacy_board_locations
+        .first()
+        .is_some_and(|location| location.side == Side::Bottom);
+    let mut keys = Vec::new();
+    for (index, location) in job.legacy_board_locations.iter().enumerate() {
+        if !matches!(location.kind, ModelHolderKind::Board) {
+            continue;
+        }
+        let id = match &array {
+            Some(array) => array.board_id(index, bottom),
+            None => format!("Brd{}", index + 1),
+        };
+        let key = if array.is_some() {
+            format!("Pnl1{ID_SEPARATOR}{id}")
+        } else {
+            id
+        };
+        keys.push((index, key));
+    }
+    Ok(keys)
 }
 
 fn parse_board_model(root: Element<'_, '_>) -> Result<Board> {
@@ -300,12 +304,7 @@ struct LegacyArray {
 }
 
 impl LegacyArray {
-    fn parse(element: Element<'_, '_>) -> Result<Self> {
-        ensure!(
-            element.has_tag_name("panel"),
-            "expected <panel> in legacy <panels>"
-        );
-        let panel = parse_panel_model(element)?;
+    fn from_panel(panel: Panel) -> Result<Self> {
         let dimension = |value: Option<u32>, name: &str| -> Result<usize> {
             let count = value.unwrap_or(1);
             ensure!(count > 0, "legacy panel {name} must be positive");
@@ -363,33 +362,22 @@ impl Instance {
         })
     }
 
-    fn parse(element: Element<'_, '_>) -> Result<Self> {
-        let kind = match (element.tag_name().name(), element.attribute("class")) {
-            ("board-location", _) | ("object", Some("org.openpnp.model.BoardLocation")) => {
-                HolderKind::Board
-            }
-            ("panel-location", _) | ("object", Some("org.openpnp.model.PanelLocation")) => {
-                HolderKind::Panel
-            }
-            (name, class) => bail!("unsupported child element <{name}> with class {class:?}"),
-        };
-        let file = element
-            .attribute("board-file")
-            .filter(|_| matches!(kind, HolderKind::Board))
-            .or_else(|| element.attribute("file-name"))
-            .filter(|file| !file.trim().is_empty())
-            .context("board or panel location needs a file name")?;
-        let enabled = match element.attribute("enabled") {
-            Some(legacy) => xml::boolean(legacy)?,
-            None => xml::bool_attr(element, "locally-enabled", true)?,
-        };
+    fn from_legacy(location: &LegacyJobLocation, id: String) -> Result<Self> {
         Ok(Self {
-            kind,
-            id: element.attribute("id").unwrap_or_default().to_owned(),
-            file: file.into(),
-            pose: xml::location(element, "location")?,
-            side: xml::side(element)?,
-            enabled,
+            kind: match location.kind {
+                ModelHolderKind::Board => HolderKind::Board,
+                ModelHolderKind::Panel => HolderKind::Panel,
+            },
+            id,
+            file: location.file_name.clone().into(),
+            pose: location.location.to_pose().with_context(|| {
+                format!(
+                    "invalid location for legacy job location {:?}",
+                    location.file_name
+                )
+            })?,
+            side: location.side,
+            enabled: location.locally_enabled,
         })
     }
 }

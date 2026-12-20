@@ -465,11 +465,31 @@ Java-Dateien entfernt: 0; verbleibend: **791** (`git ls-files '*.java'`).
   `tests/vision_settings.rs` und `tests/configuration.rs`.
 - Prüfung: `cargo test --locked --all-features`, Clippy mit `-D warnings`,
   `cargo fmt --all --check` und `git diff --check` bestanden. Desktop nicht
-  visuell geprüft, Windows nicht erneut geprüft. Kein Java-Abbau und kein
-  Commit für dieses Paket.
+  visuell geprüft, Windows nicht erneut geprüft. Kein Java-Abbau. Commit und
+  Push: `cd6fab35` auf `codex/rust-port`.
 - Nächster offener Schritt: Pre-Move auch in Offline-Vorschauwegen mit
   bekannter Ausgangsposition nutzen und danach weitere Feeder-Typen sowie
   Kamera-/Vision-Pipelines bereichsweise portieren.
+
+**Arbeitspaket 20. Dezember 2026 (Job-Modell, Commit/Push nach Abschluss):**
+Java-Dateien entfernt: 0; verbleibend: **791** (`git ls-files '*.java'`).
+- `src/model/job.rs` und `src/model/mod.rs`: `org.openpnp.model.Job` als
+  Modell portiert mit Version, modernem `<root-panel>`, verlustfreien
+  Legacy-`<panels>`-Arrays, Legacy-`<board-locations>` (`LegacyJobLocation`),
+  allen vier State-Maps, Job-Fehlerbehandlung sowie Zustands-Helfern für
+  Placed-, Enabled-, Check-Fiducials- und Error-Handling-Zustände.
+- `src/job.rs` und `src/job/files.rs`: Der Jobplaner und die Job-XML-
+  Bearbeitung nutzen das `Job`-Modell statt des privaten `JobDefinition`-
+  Parsers. Array-Spiegelung, Status- und Enabled-Maps, Pseudo-Fiducials,
+  Abhängigkeitsprüfung und XML-Ausgabe bleiben unverändert. Tests in
+  `tests/job_models.rs`, `tests/jobs.rs` und `tests/job_files.rs`.
+- Prüfung: `cargo test --locked --all-features`, Clippy mit `-D warnings`,
+  `cargo fmt --all --check` und `git diff --check` bestanden. Desktop nicht
+  visuell geprüft, Windows nicht erneut geprüft. Kein Java-Abbau. Commit und
+  Push auf `codex/rust-port` nach Abschluss dieses Pakets.
+- Nächster offener Schritt: Pre-Move in Offline-Vorschauwegen mit bekannter
+  Ausgangsposition nutzen und weitere Feeder-Typen sowie Kamera-/Vision-
+  Pipelines bereichsweise portieren.
 
 ### Bisheriger Funktionsstand
 
