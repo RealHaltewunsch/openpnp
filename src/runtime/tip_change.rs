@@ -1,6 +1,6 @@
 //! Offline preview of a passive, uncalibrated reference nozzle-tip changer.
 
-use std::path::Path;
+use std::{collections::HashMap, path::Path};
 
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
@@ -39,6 +39,28 @@ pub fn preview_tip_change(
         unload,
         feed_mm_per_min,
         false,
+        None,
+    )
+}
+
+/// Preview the rack path with known raw-axis coordinates for the first approach.
+/// Later waypoints always use the preceding waypoint as their previous position.
+pub fn preview_tip_change_with_start(
+    machine_xml: &Path,
+    nozzle_id: &str,
+    tip_id: &str,
+    unload: bool,
+    feed_mm_per_min: f64,
+    start: Option<&HashMap<String, f64>>,
+) -> Result<Vec<TipChangePoint>> {
+    preview_rack_path(
+        machine_xml,
+        nozzle_id,
+        tip_id,
+        unload,
+        feed_mm_per_min,
+        false,
+        start,
     )
 }
 
@@ -57,6 +79,27 @@ pub fn preview_tip_change_with_saved_vision(
         unload,
         feed_mm_per_min,
         true,
+        None,
+    )
+}
+
+/// Preview the saved-vision rack path with known coordinates for the first approach.
+pub fn preview_tip_change_with_saved_vision_and_start(
+    machine_xml: &Path,
+    nozzle_id: &str,
+    tip_id: &str,
+    unload: bool,
+    feed_mm_per_min: f64,
+    start: Option<&HashMap<String, f64>>,
+) -> Result<Vec<TipChangePoint>> {
+    preview_rack_path(
+        machine_xml,
+        nozzle_id,
+        tip_id,
+        unload,
+        feed_mm_per_min,
+        true,
+        start,
     )
 }
 
@@ -126,6 +169,7 @@ fn preview_rack_path(
     unload: bool,
     feed_mm_per_min: f64,
     use_saved_vision: bool,
+    start: Option<&HashMap<String, f64>>,
 ) -> Result<Vec<TipChangePoint>> {
     ensure!(
         feed_mm_per_min.is_finite() && feed_mm_per_min > 0.0,
@@ -273,6 +317,7 @@ fn preview_rack_path(
     );
 
     let mut points = Vec::new();
+    let mut previous = start.cloned();
     let mut append = |waypoint, nozzle_pose, factor, vertical_start| -> Result<()> {
         let mut axes = kinematics.raw_from_nozzle(nozzle_id, nozzle_pose)?;
         ensure!(
@@ -297,12 +342,24 @@ fn preview_rack_path(
             );
         }
         let requested_feed_mm_per_min = feed_mm_per_min * factor;
-        let driver_commands =
-            gcode.preview_absolute_move(nozzle_id, &axes, requested_feed_mm_per_min)?;
+        let driver_commands = match &previous {
+            Some(previous) => gcode.preview_absolute_move_with_previous(
+                nozzle_id,
+                &axes,
+                requested_feed_mm_per_min,
+                previous,
+            )?,
+            None => gcode.preview_absolute_move(nozzle_id, &axes, requested_feed_mm_per_min)?,
+        };
         ensure!(
             driver_commands.len() == 1,
             "passive tip change preview requires one controller"
         );
+        let mut current = previous.take().unwrap_or_default();
+        for axis in &axes {
+            current.insert(axis.id.clone(), axis.coordinate);
+        }
+        previous = Some(current);
         points.push(TipChangePoint {
             waypoint,
             nozzle_pose,
@@ -340,6 +397,7 @@ fn preview_rack_path(
 #[cfg(feature = "controller")]
 mod execution {
     use std::{
+        collections::HashMap,
         fs,
         io::{Read, Write},
         path::{Path, PathBuf},
@@ -350,7 +408,7 @@ mod execution {
 
     use super::{
         super::{live::Reservation, live_tray::TrayCursors},
-        preview_tip_change,
+        preview_tip_change, preview_tip_change_with_start,
     };
     use crate::{
         controller::{ControllerQuery, validate_live_move_axes},
@@ -448,6 +506,28 @@ mod execution {
             current.len() == 4 && initial.axes.len() == current.len(),
             "tip change needs four reported controller axes"
         );
+        let start: HashMap<String, f64> = current
+            .iter()
+            .map(|axis| (axis.id.clone(), axis.coordinate))
+            .collect();
+        let points = preview_tip_change_with_start(
+            &machine,
+            options.nozzle_id,
+            options.tip_id,
+            options.unload,
+            options.feed_mm_per_min,
+            Some(&start),
+        )?;
+        for point in &points {
+            let [movement] = point.driver_commands.as_slice() else {
+                anyhow::bail!("tip change requires one controller movement per waypoint");
+            };
+            ensure!(
+                movement.driver_id == options.driver_id,
+                "tip change waypoint uses another controller"
+            );
+            validate_live_move_axes(movement, &point.axes)?;
+        }
         let clearance = points[0]
             .axes
             .iter()

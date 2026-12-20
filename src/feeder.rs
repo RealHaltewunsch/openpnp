@@ -1,18 +1,24 @@
 //! Saved feeder geometry and in-memory pocket tracking for simulation.
 
+use std::{collections::HashMap, path::Path};
+
 use anyhow::{Context, Result, bail, ensure};
+use serde::Serialize;
 
 use crate::{
+    gcode::GcodeConfiguration,
     geometry::Pose,
     xml::{self, Element},
 };
 
 #[cfg(feature = "controller")]
 pub(crate) const AUTO_FEEDER: &str = "org.openpnp.machine.reference.feeder.ReferenceAutoFeeder";
+#[cfg(feature = "controller")]
 pub(crate) const SLOT_AUTO_FEEDER: &str =
     "org.openpnp.machine.reference.feeder.ReferenceSlotAutoFeeder";
 pub(crate) const SLOT_SCHULTZ_FEEDER: &str =
     "org.openpnp.machine.reference.feeder.SlotSchultzFeeder";
+pub(crate) const DRAG_FEEDER: &str = "org.openpnp.machine.reference.feeder.ReferenceDragFeeder";
 
 pub(crate) fn slot_assignment<'a, 'input>(
     machine: Element<'a, 'input>,
@@ -101,6 +107,7 @@ pub(crate) struct Feeder {
 pub(crate) struct Cursor {
     count: u64,
     mode: FeedMode,
+    drag_feeded_count: u64,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -113,9 +120,24 @@ enum FeedMode {
 #[derive(Debug)]
 enum Geometry {
     Fixed(Option<Pose>),
+    Drag(Drag),
     Tray(Tray),
     Strip(Strip),
     Unmodeled,
+}
+
+#[derive(Debug)]
+struct Drag {
+    location: Pose,
+    feed_start: Pose,
+    feed_end: Pose,
+    part_pitch_mm: f64,
+    feed_speed: f64,
+    actuator_name: String,
+    peel_off_actuator_name: Option<String>,
+    backoff_distance_mm: f64,
+    vision_enabled: bool,
+    vision_template_image_name: Option<String>,
 }
 
 #[derive(Debug)]
@@ -158,6 +180,7 @@ impl Feeder {
             .and_then(|name| name.rsplit('.').next());
         let mut initial = Cursor {
             count: 0,
+            drag_feeded_count: 0,
             mode: match node.attribute("feed-options").unwrap_or("Normal") {
                 "Normal" => FeedMode::Normal,
                 "SkipNext" => FeedMode::SkipNext,
@@ -185,6 +208,7 @@ impl Feeder {
                 initial.count = count(node, "feed-count", 0)?;
                 Geometry::Strip(Strip::parse(node)?)
             }
+            Some("ReferenceDragFeeder") => Geometry::Drag(Drag::parse(node, id)?),
             _ => Geometry::Unmodeled,
         };
         Ok(Self {
@@ -255,6 +279,25 @@ impl Feeder {
                     pick_pose: *pose,
                 }));
             }
+            Geometry::Drag(drag) => {
+                let mut pick_pose = drag.location;
+                if cursor.drag_feeded_count == 0 && drag.part_pitch_mm == 2.0 {
+                    cursor.drag_feeded_count = 2;
+                }
+                if cursor.drag_feeded_count > 0 {
+                    cursor.drag_feeded_count -= 1;
+                    if cursor.drag_feeded_count > 0 {
+                        // ReferenceDragFeeder offsets the first 2 mm-pitch part
+                        // by one 2 mm pitch and then picks the next part at the
+                        // saved location.
+                        pick_pose.x_mm -= 2.0 * cursor.drag_feeded_count as f64;
+                    }
+                }
+                return Ok(Some(FeedSlot {
+                    pocket: None,
+                    pick_pose: Some(pick_pose),
+                }));
+            }
             Geometry::Tray(tray) => {
                 if cursor.count >= tray.capacity {
                     return Ok(None);
@@ -300,6 +343,91 @@ impl Cursor {
         } else {
             Ok(self.count)
         }
+    }
+}
+
+impl Drag {
+    fn parse(node: Element<'_, '_>, id: &str) -> Result<Self> {
+        let required_location = |name: &str| -> Result<Pose> {
+            xml::child(node, name).with_context(|| format!("drag feeder {id} requires {name}"))?;
+            xml::location(node, name).with_context(|| format!("drag feeder {id} {name}"))
+        };
+        let location = required_location("location")?;
+        let feed_start = required_location("feed-start-location")?;
+        let feed_end = required_location("feed-end-location")?;
+        for (name, pose) in [
+            ("location", location),
+            ("feed-start-location", feed_start),
+            ("feed-end-location", feed_end),
+        ] {
+            ensure!(
+                [pose.x_mm, pose.y_mm, pose.z_mm, pose.rotation_deg]
+                    .into_iter()
+                    .all(f64::is_finite),
+                "drag feeder {id} has non-finite {name} coordinates"
+            );
+        }
+        let part_pitch_mm = xml::length_mm_or(node, "part-pitch", 4.0)
+            .with_context(|| format!("drag feeder {id} part-pitch"))?;
+        ensure!(
+            part_pitch_mm.is_finite() && part_pitch_mm > 0.0,
+            "drag feeder {id} part-pitch must be finite and positive"
+        );
+        let feed_speed = if let Some(element) = xml::child(node, "feed-speed") {
+            let text = element
+                .text()
+                .with_context(|| format!("empty drag feeder {id} feed-speed"))?
+                .trim();
+            text.parse::<f64>()
+                .with_context(|| format!("invalid drag feeder {id} feed-speed {text:?}"))?
+        } else {
+            xml::number_attr(node, "feed-speed", 1.0)?
+        };
+        ensure!(
+            feed_speed.is_finite() && feed_speed > 0.0,
+            "drag feeder {id} feed-speed must be finite and positive"
+        );
+        let backoff_distance_mm = xml::length_mm_or(node, "backoff-distance", 0.0)
+            .with_context(|| format!("drag feeder {id} backoff-distance"))?;
+        ensure!(
+            backoff_distance_mm.is_finite() && backoff_distance_mm >= 0.0,
+            "drag feeder {id} backoff-distance must be finite and not negative"
+        );
+        let actuator_name = node
+            .attribute("actuator-name")
+            .filter(|name| !name.trim().is_empty())
+            .with_context(|| format!("drag feeder {id} requires actuator-name"))?
+            .trim()
+            .to_owned();
+        let peel_off_actuator_name = node
+            .attribute("peel-off-actuator-name")
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned);
+        let (vision_enabled, vision_template_image_name) =
+            if let Some(vision) = xml::child(node, "vision") {
+                let enabled = xml::bool_attr(vision, "enabled", false)?;
+                let template = vision
+                    .attribute("template-image-name")
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty())
+                    .map(str::to_owned);
+                (enabled, template)
+            } else {
+                (false, None)
+            };
+        Ok(Self {
+            location,
+            feed_start,
+            feed_end,
+            part_pitch_mm,
+            feed_speed,
+            actuator_name,
+            peel_off_actuator_name,
+            backoff_distance_mm,
+            vision_enabled,
+            vision_template_image_name,
+        })
     }
 }
 
@@ -470,6 +598,790 @@ impl Strip {
             rotation_deg: orientation + if self.eia { 90.0 } else { 0.0 } + self.rotation,
         }
     }
+}
+
+/// Deterministic offline actuator sequence for one `ReferenceDragFeeder` feed.
+#[derive(Clone, Debug, Serialize)]
+pub struct DragFeedPreview {
+    pub feeder_id: String,
+    pub actuator_id: String,
+    pub skipped: bool,
+    pub steps: Vec<DragFeedStep>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum DragFeedStep {
+    Move {
+        target: String,
+        actuator_id: String,
+        driver_id: String,
+        feed_mm_per_min: f64,
+        axes: Vec<DragAxis>,
+        commands: Vec<String>,
+    },
+    Actuate {
+        role: String,
+        actuator_id: String,
+        driver_id: String,
+        on: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        value: Option<f64>,
+        commands: Vec<String>,
+    },
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct DragAxis {
+    pub id: String,
+    pub name: String,
+    pub axis: String,
+    pub letter: String,
+    pub coordinate: f64,
+    pub unit: String,
+}
+
+#[derive(Clone, Debug)]
+struct ActuatorAxis {
+    id: String,
+    name: String,
+    axis: &'static str,
+    letter: String,
+    low: Option<f64>,
+    high: Option<f64>,
+}
+
+#[derive(Clone, Debug)]
+struct ResolvedActuator {
+    id: String,
+    name: String,
+    driver_id: String,
+    head_offsets: Pose,
+    axes: [Option<ActuatorAxis>; 4],
+    off_commands: Vec<String>,
+    on_commands: Vec<String>,
+    off_value: Option<f64>,
+    on_value: Option<f64>,
+}
+
+struct MoveTemplate {
+    driver_id: String,
+    unit_mm: f64,
+    using_letter_variables: bool,
+    max_feed_rate: f64,
+    remove_comments: bool,
+    lines: Vec<String>,
+}
+
+const DRAG_CHANNELS: [&str; 4] = ["X", "Y", "Z", "Rotation"];
+const DRAG_MOUNT_AXES: [&str; 4] = ["axis-X-id", "axis-Y-id", "axis-Z-id", "axis-rotation-id"];
+
+/// Preview one saved `ReferenceDragFeeder` feed without opening a controller.
+/// `feed_number` is one-based and drives the legacy 2 mm two-part pitch cycle.
+pub fn preview_drag_feeder(
+    machine_xml: impl AsRef<Path>,
+    feeder_id: &str,
+    feed_mm_per_min: f64,
+    feed_number: u64,
+) -> Result<DragFeedPreview> {
+    let path = machine_xml.as_ref();
+    ensure!(feed_number >= 1, "feed number must be one-based");
+    let gcode = GcodeConfiguration::load(path)?;
+    xml::read(path, "openpnp-machine", |root| {
+        let machine = xml::child(root, "machine").context("missing <machine> element")?;
+        let mut feeders = xml::elements(machine, "feeders")
+            .filter(|node| node.attribute("id") == Some(feeder_id));
+        let node = feeders
+            .next()
+            .with_context(|| format!("missing feeder entry with id {feeder_id:?}"))?;
+        ensure!(
+            feeders.next().is_none(),
+            "duplicate feeder ID {feeder_id:?}"
+        );
+        ensure!(
+            node.attribute("class") == Some(DRAG_FEEDER),
+            "feeder {feeder_id:?} is not a ReferenceDragFeeder"
+        );
+        let head = xml::elements(machine, "heads")
+            .next()
+            .context("missing default head")?;
+        preview_drag_feed_for_node(
+            feeder_id,
+            node,
+            machine,
+            head,
+            &gcode,
+            feed_mm_per_min,
+            feed_number,
+        )
+    })
+}
+
+pub(crate) fn preview_drag_feed_for_node(
+    feeder_id: &str,
+    node: Element<'_, '_>,
+    machine: Element<'_, '_>,
+    head: Element<'_, '_>,
+    gcode: &GcodeConfiguration,
+    feed_mm_per_min: f64,
+    feed_number: u64,
+) -> Result<DragFeedPreview> {
+    ensure!(
+        feed_mm_per_min.is_finite() && feed_mm_per_min > 0.0,
+        "feed rate must be finite and positive"
+    );
+    ensure!(feed_number >= 1, "feed number must be one-based");
+    let drag = Drag::parse(node, feeder_id)?;
+    ensure!(
+        !drag.vision_enabled,
+        "drag feeder {feeder_id} vision is unsupported in offline feed preview (template {:?})",
+        drag.vision_template_image_name
+    );
+    let actuator = resolve_drag_actuator(
+        feeder_id,
+        machine,
+        head,
+        gcode,
+        &drag.actuator_name,
+        "actuator",
+        true,
+    )?;
+    let peel_off = drag
+        .peel_off_actuator_name
+        .as_deref()
+        .map(|name| {
+            resolve_drag_actuator(
+                feeder_id,
+                machine,
+                head,
+                gcode,
+                name,
+                "peel-off actuator",
+                false,
+            )
+        })
+        .transpose()?;
+    let skipped = drag.part_pitch_mm == 2.0 && feed_number % 2 == 0;
+    if skipped {
+        return Ok(DragFeedPreview {
+            feeder_id: feeder_id.to_owned(),
+            actuator_id: actuator.id.clone(),
+            skipped: true,
+            steps: Vec::new(),
+        });
+    }
+    let machine_speed = machine_speed(machine)?;
+    let normal_rate = feed_mm_per_min * machine_speed;
+    let drag_rate = normal_rate * drag.feed_speed;
+    let template = load_move_template(machine, &actuator.id, &actuator.driver_id)?;
+    let mut steps = vec![
+        render_drag_move(
+            &template,
+            &actuator,
+            "feed-start-xy",
+            drag.feed_start,
+            &[0, 1],
+            normal_rate,
+        )?,
+        actuate_step(
+            &actuator,
+            "actuator",
+            true,
+            actuator.on_commands.clone(),
+            actuator.on_value,
+        ),
+        render_drag_move(
+            &template,
+            &actuator,
+            "feed-start",
+            drag.feed_start,
+            &[0, 1, 2, 3],
+            normal_rate,
+        )?,
+        render_drag_move(
+            &template,
+            &actuator,
+            "feed-end",
+            drag.feed_end,
+            &[0, 1, 2, 3],
+            drag_rate,
+        )?,
+    ];
+    if let Some(peel_off) = &peel_off {
+        steps.push(actuate_step(
+            peel_off,
+            "peel-off",
+            true,
+            peel_off.on_commands.clone(),
+            peel_off.on_value,
+        ));
+        steps.push(actuate_step(
+            peel_off,
+            "peel-off",
+            false,
+            peel_off.off_commands.clone(),
+            peel_off.off_value,
+        ));
+    }
+    if drag.backoff_distance_mm != 0.0 {
+        let dx = drag.feed_start.x_mm - drag.feed_end.x_mm;
+        let dy = drag.feed_start.y_mm - drag.feed_end.y_mm;
+        let length = dx.hypot(dy);
+        ensure!(
+            length.is_finite() && length > 0.0,
+            "drag feeder {feeder_id} backoff requires distinct feed start and end X/Y"
+        );
+        let factor = drag.backoff_distance_mm / length;
+        let backoff = Pose {
+            x_mm: drag.feed_end.x_mm + dx * factor,
+            y_mm: drag.feed_end.y_mm + dy * factor,
+            ..drag.feed_end
+        };
+        steps.push(render_drag_move(
+            &template,
+            &actuator,
+            "backoff",
+            backoff,
+            &[0, 1, 2, 3],
+            drag_rate,
+        )?);
+    }
+    steps.push(actuate_step(
+        &actuator,
+        "actuator",
+        false,
+        actuator.off_commands.clone(),
+        actuator.off_value,
+    ));
+    Ok(DragFeedPreview {
+        feeder_id: feeder_id.to_owned(),
+        actuator_id: actuator.id,
+        skipped: false,
+        steps,
+    })
+}
+
+fn machine_speed(machine: Element<'_, '_>) -> Result<f64> {
+    let speed = xml::number_attr(machine, "speed", 1.0)?;
+    ensure!(
+        speed.is_finite() && speed > 0.0,
+        "machine speed must be finite and positive"
+    );
+    Ok(speed)
+}
+
+fn resolve_drag_actuator(
+    feeder_id: &str,
+    machine: Element<'_, '_>,
+    head: Element<'_, '_>,
+    gcode: &GcodeConfiguration,
+    name: &str,
+    role: &str,
+    needs_axes: bool,
+) -> Result<ResolvedActuator> {
+    let mut actuators = xml::elements(head, "actuators")
+        .filter(|actuator| actuator.attribute("name") == Some(name));
+    let actuator = actuators
+        .next()
+        .with_context(|| format!("drag feeder {feeder_id} missing head {role} {name:?}"))?;
+    ensure!(
+        actuators.next().is_none(),
+        "drag feeder {feeder_id} has ambiguous head {role} {name:?}"
+    );
+    ensure!(
+        actuator.attribute("class") == Some("org.openpnp.machine.reference.ReferenceActuator"),
+        "drag feeder {feeder_id} {role} {name:?} must be a ReferenceActuator"
+    );
+    ensure!(
+        !xml::bool_attr(actuator, "interlock-actuator", false)?,
+        "drag feeder {feeder_id} {role} {name:?} uses unsupported interlock"
+    );
+    let id = xml::required(actuator, "id")?.to_owned();
+    let actuator_name = xml::required(actuator, "name")?.to_owned();
+    let occurrences = std::iter::once(machine)
+        .chain(xml::elements(machine, "heads"))
+        .flat_map(|owner| xml::elements(owner, "actuators"))
+        .filter(|candidate| candidate.attribute("id") == Some(id.as_str()))
+        .count();
+    ensure!(
+        occurrences == 1,
+        "drag feeder {feeder_id} has ambiguous actuator ID {id:?} across machine and heads"
+    );
+    let driver_id = xml::required(actuator, "driver-id")?.to_owned();
+    let driver = find_driver(machine, &driver_id)?;
+    let driver_class = driver
+        .attribute("class")
+        .and_then(|class| class.rsplit('.').next());
+    ensure!(
+        matches!(driver_class, Some("GcodeDriver" | "GcodeAsyncDriver")),
+        "drag feeder {feeder_id} {role} {name:?} needs a G-code driver, got {driver_id:?}"
+    );
+    let index = actuator
+        .attribute("index")
+        .unwrap_or("0")
+        .parse::<i32>()
+        .with_context(|| format!("invalid index on actuator {name:?}"))?;
+    let head_offsets = xml::location(actuator, "head-offsets")?;
+    ensure!(
+        [
+            head_offsets.x_mm,
+            head_offsets.y_mm,
+            head_offsets.z_mm,
+            head_offsets.rotation_deg
+        ]
+        .into_iter()
+        .all(f64::is_finite),
+        "drag feeder {feeder_id} {role} {name:?} has non-finite head offsets"
+    );
+    let value_type = actuator.attribute("value-type").unwrap_or("Boolean");
+    let (off_commands, on_commands, off_value, on_value) = match value_type {
+        "Boolean" => {
+            let [off, on] = gcode.boolean_commands(&driver_id, &id, &actuator_name, index)?;
+            (off, on, None, None)
+        }
+        "Double" => {
+            let off_value = xml::number_attr(actuator, "default-off-double", 0.0)?;
+            let on_value = xml::number_attr(actuator, "default-on-double", 0.0)?;
+            ensure!(
+                off_value != on_value,
+                "drag feeder {feeder_id} {role} {name:?} needs distinct default on/off values"
+            );
+            let off = gcode.numeric_actuator_commands(
+                &driver_id,
+                &id,
+                &actuator_name,
+                index,
+                off_value,
+            )?;
+            let on = gcode.numeric_actuator_commands(
+                &driver_id,
+                &id,
+                &actuator_name,
+                index,
+                on_value,
+            )?;
+            (off, on, Some(off_value), Some(on_value))
+        }
+        value_type => bail!(
+            "drag feeder {feeder_id} {role} {name:?} uses unsupported value type {value_type:?}"
+        ),
+    };
+    let mut axes: [Option<ActuatorAxis>; 4] = [None, None, None, None];
+    for (index, (channel, attribute)) in DRAG_CHANNELS.into_iter().zip(DRAG_MOUNT_AXES).enumerate()
+    {
+        let legacy = match channel {
+            "X" => "axis-x-id",
+            "Y" => "axis-y-id",
+            "Z" => "axis-z-id",
+            _ => "axis-rotation-id",
+        };
+        let axis_id = actuator
+            .attribute(attribute)
+            .or_else(|| actuator.attribute(legacy))
+            .filter(|value| !value.trim().is_empty());
+        let Some(axis_id) = axis_id else {
+            continue;
+        };
+        let mut matches =
+            xml::elements(machine, "axes").filter(|axis| axis.attribute("id") == Some(axis_id));
+        let axis = matches.next().with_context(|| {
+            format!("drag feeder {feeder_id} unknown {channel} axis {axis_id:?}")
+        })?;
+        ensure!(
+            matches.next().is_none(),
+            "duplicate machine axis {axis_id:?}"
+        );
+        ensure!(
+            axis.attribute("class")
+                == Some("org.openpnp.machine.reference.axis.ReferenceControllerAxis"),
+            "drag feeder {feeder_id} requires a direct ReferenceControllerAxis for {role} {name:?} {channel}, got {axis_id:?}"
+        );
+        ensure!(
+            xml::required(axis, "type")? == channel,
+            "drag feeder {feeder_id} actuator {name:?} {channel} axis has wrong type"
+        );
+        ensure!(
+            xml::required(axis, "driver-id")? == driver_id,
+            "drag feeder {feeder_id} actuator {name:?} {channel} axis belongs to another driver"
+        );
+        let letter = xml::required(axis, "letter")?.to_owned();
+        let (low, high) = if channel == "Rotation" {
+            (None, None)
+        } else {
+            let bound = |flag: &str, child: &str| -> Result<Option<f64>> {
+                if xml::bool_attr(axis, flag, false)? {
+                    ensure!(
+                        xml::child(axis, child).is_some(),
+                        "axis {axis_id} enables {flag} without {child}"
+                    );
+                    Ok(Some(xml::length_mm(axis, child)?))
+                } else {
+                    Ok(None)
+                }
+            };
+            (
+                bound("soft-limit-low-enabled", "soft-limit-low")?,
+                bound("soft-limit-high-enabled", "soft-limit-high")?,
+            )
+        };
+        ensure!(
+            !low.zip(high).is_some_and(|(lo, hi)| lo > hi),
+            "drag feeder {feeder_id} actuator {name:?} {channel} axis has reversed limits"
+        );
+        axes[index] = Some(ActuatorAxis {
+            id: axis_id.to_owned(),
+            name: axis.attribute("name").unwrap_or(axis_id).to_owned(),
+            axis: channel,
+            letter,
+            low,
+            high,
+        });
+    }
+    if needs_axes {
+        ensure!(
+            axes[0].is_some() && axes[1].is_some(),
+            "drag feeder {feeder_id} actuator {name:?} needs direct X and Y controller axes"
+        );
+    }
+    let mut letters = std::collections::HashSet::new();
+    for axis in axes.iter().flatten() {
+        ensure!(
+            letters.insert(axis.letter.as_str()),
+            "drag feeder {feeder_id} actuator {name:?} maps multiple channels to letter {}",
+            axis.letter
+        );
+    }
+    Ok(ResolvedActuator {
+        id,
+        name: actuator_name,
+        driver_id,
+        head_offsets,
+        axes,
+        off_commands,
+        on_commands,
+        off_value,
+        on_value,
+    })
+}
+
+fn find_driver<'a, 'input>(
+    machine: Element<'a, 'input>,
+    driver_id: &str,
+) -> Result<Element<'a, 'input>> {
+    let mut drivers = xml::elements(machine, "drivers")
+        .filter(|driver| driver.attribute("id") == Some(driver_id));
+    let driver = drivers
+        .next()
+        .with_context(|| format!("missing driver {driver_id:?}"))?;
+    ensure!(drivers.next().is_none(), "duplicate driver {driver_id:?}");
+    Ok(driver)
+}
+
+fn load_move_template(
+    machine: Element<'_, '_>,
+    actuator_id: &str,
+    driver_id: &str,
+) -> Result<MoveTemplate> {
+    let driver = find_driver(machine, driver_id)?;
+    let using_letter_variables = xml::bool_attr(driver, "using-letter-variables", true)?;
+    let supporting_pre_move = xml::bool_attr(driver, "supporting-pre-move", false)?;
+    ensure!(
+        !(using_letter_variables && supporting_pre_move),
+        "configuration error: cannot enable both using-letter-variables and supporting-pre-move"
+    );
+    ensure!(
+        !supporting_pre_move,
+        "drag feeder actuator moves with supporting-pre-move are unsupported in offline preview"
+    );
+    let mut exact = Vec::new();
+    let mut defaults = Vec::new();
+    for command in driver
+        .children()
+        .filter(|node| node.has_tag_name("command"))
+    {
+        if command.attribute("type") != Some("MOVE_TO_COMMAND") {
+            continue;
+        }
+        match command.attribute("head-mountable-id") {
+            Some(id) if id == actuator_id => exact.push(command),
+            Some("*") => defaults.push(command),
+            None => defaults.push(command),
+            _ => {}
+        }
+    }
+    let command = if let Some(command) = exact.first() {
+        ensure!(
+            exact.len() == 1,
+            "ambiguous MOVE_TO_COMMAND for actuator {actuator_id}"
+        );
+        *command
+    } else {
+        ensure!(
+            defaults.len() == 1,
+            "missing or ambiguous MOVE_TO_COMMAND for actuator {actuator_id}"
+        );
+        defaults[0]
+    };
+    let lines = command
+        .children()
+        .filter(|node| node.has_tag_name("text"))
+        .filter_map(|node| node.text())
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    ensure!(
+        !lines.is_empty(),
+        "empty MOVE_TO_COMMAND for actuator {actuator_id}"
+    );
+    let unit_mm = xml::mm_per_unit(driver.attribute("units").unwrap_or("Millimeters"))?;
+    let max_feed_rate = xml::number_attr(driver, "max-feed-rate", 0.0)?;
+    ensure!(
+        max_feed_rate.is_finite() && max_feed_rate >= 0.0,
+        "invalid max-feed-rate for driver {driver_id}"
+    );
+    let remove_comments = xml::bool_attr(driver, "remove-comments", false)?;
+    Ok(MoveTemplate {
+        driver_id: driver_id.to_owned(),
+        unit_mm,
+        using_letter_variables,
+        max_feed_rate,
+        remove_comments,
+        lines,
+    })
+}
+
+fn render_drag_move(
+    template: &MoveTemplate,
+    actuator: &ResolvedActuator,
+    target_name: &str,
+    target: Pose,
+    channels: &[usize],
+    feed_mm_per_min: f64,
+) -> Result<DragFeedStep> {
+    ensure!(
+        feed_mm_per_min.is_finite() && feed_mm_per_min > 0.0,
+        "drag feeder move {target_name} needs a finite positive feed rate"
+    );
+    let coordinates = [target.x_mm, target.y_mm, target.z_mm, target.rotation_deg];
+    let offsets = [
+        actuator.head_offsets.x_mm,
+        actuator.head_offsets.y_mm,
+        actuator.head_offsets.z_mm,
+        actuator.head_offsets.rotation_deg,
+    ];
+    let mut axes = Vec::new();
+    let mut variables = HashMap::from([
+        ("Id".to_owned(), TemplateValue::Text(actuator.id.clone())),
+        (
+            "Name".to_owned(),
+            TemplateValue::Text(actuator.name.clone()),
+        ),
+        ("FeedRate".to_owned(), TemplateValue::Number(0.0)),
+        ("FeedRateF".to_owned(), TemplateValue::Number(0.0)),
+    ]);
+    let mut rate = feed_mm_per_min / template.unit_mm;
+    if template.max_feed_rate > 0.0 {
+        rate = rate.min(template.max_feed_rate);
+    }
+    variables.insert("FeedRate".to_owned(), TemplateValue::Number(rate));
+    variables.insert("FeedRateF".to_owned(), TemplateValue::Number(rate));
+    let mut keys = Vec::new();
+    for &channel in channels {
+        let Some(binding) = &actuator.axes[channel] else {
+            continue;
+        };
+        let coordinate = coordinates[channel] - offsets[channel];
+        ensure!(
+            coordinate.is_finite(),
+            "non-finite actuator coordinate for {}",
+            binding.axis
+        );
+        if let Some(low) = binding.low {
+            ensure!(
+                coordinate >= low,
+                "actuator axis {} target {coordinate} is below soft limit {low}",
+                binding.axis
+            );
+        }
+        if let Some(high) = binding.high {
+            ensure!(
+                coordinate <= high,
+                "actuator axis {} target {coordinate} is above soft limit {high}",
+                binding.axis
+            );
+        }
+        let key = if template.using_letter_variables {
+            binding.letter.clone()
+        } else {
+            binding.axis.to_owned()
+        };
+        ensure!(
+            !keys.contains(&key),
+            "more than one actuator axis bound to {key}"
+        );
+        let driver_coordinate = if binding.axis == "Rotation" {
+            coordinate
+        } else {
+            coordinate / template.unit_mm
+        };
+        ensure!(
+            driver_coordinate.is_finite(),
+            "non-finite driver coordinate for {}",
+            binding.axis
+        );
+        variables.insert(key.clone(), TemplateValue::Number(driver_coordinate));
+        variables.insert(format!("{key}F"), TemplateValue::Number(driver_coordinate));
+        variables.insert(
+            format!("{key}L"),
+            TemplateValue::Text(binding.letter.clone()),
+        );
+        keys.push(key);
+        axes.push(DragAxis {
+            id: binding.id.clone(),
+            name: binding.name.clone(),
+            axis: binding.axis.to_owned(),
+            letter: binding.letter.clone(),
+            coordinate,
+            unit: if binding.axis == "Rotation" {
+                "degrees".to_owned()
+            } else {
+                "mm".to_owned()
+            },
+        });
+    }
+    let mut lines = Vec::new();
+    let mut used = std::collections::HashSet::new();
+    for line in template.lines.iter().flat_map(|text| text.split('\n')) {
+        let line = if template.remove_comments {
+            line.split_once(';').map_or(line, |(code, _)| code)
+        } else {
+            line
+        };
+        let expanded = expand_drag_template(line, &variables, &mut used)?;
+        let expanded = expanded.trim();
+        ensure!(
+            !expanded.contains(['\n', '\r', '\0', '¿', '{', '}']),
+            "unresolved actuator move template"
+        );
+        if !expanded.is_empty() {
+            lines.push(expanded.to_owned());
+        }
+    }
+    for key in keys {
+        ensure!(
+            used.contains(&key) || used.contains(&format!("{key}F")),
+            "move template omits the coordinate for {key}"
+        );
+    }
+    ensure!(
+        !lines.is_empty(),
+        "drag actuator move template produced no commands"
+    );
+    Ok(DragFeedStep::Move {
+        target: target_name.to_owned(),
+        actuator_id: actuator.id.clone(),
+        driver_id: template.driver_id.clone(),
+        feed_mm_per_min,
+        axes,
+        commands: lines,
+    })
+}
+
+fn actuate_step(
+    actuator: &ResolvedActuator,
+    role: &str,
+    on: bool,
+    commands: Vec<String>,
+    value: Option<f64>,
+) -> DragFeedStep {
+    DragFeedStep::Actuate {
+        role: role.to_owned(),
+        actuator_id: actuator.id.clone(),
+        driver_id: actuator.driver_id.clone(),
+        on,
+        value,
+        commands,
+    }
+}
+
+#[derive(Clone)]
+enum TemplateValue {
+    Text(String),
+    Number(f64),
+}
+
+fn expand_drag_template(
+    template: &str,
+    variables: &HashMap<String, TemplateValue>,
+    used: &mut std::collections::HashSet<String>,
+) -> Result<String> {
+    let mut buffer = String::new();
+    let mut rest = template;
+    while let Some((prefix, marker)) = rest.split_once('{') {
+        buffer.push_str(prefix);
+        let (token, tail) = marker
+            .split_once('}')
+            .context("unclosed G-code template variable")?;
+        let (name, format) = token.split_once(':').unwrap_or((token, "%s"));
+        if let Some(value) = variables.get(name) {
+            buffer.push_str(&format_drag_template_value(value, format)?);
+            used.insert(name.to_owned());
+        } else {
+            ensure!(
+                is_optional_drag_variable(name),
+                "unsupported G-code move variable {{{name}}}"
+            );
+        }
+        rest = tail;
+    }
+    buffer.push_str(rest);
+    Ok(buffer)
+}
+
+fn is_optional_drag_variable(name: &str) -> bool {
+    if matches!(name, "Acceleration" | "AccelerationF" | "Jerk" | "JerkF") {
+        return true;
+    }
+    let axis = name.trim_end_matches(['F', 'L']);
+    matches!(axis, "X" | "Y" | "Z" | "Rotation")
+        || (axis.len() == 1 && axis.bytes().all(|c| c.is_ascii_uppercase()))
+}
+
+fn format_drag_template_value(value: &TemplateValue, format: &str) -> Result<String> {
+    if !format.contains('%') {
+        return Ok(format.to_owned());
+    }
+    let (prefix, specifier) = format.split_once('%').unwrap();
+    let (kind, end) = specifier
+        .char_indices()
+        .find(|(_, ch)| matches!(ch, 's' | 'f' | 'd'))
+        .map(|(index, ch)| (&specifier[..=index], ch))
+        .context("unsupported G-code format specifier")?;
+    let suffix = &specifier[kind.len()..];
+    ensure!(
+        !suffix.contains('%'),
+        "multiple replacements in one G-code format"
+    );
+    let formatted = match (value, kind, end) {
+        (TemplateValue::Text(text), "s", _) => text.clone(),
+        (TemplateValue::Number(number), "s", _) => number.to_string(),
+        (TemplateValue::Number(number), "d", _) if number.fract() == 0.0 => {
+            format!("{number:.0}")
+        }
+        (TemplateValue::Number(number), "f", _) => format!("{number:.6}"),
+        (TemplateValue::Number(number), precision, 'f') => {
+            let decimals = precision
+                .strip_prefix('.')
+                .and_then(|p| p.strip_suffix('f'))
+                .context("unsupported numeric G-code format")?
+                .parse::<usize>()?;
+            ensure!(decimals <= 15, "invalid G-code numeric precision");
+            format!("{number:.decimals$}")
+        }
+        _ => bail!("unsupported G-code format %{kind}"),
+    };
+    Ok(format!("{prefix}{formatted}{suffix}")
+        .replace("<((", "{")
+        .replace("))>", "}"))
 }
 
 fn rotate(x: f64, y: f64, angle_deg: f64) -> [f64; 2] {

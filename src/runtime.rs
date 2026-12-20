@@ -39,7 +39,10 @@ pub use tip_change::{
     PassiveTipChangeOptions, TipChangeConfirmation, execute_passive_tip_change,
     finalize_passive_tip_change, inspect_passive_tip_change,
 };
-pub use tip_change::{TipChangePoint, preview_tip_change, preview_tip_change_with_saved_vision};
+pub use tip_change::{
+    TipChangePoint, preview_tip_change, preview_tip_change_with_saved_vision,
+    preview_tip_change_with_saved_vision_and_start, preview_tip_change_with_start,
+};
 
 use std::{collections::HashMap, path::Path};
 
@@ -205,7 +208,15 @@ impl JobRun {
             vacuum::attach(directory, &plan, machine, &gcode, &mut routes, live)?;
         }
         let feeders = if options.auto_feed {
-            auto_feed::plan(directory, &plan, &gcode, &kinematics, &routes, live)?
+            auto_feed::plan(
+                directory,
+                &plan,
+                &gcode,
+                &kinematics,
+                &routes,
+                feed_mm_per_min,
+                live,
+            )?
         } else {
             HashMap::new()
         };

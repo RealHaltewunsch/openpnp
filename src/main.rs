@@ -1,7 +1,7 @@
-use std::fs::File;
 use std::io::{self, BufReader};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
+use std::{collections::HashMap, fs::File};
 
 use anyhow::{Context, Result, ensure};
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -18,7 +18,7 @@ use openpnp::job::{
 use openpnp::machine::{default_config_directory, initialize_config_directory};
 use openpnp::motion::Kinematics;
 use openpnp::nozzle::{BoreSearch, inspect_bore, inspect_file};
-use openpnp::routes::preview_routes;
+use openpnp::routes::preview_routes_with_start;
 use openpnp::runtime::{JobRun, PreviewEvent, PreviewOptions};
 use openpnp::simulation::{OwnedOperation, simulate};
 use openpnp::tape_vision::{TapeSearch, detect_file, detect_row};
@@ -154,6 +154,13 @@ enum Command {
         /// Expand configured G-code moves at this feed rate in mm/min.
         #[arg(long, requires = "motion")]
         gcode_feed_mm_per_min: Option<f64>,
+        /// Known raw axis coordinate at the start of the first route, as AXIS=COORD.
+        #[arg(
+            long = "previous-axis",
+            value_name = "AXIS=COORD",
+            requires = "gcode_feed_mm_per_min"
+        )]
+        previous_axis: Vec<String>,
         /// Align placement coordinates to measured fiducials in this CSV.
         #[arg(long)]
         measurements: Option<PathBuf>,
@@ -204,6 +211,13 @@ enum Command {
         /// Preview the saved G-code move template at this feed rate in mm/min.
         #[arg(long)]
         gcode_feed_mm_per_min: Option<f64>,
+        /// Known raw axis coordinate before the move, as AXIS=COORD.
+        #[arg(
+            long = "previous-axis",
+            value_name = "AXIS=COORD",
+            requires = "gcode_feed_mm_per_min"
+        )]
+        previous_axis: Vec<String>,
     },
     /// Preview a saved nozzle-tip change at the configured Safe Z.
     TipChangePreview {
@@ -219,6 +233,9 @@ enum Command {
         /// Apply the saved XY slot vision offset without capturing a new image.
         #[arg(long)]
         use_saved_vision_offset: bool,
+        /// Known raw axis coordinate before the first approach, as AXIS=COORD.
+        #[arg(long = "previous-axis", value_name = "AXIS=COORD")]
+        previous_axis: Vec<String>,
     },
     /// Execute a passive tip change and record the confirmed motion.
     #[cfg(feature = "controller")]
@@ -521,6 +538,71 @@ enum Format {
 fn config_directory(path: Option<PathBuf>) -> Result<PathBuf> {
     path.or_else(default_config_directory)
         .context("no configuration directory; supply --config or set OPENPNP_CONFIG_DIR")
+}
+
+fn parse_previous_axes(machine: &Path, inputs: &[String]) -> Result<Option<HashMap<String, f64>>> {
+    if inputs.is_empty() {
+        return Ok(None);
+    }
+    let source = std::fs::read_to_string(machine)
+        .with_context(|| format!("reading {}", machine.display()))?;
+    let document = roxmltree::Document::parse(&source)
+        .with_context(|| format!("parsing {}", machine.display()))?;
+    let machine_node = document
+        .descendants()
+        .find(|node| node.has_tag_name("machine"))
+        .context("missing <machine> element")?;
+    let axes = machine_node
+        .children()
+        .filter(|node| node.has_tag_name("axes"))
+        .flat_map(|group| group.children())
+        .filter(|node| node.has_tag_name("axis"))
+        .filter_map(|axis| {
+            Some((
+                axis.attribute("id")?.to_owned(),
+                axis.attribute("letter")
+                    .filter(|letter| !letter.is_empty())
+                    .map(str::to_owned),
+            ))
+        })
+        .collect::<Vec<_>>();
+    let mut previous = HashMap::new();
+    for item in inputs {
+        let (key, value) = item
+            .split_once('=')
+            .with_context(|| format!("invalid --previous-axis {item:?}; expected AXIS=COORD"))?;
+        let key = key.trim();
+        let value = value
+            .trim()
+            .parse::<f64>()
+            .with_context(|| format!("invalid --previous-axis coordinate for {key:?}"))?;
+        ensure!(
+            !key.is_empty() && value.is_finite(),
+            "invalid --previous-axis {item:?}"
+        );
+        let id = if let Some((id, _)) = axes.iter().find(|(id, _)| id == key) {
+            id.clone()
+        } else {
+            let mut matches = axes.iter().filter(|(_, letter)| {
+                letter
+                    .as_deref()
+                    .is_some_and(|letter| letter.eq_ignore_ascii_case(key))
+            });
+            let (id, _) = matches
+                .next()
+                .with_context(|| format!("unknown axis {key:?} in --previous-axis"))?;
+            ensure!(
+                matches.next().is_none(),
+                "ambiguous axis {key:?} in --previous-axis"
+            );
+            id.clone()
+        };
+        ensure!(
+            previous.insert(id.clone(), value).is_none(),
+            "duplicate --previous-axis for axis {id}"
+        );
+    }
+    Ok(Some(previous))
 }
 
 #[derive(Clone, Copy, PartialEq, ValueEnum)]
@@ -831,6 +913,7 @@ fn main() -> Result<()> {
             config,
             motion,
             gcode_feed_mm_per_min,
+            previous_axis,
             measurements,
         } => {
             let job = load_job_with_measurements(job, measurements)?;
@@ -845,11 +928,13 @@ fn main() -> Result<()> {
                 let gcode = gcode_feed_mm_per_min
                     .map(|rate| Ok::<_, anyhow::Error>((GcodeConfiguration::load(&path)?, rate)))
                     .transpose()?;
-                let routes = preview_routes(
+                let start = parse_previous_axes(&path, &previous_axis)?;
+                let routes = preview_routes_with_start(
                     &result,
                     machine,
                     &kinematics,
                     gcode.as_ref().map(|(config, rate)| (config, *rate)),
+                    start.as_ref(),
                 )?;
                 serde_json::to_writer_pretty(
                     stdout,
@@ -1023,6 +1108,7 @@ fn main() -> Result<()> {
             z_mm,
             rotation_deg,
             gcode_feed_mm_per_min,
+            previous_axis,
         } => {
             let kinematics = Kinematics::load(&machine)?;
             let target = Pose {
@@ -1034,10 +1120,23 @@ fn main() -> Result<()> {
             let coordinates = kinematics.raw_from_nozzle(&nozzle, target)?;
             let writer = io::stdout().lock();
             if let Some(rate) = gcode_feed_mm_per_min {
-                let config = GcodeConfiguration::load(machine)?;
-                let commands = config.preview_absolute_move(&nozzle, &coordinates, rate)?;
+                let previous = parse_previous_axes(&machine, &previous_axis)?;
+                let config = GcodeConfiguration::load(&machine)?;
+                let commands = match previous {
+                    Some(previous) => config.preview_absolute_move_with_previous(
+                        &nozzle,
+                        &coordinates,
+                        rate,
+                        &previous,
+                    )?,
+                    None => config.preview_absolute_move(&nozzle, &coordinates, rate)?,
+                };
                 serde_json::to_writer_pretty(writer, &commands)?;
             } else {
+                ensure!(
+                    previous_axis.is_empty(),
+                    "--previous-axis requires --gcode-feed-mm-per-min"
+                );
                 serde_json::to_writer_pretty(writer, &coordinates)?;
             }
             println!();
@@ -1049,13 +1148,43 @@ fn main() -> Result<()> {
             unload,
             gcode_feed_mm_per_min,
             use_saved_vision_offset,
+            previous_axis,
         } => {
-            let preview = if use_saved_vision_offset {
-                openpnp::runtime::preview_tip_change_with_saved_vision
-            } else {
-                openpnp::runtime::preview_tip_change
+            let previous = parse_previous_axes(&machine, &previous_axis)?;
+            let path = match (use_saved_vision_offset, previous.as_ref()) {
+                (false, None) => openpnp::runtime::preview_tip_change(
+                    &machine,
+                    &nozzle,
+                    &tip,
+                    unload,
+                    gcode_feed_mm_per_min,
+                )?,
+                (false, Some(previous)) => openpnp::runtime::preview_tip_change_with_start(
+                    &machine,
+                    &nozzle,
+                    &tip,
+                    unload,
+                    gcode_feed_mm_per_min,
+                    Some(previous),
+                )?,
+                (true, None) => openpnp::runtime::preview_tip_change_with_saved_vision(
+                    &machine,
+                    &nozzle,
+                    &tip,
+                    unload,
+                    gcode_feed_mm_per_min,
+                )?,
+                (true, Some(previous)) => {
+                    openpnp::runtime::preview_tip_change_with_saved_vision_and_start(
+                        &machine,
+                        &nozzle,
+                        &tip,
+                        unload,
+                        gcode_feed_mm_per_min,
+                        Some(previous),
+                    )?
+                }
             };
-            let path = preview(&machine, &nozzle, &tip, unload, gcode_feed_mm_per_min)?;
             serde_json::to_writer_pretty(io::stdout().lock(), &path)?;
             println!();
         }

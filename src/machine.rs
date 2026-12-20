@@ -10,6 +10,7 @@ use anyhow::{Context, Result, ensure};
 use crate::feeder::Feeder;
 use crate::xml::{self, Element};
 
+pub use crate::feeder::{DragAxis, DragFeedPreview, DragFeedStep, preview_drag_feeder};
 pub use crate::model::{Package, Part};
 
 const STARTER_FILES: [(&str, &[u8]); 3] = [

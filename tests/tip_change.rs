@@ -35,6 +35,33 @@ fn machine() -> String {
         )
 }
 
+fn pre_move_machine() -> String {
+    let xml = machine()
+        .replace(
+            "supporting-pre-move=\"false\"",
+            "supporting-pre-move=\"true\"",
+        )
+        .replace(
+            "using-letter-variables=\"true\"",
+            "using-letter-variables=\"false\"",
+        )
+        .replace("{C:C%.4f}", "{Rotation:C%.4f}")
+        .replace("(?<C>", "(?<Rotation>");
+    let marker = "<resolution>1.0E-4</resolution>\n         </axis>";
+    let mut output = String::new();
+    let mut rest = xml.as_str();
+    for pin in 1..=4 {
+        let index = rest.find(marker).expect("missing controller axis");
+        output.push_str(&rest[..index]);
+        output.push_str(&format!(
+            "<resolution>1.0E-4</resolution>\n            <pre-move-command>M42 P{pin} S{{Coordinate:%.2f}}</pre-move-command>\n         </axis>"
+        ));
+        rest = &rest[index + marker.len()..];
+    }
+    output.push_str(rest);
+    output
+}
+
 fn preview(path: &Path, unload: bool) -> std::process::Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_openpnp"));
     command.arg("tip-change-preview").arg(path).args([
@@ -139,6 +166,81 @@ fn skips_optional_rack_points_with_direction_specific_destination_speeds() {
 }
 
 #[test]
+fn offline_tip_change_pre_move_uses_known_waypoints_and_optional_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("machine.xml");
+    fs::write(&path, pre_move_machine()).unwrap();
+    let output = preview(&path, false);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let points: Vec<Value> = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(
+        points[0]["driver_commands"][0]
+            .get("pre_move_commands")
+            .is_none()
+    );
+    let later = points[1]["driver_commands"][0]["pre_move_commands"]
+        .as_array()
+        .unwrap();
+    assert!(!later.is_empty());
+    assert_eq!(later[0], "M42 P3 S0.00");
+
+    let started = Command::new(env!("CARGO_BIN_EXE_openpnp"))
+        .arg("tip-change-preview")
+        .arg(&path)
+        .args([
+            "--nozzle",
+            "N1",
+            "--tip",
+            "NT1",
+            "--gcode-feed-mm-per-min",
+            "600",
+            "--previous-axis",
+            "X=5",
+            "--previous-axis",
+            "Y=0",
+            "--previous-axis",
+            "Z=0",
+            "--previous-axis",
+            "C=0",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        started.status.success(),
+        "{}",
+        String::from_utf8_lossy(&started.stderr)
+    );
+    let started_points: Vec<Value> = serde_json::from_slice(&started.stdout).unwrap();
+    assert_eq!(
+        started_points[0]["driver_commands"][0]["pre_move_commands"],
+        serde_json::json!(["M42 P1 S5.00"])
+    );
+
+    let missing = Command::new(env!("CARGO_BIN_EXE_openpnp"))
+        .arg("tip-change-preview")
+        .arg(&path)
+        .args([
+            "--nozzle",
+            "N1",
+            "--tip",
+            "NT1",
+            "--gcode-feed-mm-per-min",
+            "600",
+            "--previous-axis",
+            "Y=0",
+        ])
+        .output()
+        .unwrap();
+    assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("requires its previous coordinate"));
+    assert!(missing.stdout.is_empty());
+}
+
+#[test]
 fn offline_saved_slot_offset_is_applied_in_both_directions() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("machine.xml");
@@ -216,7 +318,7 @@ fn rack_motion_needs_explicit_finalization_and_faults_keep_receipt_incomplete() 
         let path = dir.path().join("machine.xml");
         let receipt = dir.path().join("tip-change.jsonl");
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let before = machine().replace(
+        let before = pre_move_machine().replace(
             "ip-address=\"GcodeServer\" port=\"23\"",
             &format!(
                 "ip-address=\"127.0.0.1\" port=\"{}\"",
@@ -247,6 +349,7 @@ fn rack_motion_needs_explicit_finalization_and_faults_keep_receipt_incomplete() 
             let mut firmware = BufReader::new(stream);
             let mut axes = [0.0_f64; 4];
             let mut moves = 0;
+            let mut pre_moves = 0;
             loop {
                 let mut line = String::new();
                 if firmware.read_line(&mut line).unwrap() == 0 {
@@ -259,6 +362,10 @@ fn rack_motion_needs_explicit_finalization_and_faults_keep_receipt_incomplete() 
                         let [x, y, z, c] = axes;
                         let x = if fault && moves == 1 { x + 1.0 } else { x };
                         format!("ok C: X:{x:.4} Y:{y:.4} Z:{z:.4} C:{c:.4}\n")
+                    }
+                    line if line.starts_with("M42 ") => {
+                        pre_moves += 1;
+                        "ok\n".to_owned()
                     }
                     _ => {
                         assert!(line.starts_with("G1"));
@@ -274,7 +381,7 @@ fn rack_motion_needs_explicit_finalization_and_faults_keep_receipt_incomplete() 
                 };
                 firmware.get_mut().write_all(response.as_bytes()).unwrap();
             }
-            moves
+            (moves, pre_moves)
         });
         let result = Command::new(env!("CARGO_BIN_EXE_openpnp"))
             .arg("controller-tip-change")
@@ -295,7 +402,15 @@ fn rack_motion_needs_explicit_finalization_and_faults_keep_receipt_incomplete() 
             .arg(&receipt)
             .output()
             .unwrap();
-        assert_eq!(peer.join().unwrap(), if fault { 1 } else { 6 });
+        let (moves, pre_moves) = peer.join().unwrap();
+        assert_eq!(
+            moves,
+            if fault { 1 } else { 6 },
+            "pre_moves={pre_moves}, status={}, stderr={}",
+            result.status,
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert!(pre_moves > 0);
         assert_eq!(
             result.status.success(),
             !fault,

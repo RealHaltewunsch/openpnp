@@ -70,7 +70,20 @@ pub fn preview_routes(
     kinematics: &Kinematics,
     gcode: Option<(&GcodeConfiguration, f64)>,
 ) -> Result<Vec<RoutePreview>> {
-    preview_routes_with_mode(simulation, machine, kinematics, gcode, false)
+    preview_routes_with_mode_and_start(simulation, machine, kinematics, gcode, false, None)
+}
+
+/// Preview routes with the known raw-axis coordinates at the start of the
+/// first route. Contact and retract moves always use the preceding waypoint
+/// as their previous position; the first approach uses `start` when supplied.
+pub fn preview_routes_with_start(
+    simulation: &Simulation<'_>,
+    machine: &MachineConfiguration,
+    kinematics: &Kinematics,
+    gcode: Option<(&GcodeConfiguration, f64)>,
+    start: Option<&HashMap<String, f64>>,
+) -> Result<Vec<RoutePreview>> {
+    preview_routes_with_mode_and_start(simulation, machine, kinematics, gcode, false, start)
 }
 
 pub(crate) fn preview_routes_with_mode(
@@ -80,7 +93,19 @@ pub(crate) fn preview_routes_with_mode(
     gcode: Option<(&GcodeConfiguration, f64)>,
     live: bool,
 ) -> Result<Vec<RoutePreview>> {
+    preview_routes_with_mode_and_start(simulation, machine, kinematics, gcode, live, None)
+}
+
+fn preview_routes_with_mode_and_start(
+    simulation: &Simulation<'_>,
+    machine: &MachineConfiguration,
+    kinematics: &Kinematics,
+    gcode: Option<(&GcodeConfiguration, f64)>,
+    live: bool,
+    start: Option<&HashMap<String, f64>>,
+) -> Result<Vec<RoutePreview>> {
     let offsets = pair_rotation_offsets(simulation, kinematics)?;
+    let mut first_route = true;
     let mut raw_rotations = HashMap::new();
     let mut minimal_offsets = HashMap::new();
     let routes = simulation
@@ -168,14 +193,21 @@ pub(crate) fn preview_routes_with_mode(
                     retract.rotation_deg -= rotation_offset_deg;
                     retract_offset = 0.0;
                 }
-                let point = |nozzle_pose: Pose, offset| -> Result<_> {
+                let point = |nozzle_pose: Pose,
+                             offset,
+                             previous: Option<&HashMap<String, f64>>|
+                 -> Result<_> {
                     let physical_pose = Pose {
                         rotation_deg: nozzle_pose.rotation_deg - offset,
                         ..nozzle_pose
                     };
                     let axes = kinematics.raw_from_nozzle(nozzle, physical_pose)?;
                     let driver_commands = gcode
-                        .map(|(config, rate)| config.preview_absolute_move(nozzle, &axes, rate))
+                        .map(|(config, rate)| match previous {
+                            Some(previous) => config
+                                .preview_absolute_move_with_previous(nozzle, &axes, rate, previous),
+                            None => config.preview_absolute_move(nozzle, &axes, rate),
+                        })
                         .transpose()?
                         .unwrap_or_default();
                     Ok(RoutePoint {
@@ -184,20 +216,28 @@ pub(crate) fn preview_routes_with_mode(
                         driver_commands,
                     })
                 };
+                let approach_previous = if first_route { start } else { None };
+                first_route = false;
+                let approach = point(
+                    Pose {
+                        z_mm: approach_z,
+                        ..contact
+                    },
+                    rotation_offset_deg,
+                    approach_previous,
+                )?;
+                let contact_previous = previous_coordinates(&approach.axes);
+                let contact = point(contact, rotation_offset_deg, Some(&contact_previous))?;
+                let retract_previous = previous_coordinates(&contact.axes);
+                let retract = point(retract, retract_offset, Some(&retract_previous))?;
                 let route = RoutePreview {
                     operation_index: index,
                     nozzle_id: nozzle.to_owned(),
-                    approach: point(
-                        Pose {
-                            z_mm: approach_z,
-                            ..contact
-                        },
-                        rotation_offset_deg,
-                    )?,
-                    contact: point(contact, rotation_offset_deg)?,
+                    approach,
+                    contact,
                     vacuum: None,
                     pump: None,
-                    retract: point(retract, retract_offset)?,
+                    retract,
                     rotation_offset_deg,
                 };
                 for axis in &route.retract.axes {
@@ -219,6 +259,12 @@ pub(crate) fn preview_routes_with_mode(
         anyhow::bail!("MinimalRotation nozzle {nozzle} picked without a matching place");
     }
     Ok(routes)
+}
+
+fn previous_coordinates(axes: &[AxisCoordinate]) -> HashMap<String, f64> {
+    axes.iter()
+        .map(|axis| (axis.id.clone(), axis.coordinate))
+        .collect()
 }
 
 fn pair_rotation_offsets(

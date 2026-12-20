@@ -491,6 +491,44 @@ Java-Dateien entfernt: 0; verbleibend: **791** (`git ls-files '*.java'`).
   Ausgangsposition nutzen und weitere Feeder-Typen sowie Kamera-/Vision-
   Pipelines bereichsweise portieren.
 
+**Arbeitspaket 20. Dezember 2026 (Pre-Move in Offline-Vorschauen und ReferenceDragFeeder, Commit/Push nach Abschluss):**
+Java-Dateien entfernt: 0; verbleibend: **791** (`git ls-files '*.java'`).
+- `src/routes.rs`: Kontakt- und Rückzugspunkt nutzen den jeweils vorherigen
+  Routenpunkt als Ausgangsposition für Pre-Move-Befehle; die erste Anfahrt
+  nutzt eine optionale bekannte Startposition (`preview_routes_with_start`).
+  Ohne Startposition bleiben Pre-Move-Befehle an der ersten Anfahrt aus.
+- `src/runtime/tip_change.rs`, `src/runtime.rs`: Spätere Rack-Punkte nutzen
+  den vorherigen Punkt für Pre-Move; neue Vorschauvarianten mit bekannter
+  Startposition. Die Live-Ausführung berechnet die Befehle vor der Bewegung
+  aus der tatsächlich gemeldeten Controllerposition.
+- `src/main.rs`: Wiederholbare Option `--previous-axis AXIS=COORD` für
+  `axes`, `simulate --motion` und `tip-change-preview`, um bekannte
+  Ausgangspositionen in Offline-Vorschauen anzugeben. Ohne die Option bleibt
+  das bisherige Verhalten erhalten.
+- `src/feeder.rs`, `src/machine.rs`, `src/runtime/auto_feed.rs`: Der nächste
+  Feeder-Typ `ReferenceDragFeeder` ist als Modell und Offline-Vorschau
+  portiert: Pick-Position, Start-/Endposition, Teilungsabstand mit dem
+  Legacy-Verhalten von zwei Bauteilen bei 2 mm, Zuführgeschwindigkeit,
+  Rückzug, Abzugs-Aktor, Aktor-Bewegungen über `MOVE_TO_COMMAND` sowie
+  Head-Offsets und Soft-Limits. Die Offline-Vorschau nutzt die tatsächlich
+  übergebene Zuführrate und zeigt das Aktor-Sequenzmuster als Ereignis.
+  Die Live-Vorprüfung lehnt Drag-Feeder-Zuführungen klar ab. Tests in
+  `tests/drag_feeder.rs`, `tests/routes.rs` und `tests/tip_change.rs`.
+- Bekannte Grenzen: Drag-Feeder mit Vision sind in der Offline-Vorschau
+  abgelehnt; ebenso transformierte Aktorachsen, `supporting-pre-move`,
+  mehrere Treiber im gebündelten Vorschauereignis und die Live-Ausführung
+  von Drag-Zuführungen. Die Java-Abkürzung, die bei 0402-Paketnamen
+  automatisch 2 mm Teilung setzt, ist nicht nachgebildet; explizite 2-mm-
+  Teilung funktioniert. Head-Safe-Z-Bewegungen sind nicht in der Aktor-
+  Sequenz enthalten.
+- Prüfung: `cargo test --locked --all-features`, Clippy mit `-D warnings`,
+  `cargo fmt --all --check` und `git diff --check` bestanden. Desktop nicht
+  visuell geprüft, Windows nicht erneut geprüft. Kein Java-Abbau. Commit und
+  Push auf `codex/rust-port` nach Abschluss dieses Pakets.
+- Nächster offener Schritt: Drag-Feeder-Live-Ausführung und weitere
+  Feeder-Typen (z. B. `ReferenceLeverFeeder`) sowie Kamera-/Vision-Pipelines
+  bereichsweise portieren.
+
 ### Bisheriger Funktionsstand
 
 | Bereich | Gewicht | Ausgangsstand | Aktuell | Geprüfter Stand und nächste Abnahme |

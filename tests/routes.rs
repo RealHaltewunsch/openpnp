@@ -9,7 +9,7 @@ use openpnp::{
     job::{JobPlan, load_job},
     machine::MachineConfiguration,
     motion::Kinematics,
-    routes::preview_routes,
+    routes::{preview_routes, preview_routes_with_start},
     runtime::{JobRun, PreviewOptions, RunState},
     simulation::{Operation, OwnedOperation, simulate},
 };
@@ -33,6 +33,44 @@ fn fixture() -> (tempfile::TempDir, JobPlan) {
 
     let job = load_job(root.join("samples/pnp-test/pnp-test.job.xml")).unwrap();
     (directory, job)
+}
+
+fn pre_move_fixture() -> (tempfile::TempDir, JobPlan) {
+    let (directory, job) = fixture();
+    let path = directory.path().join("machine.xml");
+    let mut xml = fs::read_to_string(&path).unwrap();
+    xml = xml.replace(
+        "supporting-pre-move=\"false\"",
+        "supporting-pre-move=\"true\"",
+    );
+    xml = xml.replace(
+        "using-letter-variables=\"true\"",
+        "using-letter-variables=\"false\"",
+    );
+    xml = xml.replace("{C:C%.4f}", "{Rotation:C%.4f}");
+    let marker = "<resolution>1.0E-4</resolution>\n         </axis>";
+    let mut output = String::new();
+    let mut rest = xml.as_str();
+    for pin in 1..=4 {
+        let index = rest.find(marker).expect("missing controller axis");
+        output.push_str(&rest[..index]);
+        output.push_str(&format!(
+            "<resolution>1.0E-4</resolution>\n            <pre-move-command>M42 P{pin} S{{Coordinate:%.2f}}</pre-move-command>\n         </axis>"
+        ));
+        rest = &rest[index + marker.len()..];
+    }
+    output.push_str(rest);
+    fs::write(&path, output).unwrap();
+    (directory, job)
+}
+
+fn axis_coordinate(point: &openpnp::routes::RoutePoint, id: &str) -> f64 {
+    point
+        .axes
+        .iter()
+        .find(|axis| axis.id == id)
+        .unwrap()
+        .coordinate
 }
 
 #[test]
@@ -1283,4 +1321,177 @@ fn feeder_only_preflight_reserves_nozzle_outputs_and_rejects_duplicate_ids() {
         .unwrap();
         assert!(format!("{error:#}").contains(message), "{error:#}");
     }
+}
+
+const RAW_X: &str = "AXS160eec8a16c57c98";
+const RAW_Z: &str = "AXS160eec8a16d12a0c";
+
+#[test]
+fn route_pre_move_uses_previous_waypoint_and_optional_start_coordinates() {
+    let (directory, job) = pre_move_fixture();
+    let config = directory.path();
+    let path = config.join("machine.xml");
+    let machine = MachineConfiguration::load(config).unwrap();
+    let kinematics = Kinematics::load(&path).unwrap();
+    let gcode = GcodeConfiguration::load(&path).unwrap();
+    let simulation = simulate(&job, &machine).unwrap();
+    let routes = preview_routes(&simulation, &machine, &kinematics, Some((&gcode, 600.0))).unwrap();
+    let route = &routes[0];
+    assert!(
+        route.approach.driver_commands[0]
+            .pre_move_commands
+            .is_empty()
+    );
+    let approach_x = axis_coordinate(&route.approach, RAW_X);
+    let approach_z = axis_coordinate(&route.approach, RAW_Z);
+    let contact_z = axis_coordinate(&route.contact, RAW_Z);
+    assert_eq!(
+        route.contact.driver_commands[0].pre_move_commands,
+        [format!("M42 P3 S{approach_z:.2}")]
+    );
+    assert_eq!(
+        route.retract.driver_commands[0].pre_move_commands,
+        [format!("M42 P3 S{contact_z:.2}")]
+    );
+
+    let mut start = route
+        .approach
+        .axes
+        .iter()
+        .map(|axis| (axis.id.clone(), axis.coordinate))
+        .collect::<std::collections::HashMap<_, _>>();
+    start.insert(RAW_X.to_owned(), approach_x - 5.0);
+    let started = preview_routes_with_start(
+        &simulation,
+        &machine,
+        &kinematics,
+        Some((&gcode, 600.0)),
+        Some(&start),
+    )
+    .unwrap();
+    assert_eq!(
+        started[0].approach.driver_commands[0].pre_move_commands,
+        [format!("M42 P1 S{:.2}", approach_x - 5.0)]
+    );
+    assert_eq!(
+        started[0].contact.driver_commands[0].pre_move_commands,
+        route.contact.driver_commands[0].pre_move_commands
+    );
+    assert_eq!(
+        started[1].approach.driver_commands[0].pre_move_commands,
+        Vec::<String>::new()
+    );
+
+    let missing = std::collections::HashMap::new();
+    let error = preview_routes_with_start(
+        &simulation,
+        &machine,
+        &kinematics,
+        Some((&gcode, 600.0)),
+        Some(&missing),
+    )
+    .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("pre-move command for axis"),
+        "{error:#}"
+    );
+}
+
+#[test]
+fn cli_axes_and_simulate_accept_previous_raw_axes() {
+    let (directory, _) = pre_move_fixture();
+    let config = directory.path();
+    let machine = config.join("machine.xml");
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_openpnp"))
+        .arg("axes")
+        .arg(&machine)
+        .args([
+            "--nozzle",
+            "N1",
+            "--x-mm",
+            "20",
+            "--y-mm",
+            "30",
+            "--z-mm",
+            "0",
+            "--rotation-deg",
+            "10",
+            "--gcode-feed-mm-per-min",
+            "600",
+            "--previous-axis",
+            "X=10",
+            "--previous-axis",
+            "Y=10",
+            "--previous-axis",
+            "Z=0",
+            "--previous-axis",
+            "C=0",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let moves: Vec<serde_json::Value> = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(!moves[0]["pre_move_commands"].as_array().unwrap().is_empty());
+
+    let missing = std::process::Command::new(env!("CARGO_BIN_EXE_openpnp"))
+        .arg("axes")
+        .arg(&machine)
+        .args([
+            "--nozzle",
+            "N1",
+            "--x-mm",
+            "20",
+            "--y-mm",
+            "30",
+            "--z-mm",
+            "0",
+            "--rotation-deg",
+            "10",
+            "--gcode-feed-mm-per-min",
+            "600",
+            "--previous-axis",
+            "X=10",
+        ])
+        .output()
+        .unwrap();
+    assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("requires its previous coordinate"));
+
+    let job = Path::new(env!("CARGO_MANIFEST_DIR")).join("samples/pnp-test/pnp-test.job.xml");
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_openpnp"))
+        .arg("simulate")
+        .arg(&job)
+        .arg("--config")
+        .arg(config)
+        .args([
+            "--motion",
+            "--gcode-feed-mm-per-min",
+            "600",
+            "--previous-axis",
+            "X=0",
+            "--previous-axis",
+            "Y=0",
+            "--previous-axis",
+            "Z=0",
+            "--previous-axis",
+            "C=0",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(
+        !report["routes"][0]["approach"]["driver_commands"][0]["pre_move_commands"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
 }

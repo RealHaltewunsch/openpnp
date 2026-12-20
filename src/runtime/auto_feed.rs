@@ -3,11 +3,14 @@ use std::{collections::HashMap, path::Path};
 
 use super::actuator::{boolean_actuator_node, numeric_actuator_node, unique};
 use crate::{
-    feeder::{AUTO_FEEDER, SLOT_AUTO_FEEDER, SLOT_SCHULTZ_FEEDER, slot_assignment, slot_pick_pose},
+    feeder::{
+        AUTO_FEEDER, DRAG_FEEDER, SLOT_AUTO_FEEDER, SLOT_SCHULTZ_FEEDER,
+        preview_drag_feed_for_node, slot_assignment, slot_pick_pose,
+    },
     gcode::GcodeConfiguration,
     geometry::Pose,
     motion::Kinematics,
-    routes::{FeederActuation, RoutePreview},
+    routes::{FeederActuation, NumericActuation, RoutePreview},
     simulation::{Operation, Simulation},
     xml::{self, Element},
 };
@@ -218,8 +221,13 @@ pub(super) fn plan(
     gcode: &GcodeConfiguration,
     kinematics: &Kinematics,
     routes: &[RoutePreview],
+    feed_mm_per_min: f64,
     allow_no_auto_feeders: bool,
 ) -> Result<HashMap<usize, Action>> {
+    ensure!(
+        feed_mm_per_min.is_finite() && feed_mm_per_min > 0.0,
+        "feed rate must be finite and positive"
+    );
     xml::read(&directory.join("machine.xml"), "openpnp-machine", |root| {
         let machine = xml::child(root, "machine").context("missing machine")?;
         let head = xml::elements(machine, "heads")
@@ -227,13 +235,78 @@ pub(super) fn plan(
             .context("missing head")?;
         let mut actions = HashMap::new();
         let mut feeders = HashMap::new();
+        let mut drag_counts: HashMap<&str, u64> = HashMap::new();
         for (index, operation) in simulation.operations.iter().enumerate() {
             let Operation::Feed { feeder_id, .. } = operation else {
                 continue;
             };
+            let node = unique(machine, "feeders", "id", feeder_id)?;
+            if node.attribute("class") == Some(DRAG_FEEDER) {
+                if allow_no_auto_feeders {
+                    anyhow::bail!(
+                        "live ReferenceDragFeeder {feeder_id} feed is unsupported; use the offline preview"
+                    );
+                }
+                ensure_matching_pick(simulation, index, feeder_id)?;
+                let feed_number = drag_counts.entry(feeder_id).or_insert(0);
+                *feed_number += 1;
+                let preview = preview_drag_feed_for_node(
+                    feeder_id,
+                    node,
+                    machine,
+                    head,
+                    gcode,
+                    feed_mm_per_min,
+                    *feed_number,
+                )
+                .with_context(|| format!("drag feeder {feeder_id}"))?;
+                let action = if preview.skipped {
+                    Action::Skip
+                } else {
+                    let mut driver_id: Option<String> = None;
+                    let mut commands = Vec::new();
+                    for step in &preview.steps {
+                        let (step_driver, step_commands) = match step {
+                            crate::feeder::DragFeedStep::Move {
+                                driver_id,
+                                commands,
+                                ..
+                            }
+                            | crate::feeder::DragFeedStep::Actuate {
+                                driver_id,
+                                commands,
+                                ..
+                            } => (driver_id, commands),
+                        };
+                        match &driver_id {
+                            Some(existing) => ensure!(
+                                existing == step_driver,
+                                "drag feeder {feeder_id} actuators must share one driver for offline preview"
+                            ),
+                            None => driver_id = Some(step_driver.clone()),
+                        }
+                        commands.extend(step_commands.iter().cloned());
+                    }
+                    let driver_id = driver_id.context("drag feeder preview has no commands")?;
+                    ensure!(
+                        !commands.is_empty(),
+                        "drag feeder {feeder_id} preview has no commands"
+                    );
+                    Action::Feed {
+                        command: FeederActuation::Numeric(NumericActuation {
+                            driver_id,
+                            actuator_id: preview.actuator_id,
+                            value: 0.0,
+                            commands,
+                        }),
+                        approach_index: None,
+                    }
+                };
+                actions.insert(index, action);
+                continue;
+            }
             let feeder = match feeders.entry(*feeder_id) {
                 std::collections::hash_map::Entry::Vacant(slot) => {
-                    let node = unique(machine, "feeders", "id", feeder_id)?;
                     if !matches!(
                         node.attribute("class"),
                         Some(AUTO_FEEDER | SCHULTZ_FEEDER | SLOT_AUTO_FEEDER | SLOT_SCHULTZ_FEEDER)
@@ -285,9 +358,20 @@ pub(super) fn plan(
             }
         }
         ensure!(
-            allow_no_auto_feeders || !feeders.is_empty(),
+            allow_no_auto_feeders || !feeders.is_empty() || !drag_counts.is_empty(),
             "no active ReferenceAutoFeeder in this plan"
         );
         Ok(actions)
     })
+}
+
+fn ensure_matching_pick(simulation: &Simulation<'_>, index: usize, feeder_id: &str) -> Result<()> {
+    let Some(Operation::Pick { feeder_id: id, .. }) = simulation.operations.get(index + 1) else {
+        anyhow::bail!("auto-feeder {feeder_id} missing matching pick");
+    };
+    ensure!(
+        *id == feeder_id,
+        "auto-feeder {feeder_id} followed by pick from {id}"
+    );
+    Ok(())
 }
