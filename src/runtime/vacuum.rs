@@ -22,10 +22,6 @@ pub(super) fn attach(
     routes: &mut [RoutePreview],
     sensed: bool,
 ) -> Result<()> {
-    ensure!(
-        plan.tip_changes == 0,
-        "vacuum preview requires preloaded tips"
-    );
     if routes.is_empty() {
         return Ok(());
     }
@@ -61,14 +57,60 @@ pub(super) fn attach(
             .next()
             .context("missing head")?;
         let pump = shared_pump(head, gcode).context("shared pump configuration")?;
+        let mut initial_tips = HashMap::new();
+        for nozzle in xml::elements(head, "nozzles") {
+            initial_tips.insert(
+                xml::required(nozzle, "id")?.to_owned(),
+                nozzle
+                    .attribute("current-nozzle-tip-id")
+                    .filter(|tip| !tip.is_empty())
+                    .map(str::to_owned),
+            );
+        }
+        let mut loaded = initial_tips;
+        let mut route_tips = HashMap::new();
+        for (index, operation) in plan.operations.iter().enumerate() {
+            match operation {
+                Operation::LoadTip { nozzle_id, tip_id } => {
+                    let current = loaded
+                        .get_mut(*nozzle_id)
+                        .with_context(|| format!("unknown nozzle {nozzle_id}"))?;
+                    ensure!(
+                        current.is_none(),
+                        "vacuum preview requires a bare nozzle {nozzle_id} before loading {tip_id}"
+                    );
+                    *current = Some((*tip_id).to_owned());
+                }
+                Operation::UnloadTip { nozzle_id, tip_id } => {
+                    ensure!(
+                        loaded.get(*nozzle_id).and_then(Option::as_deref) == Some(*tip_id),
+                        "vacuum preview unload tip does not match nozzle {nozzle_id}"
+                    );
+                    loaded.insert((*nozzle_id).to_owned(), None);
+                }
+                Operation::Pick { nozzle_id, .. } | Operation::Place { nozzle_id, .. } => {
+                    let tip_id = loaded
+                        .get(*nozzle_id)
+                        .and_then(Option::as_deref)
+                        .with_context(|| {
+                            format!("vacuum preview requires a mounted tip on nozzle {nozzle_id}")
+                        })?;
+                    route_tips.insert(index, tip_id.to_owned());
+                }
+                Operation::Feed { .. } => {}
+            }
+        }
         let mut occupied = HashSet::new();
         let mut valves = HashMap::new();
         for route in routes {
             let nozzle = route.nozzle_id.as_str();
-            let pair = match valves.entry(nozzle) {
+            let tip_id = route_tips
+                .get(&route.operation_index)
+                .with_context(|| format!("vacuum preview has no mounted tip for {nozzle}"))?;
+            let pair = match valves.entry((nozzle, tip_id.as_str())) {
                 std::collections::hash_map::Entry::Vacant(slot) => slot.insert(
-                    valve(machine, head, nozzle, gcode, sensed)
-                        .with_context(|| format!("vacuum preview for {nozzle}"))?,
+                    valve(machine, head, nozzle, tip_id, gcode, sensed)
+                        .with_context(|| format!("vacuum preview for {nozzle} tip {tip_id}"))?,
                 ),
                 std::collections::hash_map::Entry::Occupied(slot) => slot.into_mut(),
             };
@@ -155,6 +197,7 @@ fn valve(
     machine: Element<'_, '_>,
     head: Element<'_, '_>,
     nozzle_id: &str,
+    tip_id: &str,
     gcode: &GcodeConfiguration,
     sensed: bool,
 ) -> Result<[BooleanActuation; 2]> {
@@ -163,7 +206,6 @@ fn valve(
         nozzle.attribute("class") == Some("org.openpnp.machine.reference.ReferenceNozzle"),
         "unsupported nozzle class"
     );
-    let tip_id = xml::required(nozzle, "current-nozzle-tip-id")?;
     let tip = unique(machine, "nozzle-tips", "id", tip_id)?;
     ensure!(
         tip.attribute("class") == Some("org.openpnp.machine.reference.ReferenceNozzleTip"),

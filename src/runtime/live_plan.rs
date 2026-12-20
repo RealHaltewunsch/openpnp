@@ -1,15 +1,20 @@
 //! Compile the supported live pick/place operations before dispatching any movement.
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     path::Path,
 };
 
 use anyhow::{Context, Result, bail, ensure};
 
-use super::{JobRun, PreviewEvent, PreviewOptions, actuator::unique, auto_feed::SCHULTZ_FEEDER};
+use super::{
+    JobRun, PreviewEvent, PreviewOptions, TipChangePoint, actuator::unique,
+    auto_feed::SCHULTZ_FEEDER, tip_change::preview_tip_change,
+};
 use crate::{
-    controller::{PositionReport, rendered_live_axis_values, validate_live_sneak_up},
+    controller::{
+        PositionReport, rendered_live_axis_values, validate_live_move_axes, validate_live_sneak_up,
+    },
     feeder::{AUTO_FEEDER, SLOT_AUTO_FEEDER, SLOT_SCHULTZ_FEEDER},
     gcode::{DriverMove, GcodeConfiguration},
     job::JobPlan,
@@ -43,6 +48,11 @@ pub enum LiveAction {
         nozzle_id: String,
         holding: bool,
     },
+    ConfirmTipChangePosition {
+        waypoint: &'static str,
+        axes: Vec<AxisCoordinate>,
+        clearance_z: f64,
+    },
 }
 
 pub struct LivePlan {
@@ -59,6 +69,9 @@ pub struct LivePlan {
     /// Saved starting pocket and capacity of every feeder that advances pockets.
     pockets: HashMap<String, (u64, u64)>,
     vision_feeders: Vec<String>,
+    initial_tips: HashMap<String, Option<String>>,
+    required_tips: BTreeMap<String, BTreeSet<String>>,
+    tip_changes: HashMap<usize, Vec<TipChangePoint>>,
 }
 
 #[derive(Clone, Copy)]
@@ -73,6 +86,7 @@ pub(super) struct LiveMotion {
     fed: HashMap<String, u64>,
     holding: Option<String>,
     minimal_offsets: HashMap<String, f64>,
+    loaded_tips: HashMap<String, Option<String>>,
 }
 
 pub(super) struct BottomMotion {
@@ -129,19 +143,6 @@ impl LivePlan {
                 auto_feed: true,
             },
         )?;
-        if let Some((index, operation)) =
-            run.operations().iter().enumerate().find(|(_, operation)| {
-                matches!(
-                    operation,
-                    OwnedOperation::LoadTip { .. } | OwnedOperation::UnloadTip { .. }
-                )
-            })
-        {
-            bail!(
-                "live jobs cannot change nozzle tips: operation {} requires {operation:?}",
-                index + 1
-            );
-        }
         let active_feeders = run
             .operations()
             .iter()
@@ -159,6 +160,7 @@ impl LivePlan {
             backlash,
             vision_feeders,
             position_confirmation,
+            initial_tips,
         ) = xml::read(&path, "openpnp-machine", |root| {
             let machine = xml::child(root, "machine").context("missing machine")?;
             require_class(machine, "org.openpnp.machine.reference.ReferenceMachine")?;
@@ -254,6 +256,17 @@ impl LivePlan {
                     vision_feeders.push((*feeder_id).to_owned());
                 }
             }
+            let mut initial_tips = HashMap::new();
+            for nozzle_id in &nozzle_ids {
+                let nozzle = unique(head, "nozzles", "id", nozzle_id)?;
+                initial_tips.insert(
+                    nozzle_id.clone(),
+                    nozzle
+                        .attribute("current-nozzle-tip-id")
+                        .filter(|tip| !tip.is_empty())
+                        .map(str::to_owned),
+                );
+            }
             Ok((
                 nozzle_ids,
                 shared_z,
@@ -262,8 +275,109 @@ impl LivePlan {
                 backlash,
                 vision_feeders,
                 position_confirmation,
+                initial_tips,
             ))
         })?;
+        let tip_change_job = run.operations().iter().any(|operation| {
+            matches!(
+                operation,
+                OwnedOperation::LoadTip { .. } | OwnedOperation::UnloadTip { .. }
+            )
+        });
+        if tip_change_job {
+            ensure!(
+                nozzle_ids.len() == 1,
+                "live automatic tip changes require one nozzle"
+            );
+            ensure!(
+                backlash.is_empty(),
+                "live automatic tip changes are unsupported with directional backlash compensation"
+            );
+        }
+        let mut tip_changes = HashMap::new();
+        let mut loaded_tips = initial_tips.clone();
+        let mut required_tips: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for (nozzle_id, tip) in &initial_tips {
+            if let Some(tip) = tip {
+                required_tips
+                    .entry(nozzle_id.clone())
+                    .or_default()
+                    .insert(tip.clone());
+            }
+        }
+        for (index, operation) in run.operations().iter().enumerate() {
+            match operation {
+                OwnedOperation::LoadTip { nozzle_id, tip_id }
+                | OwnedOperation::UnloadTip { nozzle_id, tip_id } => {
+                    let unload = matches!(operation, OwnedOperation::UnloadTip { .. });
+                    ensure!(
+                        nozzle_ids.len() == 1 && nozzle_ids[0] == *nozzle_id,
+                        "live automatic tip change uses unsupported nozzle {nozzle_id}"
+                    );
+                    let current = loaded_tips
+                        .get_mut(nozzle_id)
+                        .with_context(|| format!("unknown live nozzle {nozzle_id}"))?;
+                    if unload {
+                        ensure!(
+                            current.as_deref() == Some(tip_id.as_str()),
+                            "live tip unload does not match the mounted tip on nozzle {nozzle_id}"
+                        );
+                        *current = None;
+                    } else {
+                        ensure!(
+                            current.is_none(),
+                            "live tip load requires bare nozzle {nozzle_id}"
+                        );
+                        *current = Some(tip_id.clone());
+                    }
+                    let points = preview_tip_change(
+                        &path,
+                        nozzle_id,
+                        tip_id,
+                        unload,
+                        feed_mm_per_min,
+                    )
+                    .with_context(|| {
+                        format!(
+                            "preflighting live tip {} of {tip_id} on nozzle {nozzle_id} at operation {}",
+                            if unload { "unload" } else { "load" },
+                            index + 1
+                        )
+                    })?;
+                    for point in &points {
+                        let [movement] = point.driver_commands.as_slice() else {
+                            bail!("live tip change requires one controller movement per waypoint");
+                        };
+                        ensure!(
+                            movement.driver_id == driver_id,
+                            "live tip change waypoint {} uses another controller",
+                            point.waypoint
+                        );
+                        validate_live_move_axes(movement, &point.axes).with_context(|| {
+                            format!("live tip change waypoint {}", point.waypoint)
+                        })?;
+                    }
+                    tip_changes.insert(index, points);
+                }
+                OwnedOperation::Pick { nozzle_id, .. }
+                | OwnedOperation::Place { nozzle_id, .. } => {
+                    let tip = loaded_tips
+                        .get(nozzle_id)
+                        .and_then(Option::as_deref)
+                        .with_context(|| {
+                            format!(
+                                "live operation {} uses nozzle {nozzle_id} without a mounted tip",
+                                index + 1
+                            )
+                        })?;
+                    required_tips
+                        .entry(nozzle_id.clone())
+                        .or_default()
+                        .insert(tip.to_owned());
+                }
+                _ => {}
+            }
+        }
         let plan = Self {
             run,
             nozzle_ids,
@@ -277,6 +391,9 @@ impl LivePlan {
             pockets,
             vision_feeders,
             position_confirmation,
+            initial_tips,
+            required_tips,
+            tip_changes,
         };
         // Prove all saved geometry, templates and operation projections without a transport.
         if !plan.is_empty() {
@@ -309,6 +426,7 @@ impl LivePlan {
         self.position_confirmation
     }
 
+    #[cfg(test)]
     pub fn nozzle_ids(&self) -> &[String] {
         &self.nozzle_ids
     }
@@ -319,6 +437,12 @@ impl LivePlan {
 
     pub(super) fn vision_feeders(&self) -> &[String] {
         &self.vision_feeders
+    }
+    pub(super) fn initial_tips(&self) -> &HashMap<String, Option<String>> {
+        &self.initial_tips
+    }
+    pub(super) fn required_tips(&self) -> &BTreeMap<String, BTreeSet<String>> {
+        &self.required_tips
     }
     pub(super) fn run(&self) -> &JobRun {
         &self.run
@@ -377,6 +501,7 @@ impl LivePlan {
             fed: HashMap::new(),
             holding: None,
             minimal_offsets: HashMap::new(),
+            loaded_tips: self.initial_tips.clone(),
         }
     }
 
@@ -407,6 +532,7 @@ impl LivePlan {
             fed,
             holding,
             minimal_offsets,
+            loaded_tips,
         } = motion;
         let mut actions = Vec::new();
         if index == 0 {
@@ -436,6 +562,7 @@ impl LivePlan {
             actions.extend(
                 self.nozzle_ids
                     .iter()
+                    .filter(|nozzle| loaded_tips.get(*nozzle).is_some_and(|tip| tip.is_some()))
                     .map(|nozzle| vacuum_check(nozzle, false)),
             );
         }
@@ -465,12 +592,87 @@ impl LivePlan {
                 );
                 nozzle_id.as_str()
             }
-            _ => bail!("live jobs cannot change nozzle tips"),
+            OwnedOperation::LoadTip { nozzle_id, .. }
+            | OwnedOperation::UnloadTip { nozzle_id, .. } => nozzle_id.as_str(),
         };
         ensure!(
             self.nozzle_ids.iter().any(|id| id == nozzle),
             "unqualified live nozzle {nozzle}"
         );
+        if let OwnedOperation::LoadTip { nozzle_id, tip_id }
+        | OwnedOperation::UnloadTip { nozzle_id, tip_id } = step.operation
+        {
+            let unload = matches!(step.operation, OwnedOperation::UnloadTip { .. });
+            ensure!(
+                self.nozzle_ids.len() == 1 && self.nozzle_ids[0] == *nozzle_id,
+                "live automatic tip changes require one nozzle"
+            );
+            ensure!(
+                backlash.is_empty(),
+                "live automatic tip changes are unsupported with directional backlash compensation"
+            );
+            ensure!(
+                holding.is_none(),
+                "live job cannot change a nozzle tip while a nozzle holds a part"
+            );
+            let mounted = loaded_tips
+                .get(nozzle_id)
+                .with_context(|| format!("unknown live nozzle {nozzle_id}"))?;
+            if unload {
+                ensure!(
+                    mounted.as_deref() == Some(tip_id.as_str()),
+                    "live tip unload does not match the mounted tip on nozzle {nozzle_id}"
+                );
+            } else {
+                ensure!(
+                    mounted.is_none(),
+                    "live tip load requires bare nozzle {nozzle_id}"
+                );
+            }
+            let points = self
+                .tip_changes
+                .get(&index)
+                .context("missing preflighted live tip change")?;
+            let clearance_z = points
+                .first()
+                .and_then(|point| {
+                    point
+                        .axes
+                        .iter()
+                        .find(|axis| matches!(axis.axis_type, AxisType::Z))
+                })
+                .context("live tip change path omitted Safe Z")?
+                .coordinate;
+            self.move_to_clearance(nozzle_id, current, clearance_z, false, &mut actions)?;
+            for point in points {
+                let [movement] = point.driver_commands.as_slice() else {
+                    bail!("live tip change requires one controller movement per waypoint");
+                };
+                ensure!(
+                    movement.driver_id == self.driver_id,
+                    "live tip change waypoint {} uses another controller",
+                    point.waypoint
+                );
+                validate_live_move_axes(movement, &point.axes)
+                    .with_context(|| format!("live tip change waypoint {}", point.waypoint))?;
+                self.emit_move(
+                    nozzle_id,
+                    current,
+                    point.axes.clone(),
+                    point.requested_feed_mm_per_min,
+                    1e-8,
+                    &mut actions,
+                )
+                .with_context(|| format!("live tip change waypoint {}", point.waypoint))?;
+                actions.push(LiveAction::ConfirmTipChangePosition {
+                    waypoint: point.waypoint,
+                    axes: current.clone(),
+                    clearance_z,
+                });
+            }
+            loaded_tips.insert(nozzle_id.clone(), (!unload).then(|| tip_id.clone()));
+            return Ok(actions);
+        }
         let minimal_offset = if self.kinematics.uses_minimal_rotation(nozzle) {
             match step.operation {
                 OwnedOperation::Pick { nominal_pose, .. } => {

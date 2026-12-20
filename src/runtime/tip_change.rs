@@ -60,6 +60,65 @@ pub fn preview_tip_change_with_saved_vision(
     )
 }
 
+/// Change the saved mounted tip of one nozzle without writing the file.
+#[cfg(feature = "controller")]
+pub(super) fn update_saved_nozzle_tip(
+    source: &str,
+    nozzle_id: &str,
+    tip_id: &str,
+    unload: bool,
+) -> Result<String> {
+    let doc = roxmltree::Document::parse(source).context("parsing machine XML")?;
+    let root = doc.root_element();
+    ensure!(
+        root.has_tag_name("openpnp-machine"),
+        "expected openpnp-machine"
+    );
+    let machine = xml::child(root, "machine").context("missing machine")?;
+    let head = xml::elements(machine, "heads")
+        .next()
+        .context("missing default head")?;
+    let nozzle = unique(head, "nozzles", "id", nozzle_id)?;
+    let current = nozzle.attribute_node("current-nozzle-tip-id");
+    let mut updated = source.to_owned();
+    if unload {
+        let mount = current
+            .filter(|attribute| attribute.value() == tip_id)
+            .with_context(|| {
+                format!("requested unload tip {tip_id} does not match the saved mounted tip on nozzle {nozzle_id}")
+            })?;
+        updated.replace_range(mount.range(), "");
+    } else {
+        ensure!(
+            current
+                .as_ref()
+                .is_none_or(|attribute| attribute.value().is_empty()),
+            "loading tip {tip_id} requires a saved bare nozzle {nozzle_id}"
+        );
+        let value = tip_id
+            .replace('&', "&amp;")
+            .replace('"', "&quot;")
+            .replace('\'', "&apos;")
+            .replace('<', "&lt;");
+        if let Some(attribute) = current {
+            updated.replace_range(attribute.range_value(), &value);
+        } else {
+            let start = nozzle.range().start;
+            let prefix = format!("<{}", nozzle.tag_name().name());
+            ensure!(
+                source[start..].starts_with(&prefix),
+                "qualified nozzle tags are unsupported"
+            );
+            updated.insert_str(
+                start + prefix.len(),
+                &format!(" current-nozzle-tip-id=\"{value}\""),
+            );
+        }
+    }
+    roxmltree::Document::parse(&updated).context("checking proposed nozzle identity")?;
+    Ok(updated)
+}
+
 fn preview_rack_path(
     machine_xml: &Path,
     nozzle_id: &str,
@@ -291,7 +350,7 @@ mod execution {
 
     use super::{
         super::{live::Reservation, live_tray::TrayCursors},
-        preview_tip_change, unique,
+        preview_tip_change,
     };
     use crate::{
         controller::{ControllerQuery, validate_live_move_axes},
@@ -340,43 +399,7 @@ mod execution {
             heads.next().is_none() && xml::elements(head, "nozzles").count() == 1,
             "passive tip change setup requires one physical nozzle"
         );
-        let nozzle = unique(head, "nozzles", "id", nozzle_id)?;
-        let current = nozzle.attribute_node("current-nozzle-tip-id");
-        let mut updated = source.to_owned();
-        if unload {
-            let mount = current
-                .filter(|attribute| attribute.value() == tip_id)
-                .context("requested unload tip does not match the saved mounted tip")?;
-            updated.replace_range(mount.range(), "");
-        } else {
-            ensure!(
-                current
-                    .as_ref()
-                    .is_none_or(|attribute| attribute.value().is_empty()),
-                "loading a tip requires a saved bare nozzle"
-            );
-            let value = tip_id
-                .replace('&', "&amp;")
-                .replace('"', "&quot;")
-                .replace('\'', "&apos;")
-                .replace('<', "&lt;");
-            if let Some(attribute) = current {
-                updated.replace_range(attribute.range_value(), &value);
-            } else {
-                let start = nozzle.range().start;
-                let prefix = format!("<{}", nozzle.tag_name().name());
-                ensure!(
-                    source[start..].starts_with(&prefix),
-                    "qualified nozzle tags are unsupported"
-                );
-                updated.insert_str(
-                    start + prefix.len(),
-                    &format!(" current-nozzle-tip-id=\"{value}\""),
-                );
-            }
-        }
-        roxmltree::Document::parse(&updated).context("checking proposed nozzle identity")?;
-        Ok(updated)
+        super::update_saved_nozzle_tip(source, nozzle_id, tip_id, unload)
     }
 
     /// Move through the saved rack path. The machine stays reserved until the

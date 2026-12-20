@@ -1539,3 +1539,260 @@ fn live_bottom_camera_corrects_placement_and_stops_on_inference_failure() {
         }
     }
 }
+
+const TIP_CHANGER: &str = r#"
+    <changer-start-location units="Millimeters" x="10" y="0" z="-2" rotation="0"/>
+    <changer-start-to-mid-speed>0.2</changer-start-to-mid-speed>
+    <changer-mid-location units="Millimeters" x="11" y="0" z="-2" rotation="0"/>
+    <changer-mid-to-mid-2-speed>0.4</changer-mid-to-mid-2-speed>
+    <changer-mid-location-2 units="Millimeters" x="12" y="0" z="-2" rotation="0"/>
+    <changer-mid-2-to-end-speed>0.5</changer-mid-2-to-end-speed>
+    <changer-end-location units="Millimeters" x="13" y="0" z="-2" rotation="0"/>
+  "#;
+
+fn tip_change_fixture(directory: &Path, port: u16) -> PathBuf {
+    let source = fixture(directory, port);
+    let machine = directory.join("machine.xml");
+    let xml = fs::read_to_string(&machine)
+        .unwrap()
+        .replace(
+            r"X:(?&lt;X&gt;\d+) Y:(?&lt;Y&gt;\d+) Z:(?&lt;Z&gt;-?\d+(?:\.\d+)?) C:(?&lt;C&gt;-?\d+(?:\.\d+)?)",
+            r"X:(?&lt;X&gt;-?\d+(?:\.\d+)?) Y:(?&lt;Y&gt;-?\d+(?:\.\d+)?) Z:(?&lt;Z&gt;-?\d+(?:\.\d+)?) C:(?&lt;C&gt;-?\d+(?:\.\d+)?)",
+        )
+        .replace(
+            r#"current-nozzle-tip-id="T">"#,
+            r#"current-nozzle-tip-id="T" changer-enabled="true">"#,
+        )
+        .replace(
+            r#"<compatible-nozzle-tip-ids><string>T</string></compatible-nozzle-tip-ids>"#,
+            r#"<compatible-nozzle-tip-ids><string>T</string><string>T2</string></compatible-nozzle-tip-ids>"#,
+        )
+        .replace(
+            "  </nozzle-tip></nozzle-tips>",
+            &format!(
+                "{TIP_CHANGER}  </nozzle-tip><nozzle-tip class=\"org.openpnp.machine.reference.ReferenceNozzleTip\" id=\"T2\">\n    <method-part-on>Absolute</method-part-on>\n    <method-part-off>Absolute</method-part-off>\n    <vacuum-level-part-on-low>45</vacuum-level-part-on-low>\n    <vacuum-level-part-on-high>60</vacuum-level-part-on-high>\n    <vacuum-level-part-off-low>5</vacuum-level-part-off-low>\n    <vacuum-level-part-off-high>30</vacuum-level-part-off-high>\n{TIP_CHANGER}</nozzle-tip></nozzle-tips>"
+            ),
+        );
+    fs::write(&machine, xml).unwrap();
+    let packages = directory.join("packages.xml");
+    fs::write(
+        &packages,
+        fs::read_to_string(&packages)
+            .unwrap()
+            .replace("<string>T</string>", "<string>T2</string>"),
+    )
+    .unwrap();
+    source
+}
+
+fn tip_change_firmware(listener: TcpListener, fail_at_move: Option<usize>) -> Vec<String> {
+    listener.set_nonblocking(true).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let stream = loop {
+        match listener.accept() {
+            Ok((stream, _)) => break stream,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                assert!(
+                    Instant::now() < deadline,
+                    "CLI never opened its controller connection"
+                );
+                thread::sleep(Duration::from_millis(5));
+            }
+            Err(error) => panic!("accept: {error}"),
+        }
+    };
+    stream.set_nonblocking(false).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(4)))
+        .unwrap();
+    let mut stream = BufReader::new(stream);
+    let mut commands = Vec::new();
+    let mut axes = [0.0_f64; 4];
+    let mut moves = 0usize;
+    let mut holding = false;
+    let mut failed = false;
+    loop {
+        let mut line = String::new();
+        if stream.read_line(&mut line).unwrap() == 0 {
+            return commands;
+        }
+        let line = line.trim();
+        commands.push(line.to_owned());
+        assert!(
+            !failed || !line.starts_with("G1 "),
+            "moved after failed tip change"
+        );
+        let response = match line {
+            "G21" | "G90" | "M400" => "ok\n".to_owned(),
+            "M114" => {
+                let [x, y, z, c] = axes;
+                let x = if fail_at_move == Some(moves) && !failed {
+                    failed = true;
+                    x + 1.0
+                } else {
+                    x
+                };
+                format!("ok\nX:{x:.4} Y:{y:.4} Z:{z:.4} C:{c:.4}\n")
+            }
+            "M42 P1 S1" => {
+                if axes[2] == -3.0 {
+                    holding = true;
+                }
+                "ok\n".to_owned()
+            }
+            "M42 P1 S0" => {
+                if holding && axes[2] == -4.0 {
+                    holding = false;
+                }
+                "ok\n".to_owned()
+            }
+            "M105" => {
+                assert_eq!(axes[2], 0.0, "vacuum checked away from Safe Z");
+                if holding {
+                    "ok\nvacuum: 50\n".to_owned()
+                } else {
+                    "ok\nvacuum: 10\n".to_owned()
+                }
+            }
+            movement if movement.starts_with("G1 ") => {
+                moves += 1;
+                for word in movement.split_whitespace().skip(1) {
+                    let (letter, value) = word.split_at(1);
+                    if let Some(index) = "XYZC".find(letter) {
+                        axes[index] = value.parse().unwrap();
+                    }
+                }
+                "ok\n".to_owned()
+            }
+            _ => panic!("unexpected controller command {line:?}"),
+        };
+        stream.get_mut().write_all(response.as_bytes()).unwrap();
+    }
+}
+
+#[test]
+fn live_tip_change_unloads_then_loads_tip_and_persists_confirmed_state() {
+    let directory = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let source = tip_change_fixture(directory.path(), listener.local_addr().unwrap().port());
+    let machine = directory.path().join("machine.xml");
+    let before = fs::read_to_string(&machine).unwrap();
+    let output = directory.path().join("tip-changed.job.xml");
+    let peer = thread::spawn(move || tip_change_firmware(listener, None));
+    let result = run(&source, &output);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert_eq!(load_job(&output).unwrap().pending().count(), 0);
+    assert!(!directory.path().join(".openpnp-rust-live.lock").exists());
+    let after = fs::read_to_string(&machine).unwrap();
+    assert!(
+        after.contains(r#"current-nozzle-tip-id="T2""#),
+        "confirmed tip was not saved"
+    );
+    assert!(!after.contains(r#"current-nozzle-tip-id="T""#));
+    let trace = peer.join().unwrap();
+    for feed in ["F24.00", "F48.00", "F60.00"] {
+        assert!(
+            trace
+                .iter()
+                .filter(|line| line.starts_with("G1 "))
+                .any(|line| line.split_whitespace().any(|word| word == feed)),
+            "missing saved edge speed {feed}: {trace:?}"
+        );
+    }
+    let journal = directory.path().join("tip-changed.job.xml.run.jsonl");
+    let records: Vec<serde_json::Value> = fs::read_to_string(&journal)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let operations: Vec<_> = records
+        .iter()
+        .filter(|record| record["event"] == "started")
+        .map(|record| record["operation"]["operation"].as_str().unwrap())
+        .collect();
+    assert_eq!(&operations[..2], ["unload_tip", "load_tip"]);
+    let confirmed_tip_changes = records
+        .iter()
+        .filter(|record| record["event"] == "confirmed" && record["placement"].is_null())
+        .count();
+    assert!(confirmed_tip_changes >= 2);
+    assert!(before.contains(r#"current-nozzle-tip-id="T""#));
+}
+
+#[test]
+fn live_tip_change_stops_on_mismatched_position_and_keeps_reservation_and_journal() {
+    let directory = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let source = tip_change_fixture(directory.path(), listener.local_addr().unwrap().port());
+    let machine = directory.path().join("machine.xml");
+    let before = fs::read_to_string(&machine).unwrap();
+    let output = directory.path().join("failed-tip-change.job.xml");
+    let peer = thread::spawn(move || tip_change_firmware(listener, Some(2)));
+    let result = run(&source, &output);
+    assert!(!result.status.success());
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(stderr.contains("tip change approach-at-safe-z"), "{stderr}");
+    assert!(stderr.contains("reported"), "{stderr}");
+    assert!(!output.exists());
+    assert_eq!(fs::read_to_string(&machine).unwrap(), before);
+    assert!(directory.path().join(".openpnp-rust-live.lock").is_file());
+    let journal = directory.path().join("failed-tip-change.job.xml.run.jsonl");
+    let records: Vec<serde_json::Value> = fs::read_to_string(&journal)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert!(records.iter().any(|record| record["event"] == "failed"));
+    assert!(!records.iter().any(|record| record["event"] == "confirmed"));
+    let trace = peer.join().unwrap();
+    assert_eq!(
+        trace.iter().filter(|line| line.starts_with("G1 ")).count(),
+        2,
+        "{trace:?}"
+    );
+}
+
+#[test]
+fn live_tip_change_rejects_unsupported_changer_configuration_before_connecting() {
+    const START: &str =
+        "<changer-start-location units=\"Millimeters\" x=\"10\" y=\"0\" z=\"-2\" rotation=\"0\"/>";
+    for (new, expected) in [
+        (
+            format!(
+                "<changer-actuator-post-step-one>Latch</changer-actuator-post-step-one>{START}"
+            ),
+            "tip-change actuator",
+        ),
+        (
+            "<changer-start-location units=\"Millimeters\" x=\"0\" y=\"0\" z=\"0\" rotation=\"0\"/>".to_owned(),
+            "missing or uninitialized changer-start-location",
+        ),
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let source = tip_change_fixture(directory.path(), listener.local_addr().unwrap().port());
+        let machine = directory.path().join("machine.xml");
+        let before = fs::read_to_string(&machine)
+            .unwrap()
+            .replace(START, &new);
+        fs::write(&machine, before.clone()).unwrap();
+        let output = directory.path().join("rejected-tip-change.job.xml");
+        let result = run(&source, &output);
+        assert!(!result.status.success());
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(stderr.contains(expected), "{stderr}");
+        assert!(!output.exists());
+        assert!(!directory.path().join("rejected-tip-change.job.xml.run.jsonl").exists());
+        assert!(!directory.path().join(".openpnp-rust-live.lock").exists());
+        assert_eq!(fs::read_to_string(&machine).unwrap(), before);
+        listener.set_nonblocking(true).unwrap();
+        assert!(
+            listener.accept().is_err(),
+            "controller was opened for an unsupported tip changer"
+        );
+    }
+}

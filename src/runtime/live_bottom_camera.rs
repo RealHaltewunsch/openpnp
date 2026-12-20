@@ -206,6 +206,7 @@ impl LiveBottomCamera {
     }
 }
 
+#[cfg(test)]
 pub(super) fn max_pick_tolerance(machine_xml: &Path, nozzle_id: &str) -> Result<f64> {
     xml::read(machine_xml, "openpnp-machine", |root| {
         let machine = xml::child(root, "machine").context("missing machine")?;
@@ -213,19 +214,34 @@ pub(super) fn max_pick_tolerance(machine_xml: &Path, nozzle_id: &str) -> Result<
             .next()
             .context("missing default head")?;
         let nozzle = unique(head, "nozzles", "id", nozzle_id)?;
-        let tip = unique(
-            machine,
-            "nozzle-tips",
-            "id",
-            xml::required(nozzle, "current-nozzle-tip-id")?,
-        )?;
-        let tolerance = xml::length_mm_or(tip, "max-pick-tolerance", 1.0)?;
-        ensure!(
-            tolerance.is_finite() && tolerance >= 0.0,
-            "invalid max-pick-tolerance for nozzle {nozzle_id}"
-        );
-        Ok(tolerance)
+        let tip_id = xml::required(nozzle, "current-nozzle-tip-id")?.to_owned();
+        max_pick_tolerance_for_tip_inner(machine, nozzle_id, &tip_id)
     })
+}
+
+pub(super) fn max_pick_tolerance_for_tip(
+    machine_xml: &Path,
+    nozzle_id: &str,
+    tip_id: &str,
+) -> Result<f64> {
+    xml::read(machine_xml, "openpnp-machine", |root| {
+        let machine = xml::child(root, "machine").context("missing machine")?;
+        max_pick_tolerance_for_tip_inner(machine, nozzle_id, tip_id)
+    })
+}
+
+fn max_pick_tolerance_for_tip_inner(
+    machine: xml::Element<'_, '_>,
+    nozzle_id: &str,
+    tip_id: &str,
+) -> Result<f64> {
+    let tip = unique(machine, "nozzle-tips", "id", tip_id)?;
+    let tolerance = xml::length_mm_or(tip, "max-pick-tolerance", 1.0)?;
+    ensure!(
+        tolerance.is_finite() && tolerance >= 0.0,
+        "invalid max-pick-tolerance for nozzle {nozzle_id} tip {tip_id}"
+    );
+    Ok(tolerance)
 }
 
 #[cfg(test)]

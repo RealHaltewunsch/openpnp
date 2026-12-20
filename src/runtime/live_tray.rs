@@ -91,6 +91,26 @@ impl TrayCursors {
         self.persist_xml(updated)
     }
 
+    /// The caller holds the machine reservation and has confirmed the tip change.
+    pub(super) fn confirm_tip_change(
+        &mut self,
+        nozzle_id: &str,
+        tip_id: Option<&str>,
+    ) -> Result<()> {
+        self.ensure_unchanged()?;
+        let updated = match tip_id {
+            Some(tip_id) => {
+                super::tip_change::update_saved_nozzle_tip(&self.source, nozzle_id, tip_id, false)
+            }
+            None => {
+                let tip_id = saved_nozzle_tip(&self.source, nozzle_id)?;
+                super::tip_change::update_saved_nozzle_tip(&self.source, nozzle_id, &tip_id, true)
+            }
+        }
+        .with_context(|| format!("recording confirmed tip change on nozzle {nozzle_id}"))?;
+        self.persist_xml(updated)
+    }
+
     pub(super) fn persist_xml(&mut self, updated: String) -> Result<()> {
         let directory = self.target.parent().context("missing machine directory")?;
         let mut temp = tempfile::Builder::new()
@@ -111,6 +131,22 @@ impl TrayCursors {
         self.source = updated;
         Ok(())
     }
+}
+
+fn saved_nozzle_tip(source: &str, nozzle_id: &str) -> Result<String> {
+    let doc = Document::parse(source).context("parsing machine XML")?;
+    let machine = xml::child(doc.root_element(), "machine").context("missing machine")?;
+    let head = xml::elements(machine, "heads")
+        .next()
+        .context("missing default head")?;
+    let nozzle = xml::elements(head, "nozzles")
+        .find(|nozzle| nozzle.attribute("id") == Some(nozzle_id))
+        .with_context(|| format!("missing nozzle {nozzle_id}"))?;
+    Ok(nozzle
+        .attribute("current-nozzle-tip-id")
+        .filter(|tip| !tip.is_empty())
+        .context("cannot unload a nozzle without a saved tip")?
+        .to_owned())
 }
 
 fn update_cursor(source: &str, feeder_id: &str, pocket: u64, observed: bool) -> Result<String> {

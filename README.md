@@ -266,6 +266,12 @@ Slot auto-feeders and slot Schultz feeders use the installed feeder's part ID
 and rotated pick offset from the saved bank assignment. Slot auto-feeders
 also support `Disable` and `SkipNext`. A confirmed pick consumes `SkipNext`.
 The live runner uses calibrated absolute PartOn and PartOff vacuum measurements.
+For automatic nozzle-tip changes, the live runner supports the same passive rack
+subset as `tip-change-preview`. A job with tip changes requires one nozzle and
+no DirectionalSneakUp backlash compensation. The runner unloads the mounted tip
+before loading the next, verifies each rack waypoint position, and saves the
+confirmed tip in `machine.xml`. Rack actuators, automatic tip calibration, and
+saved vision offsets stop preflight before the controller opens.
 
 For automatic board registration before feeding or placing, select
 **Measure fiducials before placing** in the desktop. On the CLI, supply

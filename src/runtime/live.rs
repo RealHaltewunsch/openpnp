@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use super::{
     RunState,
     bottom_alignment::correct_bottom_place,
-    live_bottom_camera::{LiveBottomCamera, max_pick_tolerance},
+    live_bottom_camera::{LiveBottomCamera, max_pick_tolerance_for_tip},
     live_plan::{LiveAction, LivePlan, PositionConfirmation},
     live_strip_camera::LiveStripCamera,
     live_tray::TrayCursors,
@@ -192,7 +192,12 @@ fn run_live_job(
         .collect::<Vec<_>>();
     let completed_xml = update_placement_snapshot(&source, source_xml.to_owned(), &placements)?;
     let position_confirmation = plan.position_confirmation();
-    let vacuum = LiveVacuum::load_all(&machine, plan.nozzle_ids(), options.driver_id)?;
+    let vacuum = LiveVacuum::load_required(&machine, plan.required_tips(), options.driver_id)?;
+    let mut current_tips: HashMap<String, String> = plan
+        .initial_tips()
+        .iter()
+        .filter_map(|(nozzle, tip)| tip.clone().map(|tip| (nozzle.clone(), tip)))
+        .collect();
     let mut strip_vision = plan
         .vision_feeders()
         .iter()
@@ -237,11 +242,15 @@ fn run_live_job(
                 }
             }
         }
-        let tolerances = plan
-            .nozzle_ids()
-            .iter()
-            .map(|id| Ok((id.clone(), max_pick_tolerance(&machine, id)?)))
-            .collect::<Result<HashMap<_, _>>>()?;
+        let mut tolerances = HashMap::new();
+        for (nozzle_id, tips) in plan.required_tips() {
+            for tip_id in tips {
+                tolerances.insert(
+                    (nozzle_id.clone(), tip_id.clone()),
+                    max_pick_tolerance_for_tip(&machine, nozzle_id, tip_id)?,
+                );
+            }
+        }
         Some((camera, inspection_poses, tolerances))
     } else {
         None
@@ -423,7 +432,13 @@ fn run_live_job(
                         let (moves, expected_raw_xy) = plan.camera_xy(&mut motion, nozzle, xy)?;
                         for action in &moves {
                             ensure!(!cancelled(), "job cancelled before camera motion");
-                            dispatch(&mut controller, &vacuum, action, position_confirmation)?;
+                            dispatch(
+                                &mut controller,
+                                &vacuum,
+                                &current_tips,
+                                action,
+                                position_confirmation,
+                            )?;
                         }
                         let measured = camera.capture_at(
                             &mut controller,
@@ -448,7 +463,13 @@ fn run_live_job(
                 let inspection = plan.bottom_inspection(index, &mut motion, focus)?;
                 for action in &inspection.approach {
                     ensure!(!cancelled(), "job cancelled before bottom camera motion");
-                    dispatch(&mut controller, &vacuum, action, position_confirmation)?;
+                    dispatch(
+                        &mut controller,
+                        &vacuum,
+                        &current_tips,
+                        action,
+                        position_confirmation,
+                    )?;
                 }
                 let reported = controller.read_position()?;
                 let measured_nozzle = plan.checked_bottom_pose(
@@ -463,7 +484,13 @@ fn run_live_job(
                         !cancelled(),
                         "job cancelled before bottom camera retraction"
                     );
-                    dispatch(&mut controller, &vacuum, action, position_confirmation)?;
+                    dispatch(
+                        &mut controller,
+                        &vacuum,
+                        &current_tips,
+                        action,
+                        position_confirmation,
+                    )?;
                 }
                 let (frame, detection) = detection?;
                 let corrected = correct_bottom_place(
@@ -475,8 +502,18 @@ fn run_live_job(
                 )?;
                 let displacement = (corrected.x_mm - inspection.desired.x_mm)
                     .hypot(corrected.y_mm - inspection.desired.y_mm);
+                let tip = current_tips
+                    .get(nozzle_id)
+                    .with_context(|| format!("missing mounted tip for nozzle {nozzle_id}"))?;
+                let tolerance = tolerances
+                    .get(&(nozzle_id.clone(), tip.clone()))
+                    .with_context(|| {
+                        format!(
+                            "missing preflighted pick tolerance for nozzle {nozzle_id} tip {tip}"
+                        )
+                    })?;
                 ensure!(
-                    displacement <= tolerances[nozzle_id],
+                    displacement <= *tolerance,
                     "bottom alignment correction {displacement:.4} mm exceeds nozzle {nozzle_id} pick tolerance"
                 );
                 Some(corrected)
@@ -495,7 +532,13 @@ fn run_live_job(
             plan.run_mut().step(|operation| {
                 for action in &actions {
                     ensure!(!cancelled(), "job cancelled between controller actions");
-                    dispatch(&mut controller, &vacuum, action, position_confirmation)?;
+                    dispatch(
+                        &mut controller,
+                        &vacuum,
+                        &current_tips,
+                        action,
+                        position_confirmation,
+                    )?;
                 }
                 if let Some((feeder_id, _, pocket)) = tray_pick {
                     if corrected_pick.is_some() {
@@ -506,6 +549,17 @@ fn run_live_job(
                 }
                 if let Some(feeder_id) = &skipped_pick {
                     trays.confirm_skipped_auto_pick(feeder_id)?;
+                }
+                match operation {
+                    OwnedOperation::UnloadTip { nozzle_id, .. } => {
+                        trays.confirm_tip_change(nozzle_id, None)?;
+                        current_tips.remove(nozzle_id);
+                    }
+                    OwnedOperation::LoadTip { nozzle_id, tip_id } => {
+                        trays.confirm_tip_change(nozzle_id, Some(tip_id))?;
+                        current_tips.insert(nozzle_id.clone(), tip_id.clone());
+                    }
+                    _ => {}
                 }
                 let placement = match operation {
                     OwnedOperation::Place {
@@ -563,9 +617,25 @@ fn run_live_job(
     Ok(placements.len())
 }
 
+fn mounted_vacuum<'a>(
+    vacuum: &'a HashMap<(String, String), LiveVacuum>,
+    current_tips: &HashMap<String, String>,
+    nozzle_id: &str,
+) -> Result<&'a LiveVacuum> {
+    let tip = current_tips
+        .get(nozzle_id)
+        .with_context(|| format!("nozzle {nozzle_id} has no mounted tip"))?;
+    vacuum
+        .get(&(nozzle_id.to_owned(), tip.clone()))
+        .with_context(|| {
+            format!("missing preflighted nozzle vacuum configuration for {nozzle_id} tip {tip}")
+        })
+}
+
 fn dispatch(
     controller: &mut ConnectedController,
-    vacuum: &HashMap<String, LiveVacuum>,
+    vacuum: &HashMap<(String, String), LiveVacuum>,
+    current_tips: &HashMap<String, String>,
     action: &LiveAction,
     position_confirmation: Option<PositionConfirmation>,
 ) -> Result<()> {
@@ -609,24 +679,65 @@ fn dispatch(
             Ok(())
         }
         LiveAction::Actuate(action) => controller.execute_boolean(action),
-        LiveAction::OpenPickVacuum { nozzle_id, action } => vacuum
-            .get(nozzle_id)
-            .context("missing preflighted nozzle vacuum configuration")?
-            .open_pick_vacuum(controller, action),
+        LiveAction::OpenPickVacuum { nozzle_id, action } => {
+            mounted_vacuum(vacuum, current_tips, nozzle_id)?.open_pick_vacuum(controller, action)
+        }
         LiveAction::ActuateNumeric(action) => controller.execute_numeric(action),
-        LiveAction::CheckVacuumBeforePlace { nozzle_id } => vacuum
-            .get(nozzle_id)
-            .context("missing preflighted nozzle vacuum configuration")?
-            .check_part_on_before_place(controller),
+        LiveAction::CheckVacuumBeforePlace { nozzle_id } => {
+            mounted_vacuum(vacuum, current_tips, nozzle_id)?.check_part_on_before_place(controller)
+        }
         LiveAction::CheckVacuum { nozzle_id, holding } => {
-            let vacuum = vacuum
-                .get(nozzle_id)
-                .context("missing preflighted nozzle vacuum configuration")?;
+            let vacuum = mounted_vacuum(vacuum, current_tips, nozzle_id)?;
             if *holding {
                 vacuum.check_part_on(controller)
             } else {
                 vacuum.check_part_off(controller)
             }
+        }
+        LiveAction::ConfirmTipChangePosition {
+            waypoint,
+            axes,
+            clearance_z,
+            ..
+        } => {
+            let report = controller
+                .read_position()
+                .context("confirming tip change position")?;
+            ensure!(
+                report.axes.len() == axes.len(),
+                "tip change {waypoint}: controller reported unexpected axes"
+            );
+            for expected in axes {
+                let mut matches = report
+                    .axes
+                    .iter()
+                    .filter(|reported| reported.axis_id == expected.id);
+                let actual = matches.next().with_context(|| {
+                    format!("tip change {waypoint}: report omitted axis {}", expected.id)
+                })?;
+                ensure!(
+                    matches.next().is_none()
+                        && expected.letter.as_deref() == Some(actual.letter.as_str())
+                        && expected.unit == actual.unit,
+                    "tip change {waypoint}: unexpected controller axis metadata for {}",
+                    expected.id
+                );
+                let tolerance = if matches!(expected.axis_type, crate::motion::AxisType::Z)
+                    && expected.coordinate == *clearance_z
+                {
+                    1e-8
+                } else {
+                    0.02
+                };
+                ensure!(
+                    (expected.coordinate - actual.coordinate).abs() <= tolerance,
+                    "tip change {waypoint}: axis {} reported {}, expected {}",
+                    expected.id,
+                    actual.coordinate,
+                    expected.coordinate
+                );
+            }
+            Ok(())
         }
     }
 }

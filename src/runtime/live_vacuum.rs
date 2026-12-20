@@ -1,7 +1,7 @@
 //! Vacuum confirmation for a productive run with a preloaded reference nozzle tip.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     path::Path,
     thread,
     time::{Duration, Instant},
@@ -41,6 +41,7 @@ struct PartOff {
 }
 
 impl LiveVacuum {
+    #[cfg(test)]
     pub(super) fn load_all(
         machine_xml: &Path,
         nozzle_ids: &[String],
@@ -114,6 +115,91 @@ impl LiveVacuum {
                 nozzles.insert(nozzle_id.clone(), vacuum);
             }
             Ok(nozzles)
+        })
+    }
+
+    /// Load one vacuum configuration for each nozzle tip used by the job.
+    pub(super) fn load_required(
+        machine_xml: &Path,
+        required: &BTreeMap<String, BTreeSet<String>>,
+        driver_id: &str,
+    ) -> Result<HashMap<(String, String), Self>> {
+        let gcode = GcodeConfiguration::load(machine_xml)?;
+        xml::read(machine_xml, "openpnp-machine", |root| {
+            let machine = xml::child(root, "machine").context("missing <machine> element")?;
+            let head = xml::elements(machine, "heads")
+                .next()
+                .context("machine has no default head")?;
+            let pump = shared_pump(head, &gcode)?;
+            for action in pump.iter().flatten() {
+                validate_live_boolean(action, driver_id)?;
+            }
+            let mut sensor_ids = HashSet::new();
+            let mut valve_ids = HashSet::new();
+            let mut configured = Vec::new();
+            let mut result = HashMap::new();
+            for (nozzle_id, tip_ids) in required {
+                if tip_ids.is_empty() {
+                    continue;
+                }
+                let nozzle = unique(head, "nozzles", "id", nozzle_id)?;
+                ensure!(
+                    nozzle.attribute("class")
+                        == Some("org.openpnp.machine.reference.ReferenceNozzle"),
+                    "live vacuum confirmation requires a ReferenceNozzle"
+                );
+                let sensor_name = child_value(nozzle, "vacuum-sense-actuator-name")?
+                    .context("nozzle has no vacuum sensing actuator")?;
+                let sensor = unique(head, "actuators", "name", sensor_name)?;
+                let sensor_id = xml::required(sensor, "id")?;
+                ensure!(
+                    sensor_ids.insert(sensor_id.to_owned()),
+                    "live nozzles share vacuum sensor {sensor_id}"
+                );
+                let valve_name = child_value(nozzle, "vacuum-actuator-name")?
+                    .context("nozzle has no vacuum actuator")?;
+                let valve = boolean_actuator(head, valve_name, &gcode)?;
+                ensure!(
+                    valve_ids.insert(valve[0].actuator_id.clone()),
+                    "live nozzles share vacuum valve {}",
+                    valve[0].actuator_id
+                );
+                let sensor = ActuatorQuery::load(machine_xml, sensor_id)?;
+                sensor.validate_live(driver_id)?;
+                for (existing_nozzle, existing_sensor, _) in &configured {
+                    ensure!(
+                        !sensor.shares_live_input(existing_sensor)?,
+                        "nozzles {nozzle_id} and {existing_nozzle} query the same vacuum sensor input"
+                    );
+                }
+                for action in &valve {
+                    validate_live_boolean(action, driver_id)?;
+                }
+                for (existing_nozzle, _, existing_valve) in &configured {
+                    ensure!(
+                        !shares_live_boolean_output(&valve, existing_valve)?,
+                        "nozzles {nozzle_id} and {existing_nozzle} use the same vacuum valve output"
+                    );
+                }
+                if let Some(pump) = &pump {
+                    ensure!(
+                        !shares_live_boolean_output(&valve, pump)?,
+                        "nozzle {nozzle_id} shares a vacuum valve output with the pump"
+                    );
+                }
+                for tip_id in tip_ids {
+                    let tip = unique(machine, "nozzle-tips", "id", tip_id)?;
+                    let tip_sensor = ActuatorQuery::load(machine_xml, sensor_id)?;
+                    let vacuum =
+                        Self::load_nozzle(tip, nozzle_id, tip_sensor, valve.clone(), pump.clone())
+                            .with_context(|| {
+                                format!("vacuum configuration for nozzle {nozzle_id} tip {tip_id}")
+                            })?;
+                    result.insert((nozzle_id.clone(), tip_id.clone()), vacuum);
+                }
+                configured.push((nozzle_id.clone(), sensor, valve));
+            }
+            Ok(result)
         })
     }
 
