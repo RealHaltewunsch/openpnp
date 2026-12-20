@@ -523,8 +523,8 @@ Java-Dateien entfernt: 0; verbleibend: **791** (`git ls-files '*.java'`).
   Sequenz enthalten.
 - Prüfung: `cargo test --locked --all-features`, Clippy mit `-D warnings`,
   `cargo fmt --all --check` und `git diff --check` bestanden. Desktop nicht
-  visuell geprüft, Windows nicht erneut geprüft. Kein Java-Abbau. Commit und
-  Push auf `codex/rust-port` nach Abschluss dieses Pakets.
+  visuell geprüft, Windows nicht erneut geprüft. Kein Java-Abbau. Commit
+  `8d2c6e1a` und Push auf `codex/rust-port`.
 - Nächster offener Schritt: Drag-Feeder-Live-Ausführung und weitere
   Feeder-Typen (z. B. `ReferenceLeverFeeder`) sowie Kamera-/Vision-Pipelines
   bereichsweise portieren.
