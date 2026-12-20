@@ -6,7 +6,7 @@ Ziel ist ein vollständiger Windows-x64-Port von OpenPnP in Rust mit
 MSI-Auslieferung und **0 Java-Dateien im Branch**. Bestehende
 Maschinenkonfigurationen, Jobs, Bauteil- und Paketdaten müssen weiter
 funktionieren. Der Ausgangscommit hatte 795 Java-Dateien. Der aktuelle Stand
-hat 770 nach 25 Löschungen ungenutzter oder ersetzter Klassen.
+hat 682 nach 113 Löschungen ungenutzter oder ersetzter Klassen.
 
 **Fokus:** Es geht um den allgemeinen OpenPnP-Port, nicht um Blade10, eine
 einzelne Leiterplatte oder eine bestimmte Maschine. Zuerst wird die Struktur
@@ -84,14 +84,14 @@ unter Windows ausführen. macOS und Linux liegen außerhalb dieses Port-Auftrags
 
 ### Java-Abbau nach Funktionsbereichen (Stand 20. Dezember 2026)
 
-`git ls-files '*.java' | wc -l` ergibt **770** Java-Dateien (703 unter
-`src/main/java`, 62 unter `src/test/java`, 6 Skript-Beispiele unter
+`git ls-files '*.java' | wc -l` ergibt **682** Java-Dateien (614 unter
+`src/main/java`, 61 unter `src/test/java`, 6 Skript-Beispiele unter
 `src/test/resources/config/ScriptingTest`, 1
-`vision-service/scripts/nozzle/NozzleReplay.java`). Am 20. Dezember 2026
-wurden 21 nachweislich ungenutzte oder ersetzte Klassen entfernt (siehe
-Arbeitspakete unten). Die übrigen Klassen ohne direkte Erwähnung sind
-überwiegend JUnit-Testklassen sowie Importer-, JAXB- oder Pipeline-Klassen,
-die per Reflection, Paket-Scan, JAXB oder XML-Klassenname geladen werden.
+`vision-service/scripts/nozzle/NozzleReplay.java`). Insgesamt wurden
+113 Java-Dateien entfernt; zuletzt 88 ersetzte Importer- und Eagle-Klassen
+(siehe Arbeitspakete unten). Die übrigen Klassen ohne direkte Erwähnung sind
+überwiegend JUnit-Testklassen sowie Pipeline- oder JAXB-Klassen, die per
+Reflection, Paket-Scan, JAXB oder XML-Klassenname geladen werden.
 
 Legacy-Klassennamen in gespeicherten XML-Dateien bleiben lesbar:
 `GcodeDriver`/`GcodeAsyncDriver` in `src/controller.rs:378`, `src/gcode.rs:55`,
@@ -937,6 +937,82 @@ Java-Dateien entfernt: **4**; verbleibend: **770** (`git ls-files '*.java'`:
   gemeinsames Feeder-Modell umstellen, verzögerte Platzierungs-/Feeder-Fehler
   mit Retry- und Fault-Grenzen portieren, offene Importer (`ReferenceCsv`,
   `EagleBoard`) prüfen und weitere vollständig ersetzte Java-Klassen entfernen.
+
+**Arbeitspaket 20. Dezember 2026 (Verzögerte Retries, Feeder-Faults, Stepping/Vorrotation, Feeder-Modell und Eagle-/Reference-CSV-Importer, Commit/Push nach Abschluss):**
+Java-Dateien entfernt: **88**; verbleibend: **682** (`git ls-files '*.java'`:
+614 unter `src/main/java`, 61 unter `src/test/java`).
+- `src/job.rs`, `src/runtime.rs`, `src/runtime/live.rs`,
+  `tests/job_processor_retries.rs`: `JobPlan` trägt die Job-weite
+  Fehlerbehandlung und Platzierungs-Overrides; `effective_error_handling`
+  löst wie Java Platzierung vor Job auf. Bei `Defer` werden Fehler nur für
+  feedergebundene Operationen verzögert: eine fehlgeschlagene Aktion bleibt
+  mit `deferred-retry-pending` ausstehend, bis `max-placement-retries`
+  erreicht ist; `Alert` und abbrechende Fehler bzw. Abbruch stoppen sofort
+  ohne Feeder-Fault. Feeder-Faults werden neueste zuerst im Fenster
+  `feeder-fault-window-size` gezählt; Erfolge werden vermerkt, und bei
+  `feeder-fault-limit` wird der Feeder deaktiviert und weitere Schritte
+  werden abgelehnt. Zustände sind über `deferred_retry_pending`,
+  `feeder_disabled`, `feeder_faults` und `placement_processing_count`
+  abfragbar. Die Live-Ausführung stoppt bei Fehlern weiterhin ohne erneutes
+  Abspielen von Controller-Aktionen und meldet den ausstehenden Defer-Zustand
+  zur Maschinenabstimmung; die Feeder-Faulthistorie bleibt pro Lauf.
+- `src/runtime.rs`, `src/desktop/playback.rs`: `JobRun::pause()` pausiert
+  weiterhin sofort (bestehende Desktop-Tests bleiben unverändert). Die neue
+  Methode `request_pause()` bildet die Java-JobPanel-Pause nach: mit
+  `stepping-to-next-motion=true` laufen nicht bewegende logische Operationen
+  (z. B. feste Feeder-Aktionen) noch zu Ende, dann pausiert der Lauf vor der
+  nächsten Bewegung; mit `false` pausiert er sofort. Der Pause-Knopf der
+  Desktop-Wiedergabe nutzt `request_pause()`.
+- `src/feeder.rs`, `src/runtime/live_plan.rs`, `src/runtime/auto_feed.rs`,
+  `src/model/nozzle_tip.rs`, `src/runtime/live_vacuum.rs`: Die Validierung
+  aktiver Feeder (erlaubte Feed-Optionen, feste Pick-Position mit expliziten
+  x/y/z-Achsen, unterstützte Live-Klassen, Vision-Pockets) liegt nun als
+  `parse_live_feeder`/`LiveFeeder` im Feeder-Modell; `require_location_axes`
+  beseitigt die doppelte Standortprüfung in `auto_feed.rs`. `NozzleTip`
+  speichert die Anzahl der Vakuumlevel-Kinder, sodass `live_vacuum.rs` keine
+  Tip-XML mehr liest. Die Vorrotation ist angebunden: Speichert die Maschine
+  ein `<pnp-job-processor>`-Element mit `pre-rotate-all-nozzles=true`, wird
+  bei Pick/Place vor der Horizontalbewegung ein reiner Drehschritt auf
+  Safe Z eingefügt, wenn sich die Rotation ändert; mit `false` oder ohne
+  gespeichertes Jobprozessor-Element bleiben die bisherigen kombinierten
+  Bewegungen erhalten.
+- Verbleibende Roh-XML-Pfade in diesen Dateien: `live_plan.rs` liest weiterhin
+  Maschinen-, Kopf-, Achsen-, Treiber-, Backlash- und Tip-Strukturen roh;
+  die übrigen Pfade in `controller.rs`, `live_tray.rs` und `feeder.rs`
+  (Slot-/Bank-Struktur, Maschinen-Speed, Soft-Limit-Anwesenheit) bleiben
+  bestehen.
+- `src/import.rs`, `src/main.rs`, `tests/import.rs`: `reference-csv` ist in
+  Rust portiert (Header-Muster, Komma/Tab/Semikolon, Anführungszeichen,
+  UTF-16-BOM, Mil-Umrechnung, optionale Seite/Höhe/Kommentar, Rotation und
+  Fiduziale; Höhe wird gelesen, aber nicht ausgegeben, weil die CLI nur
+  Board-XML schreibt). `eagle-board` parst Eagle-`.brd`-XML inklusive DTD,
+  sortierten Element-Platzierungen, gespiegelter Rotation für unten,
+  leerer Package-Teil-IDs und Optionen `--library-prefix`, `--top-only`,
+  `--bottom-only`; fehlende Package-Definitionen ergeben wie in Java
+  Platzierungen, Pads-/Package-Dateien werden nicht ausgegeben. Die
+  Importtests umfassen jetzt 14 Tests, davon 7 neue für Reference CSV und
+  Eagle.
+- Entfernte Java-Klassen (88 Dateien, keine verbleibenden Java-Referenzen laut
+  `git grep`): `gui/importer/CsvImporter.java`,
+  `gui/importer/ReferenceCsvImporter.java`,
+  `gui/importer/EagleBoardImporter.java`,
+  `model/eagle/EagleLoader.java`, `src/test/java/EagleLoaderTest.java` sowie
+  alle 83 JAXB-Klassen unter `src/main/java/org/openpnp/model/eagle/xml/`.
+  `EagleMountsmdUlpImporter` samt Test, Eagle-Beispieldateien und
+  Übersetzungsschlüssel bleiben unverändert.
+- Prüfung: Maven 3.9.9 wurde lokal unter
+  `C:\Users\Julius\openpnp-rust-check-1214-01\apache-maven-3.9.9`
+  installiert; `mvn -o -q -DskipTests test-compile` (Java-Haupt- und
+  Testquellen nach den 88 Löschungen) bestand offline. Die Java-Tests wurden
+  nicht ausgeführt. `cargo test --locked --all-features`, Clippy mit
+  `-D warnings`, `cargo fmt --all --check` und `git diff --check` bestanden
+  (nach Korrektur der Pause-Rückmeldung für zwei bestehende Desktop-Tests).
+  Commit `a0c4db9` und Push auf `codex/rust-port`.
+- Nächster offener Schritt: Roh-XML-Pfade in `controller.rs`, `live_tray.rs`,
+  `feeder.rs` und die Maschinenstrukturen in `live_plan.rs` auf die Modelle
+  umstellen, Java-Tests mit Maven ausführen, verzögerte Live-Fehler mit
+  Maschinenabstimmung absichern und weitere vollständig ersetzte
+  Java-Klassen entfernen.
 
 ### Bisheriger Funktionsstand
 
