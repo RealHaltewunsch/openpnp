@@ -11,7 +11,9 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, ensure};
 
 use crate::machine::{MachineConfiguration, MachineStructure, Nozzle, Package, Part};
-use crate::model::{Board, NozzleTip, Panel, ReferenceCamera, ReferenceNozzle, VisionSettings};
+use crate::model::{
+    Board, NozzleTip, Panel, ReferenceCamera, ReferenceHead, ReferenceNozzle, VisionSettings,
+};
 use crate::xml;
 
 pub mod edit;
@@ -143,6 +145,14 @@ impl Configuration {
 
     pub fn reference_camera(&self, id: &str) -> Option<&ReferenceCamera> {
         self.machine.reference_camera(id)
+    }
+
+    pub fn reference_heads(&self) -> &std::collections::HashMap<String, ReferenceHead> {
+        self.machine.reference_heads()
+    }
+
+    pub fn reference_head(&self, id: &str) -> Option<&ReferenceHead> {
+        self.machine.reference_head(id)
     }
 
     pub fn nozzle_tips(&self) -> &std::collections::HashMap<String, NozzleTip> {

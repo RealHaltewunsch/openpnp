@@ -5,7 +5,7 @@ use super::actuator::{boolean_actuator_node, numeric_actuator_node, unique};
 use crate::{
     feeder::{
         AUTO_FEEDER, AutoFeeder, DRAG_FEEDER, LEVER_FEEDER, PUSH_PULL_FEEDER, PushPullFeeder,
-        SLOT_AUTO_FEEDER, SLOT_SCHULTZ_FEEDER, preview_drag_feed_for_node,
+        SLOT_AUTO_FEEDER, SLOT_SCHULTZ_FEEDER, SchultzFeeder, preview_drag_feed_for_node,
         preview_lever_feed_for_node, slot_assignment, slot_pick_pose,
     },
     gcode::GcodeConfiguration,
@@ -48,6 +48,10 @@ impl Feeder {
         if matches!(class, Some(AUTO_FEEDER | SLOT_AUTO_FEEDER)) {
             AutoFeeder::parse(node, node.attribute("id").unwrap_or("?"))
                 .context("validating ReferenceAutoFeeder")?;
+        }
+        if schultz {
+            SchultzFeeder::parse(node, node.attribute("id").unwrap_or("?"))
+                .context("validating SchultzFeeder")?;
         }
         let mode = node.attribute("feed-options").unwrap_or("Normal");
         ensure!(

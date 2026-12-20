@@ -12,7 +12,7 @@ use crate::xml::{self, Element};
 
 pub use crate::feeder::{DragAxis, DragFeedPreview, DragFeedStep, preview_drag_feeder};
 pub use crate::model::{
-    NozzleRotationMode, NozzleTip, Package, Part, ReferenceCamera, ReferenceNozzle,
+    NozzleRotationMode, NozzleTip, Package, Part, ReferenceCamera, ReferenceHead, ReferenceNozzle,
 };
 
 const STARTER_FILES: [(&str, &[u8]); 3] = [
@@ -86,6 +86,7 @@ pub struct MachineConfiguration {
     pub(crate) nozzles: Vec<Nozzle>,
     pub(crate) reference_nozzles: HashMap<String, ReferenceNozzle>,
     pub(crate) reference_cameras: HashMap<String, ReferenceCamera>,
+    pub(crate) reference_heads: HashMap<String, ReferenceHead>,
     pub(crate) nozzle_tips: HashMap<String, NozzleTip>,
     pub(crate) structure: MachineStructure,
 }
@@ -207,6 +208,14 @@ impl MachineConfiguration {
         self.reference_cameras.get(id)
     }
 
+    pub fn reference_heads(&self) -> &HashMap<String, ReferenceHead> {
+        &self.reference_heads
+    }
+
+    pub fn reference_head(&self, id: &str) -> Option<&ReferenceHead> {
+        self.reference_heads.get(id)
+    }
+
     pub fn nozzle_tips(&self) -> &HashMap<String, NozzleTip> {
         &self.nozzle_tips
     }
@@ -280,6 +289,7 @@ impl MachineConfiguration {
             let nozzle_tips = load_nozzle_tips(machine)?;
             let (nozzles, reference_nozzles) = load_nozzles(machine, &nozzle_tips)?;
             let reference_cameras = load_reference_cameras(machine)?;
+            let reference_heads = load_reference_heads(machine)?;
             Ok(Self {
                 parts,
                 packages,
@@ -288,6 +298,7 @@ impl MachineConfiguration {
                 nozzles,
                 reference_nozzles,
                 reference_cameras,
+                reference_heads,
                 nozzle_tips,
                 structure: parse_machine_structure(machine),
             })
@@ -356,6 +367,23 @@ fn load_reference_cameras(machine: Element<'_, '_>) -> Result<HashMap<String, Re
         }
     }
     Ok(cameras)
+}
+
+fn load_reference_heads(machine: Element<'_, '_>) -> Result<HashMap<String, ReferenceHead>> {
+    let mut heads = HashMap::new();
+    for (index, head) in xml::elements(machine, "heads").enumerate() {
+        let fallback = format!("head-{index}");
+        let saved_id = head
+            .attribute("id")
+            .map(str::trim)
+            .filter(|id| !id.is_empty());
+        let parsed = ReferenceHead::parse_with_fallback_id(head, Some(&fallback))
+            .with_context(|| format!("head {}", saved_id.unwrap_or(&fallback)))?;
+        let id = parsed.id.clone();
+        ensure!(!heads.contains_key(&id), "duplicate head ID {id:?}");
+        heads.insert(id, parsed);
+    }
+    Ok(heads)
 }
 
 fn load_nozzle_tips(machine: Element<'_, '_>) -> Result<HashMap<String, NozzleTip>> {

@@ -359,6 +359,690 @@ impl AutoFeeder {
     }
 }
 
+/// Saved `SchultzFeeder` / `SlotSchultzFeeder` configuration.
+///
+/// The Java class stores all actuator names and deprecated value types as
+/// attributes. `SlotSchultzFeeder` adds the bank and assigned feeder IDs; the
+/// slot's pick pose is computed from the slot location plus the assigned
+/// feeder's saved offsets.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct SchultzFeeder {
+    pub location: Option<Pose>,
+    pub actuator_name: Option<String>,
+    pub actuator_value: f64,
+    pub legacy_actuator_type: Option<String>,
+    pub post_pick_actuator_name: Option<String>,
+    pub legacy_post_pick_actuator_type: Option<String>,
+    pub feed_count_actuator_name: Option<String>,
+    pub legacy_feed_count_actuator_type: Option<String>,
+    pub clear_count_actuator_name: Option<String>,
+    pub legacy_clear_count_actuator_type: Option<String>,
+    pub pitch_actuator_name: Option<String>,
+    pub legacy_pitch_actuator_type: Option<String>,
+    pub toggle_pitch_actuator_name: Option<String>,
+    pub legacy_toggle_pitch_actuator_type: Option<String>,
+    pub status_actuator_name: Option<String>,
+    pub legacy_status_actuator_type: Option<String>,
+    pub id_actuator_name: Option<String>,
+    pub legacy_id_actuator_type: Option<String>,
+    pub fiducial_part: Option<String>,
+    pub bank_id: Option<String>,
+    pub feeder_id: Option<String>,
+    pub feed_options: FeedOptions,
+    pub retries: FeederRetries,
+}
+
+impl SchultzFeeder {
+    pub fn from_xml(source: &str) -> Result<Self> {
+        xml::parse_source(Path::new("schultz-feeder.xml"), source, "feeder", |node| {
+            let class = node
+                .attribute("class")
+                .and_then(|class| class.rsplit('.').next());
+            ensure!(
+                matches!(class, None | Some("SchultzFeeder" | "SlotSchultzFeeder")),
+                "expected a SchultzFeeder or SlotSchultzFeeder"
+            );
+            Self::parse(node, node.attribute("id").unwrap_or("schultz"))
+        })
+    }
+
+    pub(crate) fn parse(node: Element<'_, '_>, id: &str) -> Result<Self> {
+        let location = xml::child(node, "location")
+            .map(|_| xml::location(node, "location"))
+            .transpose()
+            .with_context(|| format!("Schultz feeder {id} location"))?;
+        if let Some(location) = location {
+            ensure!(
+                [
+                    location.x_mm,
+                    location.y_mm,
+                    location.z_mm,
+                    location.rotation_deg,
+                ]
+                .into_iter()
+                .all(f64::is_finite),
+                "Schultz feeder {id} has non-finite location coordinates"
+            );
+        }
+        let name = |attribute: &str| -> Option<String> {
+            node.attribute(attribute)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned)
+        };
+        let legacy_type = |attribute: &str| -> Result<Option<String>> {
+            let Some(value) = node
+                .attribute(attribute)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            else {
+                return Ok(None);
+            };
+            ensure!(
+                matches!(value, "Double" | "Boolean" | "String" | "Profile"),
+                "Schultz feeder {id} invalid legacy {attribute} {value:?}"
+            );
+            Ok(Some(value.to_owned()))
+        };
+        let actuator_value = xml::number_attr(node, "actuator-value", 0.0)
+            .with_context(|| format!("Schultz feeder {id} actuator-value"))?;
+        ensure!(
+            actuator_value.is_finite(),
+            "Schultz feeder {id} actuator-value must be finite"
+        );
+        Ok(Self {
+            location,
+            actuator_name: name("actuator-name"),
+            actuator_value,
+            legacy_actuator_type: legacy_type("actuator-type")?,
+            post_pick_actuator_name: name("post-pick-actuator-name"),
+            legacy_post_pick_actuator_type: legacy_type("post-pick-actuator-type")?,
+            feed_count_actuator_name: name("feed-count-actuator-name"),
+            legacy_feed_count_actuator_type: legacy_type("feed-count-actuator-type")?,
+            clear_count_actuator_name: name("clear-count-actuator-name"),
+            legacy_clear_count_actuator_type: legacy_type("clear-count-actuator-type")?,
+            pitch_actuator_name: name("pitch-actuator-name"),
+            legacy_pitch_actuator_type: legacy_type("pitch-actuator-type")?,
+            toggle_pitch_actuator_name: name("toggle-pitch-actuator-name"),
+            legacy_toggle_pitch_actuator_type: legacy_type("toggle-pitch-actuator-type")?,
+            status_actuator_name: name("status-actuator-name"),
+            legacy_status_actuator_type: legacy_type("status-actuator-type")?,
+            id_actuator_name: name("id-actuator-name"),
+            legacy_id_actuator_type: legacy_type("id-actuator-type")?,
+            fiducial_part: name("fiducial-part"),
+            bank_id: name("bank-id"),
+            feeder_id: name("feeder-id"),
+            feed_options: FeedOptions::parse(node.attribute("feed-options").unwrap_or("Normal"))?,
+            retries: FeederRetries::parse(node, id)?,
+        })
+    }
+
+    /// SchultzFeeder inherits the default `ReferenceFeeder` support flag.
+    pub fn supports_feed_options(&self) -> bool {
+        false
+    }
+
+    /// Java `postPick` reuses `actuatorValue` for the post-pick actuator.
+    pub fn post_pick_actuator_value(&self) -> f64 {
+        self.actuator_value
+    }
+}
+
+/// Java `BlindsFeeder.CoverType`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
+pub enum BlindsCoverType {
+    NoCover,
+    #[default]
+    BlindsCover,
+    PushCover,
+}
+
+impl BlindsCoverType {
+    fn parse(value: &str) -> Result<Self> {
+        match value.trim() {
+            "NoCover" => Ok(Self::NoCover),
+            "BlindsCover" => Ok(Self::BlindsCover),
+            "PushCover" => Ok(Self::PushCover),
+            other => bail!("invalid cover-type {other:?}"),
+        }
+    }
+}
+
+/// Java `BlindsFeeder.CoverActuation`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
+pub enum BlindsCoverActuation {
+    Manual,
+    CheckOpen,
+    OpenOnFirstUse,
+    #[default]
+    OpenOnJobStart,
+}
+
+impl BlindsCoverActuation {
+    fn parse(value: &str) -> Result<Self> {
+        match value.trim() {
+            "Manual" => Ok(Self::Manual),
+            "CheckOpen" => Ok(Self::CheckOpen),
+            "OpenOnFirstUse" => Ok(Self::OpenOnFirstUse),
+            "OpenOnJobStart" => Ok(Self::OpenOnJobStart),
+            other => bail!("invalid cover-actuation {other:?}"),
+        }
+    }
+}
+
+/// Java `BlindsFeeder.OcrAction`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
+pub enum BlindsOcrAction {
+    #[default]
+    None,
+    CheckCorrect,
+    ChangePart,
+}
+
+impl BlindsOcrAction {
+    fn parse(value: &str) -> Result<Self> {
+        match value.trim() {
+            "None" => Ok(Self::None),
+            "CheckCorrect" => Ok(Self::CheckCorrect),
+            "ChangePart" => Ok(Self::ChangePart),
+            other => bail!("invalid ocr-action {other:?}"),
+        }
+    }
+}
+
+/// Java `BlindsFeeder.OcrTextOrientation`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
+pub enum BlindsOcrTextOrientation {
+    #[default]
+    AwayFromTape,
+    TowardsTape,
+}
+
+impl BlindsOcrTextOrientation {
+    fn parse(value: &str) -> Result<Self> {
+        match value.trim() {
+            "AwayFromTape" => Ok(Self::AwayFromTape),
+            "TowardsTape" => Ok(Self::TowardsTape),
+            other => bail!("invalid ocr-text-orientation {other:?}"),
+        }
+    }
+}
+
+/// Derived BlindsFeeder geometry from tape, pitch and cover settings.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct BlindsGeometry {
+    pub pocket_count: i32,
+    pub pocket_distance_mm: f64,
+}
+
+/// Saved `BlindsFeeder` configuration.
+///
+/// Mirrors the Java fields for fiducial geometry, pocket layout, cover and OCR
+/// settings. The camera pipeline is parsed structurally; Vision cover
+/// calibration and cover pushing are not executed by this model.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BlindsFeeder {
+    pub location: Pose,
+    pub fiducial1_location: Pose,
+    pub fiducial2_location: Pose,
+    pub fiducial3_location: Pose,
+    pub normalize: bool,
+    pub tape_length_mm: f64,
+    pub feeder_extent_mm: f64,
+    pub pocket_centerline_mm: f64,
+    pub pocket_pitch_mm: f64,
+    pub pocket_size_mm: f64,
+    pub pipeline: Option<CvPipeline>,
+    pub vision_enabled: bool,
+    pub feed_count: u64,
+    pub feeder_no: i32,
+    pub feeders_total: i32,
+    pub feeder_group_name: String,
+    pub pocket_count: i32,
+    pub first_pocket: i32,
+    pub last_pocket: i32,
+    pub sprocket_pitch_mm: f64,
+    pub edge_open_distance_mm: f64,
+    pub edge_closed_distance_mm: f64,
+    pub push_z_offset_mm: f64,
+    pub push_speed: f64,
+    pub cover_type: BlindsCoverType,
+    pub cover_actuation: BlindsCoverActuation,
+    pub ocr_action: BlindsOcrAction,
+    pub ocr_margin_mm: f64,
+    pub ocr_font_name: String,
+    pub ocr_font_size_pt: f64,
+    pub ocr_text_orientation: BlindsOcrTextOrientation,
+    pub fid_loc_max_passes: i32,
+    pub fid_loc_tolerance_mm: f64,
+    pub pocket_pos_tolerance_mm: f64,
+    pub max_label_size_mm: f64,
+    pub tape_center_offset_mm: f64,
+    pub feed_options: FeedOptions,
+    pub retries: FeederRetries,
+}
+
+impl BlindsFeeder {
+    pub const DEFAULT_GROUP_NAME: &'static str = "Default";
+
+    pub fn from_xml(source: &str) -> Result<Self> {
+        xml::parse_source(Path::new("blinds-feeder.xml"), source, "feeder", |node| {
+            let class = node
+                .attribute("class")
+                .and_then(|class| class.rsplit('.').next());
+            ensure!(
+                matches!(class, None | Some("BlindsFeeder")),
+                "expected a BlindsFeeder"
+            );
+            Self::parse(node, node.attribute("id").unwrap_or("blinds"))
+        })
+    }
+
+    pub(crate) fn parse(node: Element<'_, '_>, id: &str) -> Result<Self> {
+        let coordinates = |name: &str, default: Pose| -> Result<Pose> {
+            let pose = if xml::child(node, name).is_some() {
+                xml::location(node, name).with_context(|| format!("Blinds feeder {id} {name}"))?
+            } else {
+                default
+            };
+            ensure!(
+                [pose.x_mm, pose.y_mm, pose.z_mm, pose.rotation_deg]
+                    .into_iter()
+                    .all(f64::is_finite),
+                "Blinds feeder {id} has non-finite {name} coordinates"
+            );
+            Ok(pose)
+        };
+        let location = coordinates("location", Pose::default())?;
+        let fiducial1_location = coordinates("fiducial-1-location", Pose::default())?;
+        let fiducial2_location = coordinates("fiducial-2-location", Pose::default())?;
+        let fiducial3_location = coordinates("fiducial-3-location", Pose::default())?;
+        let length = |name: &str, default: f64| -> Result<f64> {
+            let value = xml::length_mm_or(node, name, default)
+                .with_context(|| format!("Blinds feeder {id} {name}"))?;
+            ensure!(
+                value.is_finite(),
+                "Blinds feeder {id} {name} must be finite"
+            );
+            Ok(value)
+        };
+        let nonnegative = |name: &str, value: f64| -> Result<f64> {
+            ensure!(
+                value >= 0.0,
+                "Blinds feeder {id} {name} must not be negative"
+            );
+            Ok(value)
+        };
+        let int_attr = |name: &str, default: i32| -> Result<i32> {
+            match node.attribute(name) {
+                Some(raw) => raw
+                    .trim()
+                    .parse::<i32>()
+                    .with_context(|| format!("Blinds feeder {id} invalid {name} {raw:?}")),
+                None => Ok(default),
+            }
+        };
+        let number_attr = |name: &str, default: f64| -> Result<f64> {
+            let value = xml::number_attr(node, name, default)
+                .with_context(|| format!("Blinds feeder {id} {name}"))?;
+            ensure!(
+                value.is_finite(),
+                "Blinds feeder {id} {name} must be finite"
+            );
+            Ok(value)
+        };
+        let tape_length_mm = nonnegative("tape-length", length("tape-length", 0.0)?)?;
+        let feeder_extent_mm = nonnegative("feeder-extent", length("feeder-extent", 0.0)?)?;
+        let pocket_centerline_mm = length("pocket-centerline", 0.0)?;
+        let pocket_pitch_mm = nonnegative("pocket-pitch", length("pocket-pitch", 0.0)?)?;
+        let pocket_size_mm = nonnegative("pocket-size", length("pocket-size", 0.0)?)?;
+        let sprocket_pitch_mm = nonnegative("sprocket-pitch", length("sprocket-pitch", 4.0)?)?;
+        ensure!(
+            sprocket_pitch_mm > 0.0,
+            "Blinds feeder {id} sprocket-pitch must be positive"
+        );
+        let edge_open_distance_mm =
+            nonnegative("edge-open-distance", length("edge-open-distance", 2.0)?)?;
+        let edge_closed_distance_mm =
+            nonnegative("edge-closed-distance", length("edge-closed-distance", 2.0)?)?;
+        let push_z_offset_mm = length("push-z-offset", 0.25)?;
+        let ocr_margin_mm = nonnegative("ocr-margin", length("ocr-margin", 20.0)?)?;
+        let push_speed = number_attr("push-speed", 0.1)?;
+        ensure!(
+            push_speed > 0.0,
+            "Blinds feeder {id} push-speed must be positive"
+        );
+        let ocr_font_size_pt = number_attr("ocr-font-size-pt", 7.0)?;
+        ensure!(
+            ocr_font_size_pt > 0.0,
+            "Blinds feeder {id} ocr-font-size-pt must be positive"
+        );
+        let feed_count = match node.attribute("feed-count") {
+            Some(raw) => raw
+                .trim()
+                .parse::<i64>()
+                .with_context(|| format!("Blinds feeder {id} invalid feed-count {raw:?}"))?,
+            None => 0,
+        };
+        ensure!(
+            feed_count >= 0,
+            "Blinds feeder {id} feed-count must not be negative"
+        );
+        let feeder_no = int_attr("feeder-no", 0)?;
+        let feeders_total = int_attr("feeders-total", 0)?;
+        ensure!(
+            feeder_no >= 0 && feeders_total >= 0,
+            "Blinds feeder {id} feeder numbering must not be negative"
+        );
+        let pocket_count = int_attr("pocket-count", 0)?;
+        ensure!(
+            pocket_count >= 0,
+            "Blinds feeder {id} pocket-count must not be negative"
+        );
+        let first_pocket = int_attr("first-pocket", 1)?;
+        let last_pocket = int_attr("last-pocket", 0)?;
+        ensure!(
+            first_pocket >= 1 && last_pocket >= 0,
+            "Blinds feeder {id} pocket range is invalid"
+        );
+        let fid_loc_max_passes = int_attr("fid-loc-max-passes", 3)?;
+        ensure!(
+            fid_loc_max_passes >= 0,
+            "Blinds feeder {id} fid-loc-max-passes must not be negative"
+        );
+        let fid_loc_tolerance_mm = number_attr("fid-loc-tolerance-mm", 0.5)?;
+        let pocket_pos_tolerance_mm = number_attr("pocket-pos-tolerance-mm", 0.1)?;
+        let max_label_size_mm = number_attr("max-label-size-mm", 10.0)?;
+        let tape_center_offset_mm = number_attr("tape-center-offset-mm", -1.0625)?;
+        ensure!(
+            fid_loc_tolerance_mm >= 0.0
+                && pocket_pos_tolerance_mm >= 0.0
+                && max_label_size_mm >= 0.0,
+            "Blinds feeder {id} tolerances and label size must not be negative"
+        );
+        let pipeline = match xml::child(node, "pipeline") {
+            Some(pipeline) => Some(
+                CvPipeline::parse_node(pipeline)
+                    .with_context(|| format!("Blinds feeder {id} pipeline"))?,
+            ),
+            None => Some(
+                CvPipeline::from_xml_str(include_str!(
+                    "main/resources/org/openpnp/machine/reference/feeder/BlindsFeeder-DefaultPipeline.xml"
+                ))
+                .with_context(|| format!("Blinds feeder {id} default pipeline"))?,
+            ),
+        };
+        let cover_type = match node.attribute("cover-type") {
+            Some(value) => BlindsCoverType::parse(value)?,
+            None => BlindsCoverType::default(),
+        };
+        let cover_actuation = match node.attribute("cover-actuation") {
+            Some(value) => BlindsCoverActuation::parse(value)?,
+            None => BlindsCoverActuation::default(),
+        };
+        let ocr_action = match node.attribute("ocr-action") {
+            Some(value) => BlindsOcrAction::parse(value)?,
+            None => BlindsOcrAction::default(),
+        };
+        let ocr_text_orientation = match node.attribute("ocr-text-orientation") {
+            Some(value) => BlindsOcrTextOrientation::parse(value)?,
+            None => BlindsOcrTextOrientation::default(),
+        };
+        let feeder_group_name = node
+            .attribute("feeder-group-name")
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or(Self::DEFAULT_GROUP_NAME)
+            .to_owned();
+        let ocr_font_name = node
+            .attribute("ocr-font-name")
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or("Liberation Mono")
+            .to_owned();
+        Ok(Self {
+            location,
+            fiducial1_location,
+            fiducial2_location,
+            fiducial3_location,
+            normalize: xml::bool_attr(node, "normalize", true)?,
+            tape_length_mm,
+            feeder_extent_mm,
+            pocket_centerline_mm,
+            pocket_pitch_mm,
+            pocket_size_mm,
+            pipeline,
+            vision_enabled: xml::bool_attr(node, "vision-enabled", true)?,
+            feed_count: feed_count as u64,
+            feeder_no,
+            feeders_total,
+            feeder_group_name,
+            pocket_count,
+            first_pocket,
+            last_pocket,
+            sprocket_pitch_mm,
+            edge_open_distance_mm,
+            edge_closed_distance_mm,
+            push_z_offset_mm,
+            push_speed,
+            cover_type,
+            cover_actuation,
+            ocr_action,
+            ocr_margin_mm,
+            ocr_font_name,
+            ocr_font_size_pt,
+            ocr_text_orientation,
+            fid_loc_max_passes,
+            fid_loc_tolerance_mm,
+            pocket_pos_tolerance_mm,
+            max_label_size_mm,
+            tape_center_offset_mm,
+            feed_options: FeedOptions::parse(node.attribute("feed-options").unwrap_or("Normal"))?,
+            retries: FeederRetries::parse(node, id)?,
+        })
+    }
+
+    pub fn supports_feed_options(&self) -> bool {
+        false
+    }
+
+    pub fn is_small_pitch(&self) -> bool {
+        self.pocket_pitch_mm > 0.0 && (self.sprocket_pitch_mm / self.pocket_pitch_mm).round() == 2.0
+    }
+
+    /// Java `recalculateGeometry`: derive pocket count and the offset from the
+    /// feeder origin to the first pocket center. Returns zero/NaN when the
+    /// pocket pitch is not configured yet.
+    pub fn recalculate_geometry(&self) -> BlindsGeometry {
+        if self.pocket_pitch_mm <= 0.0 {
+            return BlindsGeometry {
+                pocket_count: 0,
+                pocket_distance_mm: f64::NAN,
+            };
+        }
+        let small = self.is_small_pitch();
+        let pocket_count =
+            (self.tape_length_mm / self.pocket_pitch_mm).floor() + if small { 1.0 } else { 0.0 };
+        let pitch_relative = if self.cover_type == BlindsCoverType::BlindsCover {
+            0.25
+        } else {
+            0.5
+        };
+        let pocket_align = self.sprocket_pitch_mm
+            * (self.pocket_pitch_mm * pitch_relative / self.sprocket_pitch_mm - 0.001).round();
+        let pocket_distance_mm =
+            self.sprocket_pitch_mm * if small { 0.0 } else { 0.5 } + pocket_align;
+        BlindsGeometry {
+            pocket_count: pocket_count.clamp(0.0, i32::MAX as f64) as i32,
+            pocket_distance_mm,
+        }
+    }
+
+    fn is_initialized(pose: Pose) -> bool {
+        pose.x_mm != 0.0 || pose.y_mm != 0.0 || pose.z_mm != 0.0 || pose.rotation_deg != 0.0
+    }
+
+    /// Transform a feeder-local XY position to machine coordinates using the
+    /// saved fiducials. Mirrors Java's `getFeederToMachineTransform` including
+    /// the unity fallback when the first two fiducials are not initialized.
+    pub fn feeder_to_machine(&self, local: Pose) -> Result<Pose> {
+        let origin = self.fiducial1_location;
+        let dx = self.fiducial2_location.x_mm - origin.x_mm;
+        let dy = self.fiducial2_location.y_mm - origin.y_mm;
+        let raw_distance = dx.hypot(dy);
+        let (m00, m01, m10, m11, rotation) = if !Self::is_initialized(self.fiducial1_location)
+            || !Self::is_initialized(self.fiducial2_location)
+            || raw_distance <= 1.0
+        {
+            (1.0, 0.0, 0.0, 1.0, 0.0)
+        } else {
+            let distance = if self.normalize {
+                raw_distance
+            } else {
+                (raw_distance / 2.0).round() * 2.0
+            };
+            ensure!(
+                distance.is_finite() && distance > 1.0,
+                "Blinds feeder fiducial distance is invalid"
+            );
+            let axis_x = (dx / distance, dy / distance);
+            let f3 = self.fiducial3_location;
+            let nearer_f2 = (f3.x_mm - self.fiducial2_location.x_mm)
+                .hypot(f3.y_mm - self.fiducial2_location.y_mm);
+            let nearer_f1 = (f3.x_mm - origin.x_mm).hypot(f3.y_mm - origin.y_mm);
+            let reference = if nearer_f2 < nearer_f1 {
+                self.fiducial2_location
+            } else {
+                origin
+            };
+            let f3_distance = if Self::is_initialized(f3) {
+                (f3.x_mm - reference.x_mm).hypot(f3.y_mm - reference.y_mm)
+            } else {
+                0.0
+            };
+            let axis_y = if self.normalize || f3_distance < 1.0 {
+                (-axis_x.1, axis_x.0)
+            } else {
+                let rounded = f3_distance.round();
+                ensure!(
+                    rounded.is_finite() && rounded >= 1.0,
+                    "Blinds feeder fiducial 3 distance is invalid"
+                );
+                (
+                    (f3.x_mm - reference.x_mm) / rounded,
+                    (f3.y_mm - reference.y_mm) / rounded,
+                )
+            };
+            let rotation = axis_x.1.atan2(axis_x.0).to_degrees();
+            (axis_x.0, axis_y.0, axis_x.1, axis_y.1, rotation)
+        };
+        let pose = Pose {
+            x_mm: m00 * local.x_mm + m01 * local.y_mm + origin.x_mm,
+            y_mm: m10 * local.x_mm + m11 * local.y_mm + origin.y_mm,
+            z_mm: local.z_mm,
+            rotation_deg: local.rotation_deg + rotation,
+        };
+        ensure!(
+            [pose.x_mm, pose.y_mm, pose.z_mm, pose.rotation_deg]
+                .into_iter()
+                .all(f64::is_finite),
+            "Blinds feeder machine transform is not finite"
+        );
+        Ok(pose)
+    }
+
+    /// Java `getPickRotationInTape`.
+    pub fn pick_rotation_in_tape(&self) -> f64 {
+        self.location.rotation_deg + 180.0
+    }
+
+    /// Java `getPickLocation(double pocketNumber)` using a 1-based pocket
+    /// number in the tape's local coordinates.
+    pub fn pick_location_for_pocket(&self, pocket_number: f64) -> Result<Pose> {
+        ensure!(
+            pocket_number.is_finite(),
+            "Blinds feeder pocket number must be finite"
+        );
+        let geometry = self.recalculate_geometry();
+        let local = Pose {
+            x_mm: self.pocket_pitch_mm * (pocket_number - 1.0) + geometry.pocket_distance_mm,
+            y_mm: self.pocket_centerline_mm,
+            z_mm: self.location.z_mm,
+            rotation_deg: self.pick_rotation_in_tape(),
+        };
+        ensure!(
+            [local.x_mm, local.y_mm, local.z_mm, local.rotation_deg]
+                .into_iter()
+                .all(f64::is_finite),
+            "Blinds feeder pick location is not finite; check pocket pitch and geometry"
+        );
+        self.feeder_to_machine(local)
+    }
+
+    /// Java `getPickLocation()`: pocket number is
+    /// `feedCount + firstPocket - 1`.
+    pub fn pick_location_for_feed_count(&self, feed_count: u64) -> Result<Pose> {
+        let pocket_number = feed_count as f64 + self.first_pocket as f64 - 1.0;
+        self.pick_location_for_pocket(pocket_number)
+    }
+
+    pub fn pick_location(&self) -> Result<Pose> {
+        self.pick_location_for_feed_count(self.feed_count)
+    }
+
+    pub fn effective_last_pocket(&self) -> i32 {
+        if self.last_pocket > 0 {
+            self.last_pocket
+        } else {
+            self.recalculate_geometry().pocket_count
+        }
+    }
+
+    /// Java `feed` rejects a pick when the pocket range is exhausted.
+    pub fn is_empty_at_feed_count(&self, feed_count: u64) -> bool {
+        self.first_pocket as i64 + feed_count as i64 > self.effective_last_pocket() as i64
+    }
+
+    /// Java `isCoverOpenState` using a measured cover position in millimeters.
+    /// `None` represents the saved NaN/unknown cover position.
+    pub fn is_cover_open_state(
+        &self,
+        cover_position_mm: Option<f64>,
+        open_state: bool,
+    ) -> Result<bool> {
+        match self.cover_type {
+            BlindsCoverType::NoCover => Ok(open_state),
+            BlindsCoverType::BlindsCover => {
+                let Some(position) = cover_position_mm else {
+                    return Ok(false);
+                };
+                ensure!(
+                    position.is_finite(),
+                    "Blinds feeder cover position must be finite"
+                );
+                let geometry = self.recalculate_geometry();
+                let error = (position - geometry.pocket_distance_mm).abs();
+                Ok((error < self.pocket_pos_tolerance_mm) == open_state)
+            }
+            BlindsCoverType::PushCover => {
+                let Some(position) = cover_position_mm else {
+                    return Ok(false);
+                };
+                ensure!(
+                    position.is_finite(),
+                    "Blinds feeder cover position must be finite"
+                );
+                Ok((position > 0.0) == open_state)
+            }
+        }
+    }
+
+    /// Java `canTakeBackPart` requires at least one fed pocket.
+    pub fn can_take_back_part(&self) -> bool {
+        self.feed_count > 0
+    }
+}
+
 /// Java `FeederVisionHelper.PipelineType` used by the push-pull feeder.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
 pub enum PushPullPipelineType {
@@ -944,6 +1628,8 @@ enum Geometry {
     Fixed(Option<Pose>),
     Tube(TubeFeeder),
     Auto(AutoFeeder),
+    Schultz(Box<SchultzFeeder>),
+    Blinds(Box<BlindsFeeder>),
     PushPull(Box<PushPullFeeder>),
     Drag(Drag),
     Lever(Lever),
@@ -1033,11 +1719,17 @@ impl Feeder {
                 initial.mode = tube.feed_options;
                 Geometry::Tube(tube)
             }
-            Some("SchultzFeeder") => Geometry::Fixed(
-                xml::child(node, "location")
-                    .map(|_| xml::location(node, "location"))
-                    .transpose()?,
-            ),
+            Some("SchultzFeeder" | "SlotSchultzFeeder") => {
+                let schultz = SchultzFeeder::parse(node, id)?;
+                initial.mode = schultz.feed_options;
+                Geometry::Schultz(Box::new(schultz))
+            }
+            Some("BlindsFeeder") => {
+                let blinds = BlindsFeeder::parse(node, id)?;
+                initial.count = blinds.feed_count;
+                initial.mode = blinds.feed_options;
+                Geometry::Blinds(Box::new(blinds))
+            }
             Some("ReferenceTrayFeeder" | "ReferenceRotatedTrayFeeder") => {
                 let rotated = class == Some("ReferenceRotatedTrayFeeder");
                 initial.count = count(node, "feed-count", 0)?;
@@ -1075,6 +1767,11 @@ impl Feeder {
             auto.location = Some(pose);
             definition.initial.mode = auto.feed_options;
             definition.geometry = Geometry::Auto(auto);
+        } else if slot.attribute("class") == Some(SLOT_SCHULTZ_FEEDER) {
+            let mut schultz = SchultzFeeder::parse(slot, id)?;
+            schultz.location = Some(pose);
+            definition.initial.mode = schultz.feed_options;
+            definition.geometry = Geometry::Schultz(Box::new(schultz));
         } else {
             definition.geometry = Geometry::Fixed(Some(pose));
         }
@@ -1151,6 +1848,29 @@ impl Feeder {
                 return Ok(Some(FeedSlot {
                     pocket: None,
                     pick_pose: auto.location,
+                }));
+            }
+            Geometry::Schultz(schultz) => {
+                return Ok(Some(FeedSlot {
+                    pocket: None,
+                    pick_pose: schultz.location,
+                }));
+            }
+            Geometry::Blinds(blinds) => {
+                if blinds.is_empty_at_feed_count(cursor.count) {
+                    return Ok(None);
+                }
+                let pocket = cursor
+                    .count
+                    .checked_add(1)
+                    .context("Blinds feeder feed count overflow")?;
+                let pick_pose = blinds
+                    .pick_location_for_feed_count(pocket)
+                    .with_context(|| format!("Blinds feeder {}", self.id))?;
+                cursor.count = pocket;
+                return Ok(Some(FeedSlot {
+                    pocket: Some(pocket),
+                    pick_pose: Some(pick_pose),
                 }));
             }
             Geometry::PushPull(push_pull) => {
@@ -1679,6 +2399,130 @@ pub struct PushPullFeederPreview {
     pub hole2_location: Pose,
     pub feed_start_location: Pose,
     pub feed_end_location: Pose,
+}
+
+/// Saved pick data for one `SchultzFeeder` / `SlotSchultzFeeder`.
+#[derive(Clone, Debug, Serialize)]
+pub struct SchultzFeederPreview {
+    pub feeder_id: String,
+    pub pick_location: Option<Pose>,
+    pub model: SchultzFeeder,
+}
+
+/// Deterministic offline data for one `BlindsFeeder` feed call.
+#[derive(Clone, Debug, Serialize)]
+pub struct BlindsFeederPreview {
+    pub feeder_id: String,
+    pub feed_number: u64,
+    pub feed_count_before: u64,
+    pub feed_count_after: u64,
+    pub pocket_count: i32,
+    pub first_pocket: i32,
+    pub last_pocket: i32,
+    pub geometry: BlindsGeometry,
+    pub pick_location: Pose,
+    pub pick_rotation_in_tape: f64,
+    pub vision_calibration_required: bool,
+    pub pipeline_stages: usize,
+}
+
+/// Preview one saved `SchultzFeeder` or `SlotSchultzFeeder`. The slot pick
+/// pose includes the assigned feeder's saved offset when the bank assignment
+/// is available.
+pub fn preview_schultz_feeder(
+    machine_xml: impl AsRef<Path>,
+    feeder_id: &str,
+) -> Result<SchultzFeederPreview> {
+    let path = machine_xml.as_ref();
+    xml::read(path, "openpnp-machine", |root| {
+        let machine = xml::child(root, "machine").context("missing <machine> element")?;
+        let mut feeders = xml::elements(machine, "feeders")
+            .filter(|node| node.attribute("id") == Some(feeder_id));
+        let node = feeders
+            .next()
+            .with_context(|| format!("missing feeder entry with id {feeder_id:?}"))?;
+        ensure!(
+            feeders.next().is_none(),
+            "duplicate feeder ID {feeder_id:?}"
+        );
+        let class = node.attribute("class");
+        ensure!(
+            matches!(
+                class,
+                Some(
+                    "org.openpnp.machine.reference.feeder.SchultzFeeder"
+                        | "org.openpnp.machine.reference.feeder.SlotSchultzFeeder"
+                )
+            ),
+            "feeder {feeder_id:?} is not a SchultzFeeder or SlotSchultzFeeder"
+        );
+        let model = SchultzFeeder::parse(node, feeder_id)?;
+        let pick_location =
+            if class == Some("org.openpnp.machine.reference.feeder.SlotSchultzFeeder") {
+                slot_assignment(machine, node)?
+                    .map(|assignment| slot_pick_pose(node, assignment))
+                    .transpose()?
+            } else {
+                model.location
+            };
+        Ok(SchultzFeederPreview {
+            feeder_id: feeder_id.to_owned(),
+            pick_location,
+            model,
+        })
+    })
+}
+
+/// Preview one saved `BlindsFeeder` feed call. `feed_number` is one-based and
+/// accounts for the saved `feed-count`. Vision fiducial calibration is not run
+/// offline; `vision_calibration_required` reports when Java would calibrate.
+pub fn preview_blinds_feeder(
+    machine_xml: impl AsRef<Path>,
+    feeder_id: &str,
+    feed_number: u64,
+) -> Result<BlindsFeederPreview> {
+    ensure!(feed_number >= 1, "feed number must be one-based");
+    let path = machine_xml.as_ref();
+    xml::read(path, "openpnp-machine", |root| {
+        let machine = xml::child(root, "machine").context("missing <machine> element")?;
+        let feeder = unique_feeder_node(
+            machine,
+            feeder_id,
+            "org.openpnp.machine.reference.feeder.BlindsFeeder",
+            "BlindsFeeder",
+        )?;
+        let blinds = BlindsFeeder::parse(feeder, feeder_id)?;
+        let before = blinds
+            .feed_count
+            .checked_add(feed_number - 1)
+            .context("Blinds feeder feed count overflow")?;
+        ensure!(
+            !blinds.is_empty_at_feed_count(before),
+            "Blinds feeder {feeder_id} is empty at feed count {before}"
+        );
+        let after = before
+            .checked_add(1)
+            .context("Blinds feeder feed count overflow")?;
+        let pick_location = blinds.pick_location_for_feed_count(after)?;
+        let geometry = blinds.recalculate_geometry();
+        Ok(BlindsFeederPreview {
+            feeder_id: feeder_id.to_owned(),
+            feed_number,
+            feed_count_before: before,
+            feed_count_after: after,
+            pocket_count: geometry.pocket_count,
+            first_pocket: blinds.first_pocket,
+            last_pocket: blinds.effective_last_pocket(),
+            geometry,
+            pick_location,
+            pick_rotation_in_tape: blinds.pick_rotation_in_tape(),
+            vision_calibration_required: blinds.vision_enabled,
+            pipeline_stages: blinds
+                .pipeline
+                .as_ref()
+                .map_or(0, |pipeline| pipeline.stages.len()),
+        })
+    })
 }
 
 /// Preview one `ReferencePushPullFeeder` feed call. `feed_number` is one-based

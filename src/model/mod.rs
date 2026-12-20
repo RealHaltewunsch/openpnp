@@ -11,6 +11,7 @@ mod board;
 mod camera;
 mod fiducial;
 mod footprint;
+mod head;
 mod job;
 mod location;
 mod nozzle;
@@ -32,6 +33,7 @@ pub use camera::{
 };
 pub use fiducial::Fiducial;
 pub use footprint::{Footprint, Pad};
+pub use head::{NozzleSolution, ReferenceHead, VacuumPumpControl, VisualHomingMethod};
 pub(crate) use job::ID_SEPARATOR;
 pub use job::{Job, JobErrorHandling, LegacyJobLocation};
 pub use location::Location;

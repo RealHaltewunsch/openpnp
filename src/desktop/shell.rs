@@ -5,10 +5,11 @@ use openpnp::{
     configuration::Configuration,
     geometry::Side,
     model::{
-        BackgroundCalibrationMethod, HolderKind, LengthUnit, Location, NozzleTip, Panel, Placement,
-        RecalibrationTrigger, RunoutCompensationAlgorithm, VacuumMeasurementMethod,
-        VisionCalibration, VisionCalibrationTrigger, VisionSettings, VisionSettingsKind,
-        ZCalibrationTrigger,
+        BackgroundCalibrationMethod, CameraLooking, CameraSettleMethod, FocusSensingMethod,
+        HolderKind, LengthUnit, Location, NozzleRotationMode, NozzleTip, Panel, Placement,
+        RecalibrationTrigger, ReferenceCamera, ReferenceNozzle, RunoutCompensationAlgorithm,
+        VacuumMeasurementMethod, VisionCalibration, VisionCalibrationTrigger, VisionSettings,
+        VisionSettingsKind, ZCalibrationTrigger,
     },
     spi::{
         AxisType, Looking,
@@ -808,6 +809,20 @@ fn sorted_nozzle_tips(configuration: &Configuration) -> Vec<&NozzleTip> {
     tips
 }
 
+/// Configured reference nozzles sorted by nozzle ID.
+fn sorted_reference_nozzles(configuration: &Configuration) -> Vec<&ReferenceNozzle> {
+    let mut nozzles: Vec<_> = configuration.reference_nozzles().values().collect();
+    nozzles.sort_unstable_by(|left, right| left.id.cmp(&right.id));
+    nozzles
+}
+
+/// Configured reference cameras sorted by camera ID.
+fn sorted_reference_cameras(configuration: &Configuration) -> Vec<&ReferenceCamera> {
+    let mut cameras: Vec<_> = configuration.reference_cameras().values().collect();
+    cameras.sort_unstable_by(|left, right| left.id.cmp(&right.id));
+    cameras
+}
+
 /// Enabled feeders as `(feeder_id, part_id)`, sorted by feeder ID.
 #[cfg(test)]
 fn sorted_feeders(configuration: &Configuration) -> Vec<(&str, &str)> {
@@ -935,6 +950,10 @@ fn show_configured_machine(
     show_feeder_summary(ui, machine);
     ui.add_space(10.0);
     show_nozzle_tips(ui, configuration);
+    ui.add_space(10.0);
+    show_reference_nozzles(ui, configuration);
+    ui.add_space(10.0);
+    show_reference_cameras(ui, configuration);
 }
 
 fn show_head_nozzles(ui: &mut egui::Ui, index: usize, head: &ConfigHead) {
@@ -1107,6 +1126,122 @@ fn show_nozzle_tips(ui: &mut egui::Ui, configuration: &Configuration) {
     }
 }
 
+fn show_reference_nozzles(ui: &mut egui::Ui, configuration: &Configuration) {
+    ui.label(RichText::new("Reference nozzles").strong());
+    let nozzles = sorted_reference_nozzles(configuration);
+    if nozzles.is_empty() {
+        ui.label(RichText::new("No reference nozzles are configured.").color(MUTED));
+        return;
+    }
+    ui.small(format!(
+        "{} reference nozzle(s) in machine.xml",
+        nozzles.len()
+    ));
+    for (index, nozzle) in nozzles.iter().enumerate() {
+        ui.push_id(("reference_nozzle", index), |ui| {
+            let name = nozzle.name.as_deref().unwrap_or("-");
+            let title = format!(
+                "{} ({}) — {}",
+                name,
+                nozzle.id,
+                format_reference_nozzle_summary(nozzle)
+            );
+            egui::CollapsingHeader::new(title)
+                .default_open(false)
+                .show(ui, |ui| {
+                    ui.label(format!(
+                        "Class: {}; head: {}",
+                        or_dash(nozzle.class_name.as_deref()),
+                        or_dash(nozzle.head_id.as_deref())
+                    ));
+                    ui.label(format!(
+                        "Axes and offsets: {}",
+                        format_reference_nozzle_axes(nozzle)
+                    ));
+                    ui.label(format!(
+                        "Actuators and changer: {}",
+                        format_reference_nozzle_actuators(nozzle)
+                    ));
+                    let compatible = if nozzle.compatible_nozzle_tip_ids.is_empty() {
+                        "-".to_owned()
+                    } else {
+                        nozzle.compatible_nozzle_tip_ids.join(", ")
+                    };
+                    ui.label(format!("Compatible tips: {compatible}"));
+                    if nozzle.bottom_camera_offsets.is_empty() {
+                        ui.label(RichText::new("Bottom camera offsets: none").color(MUTED));
+                    } else {
+                        let mut offsets: Vec<_> = nozzle.bottom_camera_offsets.iter().collect();
+                        offsets.sort_unstable_by(|left, right| left.0.cmp(right.0));
+                        for (camera_id, offset) in offsets {
+                            ui.label(format!(
+                                "Bottom camera offset {camera_id}: {}",
+                                format_model_location(*offset)
+                            ));
+                        }
+                    }
+                });
+        });
+    }
+}
+
+fn show_reference_cameras(ui: &mut egui::Ui, configuration: &Configuration) {
+    ui.label(RichText::new("Reference cameras").strong());
+    let cameras = sorted_reference_cameras(configuration);
+    if cameras.is_empty() {
+        ui.label(RichText::new("No reference cameras are configured.").color(MUTED));
+        return;
+    }
+    ui.small(format!(
+        "{} reference camera(s) in machine.xml",
+        cameras.len()
+    ));
+    for (index, camera) in cameras.iter().enumerate() {
+        ui.push_id(("reference_camera", index), |ui| {
+            let name = camera.name.as_deref().unwrap_or("-");
+            let title = format!(
+                "{} ({}) — {}",
+                name,
+                camera.id,
+                format_reference_camera_summary(camera)
+            );
+            egui::CollapsingHeader::new(title)
+                .default_open(false)
+                .show(ui, |ui| {
+                    ui.label(format!(
+                        "Class: {}; head: {}",
+                        or_dash(camera.class_name.as_deref()),
+                        or_dash(camera.head_id.as_deref())
+                    ));
+                    ui.label(format!(
+                        "Mounting: {}",
+                        format_reference_camera_mounting(camera)
+                    ));
+                    ui.label(format!(
+                        "Optics: {}",
+                        format_reference_camera_optics(camera)
+                    ));
+                    ui.label(format!(
+                        "Transform and light: {}",
+                        format_reference_camera_transform(camera)
+                    ));
+                    ui.label(format!(
+                        "Capture: {}",
+                        format_reference_camera_capture(camera)
+                    ));
+                    ui.label(format!(
+                        "Settling: {}",
+                        format_reference_camera_settling(camera)
+                    ));
+                    ui.label(format!(
+                        "Calibration: {}",
+                        format_reference_camera_calibration(camera)
+                    ));
+                });
+        });
+    }
+}
+
 fn vision_settings_kind_label(kind: &VisionSettingsKind) -> &'static str {
     match kind {
         VisionSettingsKind::Bottom(_) => "Bottom",
@@ -1138,6 +1273,219 @@ fn format_vision_pipeline_summary(settings: &VisionSettings) -> String {
         vision_stage_count(settings),
         settings.pipeline_parameter_assignments.len()
     ));
+    parts.join("; ")
+}
+
+fn nozzle_rotation_mode_label(mode: NozzleRotationMode) -> &'static str {
+    match mode {
+        NozzleRotationMode::AbsolutePartAngle => "AbsolutePartAngle",
+        NozzleRotationMode::PlacementAngle => "PlacementAngle",
+        NozzleRotationMode::MinimalRotation => "MinimalRotation",
+        NozzleRotationMode::LimitedArticulation => "LimitedArticulation",
+    }
+}
+
+fn camera_looking_label(looking: CameraLooking) -> &'static str {
+    match looking {
+        CameraLooking::Down => "Down",
+        CameraLooking::Up => "Up",
+    }
+}
+
+fn camera_settle_method_label(method: Option<CameraSettleMethod>) -> &'static str {
+    match method {
+        Some(method) => method.as_str(),
+        None => "-",
+    }
+}
+
+fn focus_sensing_method_label(method: FocusSensingMethod) -> &'static str {
+    match method {
+        FocusSensingMethod::None => "None",
+        FocusSensingMethod::AutoFocus => "AutoFocus",
+    }
+}
+
+fn format_optional_u32(value: Option<u32>) -> String {
+    value
+        .map(|value| value.to_string())
+        .unwrap_or_else(|| "-".to_owned())
+}
+
+fn format_optional_i32(value: Option<i32>) -> String {
+    value
+        .map(|value| value.to_string())
+        .unwrap_or_else(|| "-".to_owned())
+}
+
+fn format_optional_model_location(location: Option<Location>) -> String {
+    location
+        .map(format_model_location)
+        .unwrap_or_else(|| "-".to_owned())
+}
+
+fn format_reference_nozzle_summary(nozzle: &ReferenceNozzle) -> String {
+    format!(
+        "{}; pick/place dwell {} / {} ms; changer {}; loaded tip {}",
+        nozzle_rotation_mode_label(nozzle.rotation_mode),
+        nozzle.pick_dwell_milliseconds,
+        nozzle.place_dwell_milliseconds,
+        yes_no(nozzle.changer_enabled),
+        or_dash(nozzle.current_nozzle_tip_id.as_deref())
+    )
+}
+
+fn format_reference_nozzle_axes(nozzle: &ReferenceNozzle) -> String {
+    format!(
+        "X {}; Y {}; Z {}; rotation {}; head offsets {}; safe Z {}; manual tip change {}; limit rotation {}; aligning rotation mode {}; articulation pick {}°, alignment {}°; dynamic safe Z {}",
+        or_dash(nozzle.axis_x_id.as_deref()),
+        or_dash(nozzle.axis_y_id.as_deref()),
+        or_dash(nozzle.axis_z_id.as_deref()),
+        or_dash(nozzle.axis_rotation_id.as_deref()),
+        format_model_location(nozzle.head_offsets),
+        format_optional_length(nozzle.safe_z),
+        if nozzle.is_manual_nozzle_tip_change_location_undefined() {
+            "undefined".to_owned()
+        } else {
+            format_model_location(nozzle.manual_nozzle_tip_change_location)
+        },
+        yes_no(nozzle.limit_rotation),
+        yes_no(nozzle.aligning_rotation_mode),
+        nozzle.max_pick_articulation_angle,
+        nozzle.max_alignment_articulation_angle,
+        yes_no(nozzle.enable_dynamic_safe_z)
+    )
+}
+
+fn format_reference_nozzle_actuators(nozzle: &ReferenceNozzle) -> String {
+    format!(
+        "vacuum {}; vacuum sense {}; blow-off {}; blow-off closing valve {}; tip changed on manual feed {}; version {}",
+        or_dash(nozzle.effective_vacuum_actuator_name()),
+        or_dash(nozzle.effective_vacuum_sense_actuator_name()),
+        or_dash(nozzle.blow_off_actuator_name.as_deref()),
+        yes_no(nozzle.blow_off_closing_valve),
+        yes_no(nozzle.nozzle_tip_changed_on_manual_feed),
+        nozzle.version
+    )
+}
+
+fn format_reference_camera_summary(camera: &ReferenceCamera) -> String {
+    format!(
+        "{}; {} × {}; {:.1} fps; head {}",
+        camera_looking_label(camera.looking),
+        format_optional_u32(camera.width),
+        format_optional_u32(camera.height),
+        camera.fps,
+        or_dash(camera.head_id.as_deref())
+    )
+}
+
+fn format_reference_camera_mounting(camera: &ReferenceCamera) -> String {
+    format!(
+        "head offsets {}; safe Z {}; error offsets {}; axes X {}; Y {}; Z {}; rotation {}",
+        format_model_location(camera.head_offsets),
+        format_optional_length(camera.safe_z),
+        format_model_location(camera.error_offsets),
+        or_dash(camera.axis_x_id.as_deref()),
+        or_dash(camera.axis_y_id.as_deref()),
+        or_dash(camera.axis_z_id.as_deref()),
+        or_dash(camera.axis_rotation_id.as_deref())
+    )
+}
+
+fn format_reference_camera_optics(camera: &ReferenceCamera) -> String {
+    format!(
+        "units/pixel {}; secondary {}; primary Z {}; secondary Z {}; default Z {}; 3D units/pixel {}; auto view plane Z {}; roaming radius {}; vision provider {}; focus provider {}",
+        format_model_location(camera.units_per_pixel),
+        format_optional_model_location(camera.units_per_pixel_secondary),
+        format_optional_length(camera.camera_primary_z),
+        format_optional_length(camera.camera_secondary_z),
+        format_optional_length(camera.default_z),
+        yes_no(camera.enable_units_per_pixel_3d),
+        yes_no(camera.auto_view_plane_z),
+        camera.roaming_radius,
+        or_dash(camera.vision_provider_class.as_deref()),
+        or_dash(camera.focus_provider_class.as_deref())
+    )
+}
+
+fn format_reference_camera_transform(camera: &ReferenceCamera) -> String {
+    format!(
+        "rotation {}°; flip X {}; flip Y {}; offset {}, {}; crop {} × {}; scale {} × {}; deinterlace {}; before-capture light {}; user-action light {}; after-capture light off {}; anti-glare light off {}; light actuator {}; machine actuators {}; preview suspended {}; auto-visible {}; multi-camera view {}",
+        camera.rotation,
+        yes_no(camera.flip_x),
+        yes_no(camera.flip_y),
+        camera.offset_x,
+        camera.offset_y,
+        camera.crop_width,
+        camera.crop_height,
+        camera.scale_width,
+        camera.scale_height,
+        yes_no(camera.deinterlace),
+        yes_no(camera.before_capture_light_on),
+        yes_no(camera.user_action_light_on),
+        yes_no(camera.after_capture_light_off),
+        yes_no(camera.anti_glare_light_off),
+        or_dash(camera.light_actuator_id.as_deref()),
+        yes_no(camera.allow_machine_actuators),
+        yes_no(camera.suspend_preview_in_tasks),
+        yes_no(camera.auto_visible),
+        yes_no(camera.shown_in_multi_camera_view)
+    )
+}
+
+fn format_reference_camera_capture(camera: &ReferenceCamera) -> String {
+    format!(
+        "retries {}; timeout {} ms; focus {}; source URI {}; device index {}; preferred size {} × {}; capture properties {}",
+        camera.capture_try_count,
+        camera.capture_try_timeout_ms,
+        focus_sensing_method_label(camera.focus_sensing_method),
+        or_dash(camera.source_uri.as_deref()),
+        format_optional_i32(camera.device_index),
+        format_optional_u32(camera.preferred_width),
+        format_optional_u32(camera.preferred_height),
+        camera.capture_properties.len()
+    )
+}
+
+fn format_reference_camera_settling(camera: &ReferenceCamera) -> String {
+    format!(
+        "method {}; time {} ms; timeout {} ms; threshold {:.3}; debounce {}; full color {}; gaussian blur {}; gradients {}; mask circle {:.3}; contrast enhance {:.3}; diagnostics {}",
+        camera_settle_method_label(camera.settle_method),
+        camera.settle_time_ms,
+        camera.settle_timeout_ms,
+        camera.settle_threshold,
+        camera.settle_debounce,
+        yes_no(camera.settle_full_color),
+        camera.settle_gaussian_blur,
+        yes_no(camera.settle_gradients),
+        camera.settle_mask_circle,
+        camera.settle_contrast_enhance,
+        yes_no(camera.settle_diagnostics)
+    )
+}
+
+fn format_reference_camera_calibration(camera: &ReferenceCamera) -> String {
+    let mut parts = vec![format!(
+        "lens {} ({} matrix value(s), {} distortion value(s))",
+        yes_no(camera.calibration.enabled),
+        camera.calibration.camera_matrix.len(),
+        camera.calibration.distortion_coefficients.len()
+    )];
+    match &camera.advanced_calibration {
+        Some(advanced) => parts.push(format!(
+            "advanced {} (valid {}, data available {}, alpha {}%, matrix {} value(s), distortion {} value(s), rectification {} value(s), calibrated offsets {})",
+            yes_no(advanced.enabled),
+            yes_no(advanced.valid),
+            yes_no(advanced.data_available),
+            advanced.alpha_percent,
+            advanced.camera_matrix.len(),
+            advanced.distortion_coefficients.len(),
+            advanced.rectification_matrix.len(),
+            format_optional_model_location(advanced.calibrated_offsets)
+        )),
+        None => parts.push("advanced none".to_owned()),
+    }
     parts.join("; ")
 }
 
@@ -1598,11 +1946,18 @@ mod tests {
     use super::{
         MainPanel, format_dimensions, format_model_location, format_nozzle_tip_calibration,
         format_nozzle_tip_changer, format_nozzle_tip_part_detection, format_nozzle_tip_summary,
+        format_reference_camera_calibration, format_reference_camera_capture,
+        format_reference_camera_mounting, format_reference_camera_optics,
+        format_reference_camera_settling, format_reference_camera_summary,
+        format_reference_camera_transform, format_reference_nozzle_actuators,
+        format_reference_nozzle_axes, format_reference_nozzle_summary,
         format_vision_pipeline_summary, sorted_configured_feeders, sorted_feeders,
-        sorted_nozzle_tips, vision_stage_count,
+        sorted_nozzle_tips, sorted_reference_cameras, sorted_reference_nozzles, vision_stage_count,
     };
     use openpnp::configuration::Configuration;
-    use openpnp::model::{LengthUnit, Location, NozzleTip, VisionSettings};
+    use openpnp::model::{
+        LengthUnit, Location, NozzleTip, ReferenceCamera, ReferenceNozzle, VisionSettings,
+    };
     use openpnp::spi::concrete::ConfigMachine;
     use std::path::Path;
 
@@ -1700,6 +2055,110 @@ mod tests {
                 .windows(2)
                 .all(|pair| { pair[0].configured_id() <= pair[1].configured_id() })
         );
+    }
+
+    #[test]
+    fn summarizes_reference_nozzles_and_cameras_without_panicking() {
+        let nozzle = ReferenceNozzle::from_xml(
+            r#"<nozzle class="org.openpnp.machine.reference.ReferenceNozzle" id="N1"
+                name="Nozzle 1" rotation-mode="PlacementAngle"
+                pick-dwell-milliseconds="5" place-dwell-milliseconds="7"
+                changer-enabled="true" current-nozzle-tip-id="NT1"
+                axis-X-id="AX" axis-Y-id="AY" axis-Z-id="AZ" axis-rotation-id="AR"
+                max-pick-articulation-angle="10" max-alignment-articulation-angle="20"
+                version="200">
+                <head-offsets units="Millimeters" x="1" y="2" z="3" rotation="0"/>
+                <vacuum-actuator-name>VA</vacuum-actuator-name>
+                <vacuum-sense-actuator-name>VS</vacuum-sense-actuator-name>
+                <blow-off-actuator-name>BO</blow-off-actuator-name>
+                <compatible-nozzle-tip-ids>
+                    <string>NT1</string>
+                    <string>NT2</string>
+                </compatible-nozzle-tip-ids>
+                <bottom-camera-offsets>
+                    <entry><string>C2</string>
+                        <location units="Millimeters" x="3" y="4" z="0" rotation="0"/>
+                    </entry>
+                </bottom-camera-offsets>
+            </nozzle>"#,
+        )
+        .unwrap();
+        let summary = format_reference_nozzle_summary(&nozzle);
+        assert!(summary.contains("PlacementAngle"));
+        assert!(summary.contains("pick/place dwell 5 / 7 ms"));
+        assert!(summary.contains("changer yes"));
+        assert!(summary.contains("loaded tip NT1"));
+        let axes = format_reference_nozzle_axes(&nozzle);
+        assert!(axes.contains("X AX"));
+        assert!(axes.contains("head offsets"));
+        assert!(axes.contains("articulation pick 10°"));
+        let actuators = format_reference_nozzle_actuators(&nozzle);
+        assert!(actuators.contains("vacuum VA"));
+        assert!(actuators.contains("vacuum sense VS"));
+        assert!(actuators.contains("blow-off BO"));
+        assert!(actuators.contains("version 200"));
+
+        let bare_nozzle = ReferenceNozzle::from_xml(r#"<nozzle id="Bare"/>"#).unwrap();
+        assert!(!format_reference_nozzle_summary(&bare_nozzle).is_empty());
+        assert!(!format_reference_nozzle_axes(&bare_nozzle).is_empty());
+        assert!(!format_reference_nozzle_actuators(&bare_nozzle).is_empty());
+
+        let camera = ReferenceCamera::from_xml(
+            r#"<camera class="org.openpnp.machine.reference.camera.ImageCamera" id="C1"
+                name="Camera 1" looking="Up" width="640" height="480" fps="24.5"
+                rotation="90" flip-x="true" offset-x="2" offset-y="3"
+                crop-width="10" crop-height="20" scale-width="30" scale-height="40"
+                deinterlace="true" capture-try-count="4" capture-try-timeout-ms="500"
+                focus-sensing-method="AutoFocus" settle-method="Mean"
+                settle-time-ms="250" settle-threshold="0.8" device-index="2"
+                preferred-width="1024" preferred-height="768">
+                <head-offsets units="Millimeters" x="10" y="20" z="30" rotation="0"/>
+                <units-per-pixel units="Millimeters" x="0.05" y="0.05" z="0" rotation="0"/>
+                <calibration enabled="true">
+                    <camera-matrix>1 0 0 0 1 0 0 0 1</camera-matrix>
+                    <distortion-coefficients>0 0 0 0 0</distortion-coefficients>
+                </calibration>
+            </camera>"#,
+        )
+        .unwrap();
+        let summary = format_reference_camera_summary(&camera);
+        assert!(summary.contains("Up"));
+        assert!(summary.contains("640 × 480"));
+        assert!(summary.contains("24.5 fps"));
+        assert!(format_reference_camera_mounting(&camera).contains("head offsets"));
+        assert!(format_reference_camera_optics(&camera).contains("units/pixel"));
+        let transform = format_reference_camera_transform(&camera);
+        assert!(transform.contains("rotation 90°"));
+        assert!(transform.contains("flip X yes"));
+        let capture = format_reference_camera_capture(&camera);
+        assert!(capture.contains("retries 4"));
+        assert!(capture.contains("focus AutoFocus"));
+        assert!(capture.contains("1024 × 768"));
+        let settling = format_reference_camera_settling(&camera);
+        assert!(settling.contains("method Mean"));
+        assert!(settling.contains("threshold 0.800"));
+        let calibration = format_reference_camera_calibration(&camera);
+        assert!(calibration.contains("lens yes (9 matrix value(s), 5 distortion value(s))"));
+        assert!(calibration.contains("advanced none"));
+
+        let bare_camera = ReferenceCamera::from_xml(r#"<camera id="Bare"/>"#).unwrap();
+        assert!(!format_reference_camera_summary(&bare_camera).is_empty());
+        assert!(!format_reference_camera_mounting(&bare_camera).is_empty());
+        assert!(!format_reference_camera_optics(&bare_camera).is_empty());
+        assert!(!format_reference_camera_transform(&bare_camera).is_empty());
+        assert!(!format_reference_camera_capture(&bare_camera).is_empty());
+        assert!(!format_reference_camera_settling(&bare_camera).is_empty());
+        assert!(!format_reference_camera_calibration(&bare_camera).is_empty());
+
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("src/test/resources/config/JobProcessorTest");
+        let configuration = Configuration::load(fixtures).unwrap();
+        let nozzles = sorted_reference_nozzles(&configuration);
+        assert_eq!(nozzles.len(), 2);
+        assert!(nozzles.windows(2).all(|pair| pair[0].id <= pair[1].id));
+        let cameras = sorted_reference_cameras(&configuration);
+        assert_eq!(cameras.len(), 2);
+        assert!(cameras.windows(2).all(|pair| pair[0].id <= pair[1].id));
     }
 
     #[test]
