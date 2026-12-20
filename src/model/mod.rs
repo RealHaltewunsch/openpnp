@@ -16,6 +16,7 @@ mod fiducial;
 mod footprint;
 mod head;
 mod job;
+mod job_processor;
 mod location;
 mod nozzle;
 mod nozzle_tip;
@@ -50,6 +51,7 @@ pub use footprint::{Footprint, Pad};
 pub use head::{NozzleSolution, ReferenceHead, VacuumPumpControl, VisualHomingMethod};
 pub(crate) use job::ID_SEPARATOR;
 pub use job::{Job, JobErrorHandling, LegacyJobLocation};
+pub use job_processor::{JobOrderHint, JobPlanner, JobPlannerStrategy, ReferencePnpJobProcessor};
 pub use location::Location;
 pub use nozzle::{NozzleRotationMode, ReferenceNozzle};
 pub use nozzle_tip::{

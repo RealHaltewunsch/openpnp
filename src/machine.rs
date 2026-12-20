@@ -14,7 +14,7 @@ pub use crate::feeder::{DragAxis, DragFeedPreview, DragFeedStep, preview_drag_fe
 pub use crate::model::{
     AxisKind, AxisType, BacklashCompensationMethod, NozzleRotationMode, NozzleTip, Package, Part,
     ReferenceActuator, ReferenceAxis, ReferenceCamera, ReferenceDriver, ReferenceHead,
-    ReferenceNozzle,
+    ReferenceNozzle, ReferencePnpJobProcessor,
 };
 
 const STARTER_FILES: [(&str, &[u8]); 3] = [
@@ -92,6 +92,7 @@ pub struct MachineConfiguration {
     pub(crate) reference_actuators: HashMap<String, ReferenceActuator>,
     pub(crate) reference_drivers: HashMap<String, ReferenceDriver>,
     pub(crate) reference_axes: HashMap<String, ReferenceAxis>,
+    pub(crate) job_processor: Option<ReferencePnpJobProcessor>,
     pub(crate) nozzle_tips: HashMap<String, NozzleTip>,
     pub(crate) structure: MachineStructure,
 }
@@ -245,6 +246,10 @@ impl MachineConfiguration {
         self.reference_axes.get(id)
     }
 
+    pub fn job_processor(&self) -> Option<&ReferencePnpJobProcessor> {
+        self.job_processor.as_ref()
+    }
+
     pub fn nozzle_tips(&self) -> &HashMap<String, NozzleTip> {
         &self.nozzle_tips
     }
@@ -322,6 +327,7 @@ impl MachineConfiguration {
             let reference_actuators = load_reference_actuators(machine)?;
             let reference_drivers = load_reference_drivers(machine)?;
             let reference_axes = load_reference_axes(machine)?;
+            let job_processor = load_job_processor(machine)?;
             Ok(Self {
                 parts,
                 packages,
@@ -334,6 +340,7 @@ impl MachineConfiguration {
                 reference_actuators,
                 reference_drivers,
                 reference_axes,
+                job_processor,
                 nozzle_tips,
                 structure: parse_machine_structure(machine),
             })
@@ -501,6 +508,20 @@ fn load_reference_axes(machine: Element<'_, '_>) -> Result<HashMap<String, Refer
         axes.insert(id, parsed);
     }
     Ok(axes)
+}
+
+fn load_job_processor(machine: Element<'_, '_>) -> Result<Option<ReferencePnpJobProcessor>> {
+    let mut entries = machine
+        .children()
+        .filter(|node| node.is_element() && node.has_tag_name("pnp-job-processor"));
+    let entry = entries.next();
+    ensure!(
+        entries.next().is_none(),
+        "duplicate pnp-job-processor element"
+    );
+    entry
+        .map(|node| ReferencePnpJobProcessor::parse(node).context("pnp job processor"))
+        .transpose()
 }
 
 fn load_nozzle_tips(machine: Element<'_, '_>) -> Result<HashMap<String, NozzleTip>> {

@@ -10,6 +10,8 @@ use anyhow::{Context, Result, ensure};
 use serde::Serialize;
 
 use crate::{
+    geometry::Pose,
+    model::{CameraLooking, Length, LengthUnit, ReferenceCamera},
     vision::{Detection, DetectionStatus},
     xml::{self, Element},
 };
@@ -56,25 +58,31 @@ impl CameraCalibration {
     }
 
     fn parse(machine: Element<'_, '_>, camera: Element<'_, '_>) -> Result<Self> {
-        let primary = xml::location(camera, "units-per-pixel")?;
-        let camera_axis_z = camera.attribute("axis-Z-id").filter(|id| !id.is_empty());
-        let virtual_z = camera_axis_z.is_some_and(|id| {
+        let model = ReferenceCamera::parse(camera, None)?;
+        Self::from_model(machine, camera, &model)
+    }
+
+    fn from_model(
+        machine: Element<'_, '_>,
+        camera: Element<'_, '_>,
+        model: &ReferenceCamera,
+    ) -> Result<Self> {
+        let primary = pose_from_location(model.units_per_pixel, "units-per-pixel")?;
+        let virtual_z = model.axis_z_id.as_deref().is_some_and(|id| {
             xml::elements(machine, "axes").any(|axis| {
                 axis.attribute("id") == Some(id)
                     && axis.attribute("class")
                         == Some("org.openpnp.machine.reference.axis.ReferenceVirtualAxis")
             })
         });
-        let fixed_camera_z_mm = if virtual_z || camera_axis_z.is_none() {
-            Some(xml::location(camera, "head-offsets")?.z_mm)
+        let head_offsets = pose_from_location(model.head_offsets, "head-offsets")?;
+        let fixed_camera_z_mm = if virtual_z || model.axis_z_id.is_none() {
+            Some(head_offsets.z_mm)
         } else {
             None
         };
         let advanced = crate::camera_image::AdvancedCalibration::parse(camera)?;
-        let default_z_mm = xml::child(camera, "default-z")
-            .map(|_| xml::length_mm(camera, "default-z"))
-            .transpose()?;
-        let depth_enabled = xml::bool_attr(camera, "enable-units-per-pixel-3-d", false)?;
+        let default_z_mm = model.default_z.map(length_mm).transpose()?;
         let mut calibration = Self {
             primary: ScaleSample {
                 scale_mm_per_px: [primary.x_mm, primary.y_mm],
@@ -86,19 +94,22 @@ impl CameraCalibration {
             default_z_mm,
         };
         if calibration.advanced.is_none()
-            && depth_enabled
-            && [
-                "units-per-pixel-secondary",
-                "default-z",
-                "camera-primary-z",
-                "camera-secondary-z",
-            ]
-            .iter()
-            .all(|element| xml::child(camera, element).is_some())
+            && model.enable_units_per_pixel_3d
+            && model.units_per_pixel_secondary.is_some()
+            && model.default_z.is_some()
+            && model.camera_primary_z.is_some()
+            && model.camera_secondary_z.is_some()
         {
-            let secondary = xml::location(camera, "units-per-pixel-secondary")?;
-            let relative_z1 = primary.z_mm - xml::length_mm(camera, "camera-primary-z")?;
-            let relative_z2 = secondary.z_mm - xml::length_mm(camera, "camera-secondary-z")?;
+            let secondary = pose_from_location(
+                model
+                    .units_per_pixel_secondary
+                    .context("missing secondary scale")?,
+                "units-per-pixel-secondary",
+            )?;
+            let relative_z1 =
+                primary.z_mm - length_mm(model.camera_primary_z.context("missing primary Z")?)?;
+            let relative_z2 = secondary.z_mm
+                - length_mm(model.camera_secondary_z.context("missing secondary Z")?)?;
             if secondary.x_mm > 0.0 && secondary.y_mm > 0.0 && relative_z1 != relative_z2 {
                 calibration.primary.relative_z_mm = relative_z1;
                 calibration.depth = Some(DepthCalibration {
@@ -106,7 +117,7 @@ impl CameraCalibration {
                         scale_mm_per_px: [secondary.x_mm, secondary.y_mm],
                         relative_z_mm: relative_z2,
                     },
-                    default_object_z_mm: xml::length_mm(camera, "default-z")?,
+                    default_object_z_mm: default_z_mm.context("missing default Z")?,
                 });
             }
         }
@@ -231,15 +242,18 @@ pub fn camera_profiles(machine_xml: impl AsRef<Path>) -> Result<Vec<CameraProfil
         let mut ids = std::collections::HashSet::new();
         cameras(machine)
             .map(|camera| {
-                let id = xml::required(camera, "id")?;
-                ensure!(ids.insert(id), "multiple cameras named {id:?}");
+                let model = ReferenceCamera::parse(camera, None)?;
+                ensure!(
+                    ids.insert(model.id.clone()),
+                    "multiple cameras named {:?}",
+                    model.id
+                );
                 Ok(CameraProfile {
-                    id: id.to_owned(),
-                    name: camera.attribute("name").unwrap_or(id).to_owned(),
-                    // AbstractCamera defaults to Down when the attribute is absent.
-                    looking_down: camera.attribute("looking").unwrap_or("Down") == "Down",
+                    id: model.id.clone(),
+                    name: model.name.clone().unwrap_or_else(|| model.id.clone()),
+                    looking_down: model.looking == CameraLooking::Down,
                     transform: crate::camera_image::CameraImageTransform::parse(camera),
-                    calibration: CameraCalibration::parse(machine, camera),
+                    calibration: CameraCalibration::from_model(machine, camera, &model),
                 })
             })
             .collect()
@@ -253,8 +267,9 @@ fn cameras<'a, 'input>(machine: Element<'a, 'input>) -> impl Iterator<Item = Ele
 }
 
 /// Camera pose including calibration offsets saved by advanced lens calibration.
-pub(crate) fn saved_camera_offsets(camera: Element<'_, '_>) -> Result<crate::geometry::Pose> {
-    let mut pose = xml::location(camera, "head-offsets")?;
+pub(crate) fn saved_camera_offsets(camera: Element<'_, '_>) -> Result<Pose> {
+    let model = ReferenceCamera::parse(camera, None)?;
+    let mut pose = pose_from_location(model.head_offsets, "head-offsets")?;
     if let Some(advanced) = crate::camera_image::AdvancedCalibration::parse(camera)? {
         if let Some(calibrated) = advanced.calibrated_offsets() {
             pose.x_mm += calibrated.x_mm;
@@ -264,6 +279,25 @@ pub(crate) fn saved_camera_offsets(camera: Element<'_, '_>) -> Result<crate::geo
         }
     }
     Ok(pose)
+}
+
+fn pose_from_location(location: crate::model::Location, name: &str) -> Result<Pose> {
+    let mm = location
+        .convert_to_units(LengthUnit::Millimeters)
+        .with_context(|| format!("invalid {name}"))?;
+    Ok(Pose {
+        x_mm: mm.x(),
+        y_mm: mm.y(),
+        z_mm: mm.z(),
+        rotation_deg: location.rotation(),
+    })
+}
+
+fn length_mm(length: Length) -> Result<f64> {
+    length
+        .convert_to_units(LengthUnit::Millimeters)
+        .map(Length::value)
+        .context("invalid length units")
 }
 
 pub(crate) fn read_camera<T>(

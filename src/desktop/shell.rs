@@ -16,6 +16,7 @@ use openpnp::{
         AxisType, Looking,
         concrete::{ConfigActuator, ConfigCamera, ConfigFeeder, ConfigHead, ConfigMachine},
     },
+    vision::pipeline::{self, StageExecutionSupport},
 };
 
 use super::{AMBER, Desktop, MUTED, SURFACE};
@@ -534,6 +535,7 @@ impl Desktop {
                 "{} vision setting(s) in vision-settings.xml",
                 configuration.vision_settings().len()
             ));
+            ui.small(format!("Stage catalog: {}", vision_catalog_summary()));
             if configuration.vision_settings().is_empty() {
                 ui.label(
                     RichText::new("No vision settings are defined in vision-settings.xml.").color(MUTED),
@@ -579,6 +581,9 @@ impl Desktop {
                             .default_open(false)
                             .show(ui, |ui| {
                                 ui.label(format_vision_pipeline_summary(settings));
+                                if let Some(pipeline) = &settings.pipeline {
+                                    ui.label(format_vision_pipeline_validation(pipeline));
+                                }
                                 match &settings.pipeline {
                                     None => {
                                         ui.label(
@@ -597,13 +602,15 @@ impl Desktop {
                                             "vision_pipeline_stages_{index}"
                                         ))
                                         .striped(true)
-                                        .num_columns(5)
+                                        .num_columns(7)
                                         .show(ui, |ui| {
                                             for header in [
                                                 "#",
                                                 "Stage name",
                                                 "Enabled",
                                                 "Class",
+                                                "Catalog",
+                                                "Execution",
                                                 "Properties",
                                             ] {
                                                 ui.label(RichText::new(header).strong());
@@ -612,6 +619,8 @@ impl Desktop {
                                             for (stage_index, stage) in
                                                 pipeline.stages.iter().enumerate()
                                             {
+                                                let (known, execution) =
+                                                    vision_stage_catalog_status(stage);
                                                 ui.label(stage_index.to_string());
                                                 ui.label(&stage.name);
                                                 ui.label(if stage.enabled {
@@ -620,6 +629,8 @@ impl Desktop {
                                                     "no"
                                                 });
                                                 ui.label(&stage.class_name);
+                                                ui.label(known);
+                                                ui.label(execution);
                                                 ui.label(stage.properties.len().to_string());
                                                 ui.end_row();
                                             }
@@ -1861,6 +1872,68 @@ fn vision_settings_kind_label(kind: &VisionSettingsKind) -> &'static str {
     }
 }
 
+fn vision_catalog_summary() -> String {
+    let catalog = pipeline::stage_catalog();
+    let executable = catalog
+        .iter()
+        .filter(|descriptor| descriptor.is_executable())
+        .count();
+    let known = catalog.len();
+    format!(
+        "{known} descriptor(s); {executable} executable; {} not executable in Rust",
+        known.saturating_sub(executable)
+    )
+}
+
+fn vision_stage_support_label(support: StageExecutionSupport) -> &'static str {
+    match support {
+        StageExecutionSupport::Ported => "ported",
+        StageExecutionSupport::NotPorted => "not ported",
+        StageExecutionSupport::RequiresOpenCv => "requires OpenCV",
+        StageExecutionSupport::RequiresScripting => "requires scripting",
+        StageExecutionSupport::RequiresMachine => "requires machine",
+    }
+}
+
+fn vision_stage_catalog_status(stage: &openpnp::model::CvStage) -> (String, String) {
+    match pipeline::stage_descriptor(&stage.class_name) {
+        Some(descriptor) => (
+            format!("known ({})", descriptor.short_name()),
+            format!(
+                "{}: {}",
+                vision_stage_support_label(descriptor.execution),
+                descriptor.execution.reason()
+            ),
+        ),
+        None => (
+            "unknown".to_owned(),
+            "not ported: unknown stage class; a custom Rust executor is required".to_owned(),
+        ),
+    }
+}
+
+fn format_vision_pipeline_validation(pipeline: &openpnp::model::CvPipeline) -> String {
+    match pipeline::validate_pipeline(pipeline) {
+        Ok(report) => {
+            let unknown = if report.unknown_stages.is_empty() {
+                "none".to_owned()
+            } else {
+                report.unknown_stages.join(", ")
+            };
+            let warnings = if report.warnings.is_empty() {
+                "no warnings".to_owned()
+            } else {
+                report.warnings.join("; ")
+            };
+            format!(
+                "Catalog validation: {} known stage(s); unknown stages: {unknown}; warnings: {warnings}",
+                report.known_stages
+            )
+        }
+        Err(error) => format!("Catalog validation failed: {error:#}"),
+    }
+}
+
 fn vision_stage_count(settings: &VisionSettings) -> usize {
     settings
         .pipeline
@@ -2768,10 +2841,11 @@ mod tests {
         format_reference_head_fiducials, format_reference_head_homing,
         format_reference_head_limits, format_reference_head_summary,
         format_reference_nozzle_actuators, format_reference_nozzle_axes,
-        format_reference_nozzle_summary, format_vision_pipeline_summary, sorted_configured_feeders,
-        sorted_feeders, sorted_nozzle_tips, sorted_reference_actuators, sorted_reference_cameras,
+        format_reference_nozzle_summary, format_vision_pipeline_summary,
+        format_vision_pipeline_validation, sorted_configured_feeders, sorted_feeders,
+        sorted_nozzle_tips, sorted_reference_actuators, sorted_reference_cameras,
         sorted_reference_drivers, sorted_reference_heads, sorted_reference_nozzles,
-        vision_stage_count,
+        vision_catalog_summary, vision_stage_catalog_status, vision_stage_count,
     };
     use openpnp::configuration::Configuration;
     use openpnp::model::{
@@ -2840,6 +2914,40 @@ mod tests {
         assert!(!format_nozzle_tip_changer(&minimal).is_empty());
         assert!(!format_nozzle_tip_part_detection(&minimal).is_empty());
         assert!(!format_nozzle_tip_calibration(&minimal).is_empty());
+    }
+
+    #[test]
+    fn summarizes_vision_stage_catalog_validation_and_statuses() {
+        let catalog = vision_catalog_summary();
+        assert!(catalog.contains("descriptor(s)"));
+        assert!(catalog.contains("executable"));
+        assert!(catalog.contains("not executable"));
+
+        let settings = VisionSettings::from_xml(
+            r#"<openpnp-vision-settings>
+                <visionSettings class="org.openpnp.model.BottomVisionSettings" id="B" enabled="true">
+                    <cv-pipeline><stages>
+                        <cv-stage class="org.openpnp.vision.pipeline.stages.Threshold" name="binary"
+                            threshold="120" future-option="keep"/>
+                        <cv-stage class="example.CustomStage" name="custom"/>
+                    </stages></cv-pipeline>
+                </visionSettings>
+            </openpnp-vision-settings>"#,
+        )
+        .unwrap();
+        let pipeline = settings[0].pipeline.as_ref().unwrap();
+        let (known, execution) = vision_stage_catalog_status(&pipeline.stages[0]);
+        assert!(known.contains("known"));
+        assert!(known.contains("Threshold"));
+        assert!(execution.contains("OpenCV"));
+        let (known, execution) = vision_stage_catalog_status(&pipeline.stages[1]);
+        assert_eq!(known, "unknown");
+        assert!(execution.contains("unknown stage class"));
+
+        let validation = format_vision_pipeline_validation(pipeline);
+        assert!(validation.contains("known stage(s)"));
+        assert!(validation.contains("custom"));
+        assert!(validation.contains("future-option"));
     }
 
     #[test]
