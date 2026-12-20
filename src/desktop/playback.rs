@@ -5,8 +5,8 @@ use super::{AMBER, MUTED, TEAL, TEXT};
 use anyhow::Result;
 use eframe::egui;
 use openpnp::{
+    configuration::Configuration,
     job::JobPlan,
-    machine::MachineConfiguration,
     runtime::{JobRun, PreviewEvent, PreviewOptions, RunState},
     simulation::OwnedOperation,
 };
@@ -30,8 +30,8 @@ impl Playback {
         directory: PathBuf,
         measurements: Option<PathBuf>,
     ) -> Result<Self> {
-        let config = MachineConfiguration::load(&directory)?;
-        let run = JobRun::new(&job, &config)?;
+        let configuration = Configuration::load(&directory)?;
+        let run = JobRun::new(&job, configuration.machine_configuration())?;
         Ok(Self {
             run,
             job,

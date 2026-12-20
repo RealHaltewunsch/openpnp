@@ -10,6 +10,8 @@ use anyhow::{Context, Result, ensure};
 use crate::feeder::Feeder;
 use crate::xml::{self, Element};
 
+pub use crate::model::{Package, Part};
+
 const STARTER_FILES: [(&str, &[u8]); 3] = [
     (
         "machine.xml",
@@ -60,7 +62,7 @@ pub fn initialize_config_directory(directory: &Path) -> Result<()> {
             file.write_all(contents)
                 .with_context(|| format!("writing {}", path.display()))?;
         }
-        MachineConfiguration::load(directory)?;
+        crate::configuration::Configuration::load(directory)?;
         Ok(())
     })();
     if result.is_err() {
@@ -75,65 +77,171 @@ pub fn initialize_config_directory(directory: &Path) -> Result<()> {
 #[derive(Debug)]
 pub struct MachineConfiguration {
     pub(crate) parts: HashMap<String, Part>,
-    pub(crate) packages: HashMap<String, HashSet<String>>,
+    pub(crate) packages: HashMap<String, Package>,
+    pub(crate) package_tips: HashMap<String, HashSet<String>>,
     pub(crate) feeders: HashMap<String, Vec<Feeder>>,
     pub(crate) nozzles: Vec<Nozzle>,
+    pub(crate) structure: MachineStructure,
 }
 
 #[derive(Debug)]
-pub(crate) struct Part {
-    pub package_id: String,
-    pub height_mm: Option<f64>,
-}
-
-#[derive(Debug)]
-pub(crate) struct Nozzle {
+pub struct Nozzle {
     pub id: String,
     pub compatible_tips: Vec<String>,
     pub loaded_tip: Option<String>,
     pub changer_enabled: bool,
 }
 
+/// Read-only machine structure loaded from the saved `machine.xml`.
+///
+/// This mirrors the component tree exposed by Java's machine setup view. It is
+/// deliberately tolerant of missing attributes and unknown legacy elements so
+/// existing configuration files remain readable.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MachineStructure {
+    pub class_name: Option<String>,
+    pub drivers: Vec<DriverInfo>,
+    pub axes: Vec<AxisInfo>,
+    pub heads: Vec<HeadInfo>,
+    pub cameras: Vec<CameraInfo>,
+    pub actuators: Vec<ActuatorInfo>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DriverInfo {
+    pub id: Option<String>,
+    pub name: Option<String>,
+    pub class_name: Option<String>,
+    pub communications: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AxisInfo {
+    pub id: Option<String>,
+    pub name: Option<String>,
+    pub class_name: Option<String>,
+    pub axis_type: Option<String>,
+    pub driver_id: Option<String>,
+    pub letter: Option<String>,
+    pub input_axis_id: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HeadInfo {
+    pub id: Option<String>,
+    pub name: Option<String>,
+    pub class_name: Option<String>,
+    pub nozzles: Vec<NozzleInfo>,
+    pub cameras: Vec<CameraInfo>,
+    pub actuators: Vec<ActuatorInfo>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NozzleInfo {
+    pub id: Option<String>,
+    pub name: Option<String>,
+    pub class_name: Option<String>,
+    pub loaded_tip: Option<String>,
+    pub changer_enabled: bool,
+    pub compatible_tips: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CameraInfo {
+    pub id: Option<String>,
+    pub name: Option<String>,
+    pub class_name: Option<String>,
+    pub looking: Option<String>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActuatorInfo {
+    pub id: Option<String>,
+    pub name: Option<String>,
+    pub class_name: Option<String>,
+}
+
 impl MachineConfiguration {
+    pub fn parts(&self) -> &HashMap<String, Part> {
+        &self.parts
+    }
+
+    /// Compatible nozzle tip IDs by package ID, kept for existing callers.
+    pub fn packages(&self) -> &HashMap<String, HashSet<String>> {
+        &self.package_tips
+    }
+
+    pub fn package(&self, id: &str) -> Option<&Package> {
+        self.packages.get(id)
+    }
+
+    pub fn packages_catalog(&self) -> &HashMap<String, Package> {
+        &self.packages
+    }
+
+    pub fn nozzles(&self) -> &[Nozzle] {
+        &self.nozzles
+    }
+
+    pub fn structure(&self) -> &MachineStructure {
+        &self.structure
+    }
+
+    pub fn part(&self, id: &str) -> Option<&Part> {
+        self.parts.get(id)
+    }
+
+    pub fn package_tips(&self, id: &str) -> Option<&HashSet<String>> {
+        self.package_tips.get(id)
+    }
+
+    pub fn nozzle(&self, id: &str) -> Option<&Nozzle> {
+        self.nozzles.iter().find(|nozzle| nozzle.id == id)
+    }
+
+    /// Enabled feeder IDs grouped by part ID.
+    pub fn feeder_ids(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.feeders.iter().flat_map(|(part_id, feeders)| {
+            feeders
+                .iter()
+                .map(move |feeder| (part_id.as_str(), feeder.id.as_str()))
+        })
+    }
+
     /// Read the parts, packages and default head of a saved machine configuration.
     pub fn load(directory: impl AsRef<Path>) -> Result<Self> {
         let directory = directory.as_ref();
         let parts = xml::read(&directory.join("parts.xml"), "openpnp-parts", |root| {
             let mut parts = HashMap::new();
             for entry in root.children().filter(|node| node.has_tag_name("part")) {
-                let id = xml::required(entry, "id")?;
-                let package_id = entry.attribute("package-id").unwrap_or_default().to_owned();
-                let height = xml::number_attr(entry, "height", 0.0)?;
-                let units = entry.attribute("height-units").unwrap_or("Millimeters");
-                let height = height * xml::mm_per_unit(units)?;
-                ensure!(height.is_finite(), "non-finite height for {id}");
-                let part = Part {
-                    package_id,
-                    height_mm: (height > 0.0).then_some(height),
-                };
+                let part = Part::parse(entry)?;
+                let id = part.id.clone();
                 ensure!(
-                    parts.insert(id.to_owned(), part).is_none(),
+                    parts.insert(id.clone(), part).is_none(),
                     "duplicate part ID {id:?}"
                 );
             }
             Ok(parts)
         })?;
-        let packages = xml::read(
+        let (packages, package_tips) = xml::read(
             &directory.join("packages.xml"),
             "openpnp-packages",
             |root| {
                 let mut packages = HashMap::new();
+                let mut package_tips = HashMap::new();
                 for entry in root.children().filter(|node| node.has_tag_name("package")) {
-                    let id = xml::required(entry, "id")?;
-                    let tips = compatible_tips(entry)?;
+                    let package = Package::parse(entry)?;
+                    let id = package.id.clone();
+                    let tips = package.compatible_nozzle_tip_set();
                     ensure!(
-                        packages
-                            .insert(id.to_owned(), tips.into_iter().collect())
-                            .is_none(),
+                        packages.insert(id.clone(), package).is_none(),
                         "duplicate package ID {id:?}"
                     );
+                    package_tips.insert(id, tips);
                 }
-                Ok(packages)
+                Ok((packages, package_tips))
             },
         )?;
 
@@ -142,8 +250,10 @@ impl MachineConfiguration {
             Ok(Self {
                 parts,
                 packages,
+                package_tips,
                 feeders: feeders(machine)?,
                 nozzles: default_head_nozzles(machine)?,
+                structure: parse_machine_structure(machine),
             })
         })
     }
@@ -242,4 +352,121 @@ fn compatible_tips(element: Element<'_, '_>) -> Result<Vec<String>> {
                 .context("empty compatible nozzle tip ID")
         })
         .collect()
+}
+
+fn parse_machine_structure(machine: Element<'_, '_>) -> MachineStructure {
+    MachineStructure {
+        class_name: optional_attr(machine, "class"),
+        drivers: group_items(machine, "drivers", "driver")
+            .into_iter()
+            .map(|driver| DriverInfo {
+                id: optional_attr(driver, "id"),
+                name: optional_attr(driver, "name"),
+                class_name: optional_attr(driver, "class"),
+                communications: optional_attr(driver, "communications"),
+            })
+            .collect(),
+        axes: group_items(machine, "axes", "axis")
+            .into_iter()
+            .map(|axis| AxisInfo {
+                id: optional_attr(axis, "id"),
+                name: optional_attr(axis, "name"),
+                class_name: optional_attr(axis, "class"),
+                axis_type: optional_attr(axis, "type"),
+                driver_id: optional_attr(axis, "driver-id"),
+                letter: optional_attr(axis, "letter"),
+                input_axis_id: optional_attr(axis, "input-axis-id"),
+            })
+            .collect(),
+        heads: group_items(machine, "heads", "head")
+            .into_iter()
+            .map(|head| HeadInfo {
+                id: optional_attr(head, "id"),
+                name: optional_attr(head, "name"),
+                class_name: optional_attr(head, "class"),
+                nozzles: group_items(head, "nozzles", "nozzle")
+                    .into_iter()
+                    .map(|nozzle| NozzleInfo {
+                        id: optional_attr(nozzle, "id"),
+                        name: optional_attr(nozzle, "name"),
+                        class_name: optional_attr(nozzle, "class"),
+                        loaded_tip: optional_attr(nozzle, "current-nozzle-tip-id"),
+                        changer_enabled: xml::bool_attr(nozzle, "changer-enabled", false)
+                            .unwrap_or(false),
+                        compatible_tips: text_list(nozzle, "compatible-nozzle-tip-ids"),
+                    })
+                    .collect(),
+                cameras: parse_cameras(head),
+                actuators: parse_actuators(head),
+            })
+            .collect(),
+        cameras: parse_cameras(machine),
+        actuators: parse_actuators(machine),
+    }
+}
+
+fn parse_cameras(parent: Element<'_, '_>) -> Vec<CameraInfo> {
+    group_items(parent, "cameras", "camera")
+        .into_iter()
+        .map(|camera| CameraInfo {
+            id: optional_attr(camera, "id"),
+            name: optional_attr(camera, "name"),
+            class_name: optional_attr(camera, "class"),
+            looking: optional_attr(camera, "looking"),
+            width: camera
+                .attribute("width")
+                .and_then(|value| value.trim().parse::<u32>().ok()),
+            height: camera
+                .attribute("height")
+                .and_then(|value| value.trim().parse::<u32>().ok()),
+        })
+        .collect()
+}
+
+fn parse_actuators(parent: Element<'_, '_>) -> Vec<ActuatorInfo> {
+    group_items(parent, "actuators", "actuator")
+        .into_iter()
+        .map(|actuator| ActuatorInfo {
+            id: optional_attr(actuator, "id"),
+            name: optional_attr(actuator, "name"),
+            class_name: optional_attr(actuator, "class"),
+        })
+        .collect()
+}
+
+fn group_items<'a, 'input>(
+    parent: Element<'a, 'input>,
+    wrapper: &str,
+    item: &str,
+) -> Vec<Element<'a, 'input>> {
+    let mut items = Vec::new();
+    for group in parent.children().filter(|node| node.has_tag_name(wrapper)) {
+        items.extend(
+            group
+                .children()
+                .filter(|node| node.is_element() && node.has_tag_name(item)),
+        );
+    }
+    items.extend(
+        parent
+            .children()
+            .filter(|node| node.is_element() && node.has_tag_name(item)),
+    );
+    items
+}
+
+fn text_list(parent: Element<'_, '_>, wrapper: &str) -> Vec<String> {
+    xml::elements(parent, wrapper)
+        .filter_map(|item| item.text())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+fn optional_attr(node: Element<'_, '_>, name: &str) -> Option<String> {
+    node.attribute(name)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
 }

@@ -149,8 +149,7 @@ impl<'a> SimulationState<'a> {
         let package_id = &part.package_id;
         let package_tips = self
             .config
-            .packages
-            .get(package_id)
+            .package_tips(package_id)
             .with_context(|| format!("unknown package {package_id:?} for {part_id:?}"))?;
         let (feeder_id, slot) = self.feed(part_id)?;
 

@@ -7,6 +7,9 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::Serialize;
 
 use crate::geometry::{Frame, Pose, Side};
+use crate::model::{
+    Board, HolderKind as ModelHolderKind, HolderLocation, LengthUnit, Location, Panel, Placement,
+};
 use crate::xml::{self, Element};
 
 mod files;
@@ -157,11 +160,13 @@ fn build_plan_tracking(
         builder.walk_legacy_array(array, &job.children, path)?;
     } else {
         builder.walk(&job.children, &Scope::ROOT, path)?;
-        if let Some((placements, pseudo)) = job.root_placements {
+        if let Some(panel) = job.root_panel {
             builder
                 .targets
-                .add(&Scope::ROOT, &placements, HolderKind::Panel)?;
-            builder.targets.add_pseudo(&Scope::ROOT, &pseudo);
+                .add(&Scope::ROOT, &panel.placements, HolderKind::Panel)?;
+            builder
+                .targets
+                .add_pseudo(&Scope::ROOT, &panel.pseudo_placement_ids);
         }
     }
     Ok(builder.targets.plan)
@@ -170,7 +175,7 @@ fn build_plan_tracking(
 struct JobDefinition {
     children: Vec<Instance>,
     legacy_array: Option<LegacyArray>,
-    root_placements: Option<(Placements, Vec<String>)>,
+    root_panel: Option<Panel>,
     enabled: HashMap<String, bool>,
     placed: HashMap<String, bool>,
 }
@@ -186,13 +191,21 @@ impl JobDefinition {
         let first = xml::elements(root, "board-locations").next();
         let bottom = first.map(xml::side).transpose()? == Some(Side::Bottom);
         let mut placed = xml::bool_map(root, "placed-status-map")?;
-        let root_panel = xml::child(root, "root-panel");
-        let children = if let Some(panel) = root_panel {
+        let root_panel_element = xml::child(root, "root-panel");
+        let mut root_panel = None;
+        let children = if let Some(element) = root_panel_element {
             ensure!(
                 first.is_none() && legacy_array.is_none(),
                 "job contains both root-panel and legacy board-locations or panels"
             );
-            parse_children(panel)?
+            let panel = parse_panel_model(element)?;
+            let children = panel
+                .children
+                .iter()
+                .map(Instance::from_holder)
+                .collect::<Result<Vec<_>>>()?;
+            root_panel = Some(panel);
+            children
         } else {
             xml::elements(root, "board-locations")
                 .enumerate()
@@ -218,26 +231,64 @@ impl JobDefinition {
         Ok(Self {
             children,
             legacy_array,
-            root_placements: root_panel.map(parse_panel_placements).transpose()?,
+            root_panel,
             enabled: xml::bool_map(root, "enabled-state-map")?,
             placed,
         })
     }
 }
 
-fn parse_panel_placements(root: Element<'_, '_>) -> Result<(Placements, Vec<String>)> {
-    let mut ids = HashSet::new();
-    let pseudo = xml::elements(root, "pseudo-placement-ids")
-        .map(|entry| {
-            let id = entry.text().context("missing pseudo-placement ID")?;
-            ensure!(
-                id.contains(ID_SEPARATOR) && ids.insert(id),
-                "invalid or duplicate pseudo-placement ID {id:?}"
-            );
-            Ok(id.to_owned())
-        })
-        .collect::<Result<_>>()?;
-    Ok((Placements::parse_panel(root)?, pseudo))
+fn parse_board_model(root: Element<'_, '_>) -> Result<Board> {
+    let board = Board::parse_root(root)?;
+    validate_placement_ids(&board.placements)?;
+    Ok(board)
+}
+
+fn parse_panel_model(root: Element<'_, '_>) -> Result<Panel> {
+    let panel = Panel::parse_root(root)?;
+    validate_placement_ids(&panel.placements)?;
+    for id in &panel.pseudo_placement_ids {
+        ensure!(
+            id.contains(ID_SEPARATOR),
+            "invalid or duplicate pseudo-placement ID {id:?}"
+        );
+    }
+    Ok(panel)
+}
+
+fn validate_placement_ids(placements: &[Placement]) -> Result<()> {
+    for placement in placements {
+        ensure!(
+            !placement.id.contains(ID_SEPARATOR),
+            "ambiguous placement ID {:?} on {:?}",
+            placement.id,
+            placement.side
+        );
+    }
+    Ok(())
+}
+
+fn dimensions_mm(dimensions: Location, kind: &str) -> Result<(f64, f64)> {
+    let pose = dimensions
+        .to_pose()
+        .with_context(|| format!("converting {kind} dimensions to millimeters"))?;
+    ensure!(
+        pose.x_mm.is_finite() && pose.y_mm.is_finite(),
+        "non-finite {kind} dimensions"
+    );
+    Ok((pose.x_mm, pose.y_mm))
+}
+
+fn length_mm(length: Option<crate::model::Length>, kind: &str) -> Result<f64> {
+    let Some(length) = length else {
+        return Ok(0.0);
+    };
+    let value = length
+        .convert_to_units(LengthUnit::Millimeters)
+        .with_context(|| format!("converting legacy panel {kind} to millimeters"))?
+        .value();
+    ensure!(value.is_finite(), "non-finite legacy panel {kind}");
+    Ok(value)
 }
 
 struct LegacyArray {
@@ -245,31 +296,27 @@ struct LegacyArray {
     columns: usize,
     x_gap_mm: f64,
     y_gap_mm: f64,
-    placements: Placements,
+    panel: Panel,
 }
 
 impl LegacyArray {
-    fn parse(panel: Element<'_, '_>) -> Result<Self> {
+    fn parse(element: Element<'_, '_>) -> Result<Self> {
         ensure!(
-            panel.has_tag_name("panel"),
+            element.has_tag_name("panel"),
             "expected <panel> in legacy <panels>"
         );
-        let dimension = |name| -> Result<usize> {
-            let count = xml::child(panel, name)
-                .and_then(|node| node.text())
-                .unwrap_or("1")
-                .trim()
-                .parse::<usize>()
-                .with_context(|| format!("invalid legacy panel {name}"))?;
+        let panel = parse_panel_model(element)?;
+        let dimension = |value: Option<u32>, name: &str| -> Result<usize> {
+            let count = value.unwrap_or(1);
             ensure!(count > 0, "legacy panel {name} must be positive");
-            Ok(count)
+            Ok(count as usize)
         };
         Ok(Self {
-            rows: dimension("rows")?,
-            columns: dimension("columns")?,
-            x_gap_mm: xml::length_mm(panel, "x-gap")?,
-            y_gap_mm: xml::length_mm(panel, "y-gap")?,
-            placements: Placements::parse_panel(panel)?,
+            rows: dimension(panel.legacy_rows, "rows")?,
+            columns: dimension(panel.legacy_columns, "columns")?,
+            x_gap_mm: length_mm(panel.x_gap, "x-gap")?,
+            y_gap_mm: length_mm(panel.y_gap, "y-gap")?,
+            panel,
         })
     }
 
@@ -299,6 +346,23 @@ struct Instance {
 }
 
 impl Instance {
+    fn from_holder(child: &HolderLocation) -> Result<Self> {
+        Ok(Self {
+            kind: match child.kind {
+                ModelHolderKind::Board => HolderKind::Board,
+                ModelHolderKind::Panel => HolderKind::Panel,
+            },
+            id: child.id.clone(),
+            file: child.file_name.clone().into(),
+            pose: child
+                .location
+                .to_pose()
+                .with_context(|| format!("invalid location for panel child {:?}", child.id))?,
+            side: child.side,
+            enabled: child.locally_enabled,
+        })
+    }
+
     fn parse(element: Element<'_, '_>) -> Result<Self> {
         let kind = match (element.tag_name().name(), element.attribute("class")) {
             ("board-location", _) | ("object", Some("org.openpnp.model.BoardLocation")) => {
@@ -328,91 +392,6 @@ impl Instance {
             enabled,
         })
     }
-}
-
-fn parse_children(parent: Element<'_, '_>) -> Result<Vec<Instance>> {
-    let children = xml::elements(parent, "children")
-        .map(Instance::parse)
-        .collect::<Result<Vec<_>>>()?;
-    let mut ids = HashSet::new();
-    for child in &children {
-        ensure!(
-            !child.id.is_empty() && !child.id.contains(ID_SEPARATOR) && ids.insert(&child.id),
-            "missing or ambiguous child location ID {:?}",
-            child.id
-        );
-    }
-    Ok(children)
-}
-
-struct Placements {
-    width_mm: f64,
-    height_mm: f64,
-    entries: Vec<Placement>,
-}
-
-impl Placements {
-    fn parse_board(root: Element<'_, '_>) -> Result<Self> {
-        Self::parse(root, &["placements"])
-    }
-
-    fn parse_panel(root: Element<'_, '_>) -> Result<Self> {
-        Self::parse(root, &["placements", "fiducials"])
-    }
-
-    fn parse(root: Element<'_, '_>, lists: &[&str]) -> Result<Self> {
-        let mut entries = Vec::new();
-        let mut ids = HashSet::new();
-        for element in lists.iter().flat_map(|list| xml::elements(root, list)) {
-            ensure!(element.has_tag_name("placement"), "expected <placement>");
-            let id = xml::required(element, "id")?;
-            let side = xml::side(element)?;
-            ensure!(
-                !id.contains(ID_SEPARATOR) && ids.insert((id, side)),
-                "ambiguous placement ID {id:?} on {side:?}"
-            );
-            let enabled = xml::bool_attr(element, "enabled", true)?;
-            let (fiducial, enabled) = match element.attribute("type") {
-                Some("Fiducial") => (true, enabled),
-                Some("Placement" | "Place") | None => (false, enabled),
-                Some("Ignore") => (false, false),
-                Some(kind) => bail!("unsupported placement type {kind:?} for {id}"),
-            };
-            let rank = element
-                .attribute("rank")
-                .unwrap_or("0")
-                .parse::<i32>()
-                .with_context(|| format!("invalid rank for {id}"))?;
-            entries.push(Placement {
-                id: id.into(),
-                part_id: element
-                    .attribute("part-id")
-                    .filter(|id| !id.is_empty())
-                    .map(str::to_owned),
-                pose: xml::location(element, "location")?,
-                side,
-                enabled,
-                fiducial,
-                rank,
-            });
-        }
-        let dimensions = xml::location(root, "dimensions")?;
-        Ok(Self {
-            width_mm: dimensions.x_mm,
-            height_mm: dimensions.y_mm,
-            entries,
-        })
-    }
-}
-
-struct Placement {
-    id: String,
-    part_id: Option<String>,
-    pose: Pose,
-    side: Side,
-    enabled: bool,
-    fiducial: bool,
-    rank: i32,
 }
 
 struct Scope {
@@ -448,7 +427,7 @@ impl Scope {
 struct PlanBuilder<'a> {
     job_directory: &'a Path,
     dependencies: Option<&'a mut HashMap<PathBuf, String>>,
-    boards: HashMap<PathBuf, Placements>,
+    boards: HashMap<PathBuf, Board>,
     panels_in_progress: HashSet<PathBuf>,
     targets: Targets,
 }
@@ -484,22 +463,21 @@ impl PlanBuilder<'_> {
                 .with_context(|| format!("resolving {id} from {}", source.display()))?;
             match instance.kind {
                 HolderKind::Board => {
-                    let placements = match self.boards.entry(path) {
+                    let board = match self.boards.entry(path) {
                         std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
                         std::collections::hash_map::Entry::Vacant(entry) => {
                             let board = Self::read_dependency(
                                 self.dependencies.as_deref_mut(),
                                 entry.key(),
                                 "openpnp-board",
-                                Placements::parse_board,
+                                parse_board_model,
                             )?;
                             entry.insert(board)
                         }
                     };
-                    let scope = parent.child(instance, id, placements.width_mm, enabled);
+                    let (width, height) = dimensions_mm(board.dimensions, "board")?;
+                    let scope = parent.child(instance, id, width, enabled);
                     self.targets.plan.board_count += 1;
-                    let width = placements.width_mm;
-                    let height = placements.height_mm;
                     self.targets.plan.boards.push(BoardInstance {
                         id: scope.id.clone(),
                         side: scope.frame.side,
@@ -507,7 +485,8 @@ impl PlanBuilder<'_> {
                         corners_mm: [[0.0, 0.0], [width, 0.0], [width, height], [0.0, height]]
                             .map(|[x, y]| scope.frame.point(x, y)),
                     });
-                    self.targets.add(&scope, placements, HolderKind::Board)?;
+                    self.targets
+                        .add(&scope, &board.placements, HolderKind::Board)?;
                 }
                 HolderKind::Panel => {
                     let canonical = path
@@ -522,17 +501,24 @@ impl PlanBuilder<'_> {
                         self.panels_in_progress.len() <= 128,
                         "panel nesting exceeds 128 levels at {id}"
                     );
-                    let ((placements, pseudo), children) = Self::read_dependency(
+                    let panel = Self::read_dependency(
                         self.dependencies.as_deref_mut(),
                         &path,
                         "openpnp-panel",
-                        |root| Ok((parse_panel_placements(root)?, parse_children(root)?)),
+                        parse_panel_model,
                     )?;
-                    let scope = parent.child(instance, id, placements.width_mm, enabled);
+                    let (width, _height) = dimensions_mm(panel.dimensions, "panel")?;
+                    let scope = parent.child(instance, id, width, enabled);
                     self.targets.plan.panel_count += 1;
-                    self.targets.add(&scope, &placements, HolderKind::Panel)?;
+                    self.targets
+                        .add(&scope, &panel.placements, HolderKind::Panel)?;
+                    let children = panel
+                        .children
+                        .iter()
+                        .map(Instance::from_holder)
+                        .collect::<Result<Vec<_>>>()?;
                     self.walk(&children, &scope, &path)?;
-                    self.targets.add_pseudo(&scope, &pseudo);
+                    self.targets.add_pseudo(&scope, &panel.pseudo_placement_ids);
                     self.panels_in_progress.remove(&canonical);
                 }
             }
@@ -556,10 +542,11 @@ impl PlanBuilder<'_> {
             self.dependencies.as_deref_mut(),
             &path,
             "openpnp-board",
-            Placements::parse_board,
+            parse_board_model,
         )?;
-        let step_x = definition.width_mm + array.x_gap_mm;
-        let step_y = definition.height_mm + array.y_gap_mm;
+        let (board_width, board_height) = dimensions_mm(definition.dimensions, "board")?;
+        let step_x = board_width + array.x_gap_mm;
+        let step_y = board_height + array.y_gap_mm;
         let panel_width = step_x * array.columns as f64 - array.x_gap_mm;
         ensure!(
             [step_x, step_y, panel_width].iter().all(|n| n.is_finite()),
@@ -568,8 +555,15 @@ impl PlanBuilder<'_> {
 
         self.boards.insert(path, definition);
         if root.side == Side::Bottom {
-            for mark in &mut array.placements.entries {
-                mark.pose.x_mm = panel_width - mark.pose.x_mm;
+            for mark in &mut array.panel.placements {
+                let pose = mark.location.to_pose().with_context(|| {
+                    format!("invalid location for legacy panel placement {:?}", mark.id)
+                })?;
+                mark.location = Pose {
+                    x_mm: panel_width - pose.x_mm,
+                    ..pose
+                }
+                .into();
                 mark.side = Side::Bottom;
             }
         }
@@ -578,7 +572,7 @@ impl PlanBuilder<'_> {
         let scope = Scope::ROOT.child(root, id, panel_width, enabled);
         self.targets.plan.panel_count += 1;
         self.targets
-            .add(&scope, &array.placements, HolderKind::Panel)?;
+            .add(&scope, &array.panel.placements, HolderKind::Panel)?;
 
         let mut children = Vec::with_capacity(boards.len());
         for (index, board) in boards.iter().enumerate() {
@@ -643,21 +637,25 @@ impl Targets {
         self.enabled.get(id).copied().unwrap_or(default)
     }
 
-    fn add(&mut self, scope: &Scope, placements: &Placements, kind: HolderKind) -> Result<()> {
-        for entry in &placements.entries {
+    fn add(&mut self, scope: &Scope, placements: &[Placement], kind: HolderKind) -> Result<()> {
+        for entry in placements {
             if entry.side != scope.frame.side {
                 continue;
             }
             let id = scope.id_for(&entry.id);
             let enabled = scope.enabled && self.enabled(&id, entry.enabled);
-            let pose = scope.frame.placement(entry.pose);
+            let local = entry
+                .location
+                .to_pose()
+                .with_context(|| format!("invalid location for placement {:?}", entry.id))?;
+            let pose = scope.frame.placement(local);
             ensure!(
                 [pose.x_mm, pose.y_mm, pose.z_mm, pose.rotation_deg]
                     .iter()
                     .all(|value| value.is_finite()),
                 "non-finite machine coordinates for {id}"
             );
-            if entry.fiducial {
+            if entry.is_fiducial() {
                 let target = FiducialTarget {
                     holder_id: scope.id.clone(),
                     fiducial_id: entry.id.clone(),

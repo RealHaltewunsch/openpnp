@@ -29,7 +29,13 @@ pub(super) fn attach(
     let mut packages = HashSet::new();
     for op in &plan.operations {
         if let Operation::Pick { part_id, .. } = op {
-            packages.insert(config.parts[*part_id].package_id.as_str());
+            packages.insert(
+                config
+                    .part(part_id)
+                    .with_context(|| format!("missing part {part_id}"))?
+                    .package_id
+                    .as_str(),
+            );
         }
     }
     xml::read(

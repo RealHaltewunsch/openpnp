@@ -2,65 +2,63 @@
 
 ## Rust-Port
 
-Ziel ist ein vollständiger Windows-x64-Port in Rust mit MSI-Auslieferung und
-**0 Java-Dateien im Branch**. Bestehende Maschinenkonfigurationen, Jobs und
-Benutzerdaten müssen weiter funktionieren. Der Ausgangscommit hatte 795
-Java-Dateien. Der aktuelle Stand hat 791 nach vier Löschungen ungenutzter
-Klassen. Die ältere Funktionsschätzung unten misst diesen Abbau nicht.
+Ziel ist ein vollständiger Windows-x64-Port von OpenPnP in Rust mit
+MSI-Auslieferung und **0 Java-Dateien im Branch**. Bestehende
+Maschinenkonfigurationen, Jobs, Bauteil- und Paketdaten müssen weiter
+funktionieren. Der Ausgangscommit hatte 795 Java-Dateien. Der aktuelle Stand
+hat 791 nach vier Löschungen ungenutzter Klassen.
+
+**Fokus:** Es geht um den allgemeinen OpenPnP-Port, nicht um Blade10, eine
+einzelne Leiterplatte oder eine bestimmte Maschine. Zuerst wird die Struktur
+des Programms portiert. Danach folgen die einzelnen Funktionen. Eine konkrete
+Maschine dient nur als Kompatibilitätstest, nicht als Entwurfsziel.
 
 ### Nächste Schritte in dieser Reihenfolge
 
-1. **Windows-Start und -Auslieferung auf Rust umstellen.**
-   - `openpnp.bat` startet die Rust-Anwendung (Release/Debug-Build oder
-     MSI-Installation via `HKCU\Software\OpenPnP\Rust\Installer`). Erledigt.
-   - `scripts/build-windows.ps1` ist ein Kompatibilitäts-Shim, der
-     `packaging/windows/build.ps1` (Rust-MSI via WiX 3) aufruft; CI und
-     Release verwenden nur den neuen Weg. Erledigt.
-   - Doku-Bereinigung: `docs/DINOv3-and-Packaging.md` §4.4 markiert die alten
-     jpackage-Skripte als Legacy-Shims. Erledigt.
-   - Löschprüfung alte Paketierung: `scripts/stage-windows-vision-service.ps1`
-     und `scripts/test-windows-vision-service.ps1` liefern weiterhin die
-     eingebettete CPython-Runtime, Wheel-Abhängigkeiten und Modelle für den
-     alten Installer (`staging/app/vision-service`), werden aber von CI und
-     Skripten nicht mehr aufgerufen. Der Rust-MSI bindet derzeit **keine**
-     Vision-Runtime ein; der Dienst läuft nur aus dem Checkout via
-     `vision-service/start-windows.ps1` mit System-Python. Die Löschung der
-     alten Staging-Skripte bleibt daher offen, bis die Rust-Paketierung eine
-     gleichwertige Vision-Bereitstellung nachweist.
-   - Offen: MSVC-Abnahme unter Windows (Installation, Startmenü, CLI, Upgrade
-     von einem früher ausgelieferten Paket, Deinstallation; Maschinenkonfiguration
-     und Jobs behalten dieselben Hashes). Der GNU-Lebenszyklus ist geprüft
-     (`openpnp-rust-check-1214-01`, 2.6.10 → 2.6.11 bestanden). Der Wechsel vom
-     alten Windows-Paket ist offen. Der Windows-PC (`windows-pc`) hat WiX 3 unter
-     `%USERPROFILE%\wix`, ein GNU-Devkit und die Rust-1.85-MSVC-Toolchain in
-     `%USERPROFILE%\.rustup`, aber keinen MSVC-Linker (keine VS-Build-Tools).
-2. **Produktiven Blade10-Bestückungsablauf in Rust abnehmen.** Der Vorabcheck
-   für U1 mit unveränderter Maschinenkonfiguration besteht für `9c7bd63f`
-   mit synthetischen Modellen. DirectShow mit den gespeicherten Kamera-IDs und
-   den Vision-Dienst mit produktiven Modellen prüfen. Die Compact-Abfragen `M3427 T1` und `M3427 T2` am
-   Controller bestätigen. Danach bei freigegebenem Testaufbau den Ablauf
-   vom Homing bis zur bestätigten Ablage samt Fehlerabbruch prüfen.
-   `ReferencePnpJobProcessor.java` und die verwendeten Java-Feeder dürfen
-   erst entfallen, wenn auch ihre übrigen unterstützten Abläufe ersetzt
-   und ihre Aufrufer umgestellt sind. Die Abnahme eines Jobs allein reicht
-   dafür nicht.
-3. **Java nach Funktionsbereichen abbauen.** Für Controller, Feeder,
-   Kamera/Vision, Maschineneinrichtung und Desktop jeweils die konkreten
-   Java-Dateien mit Rust-Ersatz, verbleibenden Aufrufern und Prüfnachweis
-   hier festhalten (**Inventar vom 20. Dezember 2026 unten erstellt**; noch
-   keine Java-Datei entfernt). Erste Kandidaten sind `GcodeDriver.java`,
-   `GcodeAsyncDriver.java`, `ReferenceSlotAutoFeeder.java`,
-   `SlotSchultzFeeder.java`, `OpenPnpCaptureCamera.java`,
-   `ReferenceBottomVision.java` und `VisionServiceController.java`.
-   Beim Entfernen die Java-Aufrufer, Registrierung und ersetzte Tests mit
-   umstellen. Legacy-Klassennamen in gespeicherten XML-Dateien müssen
-   weiterhin von Rust gelesen werden können.
-4. **Java vollständig herauslösen und den Endstand prüfen.** Java-Einstiege
-   wie `Main.java` und `MainFrame.java` sowie Maven und die alte
-   Installer-Kette entfernen, sobald ihre restlichen Aufgaben abgedeckt
-   sind. Abnahme erst bei leerer Ausgabe von `git ls-files '*.java'` und
-   nachgewiesen JVM-freiem Windows-Build, Tests, Installation, Start und
-   produktivem Bestückungsablauf.
+1. **Programmstruktur und Architektur nach Rust portieren.**
+   - Die zentrale Anwendungsstruktur aus Java (`Main`, `Configuration`,
+     `model`, `spi`, `machine`, `vision`, `gui`) in klare Rust-Module
+     übertragen.
+   - Verantwortlichkeiten trennen: Start und Konfiguration, Core-Modell,
+     Maschinen- und Hardware-Schnittstellen (SPI), Vision, Jobausführung,
+     Desktop-Oberfläche und CLI.
+   - Bestehende Rust-Module (`src/machine.rs`, `src/job.rs`, `src/feeder.rs`,
+     `src/camera*.rs`, `src/controller.rs`, `src/motion.rs`, `src/runtime/`,
+     `src/desktop/`) in diese Struktur einordnen und gemeinsame Typen statt
+     verstreuter Sonderlösungen nutzen.
+   - Offene Strukturentscheidungen dokumentieren, bevor Feature-Code
+     verschoben wird.
+2. **Core-Modell und Konfiguration portieren.**
+   - `Configuration` als zentrale geladene OpenPnP-Konfiguration aufbauen:
+     `machine.xml`, `parts.xml`, `packages.xml`, `boards.xml`, `panels.xml`,
+     `vision-settings.xml` und Jobdateien.
+   - Zentrale Modeltypen aus `org.openpnp.model` schrittweise portieren:
+     Einheiten und Längen, `Part`, `Package`, `Board`, `Panel`, `Placement`,
+     `Job`, `Fiducial`, `VisionSettings` und zugehörige XML-Kompatibilität.
+   - Bestehende XML-Klassennamen und gespeicherte Konfigurationen lesbar
+     halten. Laden, Validieren und verlustfreies Speichern mit Tests abdecken.
+3. **Desktop-Shell und MainFrame-Struktur portieren.**
+   - Die Rust-Desktop-Anwendung an die Panel- und Menüstruktur von
+     `MainFrame` annähern: Job, Panels, Boards, Parts, Packages, Vision,
+     Feeders, Machine Setup, Issues and Solutions und Log.
+   - Vorhandene Rust-Funktionen in diese Shell einhängen und fehlende
+     Panels als klaren Portierungsstand kennzeichnen.
+   - Menüs, Konfigurationswechsel, Dialoge und gemeinsame Zustandsverwaltung
+     von der einzelnen Jobansicht trennen.
+4. **Allgemeine OpenPnP-Funktionen bereichsweise portieren und Java abbauen.**
+   - Reihenfolge: Controller und Treiber, Achsen und Bewegung, Feeder und
+     Zuführung, Kameras und Vision, Düsen und Düsenwechsel, Kalibrierung und
+     Einrichtung, Jobprozessor und Platzierung.
+   - Pro Bereich die Java-Klassen, Rust-Ersatz, verbleibende Aufrufer und
+     Tests festhalten. Java erst entfernen, wenn Aufrufer, Registrierung und
+     ersetzte Tests umgestellt sind.
+   - Gespeicherte XML-Klassennamen bleiben in Rust lesbar.
+5. **JVM-freien Endstand prüfen.**
+   - Java-Einstiege (`Main.java`, `MainFrame.java`), Maven und die alte
+     Installer-Kette entfernen, sobald die restlichen Aufgaben abgedeckt sind.
+   - Abnahme erst bei leerer Ausgabe von `git ls-files '*.java'` und
+     nachgewiesenem JVM-freiem Windows-Build, Tests, Installation, Start und
+     allgemeinem Bestückungsablauf.
 
 **Nach jedem zusammenhängenden Arbeitspaket diese Liste aktualisieren.**
 Pro Paket die tatsächlich entfernten Java-Dateien, die verbleibende Anzahl
@@ -69,18 +67,33 @@ Schritt festhalten. Rust-Code ohne Java-Löschung als Portierung oder
 Vorbereitung verbuchen, nicht als Java-Abbau. Tests bei Bedarf gebündelt
 unter Windows ausführen. macOS und Linux liegen außerhalb dieses Port-Auftrags.
 
+### Allgemeine Kompatibilitäts- und Abnahmearbeiten
+
+- Bestehende Maschinenkonfigurationen, Jobs, Board-, Panel-, Parts- und
+  Packages-Dateien mit Rust lesen und ohne Verlust bearbeiten können.
+- Controller-Typen und Treiber allgemein abdecken, nicht nur einen
+  konfigurierten G-Code-Treiber.
+- DirectShow-, Licht- und Kameraabnahme sowie Vision-Dienst mit produktiven
+  Modellen an einer autorisierten Maschine prüfen.
+- Windows-Desktop-Abläufe prüfen: Konfigurationswechsel, COM-Port-Wahl,
+  Journal-Wiederherstellung, Fortschrittsanzeige, Kameraauswahl und
+  Vorabprüfung.
+- Windows-x64-MSI mit MSVC abnehmen und JVM-freie Installation, Upgrade,
+  Start und Deinstallation belegen. Der Windows-PC hat derzeit keinen
+  MSVC-Linker; der GNU-Lebenszyklus ist geprüft.
+
 ### Java-Abbau nach Funktionsbereichen (Stand 20. Dezember 2026)
 
 `git ls-files '*.java' | wc -l` ergibt **791** Java-Dateien (722 unter
 `src/main/java`, 62 unter `src/test/java`, 6 Skript-Beispiele unter
 `src/test/resources/config/ScriptingTest`, 1
-`vision-service/scripts/nozzle/NozzleReplay.java`). In diesem Paket wurde
-keine Java-Datei entfernt. Eine statische Namenssuche fand 76 Klassen ohne
-direkte Erwähnung außerhalb der eigenen Datei; das sind überwiegend
-JUnit-Testklassen und GUI-, Util- oder Pipeline-Klassen, die auch per
-Reflection, Bean-Konvention oder XML geladen werden können. Keine davon ist
-heute nachweislich sicher entfernbar. Alle sieben Erstkandidaten haben aktive
-Java-Aufrufer.
+`vision-service/scripts/nozzle/NozzleReplay.java`). Bisher wurde keine
+Java-Datei in diesem Portierungsschritt entfernt. Eine statische Namenssuche
+fand 76 Klassen ohne direkte Erwähnung außerhalb der eigenen Datei; das sind
+überwiegend JUnit-Testklassen und GUI-, Util- oder Pipeline-Klassen, die auch
+per Reflection, Bean-Konvention oder XML geladen werden können. Keine davon
+ist heute nachweislich sicher entfernbar. Alle sieben Erstkandidaten haben
+aktive Java-Aufrufer.
 
 Legacy-Klassennamen in gespeicherten XML-Dateien bleiben lesbar:
 `GcodeDriver`/`GcodeAsyncDriver` in `src/controller.rs:378`, `src/gcode.rs:55`,
@@ -244,11 +257,8 @@ Fully-Qualified-Namen ebenfalls nach (`tests/live_job.rs:73,623,711,1334`,
   DirectShow-Pfaden zu; die eingebettete Python-Laufzeit startete einen
   JVM-freien Dienst mit synthetischen Modellen für beide Köpfe. Für
   `9c7bd63f` bestanden lokale Tests, Clippy und fmt sowie 167 Windows-Tests
-  unter x64 GNU; der Blade10-Preflight mit unveränderter Produktionskonfiguration
-  (2x `advanced-calibration enabled/overriding/valid="true"`, synthetische
-  Modelle) endete mit Exit 0, ohne Controller-Verbindung und ohne neue Job-,
-  Journal- oder Sperrdatei; Original- und Kopier-Hashes blieben unverändert.
-  Produktive Vision-Modelle und reale Bottom-Vision-Abnahme stehen offen.
+  unter x64 GNU. Produktive Vision-Modelle und reale Bottom-Vision-Abnahme
+  stehen offen.
 - **Blocker:** Java-Kamera- und Vision-Aufrufer sowie Wizards sind noch aktiv.
   Rust ersetzt die Kameraerfassung nur über FFmpeg und hat keinen Ersatz für
   Installation und Start des Python-Vision-Dienstes; `VisionServiceController`
@@ -331,39 +341,89 @@ Fully-Qualified-Namen ebenfalls nach (`tests/live_job.rs:73,623,711,1334`,
   `src/desktop/camera/inference.rs` (eins). Auf Windows: Start über das
   Startmenü nach Installation und Upgrade mit dem GNU-MSI ist bestanden; die
   Abnahme von Journal-Wiederherstellung, Fortschrittsanzeige, COM-Port-Wechsel,
-  Kameraauswahl und Vorabprüfung im Windows-Desktop steht laut To-do offen.
+  Kameraauswahl und Vorabprüfung im Windows-Desktop steht offen.
 - **Blocker:** Der vollständige Bedienablauf mit Einrichtung, Kalibrierung und
   maschineller Fehlerbehebung fehlt; mehrere Java-Panels und Wizards haben
   keinen Rust-Ersatz. Java-Einstiege `Main.java` und `MainFrame.java` können
   erst entfernt werden, wenn diese Abläufe abgedeckt und geprüft sind.
 
-**Nächster offener Schritt zum Java-Abbau:** Zuerst die verbleibenden Funktionen
-der genannten Kandidaten und ihrer Aufrufer ersetzen und unter Windows prüfen;
-erst danach Klassendatei, Registrierung, Wizards und ersetzte Tests gemeinsam
-entfernen. Dieses Arbeitspaket ist reines Inventar und Vorbereitung, kein
-Java-Abbau.
+**Nächster offener Schritt zum Java-Abbau:** Zuerst die allgemeine
+Programmstruktur und danach die verbleibenden Funktionen der Kandidaten und
+ihrer Aufrufer ersetzen; erst danach Klassendatei, Registrierung, Wizards und
+ersetzte Tests gemeinsam entfernen. Dieses Arbeitspaket ist reines Inventar
+und Vorbereitung, kein Java-Abbau.
 
 **Arbeitspaket 20. Dezember 2026:** Java-Dateien entfernt: 0; verbleibend:
-**791** (`git ls-files '*.java'`). Rust-Commit: `920500200` (passive
-Düsenwechsel im Live-Job), 164 Windows-Tests unter x64 GNU und Clippy bestanden;
-inventar siehe oben. Kein Java-Abbau, nur Portierung und Vorbereitung.
-Nächster offener Schritt: MSVC-Linker auf dem Windows-PC bereitstellen oder
-MSVC-MSI im Workflow abnehmen.
+**791** (`git ls-files '*.java'`). Frühere Rust-Commits: `920500200` (passive
+Düsenwechsel im Live-Job), `9c7bd63f` (erweiterte Kamerakalibrierung),
+`5fe582ec` (AGENTS.md und todo.md). 164 bzw. 167 Windows-Tests unter x64 GNU
+und lokale Prüfungen bestanden; Inventar siehe oben. Kein Java-Abbau, nur
+Portierung und Vorbereitung. **Fokuswechsel:** Die frühere Ausrichtung auf
+einen einzelnen Bestückungsjob/Blade10 wurde beendet. Nächster offener Schritt
+ist der allgemeine Struktur-Port des Programms (Configuration, Model/SPI,
+Desktop-Shell) ohne neue Maschinenoptimierung; in diesem Paket wurde kein
+neuer Commit erstellt.
 
-**Arbeitspaket 20. Dezember 2026 (erweiterte Kamerakalibrierung):** Java-Dateien
-entfernt: 0; verbleibend: **791** (`git ls-files '*.java'`). Rust-Commit:
-`9c7bd63f` (erweiterte Linskalibrierung im Live-Kamerapfad mit virtueller
-Kameramatrix, Remap, Maßstab und Kalibrierversatz). Lokal alle Tests, Clippy
-und fmt bestanden; 167 Windows-Tests unter x64 GNU bestanden; Blade10-Preflight
-mit unveränderter Produktionskonfiguration (2x
-`advanced-calibration enabled/overriding/valid="true"`) und synthetischen
-Modellen bestand mit Exit 0 (`Live preflight passed for 1 pending placements.
-Controller was not opened.`), ohne neue Job-, Journal- oder Sperrdatei und mit
-unveränderten Original- und Kopier-Hashes. Kein Java-Abbau, nur Portierung und
-Vorbereitung. Nächster offener Schritt: Desktop-Prüfung „Check job before
-connecting“ mit unveränderter Konfiguration, reale DirectShow-, Licht- und
-Bottom-Vision-Abnahme sowie Compact-Vakuumabfrage am Controller; parallel
-MSVC-Linker bereitstellen oder MSVC-MSI im Workflow abnehmen.
+**Arbeitsstand 20. Dezember 2026 (Struktur-Port, nicht committet):**
+Java-Dateien entfernt: 0; verbleibend: **791** (`git ls-files '*.java'`).
+- `src/configuration.rs` / `src/machine.rs`: zentrale `Configuration` lädt
+  Maschine, Parts, Packages sowie Boards-, Panels- und Vision-Settings-Kataloge
+  und wird in CLI, Desktop, Playback, Runtime und Live-Pfad verwendet. Die
+  Maschinenstruktur (Treiber, Achsen, Heads, Düsen, Kameras, Aktoren) wird
+  gelesen und im Desktop angezeigt.
+- `src/model/`: Grundmodelle portiert (`LengthUnit`, `Length`, `Point`,
+  `Location`, `Area`, `Rectangle`, `Part`, `Package`, `Footprint`, `Pad`)
+  sowie `Board`, `Panel`, `HolderLocation`, `Placement`, `PlacementType` und
+  die `Fiducial`-Schnittstelle mit legacy-kompatiblem XML-Parsing und Tests.
+- `src/spi/`: Kernverträge für Maschine, Head, Kamera, Feeder, Treiber,
+  Achsen, Aktor, Düse, Vision und Jobprozessor als Rust-Traits. In
+  `src/spi/concrete.rs` sind konkrete, konfigurationsgestützte Typen
+  (`ConfigMachine`, `ConfigHead`, `ConfigNozzle`, `ConfigCamera`,
+  `ConfigAxis`, `ConfigDriver`, `ConfigActuator`, `ConfigFeeder`) angebunden;
+  Kennungen und Zustand sind echt, Hardware-Aktionen melden klar, dass keine
+  Hardware-Schnittstelle verbunden ist.
+- `src/desktop/`: MainFrame-Shell mit zehn Bereichen; Job, Boards, Panels,
+  Parts, Packages, Vision, Feeders, Machine Setup, Issues and Solutions und
+  Log zeigen echte geladene Zustände. Fehlende Bearbeitung, Windows- und
+  Dateilogging-Funktionen bleiben klar gekennzeichnet.
+- Prüfung: alle lokalen Tests, Clippy und `cargo fmt --check` bestanden. Die
+  Desktop-Oberfläche wurde nicht visuell geprüft; Windows wurde nicht erneut
+  geprüft. Kein Java-Abbau und kein Commit.
+- Nächster offener Schritt: die neuen `Board`-, `Panel`- und
+  `Placement`-Modelle in Konfiguration, Job- und Desktop-Boards/Panels
+  einbinden, danach Bearbeiten und Speichern der Konfiguration sowie die
+  Feature-Portierung je Java-Bereich fortsetzen.
+
+**Arbeitspaket 20. Dezember 2026 (Modelleinbindung, nicht committet):**
+Java-Dateien entfernt: 0; verbleibend: **791** (`git ls-files '*.java'`).
+- `src/configuration.rs`: `BoardReference` trägt das geladene
+  `Board`-Modell (`board`), `PanelReference` das geladene `Panel`-Modell
+  (`panel`). Dateien werden über `Board::load` / `Panel::load` gelesen;
+  fehlende oder defekte Dateien erzeugen weiterhin Warnungen und werden
+  übersprungen, Duplikate und relative Pfade bleiben wie bisher. Die
+  Legacy-Attribute `class` und `name` bleiben über `class_name` und `name`
+  erhalten (`src/model/board.rs`, `src/model/panel.rs`).
+- `src/job.rs`: Der Jobplaner nutzt statt eigener `Placements`/`Placement`-
+  Parser die Modelle `Board`, `Panel`, `Placement`, `HolderLocation` und
+  `Location`. Modernes `<root-panel>`, Panel-Kinder, Board- und Paneldateien
+  werden über die Modellparser gelesen; Legacy-`<board-locations>`,
+  `<panels><panel>`-Arrays, Spiegelung auf der Unterseite, Status- und
+  Enabled-Maps, Pseudo-Fiducials und Abhängigkeitsprüfung bleiben erhalten.
+  `<fiducials>` in Boarddateien werden nun ebenfalls über das Modell gelesen.
+- `src/desktop/shell.rs`: Die Boards- und Panels-Bereiche zeigen echte
+  Modelldaten: Abmessungen mit Einheiten und mm-Umrechnung, Platzierungs- und
+  Fiducial-Zählungen, Platzierungstabellen, Panel-Kinder, Pseudo-IDs und
+  Legacy-Array-Angaben. Fehlende Einheiten führen zu einer klaren Anzeige
+  statt zu einem Absturz.
+- Prüfung: `cargo test --locked --all-features`, `cargo clippy --locked
+  --all-features --all-targets -- -D warnings`, `cargo fmt --all --check` und
+  `git diff --check` bestanden. Neue Tests decken die geladenen Legacy-Modelle
+  in `tests/configuration.rs` und die Formatierung in `src/desktop/shell.rs`
+  ab. Die Desktop-Oberfläche wurde nicht visuell geprüft; Windows wurde nicht
+  erneut geprüft. Kein Java-Abbau und kein Commit.
+- Nächster offener Schritt: Bearbeiten und verlustfreies Speichern der
+  Konfiguration sowie die Anbindung von `ConfigMachine` an Runtime und
+  Machine Setup, danach die Feature-Portierung je Java-Bereich fortsetzen.
 
 ### Bisheriger Funktionsstand
 
@@ -378,83 +438,27 @@ MSVC-Linker bereitstellen oder MSVC-MSI im Workflow abnehmen.
 | Installer, CI und Release | 15 | 0 | 9 | Windows x64 GNU wurde installiert, gestartet, aktualisiert und deinstalliert. Die reguläre MSVC-Auslieferung und ein signierter Release stehen aus. |
 | **Gesamt** | **100** | **20** | **54** | **+34 Prozentpunkte seit dem Ausgangsstand** |
 
-- [x] **Einmalig vorgeladenes Teil in Rust aufnehmen.** Der simulierte Live-Job bestätigt `SkipNext`, speichert danach `Normal` und nutzt beim nächsten Pick den Vorschub. Bei einem fehlgeschlagenen Pick bleibt die Konfiguration bytegenau erhalten.
-- [x] **Auto-Feeder mit gespeicherten numerischen Aktorwerten ansteuern.** Die Steuerungstests prüfen die gerenderten Befehle und lehnen Fahrbefehle, ungültige Werte und Überschneidungen mit Boolean-Ausgängen ab.
-- [x] **Beleuchtung bei der visuellen Referenzfahrt aus der Maschinenkonfiguration steuern.** Das Steuerungstestdoppel bestätigt die Lichtbefehle vor und nach der Aufnahme gemäß den gespeicherten Einstellungen. Die physische Licht- und Kameraabnahme steht aus.
-- [x] **Kameraprofile beim Wechsel der Maschinenkonfiguration neu laden.** Der Desktop-Test prüft, dass ein asynchroner Lesevorgang kein altes Profil wiederherstellt.
-- [x] **Gespeicherte Lichtbefehle bei Live-Streifenvision und Bottom-Inspektion verwenden.** Die Steuerungstests prüfen das Schalten bei erfolgreicher Aufnahme und Vision-Fehlern. Die Hardwareabnahme bleibt offen.
-- [x] **Passiven Düsenwechsel als G-Code vorschauen.** `tip-change-preview` prüft gespeicherte Wege, Segmentgeschwindigkeiten, Safe Z und Achsgrenzen. Leere oder fehlende Zwischenpunkte werden wie in Java übersprungen. Kalibrierte Magazine, Aktoren und der produktive Wechsel bleiben offen.
-- [x] **Passiven Düsenwechsel als Maschineneinrichtung ausführen.** CLI und Desktop prüfen jede gemeldete Position und speichern die Düse erst nach Bestätigung des physischen Zustands. Ein abgeschlossener Wechsel kann nach einem Neustart bestätigt werden. Der CLI-Loopback prüft Erfolg und fehlerhafte Positionsmeldung. Hardwareabnahme und automatische Wechsel innerhalb eines Jobs bleiben offen.
-- [x] **Gespeicherten XY-Versatz kalibrierter Düsenmagazine vorschauen.** Die Offline-Vorschau berücksichtigt geeignete gespeicherte Kalibrierungen in beiden Richtungen. Live-Kalibrierung und reale Fahrten mit Kalibrierversatz stehen aus.
-- [x] **Runde Leiterplatten-Fiducials messen und auf Safe Z anfahren.** Der CLI-Test richtet einen vorhandenen Job aus zwei synthetischen Aufnahmen aus. Ein Loopback-Test prüft die Anfahrt und bestätigte Aufnahmeposition mit gespeichertem Kameraversatz. Reale Bilder und automatische Anfahrt während eines Jobs bleiben offen.
-- [x] **Kreismitte im Desktop vorschlagen.** Das Kamerafenster zeigt den erkannten Mittelpunkt zur Kontrolle an. Die Messung wird nach Prüfung aufgezeichnet und wie eine manuelle Markierung exportiert.
-- [x] **Fiducials eines Boards oder Panels in einer Controller-Sitzung erfassen.** Die CLI prüft die Anfahrten und gibt die CSV erst nach der vollständigen Messung und Ausrichtungsprüfung aus. Die Integration dieses Ablaufs in Bestückungsjobs bleibt offen.
-- [x] **Bestückungsjobs vor dem ersten Pick automatisch ausrichten.** CLI und Desktop können ausgewählte Boards und Panels mit der Oberkamera in derselben Controller-Sitzung messen und den korrigierten Ablauf neu prüfen. Die reale Abnahme bleibt offen.
-- [x] **Gebündelte Rust-Änderungen für Windows x64 MSVC kompilieren und linten.** Für `7b17b6f53` liefen `cargo check` und Clippy mit Rust 1.85.0, `--locked --all-features --all-targets --target x86_64-pc-windows-msvc` und bei Clippy mit `-D warnings`. Das war ein Cross-Check auf dem Entwicklungsrechner. Linken, Laufzeit und MSI werden auf Windows geprüft.
-- [x] **Unter Windows prüfen, dass ein nach der Planung geänderter Job vor dem Controller-Zugriff abgewiesen wird.** Für `920500200` bestanden 164 Rust-Tests unter Windows x64 GNU. `rejects_an_edited_source_before_live_preflight` lehnt die geänderte Jobdatei vor dem Controller ab; der Live-Lauf verwendet die ursprüngliche Jobdatei für Ergebnis und Journal. `recover-run` weist eine geänderte Boarddatei mit `job dependency changed` ab und schreibt kein Ergebnis.
-- [x] **Unter Windows prüfen, dass aktivierte Bottom-Vision bei fehlender Teilehöhe vor der Controller-Verbindung mit Teilenummer abbricht.** Auf dem Windows-PC mit kopierter Blade10-Konfiguration ohne `height` für GX2431D bestätigt: Exit 1, `part "DFN-6_L4.0-W4.0-P1.0-TL-EP2.7-GX2431D" has no calibrated height` vor dem Controllerzugriff, keine Ausgabe- oder Journaldatei. Der Abbruch erfolgt bereits im Bewegungs-Preview.
-- [x] **Unter Windows prüfen, dass ein fehlender oder nicht bereiter Bottom-Vision-Dienst den Job vor der Controller-Verbindung stoppt.** Auf dem Windows-PC bestätigt: fehlender Dienst auf Port 8010 endet mit `Verbindung verweigert (os error 10061)`; ein HTTP-Stub mit `bottom-vision="error"` und `missing weights` endet mit `bottom vision service is not ready` jeweils vor dem Controllerzugriff.
-- [ ] Im Windows-Desktop die Wiederherstellung bestätigter Platzierungen aus einem unterbrochenen Job abnehmen. Der neue Eintrag im Job-Menü verwendet denselben Journal-Export wie die CLI und lässt die Maschinenreservierung bestehen. Quelle geprüft; die CLI-Wiederherstellung ist unter Windows getestet, die Desktop-Klickprüfung steht aus.
-- [ ] Im Windows-Desktop prüfen, dass der Jobfortschritt erst nach bestätigten und protokollierten Platzierungen steigt und bei einem Abbruch sichtbar bleibt. Die Desktop-Prüfung per GUI steht aus.
-- [ ] Unter Windows prüfen, dass der Live-Lauf fehlende oder mehrdeutige DirectShow-Kameras vor dem Öffnen des Controllers meldet. Fehlende Geräte sind auf dem Windows-PC bestätigt (`was not found in DirectShow` für Bottom-Vision und Streifenkamera). Mehrdeutige Anzeigenamen waren mit den zwei real angeschlossenen Kameras nicht auslösbar; nur der Mock-Test `capture_windows` deckt doppelte Namen ab.
-- [ ] Unter Windows prüfen, dass ein über das Machine-Menü gewählter COM-Port für Einrichtung und Live-Job gilt und beim Wechsel der Maschinenkonfiguration zurückgesetzt wird. Die Quellcodeprüfung bestätigt die Weitergabe und das Zurücksetzen bei Verzeichniswechsel; eine Windows-GUI-Prüfung steht aus.
-- [ ] `run --preflight-only` und „Check job before connecting“ im Desktop unter Windows mit der produktiven Konfiguration prüfen. Die Vorprüfung umfasst auch den Controller-Verbindungstyp und die gespeicherte Fiducial-Kamerakalibrierung ohne Controller-Verbindung und ohne Job- oder Journaldateien zu schreiben. CLI mit unveränderter Blade10-Produktionskonfiguration (2x `advanced-calibration enabled="true" overriding-old-transforms-and-distortion-correction-settings="true" valid="true"`, synthetische Modelle) bestätigt für `9c7bd63f`: Exit 0 (`Live preflight passed for 1 pending placements. Controller was not opened.`), keine Job-, Journal- oder Sperrdatei, Hashes von Original und Kopie unverändert; ungültiger Verbindungstyp endet weiterhin mit `missing configured controller connection`. Die Desktop-Prüfung steht aus.
-- [x] **Realen Blade10-Job mit der vorhandenen Windows-Maschinenkonfiguration laden und simulieren.** Für `04bbf2a48` las Rust die Konfiguration und plante auf einer isolierten Kopie für U1 drei Operationen ohne Düsenwechsel. Originaldaten blieben unangetastet und der Controller wurde nicht geöffnet.
-- [x] **Explizites `PartOff=None` unter Windows prüfen.** Für `627b38e9b` bestanden 45 Bibliothekstests und 13 Live-Job-Tests auf Windows x64 GNU. Das Controller-Testdoppel bestätigte bei zwei Platzierungen genau zwei Ventilöffnungen und zwei Abschaltungen sowie vier PartOn-Abfragen.
-- [x] **Vakuumeinstellungen des produktiven Blade10-Profils portieren.** Für `25abacde9` bestanden 45 Bibliothekstests und 14 Live-Job-Tests unter Windows x64 GNU. Das Testdoppel bestätigte die Messung vor dem Rückzug von der Pickhöhe sowie die konfigurierbare PartOn-Messung vor der Ablage. Der reale Blade10-Vorabcheck passiert die Vakuumprüfung.
-- [x] **DirectShow-Geräte auf dem Windows-PC mit portablem FFmpeg erkennen.** Der Windows-Test für `616bbc318` bestätigte die explizite Wahl des FFmpeg-Pfads, die simulierte Aufnahme und PNG-Ausgabe. Mit einer portablen, von WinGet hashgeprüften FFmpeg-Kopie erkannte Rust zwei reale DirectShow-Kameras.
-- [x] **Kamerarollen und vorhandene Windows-Laufzeit ermitteln.** Die registrierten Kamera-IDs ordnen XC-CAMERA der Top-Kamera und Innomaker-U20CAM-1080p-WDR der Bottom-Kamera zu. Die vorhandene eingebettete Python-Laufzeit startete einen JVM-freien Dienst auf einem lokalen Testport. Die mitgelieferten synthetischen Testmodelle meldeten beide Köpfe als bereit. Der Prozess wurde nach dem Vorabcheck beendet.
-- [ ] **Blade10-Vorabcheck und physische Prüfung mit produktiven Modellen fortsetzen.** Der Vorabcheck mit realer Konfiguration und den zugeordneten Kameras erreichte die Compact-Vakuumabfrage `M3427 T1`. Rust erkennt die in der Konfiguration als VAC1/VAC2-Lesebefehle hinterlegten Selektoren `T1` und `T2` jetzt separat. Native Windows- und Controller-Prüfung stehen aus. `camera-devices --machine machine.xml` ordnet auf dem Windows-PC `CAM1607555396816` → `XC-CAMERA` (Top) und `CAM1614803235898` → `Innomaker-U20CAM-1080p-WDR` (Bottom) zu. **Stand 20. Dezember 2026:** Mit unveränderter Produktionskonfiguration (2x `advanced-calibration enabled="true" overriding-old-transforms-and-distortion-correction-settings="true" valid="true"`) und synthetischen Modellen besteht `run --preflight-only` für `9c7bd63f` mit Exit 0 (`Live preflight passed for 1 pending placements. Controller was not opened.`). Der frühere Blocker `advanced-calibration` ist gelöst; die Compact-Vakuumabfrage am Controller und die Abnahme mit produktiven Vision-Modellen stehen aus.
-- [ ] Einen Bestückungsjob an einer autorisierten Maschine vollständig in Rust abnehmen. Referenzfahrt, Einrichtung, Feeder, Kamera, Aufnahme, Korrektur, Ablage und sichere Fehlerbehandlung prüfen.
-- [ ] Unter Windows die neuen Live-Pfade für `ReferenceSlotAutoFeeder` und `SlotSchultzFeeder` mit gespeicherten Bankzuweisungen im Modus `Normal` prüfen. Teilezuordnung, rotierte Pick-Offsets, Anfahrt und Aktorfolge prüfen. Für `ReferenceSlotAutoFeeder` zusätzlich `Disable` und einmaliges `SkipNext` einschließlich Abbruch vor bestätigtem Pick prüfen. Stand 20. Dezember 2026: Die 164 Windows-Tests enthalten Slot-Auto-`SkipNext` samt Fehlpick; für `SlotSchultzFeeder` gibt es noch keinen eigenen Live-Test und keine Bankprüfung.
-- [x] **Passiven Düsenwechsel in den Live-Job integrieren.** Für `920500200` bestanden 164 Rust-Tests unter Windows x64 GNU, darunter 17 Live-Job-Tests und die drei neuen Düsenwechsel-Tests (`live_tip_change_unloads_then_loads_tip_and_persists_confirmed_state`, `live_tip_change_stops_on_mismatched_position_and_keeps_reservation_and_journal`, `live_tip_change_rejects_unsupported_changer_configuration_before_connecting`); Clippy mit `-D warnings` bestand. Der Live-Lauf nutzt dieselbe passive Vorschau wie `tip-change-preview`, prüft jeden gemeldeten Wegpunkt, entlädt vor dem Laden, speichert die Düse erst nach Bestätigung in `machine.xml` und nutzt Vakuumwerte sowie Pick-Toleranzen je Düse. Ein Fehler behält Reservierung und Journal. Aktoren, automatische Kalibrierung und gespeicherte Vision-Versätze stoppen die Vorprüfung; mehrere Düsen sind im Live-Pfad nicht unterstützt.
-- [ ] Automatischen Düsenwechsel an der Maschine ausführen und physisch bestätigen. Die Windows-Abnahme der Vorschau ist mit den GNU-Tests abgedeckt; Hardwareabnahme und physische Positionsbestätigung stehen aus.
-- [ ] Fehlende Feeder-, Düsenwechsel-, Kalibrierungs- und Desktop-Abläufe portieren. Bestehende Maschinen-XMLs und Jobs anhand realer Konfigurationen weiter prüfen. Siehe Inventar unter „Java-Abbau nach Funktionsbereichen“.
-- [x] **Gebündelte Rust-Tests auf dem Windows-PC ausführen.** Für `04bbf2a48` bestanden mit dem x64-GNU-Ziel 158 Rust-Tests und zusätzlich der simulierte DirectShow-/PNG-Test. Dazu gehörten die Ablehnung einer geänderten Jobdatei, die Journal-Wiederherstellung mit geänderter Boarddatei und einmaliges Slot-Feeder-`SkipNext` einschließlich Fehlpick.
-- [x] **Windows-GNU-MSI auf dem Windows-PC prüfen.** Für `04bbf2a48` bestanden Installation, sichtbarer Start über das Startmenü nach Installation und Upgrade, Upgrade von 2.6.10 auf 2.6.11 und Deinstallation. Die installierte CLI simulierte den vorhandenen Job. Konfiguration und Jobs behielten ihre Hashes. Beide MSI-Versionen wurden aus demselben Quellstand gebaut. Ein früherer Lauf für `21bc57f22` hatte denselben Lebenszyklus bestanden.
-- [ ] Aktuelles Windows-x64-MSI mit MSVC abnehmen. Der manuelle Workflow verwendet das tatsächliche MSI aus `VERSION.txt` für Upgrade, Datenerhalt und Deinstallation. Desktop-Start und Upgrade von einem früher ausgelieferten MSI separat im interaktiven Windows-Konto prüfen. Stand 20. Dezember 2026: Auf dem Windows-PC fehlt der MSVC-Linker (`cargo check --target x86_64-pc-windows-msvc` scheitert mit `linker link.exe not found`, VS 2022 BuildTools ohne VC-Compiler/Linker). Ein MSVC-MSI-Build ist dort blockiert.
-- [ ] JVM-freie Build-, Test-, Start- und Release-Wege durchgängig belegen. Java-Komponenten erst nach Prüfung ihrer Ersatzfunktionen entfernen. Auf dem Branch liegen noch **791 `.java`-Dateien**; das konkrete Abbau-Inventar steht unten.
+### Vorhandene Rust-Basis
 
-## OpenPnP Vision – Arbeitsplan
+- `src/lib.rs`, `src/main.rs`: Bibliothek und CLI.
+- `src/configuration.rs`, `src/machine.rs`, `src/model/`, `src/spi/`,
+  `src/job.rs`, `src/feeder.rs`, `src/import.rs`, `src/geometry.rs`,
+  `src/xml.rs`: Konfiguration, Modelle, SPI-Verträge, Job- und Maschinendaten.
+- `src/controller.rs`, `src/gcode.rs`, `src/motion.rs`, `src/routes.rs`:
+  Steuerung und Bewegung.
+- `src/camera.rs`, `src/camera_image.rs`, `src/camera/`, `src/capture.rs`,
+  `src/capture/`, `src/vision.rs`, `src/nozzle.rs`, `src/tape_vision.rs`:
+  Kamera und Vision.
+- `src/runtime/`, `src/simulation.rs`, `src/alignment.rs`: Jobausführung und
+  Einrichtung.
+- `src/desktop/`: Desktop-Anwendung mit MainFrame-Shell (`shell.rs`),
+  Jobansicht (`job.rs`), Kamera-, Einrichtungs- und Live-Job-Ansichten.
+- `vision-service/`: Python-Vision-Dienst mit synthetischen Testmodellen unter
+  `vision-service/models/synthetic`.
 
-**Stand 11. Dezember 2026.** Die erweiterte Top-Kalibrierung ist gespeichert. Auf Windows liegen 1.426 ältere Leerbilder und eine als abgeschlossen protokollierte SOIC-8-Pilotserie mit 134 Bildern für N1 und 132 für N2, jeweils inklusive Fokusbildern. Die Pilotserie muss noch gesichtet und für die Auswertung aufbereitet werden.
+### Historischer Hinweis
 
-Ziel ist es, ein aufgenommenes Bauteil über der Bottom-Kamera zu vermessen, XY und Drehung zu korrigieren und es in einem Tray oder auf einer Leiterplatte abzulegen. Für lose verteilte Teile kommt davor die Top-Kamera zum Einsatz. Sie ermittelt ihre Lage, Drehung und einen geeigneten Ansaugpunkt im Aufnahmebereich.
-
-## Erledigt
-
-- [x] **Visual Home und Top-Kalibrierung in 2.6.11 geprüft.** Visual Home mit `datum-feedback-20261204-144342` war an der Maschine erfolgreich. Die gespeicherte erweiterte Top-Kalibrierung umfasst bei Z 5,60 mm 375 Punkte mit 4 Ausreißern und bei Z 1,60 mm 352 Punkte mit 11 Ausreißern. RMS 3,71 px über die 712 verwendeten Punkte. Die Verzeichnungskorrektur war dabei ausgeschaltet. Abnahme unter allen drei Ringlichtprofilen steht separat aus.
-- [x] **Bottom-Kamera und Düsenmessung in den Windows-Testbuild integriert.** 2.6.11 enthält die Bohrungserkennung für Vorschau, initiale und erweiterte Kalibrierung sowie den optionalen Fokus-Scan der initialen Kalibrierung. Die N045-Drehserie wurde offline vollständig erkannt. Der frühere 2D-Maßstab auf N1 mit leerem N045 betrug bei Z 5,75 mm X 0,01798978 und Y 0,01792670 mm/px. Für die neuen Aufnahmen zählt das Kamera-Setup nach der aktuellen Maschinenkalibrierung. [Bedienung der Düsenprüfung](docs/NOZZLE-INSPECTION.md)
-- [x] **Bottom-Leerbilder und Labelpfad erprobt.** 1.260 PNGs aus den Grundserien beider nackter Düsen und sechs Tip-Bauformen plus 166 PNGs aus Fokus- und Drehreihen. 14 Negative wurden im Labelpilot geprüft. Der lokale Inkling-/oMLX-Pfad für Labelvorschläge, der DINOv3-Encoder unter ONNX Runtime und die Bottom-Vision-Anbindung an OpenPnP sind erprobt. Die mitgelieferten Gewichte sind Testmodelle. [Label- und Trainingspipeline](docs/VISION-DATA-PIPELINE.md)
-- [x] **SOIC-8-Aufnahmeablauf gebaut und offline getestet.** **Scripts → Vision → SOIC-8 - Einzelbild manuell** schreibt pro Start ein Original-PNG samt Serien-ID, Exemplar-ID, XYZC, Düse, Tip und Kameraeinstellungen. Dieselbe Serien-ID für zusammengehörige Leer- und Bauteilbilder verwenden. Bei leerem Tip bleibt die Exemplar-ID frei. [Aufnahmeablauf](docs/REAL-VISION-DATA-PLAN.md#soic-8-pilot-direkt-an-der-bottom-kamera)
-- [x] **Datum-Feedback-Modell trainiert, geprüft und in OpenPnP eingebaut.** Der Datenbestand kombiniert 450 RGB-Aufnahmen unter warmem, neutralem und kaltem Ringlicht mit 1.410 historischen Trainingsbildern. Inkling hat Labels geprüft und Grenzfälle für das Nachtraining markiert. Im historischen Replay erkannte der Kandidat 243/243 sichtbare Mittelpunkte und akzeptierte 0/243 abgedeckte Mittelpunkte. In der RGB-Validierung bestanden 63/63 vollständig gelabelte Bilder die Geometrieprüfung. [Training und Datenprüfung](docs/DATUM-PCB-TRAINING.md)
-
-## 1. Jetzt – erste SOIC-8-Serie direkt an der Bottom-Kamera
-
-- [x] **Bildserie mit N1 und N2 für Bauteile implementiert.** Zwei Teile von den Datum-Plätzen aufnehmen, getrennt fokussieren und positionsweise erfassen. Das Skript wählt unter den Rasterreihenfolgen und Düsenwechseln den kürzesten berechneten XY-Weg. SOIC-8 und SOIC-8-EP sind Vorlagen, weitere Teile stammen aus der OpenPnP-Bibliothek oder werden als freies Muster erfasst. [Bildserie](docs/REAL-VISION-DATA-PLAN.md#bildserie-an-beiden-datum-plätzen)
-- [x] **Zweidüsenserie mit zwei normalen SOIC-8 an der Maschine aufgenommen.** Windows-Sitzung `soic8-2c976d3c-38c3-470f-8daa-0c4dd8451c85`. Die protokollierten Fokuspositionen liegen bei Z 6,42 mm für N1 und Z 6,92 mm für N2.
-- [ ] **SOIC-8-Serie sichten und SOIC-8-EP aufnehmen.** Fokusbilder und Z/XY-Serie auf scharfe Gehäusekanten und sichtbare Kontakte prüfen. Freiraum der gekoppelten Z-Achsen mit zwei gehaltenen Teilen dokumentieren und den EP-Typ unter vergleichbaren Bedingungen aufnehmen.
-- [ ] **Passende Leeraufnahmen und weitere Picks ergänzen.** Beide N14-Tips im gleichen Kamera- und Lichtsetup leer aufnehmen. Für unabhängige Beispiele weitere Picks mit sichtbaren Winkelvarianten erfassen und die Bilder auf Schärfe, Beschnitt und sichtbare Anschlüsse prüfen.
-- [ ] **Danach gezielt ergänzen.** Weitere physische Exemplare und unabhängige Sitzungen. Bei den Positiven unterschiedliche Winkel, leichte außermittige Picks und typische Reflexe erfassen. Bei den Negativen gezielt leere Tips nach Fehlpick, Reflexe und gegebenenfalls das freie Kamerafeld aufnehmen. Freies Kamerafeld separat beschriften. Historische Leerbilder nach Setup und Qualität sichten. Fokus- und Drehreihen bleiben Kalibrierdaten, bis einzelne Bilder als Trainingsnegative geprüft sind.
-- [ ] **Labels und Splits freigeben.** Anwesenheit, Mittelpunkt, Größe und Winkel im Originalbild prüfen. Für die Pose eine einheitliche Referenz aus Gehäuse oder Anschlussflächen festlegen. Pin 1 nur bei sichtbarem Merkmal labeln. Unklare Posen kennzeichnen. Mindestens drei getrennte Sitzungen mit getrennten Exemplar-IDs vorsehen, damit Training, Validierung und ein zurückgehaltenes Testset jeweils geprüfte Positive und Negative enthalten. Wiederholungen eines Picks oder desselben physischen Exemplars bleiben zusammen.
-
-## 2. Parallel – Maschinenabnahme und gezielte Datum-Aufnahmen
-
-- [ ] **Bottom-Setup an der Maschine abschließen und dokumentieren.** Gemeinsame Arbeitshöhe und Maßstab bestätigen, XY-Versatz zur Bottom-Kamera je Düse prüfen und den N045-Rundlauf auf N1 und N2 mit einer Wiederholmessung abnehmen. Nur bei einem konkreten Fokus- oder Erkennungsproblem eine zusätzliche Z-Reihe für den betroffenen Tip aufnehmen.
-- [ ] **Datum-PCB bei beiden realen Z-Ebenen unabhängig prüfen.** Frische, getrennt gehaltene Aufnahmen bei Z 5,60 und 1,60 mm mit warmem, neutralem und kaltem Ringlicht. Je Profil ein paar mittige und außermittige Ansichten mit sichtbarem FID1 und Eckmarken sowie gezielte Negative mit abgedeckter FID1 oder störenden Reflexen. Modelltreffer, falsche Treffer, Lage, Drehung und Wiederholbarkeit vergleichen. Visual Home auf der primären Ebene für alle drei Profile an der Maschine bestätigen.
-- [ ] **Dieselbe Datum-Serie für Skala und Bewegung nutzen.** Je Ebene eine unveränderte Top-Aufnahme mit eindeutig lesbaren Skalenstrichen bekannter physischer Abstände sichern. Dazu gemeldete Maschinenpose und definierte X- und Y-Versätze aufzeichnen. Eine zweite Strecke zur Prüfung zurückhalten. Den optischen Maßstab aus der Skala und den tatsächlichen Weg aus der Bildverschiebung bestimmen. Bei Bedarf X aus beiden Anfahrrichtungen vergleichen. Diese Referenzen sind für spätere metrische Top-Aufnahmen mit Ablage und erneutem Pick gedacht. Die ersten Bottom-Pixellabels können direkt aus dem Bottom-Bild geprüft werden.
-
-## 3. Bottom-Vision – Pose korrigieren und Ablage prüfen
-
-- [x] **445 Footprints aus easyeda2kicad inventarisiert und mit Aufnahmeprioritäten ergänzt.** Geometriegleiche Padbilder markiert, Namensvarianten zusammengeführt und EP separat erfasst. [Aufnahmeprioritäten und Inventar](docs/FOOTPRINT-VISION.md)
-- [x] **Zwei Aufnahmegruppen aus Lagerliste und Einsatzrangliste ausgewählt.** 20 häufig verwendete Teile mit eigener Footprint-Geometrie und 20 ergänzende Bauformen, darunter MOSFETs, Spulen und Mikrocontroller. [Aufnahmeauswahl mit LCSC-IDs](docs/VISION-AUFNAHMEAUSWAHL.md)
-- [ ] **KiCad-Geometrie an echten Bildern prüfen.** Für SOIC-8 und SOIC-8-EP zunächst Pad-Anordnung, Footprint-Ursprung und STEP-Ausrichtung abgleichen. Aus STEP Umriss und sichtbare Anschlüsse für Top- und Bottom-Ansicht projizieren und mit echten Bildern vergleichen. Geprüfte Projektionen als Referenzen oder synthetische Masken nutzen. Bei fehlendem oder abweichendem CAD-Modell eine bestätigte Testpick-Aufnahme verwenden.
-- [ ] **Bauformübergreifende Pose mit Testpick-Referenz erproben.** Eine bestätigte Aufnahme eines neuen Teils als temporäre Vorlage nutzen und einen unabhängigen Pick mit bekannter Drehung auswerten. XY-Versatz und Winkel samt Mehrdeutigkeit ausgeben. Wenn etwa 0° und 180° im Bottom-Bild gleich aussehen, die eindeutige Orientierung über ein sichtbares Merkmal oder eine bereits bestätigte Pin-1-Lage aus der Top-Ansicht absichern. Ohne eindeutige Orientierung keine polarisierte Platzierung freigeben. [Ablauf und Abnahmekriterien](docs/FOOTPRINT-VISION.md#neue-bauform-aus-einem-testpick-referenzieren)
-- [ ] **SOIC-8 zuerst auf Anwesenheit, dann Pose trainieren.** Geprüfte Labels lokal mit Inkling als Vorschlagshilfe aufbereiten. Den Anwesenheitskopf mit eingefrorenem DINOv3-Encoder trainieren. Danach Mittelpunkt, Abmessungen und Winkel aus geprüften Positivbildern ergänzen. Den ONNX-Export mit dem vorhandenen Manifest und dem Vision Service prüfen.
-- [ ] **XY-/C-Korrektur und Ablage an der Maschine abnehmen.** Mit SOIC-8 und SOIC-8-EP mehrere unabhängige Picks mit verschiedenen Drehungen und außermittigem Sitz auswerten. XY-Versatz relativ zur Düse und Drehkorrektur anwenden, die Restabweichung mit einer Kontrollaufnahme messen und die tatsächliche Lage nach Ablage in einem Tray-Fach sowie auf den PCB-Pads prüfen. Fehlpicks, übersehene Teile, Positions- und Winkelfehler sowie Laufzeit erfassen.
-- [ ] **Danach die Aufnahmeauswahl erweitern.** Zuerst TL072CDT (`C6961`) und TPS5430DDAR (`C9864`) für den Vergleich der beiden SOIC-Varianten nutzen, anschließend weitere Teile nach Tip und Größe bündeln. Ganze Gehäusegeometrien für den Testpick-Vergleich zurückhalten. Bei 0402 zuerst prüfen, ob Körper und Kontakte in der verfügbaren Auflösung getrennt sichtbar sind, und die 180°-Symmetrie berücksichtigen. [Aufnahmereihenfolge](docs/VISION-AUFNAHMEAUSWAHL.md#start-und-nutzen-für-das-modell)
-
-## 4. Loose Parts Feeder – Top-Pick und Bottom-Korrektur verbinden
-
-- [ ] **Lose Teile mit der Top-Kamera lokalisieren.** Zuerst einen bekannten Bauteiltyp lose in einem definierten Bereich verteilen. Pro Teil Umriss, Mittelpunkt, Drehung und einen für die Düse geeigneten Ansaugpunkt bestimmen. Mit der kalibrierten Kamera auf der tatsächlichen Ansaugebene in Maschinenkoordinaten umrechnen. Überlappende, abgeschnittene oder ungeeignet liegende Teile überspringen.
-- [ ] **Top-Erkennung in den vorhandenen Loose-Part-Feeder einbinden.** Einen geeigneten Kandidaten auswählen, aufnehmen und den Pick prüfen. Danach über der Bottom-Kamera Sitz und Winkel messen und korrigieren. An mehreren zufälligen Ausgangslagen prüfen, ob die Teile im Tray oder auf dem PCB in der vorgegebenen Orientierung landen. Die Erkennung gemischter, unbekannter Bauteiltypen ist eine eigene Aufgabe.
+Die früheren Arbeitspakete konzentrierten sich stark auf die Abnahme eines
+einzelnen Blade10-Jobs. Diese Prüfungen bleiben als Kompatibilitätsnachweise
+in den Commits und Tests erhalten, sind aber nicht mehr die Arbeitspriorität.
+Der Port wird jetzt allgemein und strukturorientiert fortgeführt.

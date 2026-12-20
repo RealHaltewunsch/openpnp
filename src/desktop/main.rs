@@ -1,12 +1,14 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 mod camera;
+mod job;
 #[cfg(feature = "controller")]
 mod live_run;
 mod playback;
 mod preview;
 #[cfg(feature = "controller")]
 mod setup;
+mod shell;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -16,16 +18,18 @@ use anyhow::Context;
 use eframe::egui::{self, Color32, RichText};
 use openpnp::{
     alignment::{Alignment, read_measurements},
+    configuration::Configuration,
     geometry::Side,
     job::{
         JobPlan, PlacementStateChange, PlacementTarget, load_job, write_edited_job,
         write_simulated_job,
     },
-    machine::{MachineConfiguration, default_config_directory},
+    machine::default_config_directory,
 };
 
 use playback::Playback;
 use preview::Preview;
+use shell::MainPanel;
 
 const BACKGROUND: Color32 = Color32::from_rgb(15, 20, 26);
 const SURFACE: Color32 = Color32::from_rgb(23, 31, 40);
@@ -67,10 +71,12 @@ fn main() -> eframe::Result<()> {
             visuals.hyperlink_color = TEAL;
             context.egui_ctx.set_visuals(visuals);
 
-            let mut app = Desktop {
-                config_directory: default_config_directory().filter(|path| path.is_dir()),
-                ..Desktop::default()
-            };
+            let mut app = Desktop::default();
+            if let Some(directory) = default_config_directory().filter(|path| path.is_dir()) {
+                if let Err(error) = app.load_configuration(&directory) {
+                    app.error = Some(format!("{}\n{error:#}", directory.display()));
+                }
+            }
             if let Some(path) = path {
                 app.open(path);
             }
@@ -81,6 +87,7 @@ fn main() -> eframe::Result<()> {
 
 #[derive(Default)]
 struct Desktop {
+    panel: MainPanel,
     job: Option<(PathBuf, JobPlan)>,
     error: Option<String>,
     search: String,
@@ -97,6 +104,7 @@ struct Desktop {
     #[cfg(feature = "controller")]
     setup_jog: Option<setup::SetupJog>,
     config_directory: Option<PathBuf>,
+    configuration: Option<Configuration>,
     #[cfg(feature = "controller")]
     serial_port: String,
 }
@@ -104,6 +112,13 @@ struct Desktop {
 impl Desktop {
     fn open(&mut self, path: PathBuf) {
         self.load(path, false);
+    }
+
+    fn load_configuration(&mut self, directory: &Path) -> anyhow::Result<()> {
+        let configuration = Configuration::load(directory)?;
+        self.config_directory = Some(directory.to_path_buf());
+        self.configuration = Some(configuration);
+        Ok(())
     }
 
     fn load(&mut self, path: PathBuf, saved_copy: bool) {
@@ -132,6 +147,7 @@ impl Desktop {
                     self.camera.reset_job();
                 }
                 self.job = Some((path, job));
+                self.panel = MainPanel::Job;
                 self.error = None;
                 self.selection = None;
                 self.search.clear();
@@ -266,15 +282,16 @@ impl Desktop {
             None => dialog,
         };
         if let Some(directory) = dialog.pick_folder() {
-            match MachineConfiguration::load(&directory) {
-                Ok(_) => {
+            match Configuration::load(&directory) {
+                Ok(configuration) => {
                     if self.config_directory.as_ref() != Some(&directory) {
                         #[cfg(feature = "controller")]
                         self.serial_port.clear();
                         self.camera
-                            .change_configuration(ctx, directory.join("machine.xml"));
+                            .change_configuration(ctx, configuration.machine_xml_path());
                     }
                     self.config_directory = Some(directory);
+                    self.configuration = Some(configuration);
                     self.error = None;
                 }
                 Err(error) => self.error = Some(format!("{}\n{error:#}", directory.display())),
@@ -475,6 +492,58 @@ struct StagedPlacement {
     placed: bool,
 }
 
+fn matches_search(row: &PlacementTarget, query: &str) -> bool {
+    query.is_empty()
+        || [&row.board_id, &row.placement_id]
+            .iter()
+            .any(|id| id.to_lowercase().contains(query))
+        || row
+            .part_id
+            .as_ref()
+            .is_some_and(|part| part.to_lowercase().contains(query))
+}
+
+fn selection_details(
+    ui: &mut egui::Ui,
+    target: &PlacementTarget,
+    board_enabled: bool,
+) -> StagedPlacement {
+    let mut state = StagedPlacement {
+        enabled: target.enabled,
+        placed: target.already_placed,
+    };
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new(&target.placement_id).strong().color(TEAL));
+        ui.label(target.part_id.as_deref().unwrap_or("Unassigned"));
+        ui.label(format!("{:?} · {}", target.side, target.board_id));
+        ui.separator();
+        let pose = target.pose;
+        ui.label(format!(
+            "X {:.3}   Y {:.3}   Z {:.3} mm   θ {:.2}°",
+            pose.x_mm, pose.y_mm, pose.z_mm, pose.rotation_deg
+        ));
+        ui.add_enabled(
+            board_enabled,
+            egui::Checkbox::new(&mut state.enabled, "Enabled"),
+        );
+        ui.checkbox(&mut state.placed, "Placed");
+    });
+    state
+}
+
+fn placement_color(row: &PlacementTarget) -> Color32 {
+    if !row.enabled {
+        MUTED
+    } else if row.already_placed {
+        Color32::from_rgb(129, 158, 238)
+    } else {
+        match row.side {
+            Side::Top => TEAL,
+            Side::Bottom => AMBER,
+        }
+    }
+}
+
 impl eframe::App for Desktop {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         #[cfg(feature = "controller")]
@@ -531,332 +600,17 @@ impl eframe::App for Desktop {
             self.save_copy();
         }
 
-        egui::TopBottomPanel::top("job_toolbar")
-            .frame(egui::Frame::default().fill(SURFACE).inner_margin(14))
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("OpenPnP").size(23.0).strong());
-                    ui.separator();
-                    ui.menu_button("Job", |ui| {
-                        if ui.button("Open job…").clicked() {
-                            ui.close_menu();
-                            self.select_file();
-                        }
-                        if ui
-                            .add_enabled(!self.edits.is_empty(), egui::Button::new("Save copy…"))
-                            .clicked()
-                        {
-                            ui.close_menu();
-                            self.save_copy();
-                        }
-                        if ui
-                            .add_enabled(
-                                !self.edits.is_empty(),
-                                egui::Button::new("Discard changes"),
-                            )
-                            .clicked()
-                        {
-                            ui.close_menu();
-                            self.discard_edits();
-                        }
-                        if ui
-                            .add_enabled(self.job.is_some(), egui::Button::new("Simulate…"))
-                            .clicked()
-                        {
-                            ui.close_menu();
-                            self.simulate_job(ui.ctx(), false);
-                        }
-                        #[cfg(feature = "controller")]
-                        if ui.button("Recover interrupted job…")
-                            .on_hover_text("Export confirmed placements. The machine reservation stays in place.")
-                            .clicked()
-                        {
-                            ui.close_menu();
-                            self.recover_live_job();
-                        }
-                        #[cfg(feature = "controller")]
-                        if let Some((_, plan)) = &self.job {
-                            let enabled = self.edits.is_empty()
-                                && !plan.simulated
-                                && plan.pending().next().is_some();
-                            if ui
-                                .add_enabled(enabled, egui::Button::new("Run on machine…"))
-                                .clicked()
-                            {
-                                ui.close_menu();
-                                if self.config_directory.is_none() {
-                                    self.select_config(ui.ctx());
-                                }
-                                if let (Some((source, plan)), Some(config)) =
-                                    (&self.job, &self.config_directory)
-                                {
-                                    self.live_run = Some(live_run::LiveRun::new(
-                                        source.clone(),
-                                        config.clone(),
-                                        plan.clone(),
-                                        self.serial_port.trim().to_owned(),
-                                    ));
-                                }
-                            }
-                        }
-                        if ui
-                            .add_enabled(
-                                self.job.is_some(),
-                                egui::Button::new("Simulate with measured fiducials…"),
-                            )
-                            .clicked()
-                        {
-                            ui.close_menu();
-                            self.simulate_job(ui.ctx(), true);
-                        }
-                    });
-                    ui.menu_button("Machine", |ui| {
-                        if let Some(directory) = &self.config_directory {
-                            ui.label(directory.display().to_string());
-                        }
-                        if ui.button("Select configuration folder…").clicked() {
-                            ui.close_menu();
-                            self.select_config(ui.ctx());
-                        }
-                        #[cfg(feature = "controller")]
-                        if let Some(directory) = &self.config_directory {
-                            ui.label("Serial port override");
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.serial_port)
-                                    .hint_text("Use configured connection"),
-                            );
-                            if ui.button("Machine setup…").clicked() {
-                                ui.close_menu();
-                                self.setup_jog = Some(setup::SetupJog::new(
-                                    directory.clone(),
-                                    self.serial_port.trim().to_owned(),
-                                ));
-                            }
-                        }
-                    });
-                    if ui.button("Camera…").clicked() {
-                        self.camera.open();
-                        if let Some(directory) = &self.config_directory {
-                            self.camera
-                                .load_default_profiles(ui.ctx(), directory.join("machine.xml"));
-                        }
-                    }
-                    if let Some((path, job)) = &self.job {
-                        ui.separator();
-                        ui.label(
-                            RichText::new(
-                                path.file_name()
-                                    .unwrap_or(path.as_os_str())
-                                    .to_string_lossy(),
-                            )
-                            .strong(),
-                        )
-                        .on_hover_text(path.display().to_string());
-                        if !self.edits.is_empty() {
-                            ui.label(
-                                RichText::new(format!("{} unsaved", self.edits.len())).color(AMBER),
-                            );
-                        }
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.label(
-                                RichText::new(format!(
-                                    "{} boards  ·  {} pending  ·  {} fiducials",
-                                    job.board_count,
-                                    job.pending().count(),
-                                    job.fiducials.len()
-                                ))
-                                .color(MUTED),
-                            );
-                        });
-                    }
-                });
-            });
-        if let Some(error) = &self.error {
-            let dismiss = egui::TopBottomPanel::top("job_error")
-                .show(ctx, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        let dismiss = ui.button("Dismiss").clicked();
-                        ui.label(RichText::new(error).color(AMBER));
-                        dismiss
-                    })
-                    .inner
-                })
-                .inner;
-            if dismiss {
-                self.error = None;
-            }
-        }
-
-        let Some((_, job)) = &self.job else {
-            egui::CentralPanel::default().show(ctx, |ui| {
-                ui.add_space(ui.available_height() * 0.4);
-                ui.vertical_centered(|ui| {
-                    if ui.button("Open an OpenPnP job…").clicked() {
-                        self.select_file();
-                    }
-                });
-            });
-            self.camera.show(ctx, None);
-            return;
-        };
-
-        if job.simulated {
-            egui::TopBottomPanel::top("simulation_warning").show(ctx, |ui| {
-                ui.colored_label(AMBER, "Offline simulation · Placed entries include simulated placements. Do not use for production.");
-            });
-        }
-
-        let visible = egui::SidePanel::left("placements")
-            .default_width(280.0)
-            .min_width(210.0)
-            .frame(egui::Frame::default().fill(SURFACE).inner_margin(12))
-            .show(ctx, |ui| {
-                ui.heading("Placements");
-                ui.add_space(6.0);
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.search)
-                        .desired_width(f32::INFINITY)
-                        .hint_text("Find reference, board or part"),
-                );
-                ui.horizontal(|ui| {
-                    ui.selectable_value(&mut self.side, None, "Both sides");
-                    ui.selectable_value(&mut self.side, Some(Side::Top), "Top");
-                    ui.selectable_value(&mut self.side, Some(Side::Bottom), "Bottom");
-                });
-                ui.checkbox(&mut self.only_pending, "Pending only");
-                ui.separator();
-
-                let query = self.search.trim().to_lowercase();
-                let visible = job
-                    .placements
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, row)| {
-                        self.side.is_none_or(|side| row.side == side)
-                            && (!self.only_pending || (row.enabled && !row.already_placed))
-                            && matches_search(row, &query)
-                    })
-                    .map(|(index, _)| index)
-                    .collect::<Vec<_>>();
-                if self
-                    .selection
-                    .is_some_and(|index| visible.binary_search(&index).is_err())
-                {
-                    self.selection = None;
-                }
-                if visible.is_empty() {
-                    ui.label(RichText::new("No matching placements").color(MUTED));
-                } else {
-                    egui::ScrollArea::vertical()
-                        .auto_shrink([false, false])
-                        .show_rows(ui, 24.0, visible.len(), |ui, range| {
-                            for index in &visible[range] {
-                                let row = &job.placements[*index];
-                                let text = format!("{} · {}", row.placement_id, row.board_id);
-                                let label = RichText::new(text).color(placement_color(row));
-                                if ui
-                                    .selectable_label(self.selection == Some(*index), label)
-                                    .on_hover_text(row.part_id.as_deref().unwrap_or("Unassigned"))
-                                    .clicked()
-                                {
-                                    self.selection = Some(*index);
-                                }
-                            }
-                        });
-                }
-                visible
-            })
-            .inner;
-
-        let edit = egui::CentralPanel::default()
-            .show(ctx, |ui| {
-                let mut edit = None;
-                ui.horizontal(|ui| {
-                    ui.heading("Machine preview");
-                    if ui.button("Fit").clicked() {
-                        self.preview.fit();
-                    }
-                });
-                if let Some(index) = self.selection {
-                    let target = &job.placements[index];
-                    let board_enabled = job
-                        .boards
-                        .iter()
-                        .any(|board| board.id == target.board_id && board.enabled);
-                    let state = selection_details(ui, target, board_enabled);
-                    edit = Some((index, state));
-                }
-                ui.add_space(6.0);
-                self.preview
-                    .show(ui, job, &visible, self.side, &mut self.selection);
-                edit
-            })
-            .inner;
-        if let Some((index, state)) = edit {
-            self.stage(index, state);
-        }
+        self.show_shell(ctx);
         self.confirm_navigation(ctx);
         self.show_simulation(ctx);
         self.camera.show(ctx, self.job.as_ref().map(|(_, job)| job));
     }
 }
 
-fn matches_search(row: &PlacementTarget, query: &str) -> bool {
-    query.is_empty()
-        || [&row.board_id, &row.placement_id]
-            .iter()
-            .any(|id| id.to_lowercase().contains(query))
-        || row
-            .part_id
-            .as_ref()
-            .is_some_and(|part| part.to_lowercase().contains(query))
-}
-
-fn selection_details(
-    ui: &mut egui::Ui,
-    target: &PlacementTarget,
-    board_enabled: bool,
-) -> StagedPlacement {
-    let mut state = StagedPlacement {
-        enabled: target.enabled,
-        placed: target.already_placed,
-    };
-    ui.horizontal_wrapped(|ui| {
-        ui.label(RichText::new(&target.placement_id).strong().color(TEAL));
-        ui.label(target.part_id.as_deref().unwrap_or("Unassigned"));
-        ui.label(format!("{:?} · {}", target.side, target.board_id));
-        ui.separator();
-        let pose = target.pose;
-        ui.label(format!(
-            "X {:.3}   Y {:.3}   Z {:.3} mm   θ {:.2}°",
-            pose.x_mm, pose.y_mm, pose.z_mm, pose.rotation_deg
-        ));
-        ui.add_enabled(
-            board_enabled,
-            egui::Checkbox::new(&mut state.enabled, "Enabled"),
-        );
-        ui.checkbox(&mut state.placed, "Placed");
-    });
-    state
-}
-
-fn placement_color(row: &PlacementTarget) -> Color32 {
-    if !row.enabled {
-        MUTED
-    } else if row.already_placed {
-        Color32::from_rgb(129, 158, 238)
-    } else {
-        match row.side {
-            Side::Top => TEAL,
-            Side::Bottom => AMBER,
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use openpnp::{machine::MachineConfiguration, runtime::JobRun};
+    use openpnp::runtime::JobRun;
 
     #[test]
     fn simulated_copy_restarts_with_remaining_placements_and_preserves_source() {
@@ -898,9 +652,32 @@ mod tests {
         let copy = load_job(output).unwrap();
         assert!(copy.simulated);
         assert!(!copy.placements[0].enabled);
-        let config = MachineConfiguration::load(fixtures).unwrap();
-        let restarted = JobRun::new(&copy, &config).unwrap();
+        let config = Configuration::load(fixtures).unwrap();
+        let restarted = JobRun::new(&copy, config.machine_configuration()).unwrap();
         assert_eq!(restarted.total_placements(), 94);
+    }
+
+    #[test]
+    fn loading_configuration_populates_desktop_state_and_keeps_old_config_on_error() {
+        let fixtures = Path::new("src/test/resources/config/JobProcessorTest");
+        let mut desktop = Desktop::default();
+        assert!(desktop.configuration.is_none());
+        desktop.load_configuration(fixtures).unwrap();
+        assert_eq!(desktop.config_directory.as_deref(), Some(fixtures));
+        let configuration = desktop.configuration.as_ref().unwrap();
+        assert_eq!(configuration.directory(), fixtures);
+        assert_eq!(
+            configuration.machine_xml_path(),
+            fixtures.join("machine.xml")
+        );
+        assert!(configuration.parts().contains_key("R0805-1K"));
+        assert!(configuration.packages().contains_key("R0805"));
+        assert_eq!(configuration.nozzles().len(), 2);
+
+        let missing = tempfile::tempdir().unwrap();
+        assert!(desktop.load_configuration(missing.path()).is_err());
+        assert_eq!(desktop.config_directory.as_deref(), Some(fixtures));
+        assert!(desktop.configuration.is_some());
     }
 
     #[test]

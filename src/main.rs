@@ -8,15 +8,14 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use openpnp::alignment::{Alignment, read_measurements};
 use openpnp::camera::CameraCalibration;
 use openpnp::camera_image::CameraImageTransform;
+use openpnp::configuration::Configuration;
 use openpnp::gcode::GcodeConfiguration;
 use openpnp::geometry::{Pose, Side};
 use openpnp::import::{self, BottomX, PartIds};
 use openpnp::job::{
     JobMount, JobPlan, MountKind, PlacementStateChange, create_job, load_job, write_edited_job,
 };
-use openpnp::machine::{
-    MachineConfiguration, default_config_directory, initialize_config_directory,
-};
+use openpnp::machine::{default_config_directory, initialize_config_directory};
 use openpnp::motion::Kinematics;
 use openpnp::nozzle::{BoreSearch, inspect_bore, inspect_file};
 use openpnp::routes::preview_routes;
@@ -676,7 +675,7 @@ fn main() -> Result<()> {
         }
         Command::CheckConfig { config } => {
             let directory = config_directory(config)?;
-            MachineConfiguration::load(&directory)?;
+            Configuration::load(&directory)?;
             println!("{}", directory.display());
         }
         Command::Preview {
@@ -691,6 +690,7 @@ fn main() -> Result<()> {
             let job = load_job_with_measurements(job, measurements)?;
             let mock_outputs = PreviewOptions { vacuum, auto_feed };
             let configuration = config_directory(config)?;
+            Configuration::load(&configuration)?;
             let machine = configuration.join("machine.xml");
             let run = JobRun::preview(&job, configuration, gcode_feed_mm_per_min, mock_outputs)?;
             let mut steps = Vec::with_capacity(run.total_operations());
@@ -777,9 +777,11 @@ fn main() -> Result<()> {
             let signal = Arc::clone(&cancelled);
             ctrlc::try_set_handler(move || signal.store(true, Ordering::Relaxed))
                 .context("installing live-run interrupt handler")?;
+            let config_directory = config_directory(config)?;
+            Configuration::load(&config_directory)?;
             let options = LiveJobOptions {
                 source: &job,
-                configuration: &config_directory(config)?,
+                configuration: &config_directory,
                 output: output.as_deref().unwrap_or(&job),
                 driver_id: &driver,
                 serial_port: serial_port.as_deref(),
@@ -833,8 +835,9 @@ fn main() -> Result<()> {
         } => {
             let job = load_job_with_measurements(job, measurements)?;
             let config = config_directory(config)?;
-            let machine = MachineConfiguration::load(&config)?;
-            let result = simulate(&job, &machine)?;
+            let configuration = Configuration::load(&config)?;
+            let machine = configuration.machine_configuration();
+            let result = simulate(&job, machine)?;
             let stdout = io::stdout().lock();
             if motion {
                 let path = config.join("machine.xml");
@@ -844,7 +847,7 @@ fn main() -> Result<()> {
                     .transpose()?;
                 let routes = preview_routes(
                     &result,
-                    &machine,
+                    machine,
                     &kinematics,
                     gcode.as_ref().map(|(config, rate)| (config, *rate)),
                 )?;

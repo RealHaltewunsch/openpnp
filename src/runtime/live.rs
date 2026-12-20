@@ -21,12 +21,12 @@ use super::{
     strip_vision::StripVision,
 };
 use crate::{
+    configuration::Configuration,
     controller::{ConnectedController, ControllerQuery},
     job::{
         JobPlan, PlacementStateChange, check_job_dependencies, update_placement_snapshot,
         write_new_job,
     },
-    machine::MachineConfiguration,
     simulation::OwnedOperation,
     xml,
 };
@@ -221,16 +221,15 @@ fn run_live_job(
         let device = options.bottom_camera_device.context("enabled bottom vision requires --bottom-camera-device or a desktop bottom camera device")?;
         let camera =
             LiveBottomCamera::load(&machine, options.driver_id, device, options.vision_port)?;
-        let config = MachineConfiguration::load(options.configuration)?;
+        let configuration = Configuration::load(options.configuration)?;
         let mut inspection_poses = HashMap::new();
         for operation in plan.run().operations() {
             if let OwnedOperation::Place { part_id, .. } = operation {
                 if let std::collections::hash_map::Entry::Vacant(entry) =
                     inspection_poses.entry(part_id.clone())
                 {
-                    let height = config
-                        .parts
-                        .get(part_id)
+                    let height = configuration
+                        .part(part_id)
                         .and_then(|part| part.height_mm)
                         .with_context(|| {
                             format!("bottom vision requires a calibrated part height for {part_id}")

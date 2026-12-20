@@ -2,8 +2,10 @@
 
 ## Project
 
-OpenPnP Windows x64 Rust port on branch `codex/rust-port`. The Rust CLI
-(`openpnp`) and desktop (`openpnp-desktop`) replace the Java application.
+General OpenPnP Windows x64 Rust port on branch `codex/rust-port`. The Rust
+CLI (`openpnp`) and desktop (`openpnp-desktop`) replace the Java application.
+Port the program structure first (application setup, model/configuration,
+SPI/core abstractions and desktop shell), then port individual features.
 Legacy Java sources in `src/main/java` stay for reference and compatibility
 until their callers, registrations and tests have Rust replacements. Keep
 legacy XML class names readable and never rewrite existing machine or job
@@ -21,6 +23,12 @@ files just to match Rust.
 
 ## Working rules
 
+- Always spawn 1-3 agents to do the actual work. Split independent parts
+  between them and give each agent its own files. Review all agent reports
+  before you finish the task.
+- Do not optimize the port for Blade10 or any single PCB, machine or user
+  profile. Port general OpenPnP behavior and keep machine-specific data out
+  of the core design. Use a specific machine only as one compatibility test.
 - Reply in the user's language (German here), briefly and to the point.
 - After each related package update `todo.md`: number of Java files removed,
   remaining count from `git ls-files '*.java' | wc -l`, commit hash, checks
@@ -30,16 +38,20 @@ files just to match Rust.
   tests are switched over. Preserve legacy XML class names in saved configs.
 - Live checks: copy `%USERPROFILE%\.openpnp2` and job files to a temporary
   directory; never modify real user data and do not connect a controller
-  unless explicitly requested. Offline preflight uses `run --preflight-only`
-  with `--strip-camera-device`, `--bottom-camera-device` and a synthetic
-  vision service. Compare hashes of originals and copies and check that no
-  job, journal or lock files are written.
+  unless explicitly requested. Use offline preflight with synthetic test
+  inputs when possible. Compare hashes of originals and copies and check that
+  no job, journal or lock files are written.
 - Commit only when asked; do not push unless asked.
 - Keep temporary files outside the repository and clean them up when done.
 
 ## Layout
 
-- `src/main.rs`: CLI. `src/desktop/`: desktop app. `src/runtime/`: live job,
+- `src/main.rs`: CLI. `src/configuration.rs`: central configuration directory
+  catalogs. `src/model/`: shared OpenPnP domain model types (parts, packages,
+  boards, panels, placements). `src/spi/`: core machine/hardware trait
+  contracts and `src/spi/concrete.rs` config-backed machine types.
+  `src/desktop/`: desktop app and
+  MainFrame-like shell (`src/desktop/shell.rs`). `src/runtime/`: live job,
   cameras, vision and setup. `src/camera.rs`, `src/camera_image.rs`: camera
   calibration, transforms and advanced lens calibration. `src/controller.rs`,
   `src/gcode.rs`, `src/motion.rs`: controller and motion. `src/feeder.rs`,
@@ -58,5 +70,4 @@ files just to match Rust.
 - Existing check directories, Rustup/Cargo, GNU tools and portable FFmpeg
   live under `C:\Users\julius\openpnp-rust-check-1214-01`.
 - Use isolated tarball copies for builds and tests instead of changing the
-  production checkout or `.openpnp2`. Device mappings and open hardware tasks
-  are tracked in `todo.md`.
+  production checkout or `.openpnp2`. Open port tasks are tracked in `todo.md`.

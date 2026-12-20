@@ -47,6 +47,7 @@ use anyhow::{Context, Result, ensure};
 use serde::Serialize;
 
 use crate::{
+    configuration::Configuration,
     gcode::GcodeConfiguration,
     job::{JobPlan, PlacementStateChange},
     machine::MachineConfiguration,
@@ -177,20 +178,21 @@ impl JobRun {
             feed_mm_per_min.is_finite() && feed_mm_per_min > 0.0,
             "feed rate must be finite and positive"
         );
-        let machine = MachineConfiguration::load(directory)?;
-        let plan = simulate(job, &machine)?;
-        let path = directory.join("machine.xml");
+        let configuration = Configuration::load(directory)?;
+        let machine = configuration.machine_configuration();
+        let plan = simulate(job, machine)?;
+        let path = configuration.machine_xml_path();
         let kinematics = Kinematics::load(&path)?;
         let gcode = GcodeConfiguration::load(&path)?;
         let mut routes = preview_routes_with_mode(
             &plan,
-            &machine,
+            machine,
             &kinematics,
             Some((&gcode, feed_mm_per_min)),
             live,
         )?;
         if options.vacuum {
-            vacuum::attach(directory, &plan, &machine, &gcode, &mut routes, live)?;
+            vacuum::attach(directory, &plan, machine, &gcode, &mut routes, live)?;
         }
         let feeders = if options.auto_feed {
             auto_feed::plan(directory, &plan, &gcode, &kinematics, &routes, live)?
