@@ -27,6 +27,7 @@ use crate::{
         JobPlan, PlacementStateChange, check_job_dependencies, update_placement_snapshot,
         write_new_job,
     },
+    model::{ID_SEPARATOR, ReferenceDriver},
     simulation::OwnedOperation,
     xml,
 };
@@ -64,7 +65,7 @@ pub fn configured_live_driver(configuration: &Path) -> Result<String> {
                 drivers.next().is_none(),
                 "live execution requires one controller driver"
             );
-            Ok(xml::required(driver, "id")?.to_owned())
+            Ok(ReferenceDriver::parse(driver, None)?.id)
         },
     )
 }
@@ -178,6 +179,15 @@ fn run_live_job(
         options.feed_mm_per_min,
         options.strip_camera_device.is_some(),
     )?;
+    // Java's fiducial check handles top nesting levels first when fiducial-level
+    // is enabled. Ordering the requested marks the same way keeps that runtime
+    // behavior without changing which fiducials are checked.
+    let marks = marks.map(|mut marks| {
+        if plan.run().job_processor().fiducial_level > 0 {
+            marks.sort_by_key(|mark| mark.holder_id.matches(ID_SEPARATOR).count());
+        }
+        marks
+    });
     if job.pending().next().is_none() {
         return Ok(0);
     }

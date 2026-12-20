@@ -14,13 +14,16 @@ use crate::{
         ActuatorQuery, ConnectedController, shares_live_boolean_output, validate_live_boolean,
     },
     gcode::GcodeConfiguration,
+    model::{
+        NozzleTip, ReferenceActuator, ReferenceHead, ReferenceNozzle, VacuumMeasurementMethod,
+    },
     routes::BooleanActuation,
     xml::{self, Element},
 };
 
 use super::{
     actuator::{boolean_actuator, unique},
-    vacuum::shared_pump,
+    vacuum::shared_pump_model,
 };
 
 pub(super) struct LiveVacuum {
@@ -50,10 +53,18 @@ impl LiveVacuum {
         let gcode = GcodeConfiguration::load(machine_xml)?;
         xml::read(machine_xml, "openpnp-machine", |root| {
             let machine = xml::child(root, "machine").context("missing <machine> element")?;
-            let head = xml::elements(machine, "heads")
+            let head_node = xml::elements(machine, "heads")
                 .next()
                 .context("machine has no default head")?;
-            let pump = shared_pump(head, &gcode)?;
+            let head_id = head_node
+                .attribute("id")
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned);
+            let head_model = ReferenceHead::parse_with_fallback_id(head_node, Some("head-0"))?;
+            let pump = shared_pump_model(&head_model, |name| {
+                boolean_actuator(head_node, name, &gcode)
+            })?;
             for action in pump.iter().flatten() {
                 validate_live_boolean(action, driver_id)?;
             }
@@ -61,31 +72,44 @@ impl LiveVacuum {
             let mut valve_ids = HashSet::new();
             let mut nozzles: HashMap<String, Self> = HashMap::new();
             for nozzle_id in nozzle_ids {
-                let nozzle = unique(head, "nozzles", "id", nozzle_id)?;
+                let nozzle_node = unique(head_node, "nozzles", "id", nozzle_id)?;
+                let nozzle = ReferenceNozzle::parse_for_head(nozzle_node, head_id.clone())?;
                 ensure!(
-                    nozzle.attribute("class")
+                    nozzle.class_name.as_deref()
                         == Some("org.openpnp.machine.reference.ReferenceNozzle"),
                     "live vacuum confirmation requires a ReferenceNozzle"
                 );
-                let tip_id = xml::required(nozzle, "current-nozzle-tip-id")?;
-                let tip = unique(machine, "nozzle-tips", "id", tip_id)?;
-                let sensor_name = child_value(nozzle, "vacuum-sense-actuator-name")?
+                ensure_no_duplicate_children(nozzle_node, "vacuum-sense-actuator-name")?;
+                ensure_no_duplicate_children(nozzle_node, "vacuum-actuator-name")?;
+                let tip_id = nozzle
+                    .current_nozzle_tip_id
+                    .as_deref()
+                    .context("<nozzle> requires current-nozzle-tip-id")?;
+                let tip_node = unique(machine, "nozzle-tips", "id", tip_id)?;
+                let tip = NozzleTip::parse(tip_node)?;
+                let sensor_name = nozzle
+                    .vacuum_sense_actuator_name
+                    .as_deref()
                     .context("nozzle has no vacuum sensing actuator")?;
-                let sensor = unique(head, "actuators", "name", sensor_name)?;
-                let sensor_id = xml::required(sensor, "id")?;
+                let sensor_node = unique(head_node, "actuators", "name", sensor_name)?;
+                let sensor_model =
+                    ReferenceActuator::parse_with_head(sensor_node, head_id.clone())?;
+                let sensor_id = sensor_model.id.clone();
                 ensure!(
-                    sensor_ids.insert(sensor_id),
+                    sensor_ids.insert(sensor_id.clone()),
                     "live nozzles share vacuum sensor {sensor_id}"
                 );
-                let valve_name = child_value(nozzle, "vacuum-actuator-name")?
+                let valve_name = nozzle
+                    .vacuum_actuator_name
+                    .as_deref()
                     .context("nozzle has no vacuum actuator")?;
-                let valve = boolean_actuator(head, valve_name, &gcode)?;
+                let valve = boolean_actuator(head_node, valve_name, &gcode)?;
                 ensure!(
                     valve_ids.insert(valve[0].actuator_id.clone()),
                     "live nozzles share vacuum valve {}",
                     valve[0].actuator_id
                 );
-                let sensor = ActuatorQuery::load(machine_xml, sensor_id)?;
+                let sensor = ActuatorQuery::load(machine_xml, &sensor_id)?;
                 sensor.validate_live(driver_id)?;
                 for existing in nozzles.values() {
                     ensure!(
@@ -110,8 +134,9 @@ impl LiveVacuum {
                         "nozzle {nozzle_id} shares a vacuum valve output with the pump"
                     );
                 }
-                let vacuum = Self::load_nozzle(tip, nozzle_id, sensor, valve, pump.clone())
-                    .with_context(|| format!("vacuum configuration for nozzle {nozzle_id}"))?;
+                let vacuum =
+                    Self::load_nozzle(tip_node, &tip, nozzle_id, sensor, valve, pump.clone())
+                        .with_context(|| format!("vacuum configuration for nozzle {nozzle_id}"))?;
                 nozzles.insert(nozzle_id.clone(), vacuum);
             }
             Ok(nozzles)
@@ -127,10 +152,18 @@ impl LiveVacuum {
         let gcode = GcodeConfiguration::load(machine_xml)?;
         xml::read(machine_xml, "openpnp-machine", |root| {
             let machine = xml::child(root, "machine").context("missing <machine> element")?;
-            let head = xml::elements(machine, "heads")
+            let head_node = xml::elements(machine, "heads")
                 .next()
                 .context("machine has no default head")?;
-            let pump = shared_pump(head, &gcode)?;
+            let head_id = head_node
+                .attribute("id")
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned);
+            let head_model = ReferenceHead::parse_with_fallback_id(head_node, Some("head-0"))?;
+            let pump = shared_pump_model(&head_model, |name| {
+                boolean_actuator(head_node, name, &gcode)
+            })?;
             for action in pump.iter().flatten() {
                 validate_live_boolean(action, driver_id)?;
             }
@@ -142,29 +175,38 @@ impl LiveVacuum {
                 if tip_ids.is_empty() {
                     continue;
                 }
-                let nozzle = unique(head, "nozzles", "id", nozzle_id)?;
+                let nozzle_node = unique(head_node, "nozzles", "id", nozzle_id)?;
+                let nozzle = ReferenceNozzle::parse_for_head(nozzle_node, head_id.clone())?;
                 ensure!(
-                    nozzle.attribute("class")
+                    nozzle.class_name.as_deref()
                         == Some("org.openpnp.machine.reference.ReferenceNozzle"),
                     "live vacuum confirmation requires a ReferenceNozzle"
                 );
-                let sensor_name = child_value(nozzle, "vacuum-sense-actuator-name")?
+                ensure_no_duplicate_children(nozzle_node, "vacuum-sense-actuator-name")?;
+                ensure_no_duplicate_children(nozzle_node, "vacuum-actuator-name")?;
+                let sensor_name = nozzle
+                    .vacuum_sense_actuator_name
+                    .as_deref()
                     .context("nozzle has no vacuum sensing actuator")?;
-                let sensor = unique(head, "actuators", "name", sensor_name)?;
-                let sensor_id = xml::required(sensor, "id")?;
+                let sensor_node = unique(head_node, "actuators", "name", sensor_name)?;
+                let sensor_model =
+                    ReferenceActuator::parse_with_head(sensor_node, head_id.clone())?;
+                let sensor_id = sensor_model.id.clone();
                 ensure!(
-                    sensor_ids.insert(sensor_id.to_owned()),
+                    sensor_ids.insert(sensor_id.clone()),
                     "live nozzles share vacuum sensor {sensor_id}"
                 );
-                let valve_name = child_value(nozzle, "vacuum-actuator-name")?
+                let valve_name = nozzle
+                    .vacuum_actuator_name
+                    .as_deref()
                     .context("nozzle has no vacuum actuator")?;
-                let valve = boolean_actuator(head, valve_name, &gcode)?;
+                let valve = boolean_actuator(head_node, valve_name, &gcode)?;
                 ensure!(
                     valve_ids.insert(valve[0].actuator_id.clone()),
                     "live nozzles share vacuum valve {}",
                     valve[0].actuator_id
                 );
-                let sensor = ActuatorQuery::load(machine_xml, sensor_id)?;
+                let sensor = ActuatorQuery::load(machine_xml, &sensor_id)?;
                 sensor.validate_live(driver_id)?;
                 for (existing_nozzle, existing_sensor, _) in &configured {
                     ensure!(
@@ -188,13 +230,20 @@ impl LiveVacuum {
                     );
                 }
                 for tip_id in tip_ids {
-                    let tip = unique(machine, "nozzle-tips", "id", tip_id)?;
-                    let tip_sensor = ActuatorQuery::load(machine_xml, sensor_id)?;
-                    let vacuum =
-                        Self::load_nozzle(tip, nozzle_id, tip_sensor, valve.clone(), pump.clone())
-                            .with_context(|| {
-                                format!("vacuum configuration for nozzle {nozzle_id} tip {tip_id}")
-                            })?;
+                    let tip_node = unique(machine, "nozzle-tips", "id", tip_id)?;
+                    let tip = NozzleTip::parse(tip_node)?;
+                    let tip_sensor = ActuatorQuery::load(machine_xml, &sensor_id)?;
+                    let vacuum = Self::load_nozzle(
+                        tip_node,
+                        &tip,
+                        nozzle_id,
+                        tip_sensor,
+                        valve.clone(),
+                        pump.clone(),
+                    )
+                    .with_context(|| {
+                        format!("vacuum configuration for nozzle {nozzle_id} tip {tip_id}")
+                    })?;
                     result.insert((nozzle_id.clone(), tip_id.clone()), vacuum);
                 }
                 configured.push((nozzle_id.clone(), sensor, valve));
@@ -204,57 +253,59 @@ impl LiveVacuum {
     }
 
     fn load_nozzle(
-        tip: Element<'_, '_>,
+        tip_node: Element<'_, '_>,
+        tip: &NozzleTip,
         nozzle_id: &str,
         sensor: ActuatorQuery,
         valve: [BooleanActuation; 2],
         pump: Option<[BooleanActuation; 2]>,
     ) -> Result<Self> {
-        let tip_id = xml::required(tip, "id")?;
+        let tip_id = tip.id.as_str();
         ensure!(
-            tip.attribute("class") == Some("org.openpnp.machine.reference.ReferenceNozzleTip"),
+            tip.class_name.as_deref() == Some("org.openpnp.machine.reference.ReferenceNozzleTip"),
             "live vacuum confirmation requires a ReferenceNozzleTip"
         );
         ensure!(
-            child_value(tip, "method-part-on")? == Some("Absolute"),
+            tip.method_part_on == VacuumMeasurementMethod::Absolute,
             "tip {tip_id} requires method-part-on=Absolute for live vacuum confirmation"
         );
-        let check_off = match child_value(tip, "method-part-off")? {
-            Some("Absolute") => true,
-            Some("None") => false,
-            _ => anyhow::bail!(
+        let check_off = match tip.method_part_off {
+            VacuumMeasurementMethod::Absolute => true,
+            VacuumMeasurementMethod::None => false,
+            VacuumMeasurementMethod::Difference => anyhow::bail!(
                 "tip {tip_id} requires method-part-off=Absolute or None for live vacuum confirmation"
             ),
         };
-        let require_check = |name| -> Result<()> {
+        let require_check = |name: &str, enabled: bool| -> Result<()> {
             ensure!(
-                child_value(tip, name)?
-                    .map(xml::boolean)
-                    .transpose()?
-                    .unwrap_or(true),
+                enabled,
                 "tip {tip_id} must enable {name} for live vacuum confirmation"
             );
             Ok(())
         };
-        require_check("part-on-check-after-pick")?;
-        let check_before_place = child_value(tip, "part-on-check-before-place")?
-            .map(xml::boolean)
-            .transpose()?
-            .unwrap_or(true);
-        let establish_part_on = xml::bool_attr(tip, "establish-part-on-level", false)?;
-        let part_on =
-            VacuumRange::load(tip, "vacuum-level-part-on-low", "vacuum-level-part-on-high")?;
+        require_check("part-on-check-after-pick", tip.part_on_check_after_pick)?;
+        let check_before_place = tip.part_on_check_before_place;
+        let establish_part_on = tip.establish_part_on_level;
+        let part_on = VacuumRange::load(
+            tip_node,
+            "vacuum-level-part-on-low",
+            "vacuum-level-part-on-high",
+            tip.vacuum_level_part_on_low,
+            tip.vacuum_level_part_on_high,
+        )?;
         let part_off = if check_off {
-            require_check("part-off-check-before-pick")?;
-            require_check("part-off-check-after-place")?;
+            require_check("part-off-check-before-pick", tip.part_off_check_before_pick)?;
+            require_check("part-off-check-after-place", tip.part_off_check_after_place)?;
             ensure!(
-                !xml::bool_attr(tip, "establish-part-off-level", false)?,
+                !tip.establish_part_off_level,
                 "tip {tip_id} uses unsupported establish-part-off-level"
             );
             let range = VacuumRange::load(
-                tip,
+                tip_node,
                 "vacuum-level-part-off-low",
                 "vacuum-level-part-off-high",
+                tip.vacuum_level_part_off_low,
+                tip.vacuum_level_part_off_high,
             )?;
             ensure!(
                 part_on.high < range.low || range.high < part_on.low,
@@ -262,8 +313,14 @@ impl LiveVacuum {
             );
             Some(PartOff {
                 range,
-                probe: tip_duration(tip, "part-off-probing-milliseconds")?,
-                decay: tip_duration(tip, "part-off-dwell-milliseconds")?,
+                probe: tip_duration(
+                    tip.part_off_probing_milliseconds,
+                    "part-off-probing-milliseconds",
+                )?,
+                decay: tip_duration(
+                    tip.part_off_dwell_milliseconds,
+                    "part-off-dwell-milliseconds",
+                )?,
             })
         } else {
             None
@@ -392,18 +449,24 @@ struct VacuumRange {
 }
 
 impl VacuumRange {
-    fn load(tip: Element<'_, '_>, low: &str, high: &str) -> Result<Self> {
-        let parse = |name| -> Result<f64> {
-            let raw = child_value(tip, name)?.with_context(|| format!("tip requires {name}"))?;
-            let value: f64 = raw.parse().with_context(|| format!("invalid {name}"))?;
-            ensure!(value.is_finite(), "non-finite {name}");
-            Ok(value)
-        };
-        let range = Self {
-            low: parse(low)?,
-            high: parse(high)?,
-        };
-        ensure!(range.low <= range.high, "{low} exceeds {high}");
+    fn load(
+        tip: Element<'_, '_>,
+        low_field: &str,
+        high_field: &str,
+        low: f64,
+        high: f64,
+    ) -> Result<Self> {
+        for field in [low_field, high_field] {
+            ensure_no_duplicate_children(tip, field)?;
+            ensure!(
+                tip.children().any(|child| child.has_tag_name(field)),
+                "tip requires {field}"
+            );
+        }
+        ensure!(low.is_finite(), "non-finite {low_field}");
+        ensure!(high.is_finite(), "non-finite {high_field}");
+        let range = Self { low, high };
+        ensure!(range.low <= range.high, "{low_field} exceeds {high_field}");
         Ok(range)
     }
 
@@ -422,19 +485,18 @@ impl VacuumRange {
     }
 }
 
-fn child_value<'a>(node: Element<'a, '_>, field: &str) -> Result<Option<&'a str>> {
-    let mut fields = node.children().filter(|child| child.has_tag_name(field));
-    let value = fields.next().and_then(|child| child.text()).map(str::trim);
-    ensure!(fields.next().is_none(), "duplicate {field}");
-    Ok(value.filter(|v| !v.is_empty()))
+fn ensure_no_duplicate_children(node: Element<'_, '_>, field: &str) -> Result<()> {
+    ensure!(
+        node.children()
+            .filter(|child| child.has_tag_name(field))
+            .count()
+            <= 1,
+        "duplicate {field}"
+    );
+    Ok(())
 }
 
-fn tip_duration(node: Element<'_, '_>, field: &str) -> Result<Duration> {
-    let milliseconds = node
-        .attribute(field)
-        .unwrap_or("0")
-        .parse::<i32>()
-        .with_context(|| format!("invalid {field}"))?;
+fn tip_duration(milliseconds: i32, field: &str) -> Result<Duration> {
     let milliseconds = u64::try_from(milliseconds).with_context(|| format!("negative {field}"))?;
     Ok(Duration::from_millis(milliseconds))
 }

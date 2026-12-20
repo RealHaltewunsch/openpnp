@@ -8,7 +8,7 @@ use image::{ImageEncoder, Rgb, RgbImage, codecs::png::PngEncoder, imageops};
 use crate::{
     camera::read_camera,
     image_tools::load_rgb,
-    xml::{self, Element},
+    model::{CameraLensCalibration, ReferenceCamera},
 };
 
 /// Read PNG or JPEG under the same dimension limits as captured frames.
@@ -56,7 +56,6 @@ pub(crate) struct AdvancedCalibration {
     inverse_virtual_rectification: [f64; 9],
     camera_origin_mm: Option<[f64; 3]>,
     camera_z_unit: Option<[f64; 3]>,
-    calibrated_offsets: Option<crate::geometry::Pose>,
 }
 
 struct LensDistortion {
@@ -70,28 +69,31 @@ struct LensDistortion {
 impl CameraImageTransform {
     pub fn load(machine_xml: impl AsRef<Path>, camera_id: &str) -> Result<Self> {
         read_camera(machine_xml.as_ref(), camera_id, |_, camera| {
-            Self::parse(camera)
+            let model = ReferenceCamera::parse(camera, None)?;
+            Self::from_model(&model)
         })
     }
 
-    pub(crate) fn parse(camera: Element<'_, '_>) -> Result<Self> {
-        let advanced = AdvancedCalibration::parse(camera)?;
-        let gain = ["red-balance", "green-balance", "blue-balance"]
-            .map(|name| xml::number_attr(camera, name, 1.0));
-        let gamma = ["red-gamma", "green-gamma", "blue-gamma"]
-            .map(|name| xml::number_attr(camera, name, 1.0));
-        let [red_gain, green_gain, blue_gain] = gain;
-        let [red_gamma, green_gamma, blue_gamma] = gamma;
-        let gain = [red_gain?, green_gain?, blue_gain?];
-        let gamma = [red_gamma?, green_gamma?, blue_gamma?];
+    pub(crate) fn from_model(model: &ReferenceCamera) -> Result<Self> {
+        let advanced = AdvancedCalibration::from_model(model)?;
+        let gain = [model.red_balance, model.green_balance, model.blue_balance];
+        let gamma = [model.red_gamma, model.green_gamma, model.blue_gamma];
         ensure!(
             gain.iter().all(|n| *n >= 0.0) && gamma.iter().all(|n| *n > 0.0),
             "invalid camera white balance"
         );
-        let maps = ["red-color-map", "green-color-map", "blue-color-map"];
-        let color_lut = if maps.iter().all(|name| xml::child(camera, name).is_some()) {
-            let [red, green, blue] = maps.map(|name| numbers(camera, name));
-            Some(color_map([red?, green?, blue?])?)
+        let maps = [
+            &model.red_color_map,
+            &model.green_color_map,
+            &model.blue_color_map,
+        ];
+        let color_lut = if maps.iter().all(|map| !map.is_empty()) {
+            let [red, green, blue] = [
+                model.red_color_map.clone(),
+                model.green_color_map.clone(),
+                model.blue_color_map.clone(),
+            ];
+            Some(color_map([red, green, blue])?)
         } else {
             (gain != [1.0; 3] || gamma != [1.0; 3]).then(|| {
                 std::array::from_fn(|value| {
@@ -104,12 +106,12 @@ impl CameraImageTransform {
             })
         };
         let crop = [
-            unsigned_attr(camera, "crop-width")?,
-            unsigned_attr(camera, "crop-height")?,
+            unsigned(model.crop_width, "crop-width")?,
+            unsigned(model.crop_height, "crop-height")?,
         ];
         let scale = [
-            unsigned_attr(camera, "scale-width")?,
-            unsigned_attr(camera, "scale-height")?,
+            unsigned(model.scale_width, "scale-width")?,
+            unsigned(model.scale_height, "scale-height")?,
         ];
         ensure!(
             (scale[0] == 0) == (scale[1] == 0),
@@ -119,27 +121,18 @@ impl CameraImageTransform {
             scale.iter().all(|n| *n <= 8192),
             "camera resize dimensions exceed 8192 pixels"
         );
-        let lens = match xml::child(camera, "calibration") {
-            Some(calibration)
-                if advanced.is_none() && xml::bool_attr(calibration, "enabled", false)? =>
-            {
-                Some(LensDistortion::parse(calibration)?)
-            }
-            _ => None,
+        let lens = if advanced.is_none() && model.calibration.enabled {
+            Some(LensDistortion::from_model(&model.calibration)?)
+        } else {
+            None
         };
         Ok(Self {
-            deinterlace: xml::bool_attr(camera, "deinterlace", false)?,
-            flip: [
-                xml::bool_attr(camera, "flip-x", false)?,
-                xml::bool_attr(camera, "flip-y", false)?,
-            ],
+            deinterlace: model.deinterlace,
+            flip: [model.flip_x, model.flip_y],
             crop,
             scale,
-            rotation_deg: xml::number_attr(camera, "rotation", 0.0)?,
-            offset: [
-                signed_attr(camera, "offset-x")?,
-                signed_attr(camera, "offset-y")?,
-            ],
+            rotation_deg: model.rotation,
+            offset: [i64::from(model.offset_x), i64::from(model.offset_y)],
             color_lut,
             lens,
             advanced,
@@ -231,56 +224,47 @@ impl CameraImageTransform {
 }
 
 impl AdvancedCalibration {
-    pub(crate) fn parse(camera: Element<'_, '_>) -> Result<Option<Self>> {
-        let Some(advanced) = xml::child(camera, "advanced-calibration") else {
+    pub(crate) fn from_model(model: &ReferenceCamera) -> Result<Option<Self>> {
+        let Some(advanced) = &model.advanced_calibration else {
             return Ok(None);
         };
-        let applied = xml::bool_attr(advanced, "enabled", false)?
-            && xml::bool_attr(
-                advanced,
-                "overriding-old-transforms-and-distortion-correction-settings",
-                false,
-            )?
-            && xml::bool_attr(advanced, "valid", false)?;
-        if !applied {
+        if !model.advanced_calibration_applied() {
             return Ok(None);
         }
-        let camera_matrix = matrix3(advanced, "camera-matrix")?;
+        let camera_matrix = matrix3(&advanced.camera_matrix, "camera-matrix")?;
         ensure!(
             camera_matrix[0] > 0.0 && camera_matrix[4] > 0.0,
             "invalid advanced camera matrix"
         );
-        let distortion = numbers(advanced, "distortion-coefficients")?;
         ensure!(
-            matches!(distortion.len(), 4 | 5 | 8),
+            !advanced.distortion_coefficients.is_empty(),
+            "missing distortion-coefficients"
+        );
+        ensure!(
+            matches!(advanced.distortion_coefficients.len(), 4 | 5 | 8),
             "unsupported advanced distortion model"
         );
         let mut coefficients = [0.0; 8];
-        coefficients[..distortion.len()].copy_from_slice(&distortion);
-        let rectification = matrix3(advanced, "rectification-matrix")?;
+        coefficients[..advanced.distortion_coefficients.len()]
+            .copy_from_slice(&advanced.distortion_coefficients);
+        let rectification = matrix3(&advanced.rectification_matrix, "rectification-matrix")?;
         let raw_size = [
-            unsigned_attr(advanced, "raw-cropped-image-width")?,
-            unsigned_attr(advanced, "raw-cropped-image-height")?,
+            advanced.raw_cropped_image_width.unwrap_or(0),
+            advanced.raw_cropped_image_height.unwrap_or(0),
         ];
         ensure!(
             raw_size.iter().all(|n| *n > 0 && *n <= 8192),
             "invalid advanced raw image size"
         );
-        let alpha = xml::number_attr(advanced, "alpha-percent", 0.0)? / 100.0;
+        let alpha = f64::from(advanced.alpha_percent) / 100.0;
         ensure!(
             (0.0..=1.0).contains(&alpha),
             "invalid advanced alpha percent"
         );
-        let principal_point = match xml::child(
-            advanced,
+        let principal_point = vector3(
+            &advanced.principal_point_vector,
             "vector-from-phy-cam-to-desired-principal-point-in-phy-cam-ref-frame",
-        ) {
-            Some(_) => Some(vector3(
-                advanced,
-                "vector-from-phy-cam-to-desired-principal-point-in-phy-cam-ref-frame",
-            )?),
-            None => None,
-        };
+        )?;
         let (virtual_matrix, virtual_size) = compute_virtual_camera_matrix(
             camera_matrix,
             coefficients,
@@ -295,17 +279,14 @@ impl AdvancedCalibration {
             "advanced virtual image size is invalid"
         );
         let inverse_virtual_rectification = inverse3x3(mul3x3(virtual_matrix, rectification))?;
-        let vector = "vector-from-mach-to-phy-cam-in-mach-ref-frame";
-        let camera_origin_mm = xml::child(advanced, vector)
-            .map(|_| vector3(advanced, vector))
-            .transpose()?;
-        let unit = "unit-vector-phy-cam-Z-in-mach-ref-frame";
-        let camera_z_unit = xml::child(advanced, unit)
-            .map(|_| vector3(advanced, unit))
-            .transpose()?;
-        let calibrated_offsets = xml::child(advanced, "calibrated-offsets")
-            .map(|_| xml::location(advanced, "calibrated-offsets"))
-            .transpose()?;
+        let camera_origin_mm = vector3(
+            &advanced.camera_origin_vector,
+            "vector-from-mach-to-phy-cam-in-mach-ref-frame",
+        )?;
+        let camera_z_unit = vector3(
+            &advanced.camera_z_unit_vector,
+            "unit-vector-phy-cam-Z-in-mach-ref-frame",
+        )?;
         Ok(Some(Self {
             camera_matrix,
             coefficients,
@@ -314,7 +295,6 @@ impl AdvancedCalibration {
             inverse_virtual_rectification,
             camera_origin_mm,
             camera_z_unit,
-            calibrated_offsets,
         }))
     }
 
@@ -360,10 +340,6 @@ impl AdvancedCalibration {
             "camera must have positive units per pixel on both axes"
         );
         Ok([scale, scale])
-    }
-
-    pub(crate) fn calibrated_offsets(&self) -> Option<crate::geometry::Pose> {
-        self.calibrated_offsets
     }
 
     fn source(&self, image_x: f64, image_y: f64) -> [f64; 2] {
@@ -669,16 +645,20 @@ fn undistort_points(
         .collect()
 }
 
-fn matrix3(node: Element<'_, '_>, name: &str) -> Result<[f64; 9]> {
-    let values = numbers(node, name)?;
+fn matrix3(values: &[f64], name: &str) -> Result<[f64; 9]> {
+    if values.is_empty() {
+        anyhow::bail!("missing {name}");
+    }
     ensure!(values.len() == 9, "{name} must contain 9 values");
     Ok(values.try_into().expect("length checked"))
 }
 
-fn vector3(node: Element<'_, '_>, name: &str) -> Result<[f64; 3]> {
-    let values = numbers(node, name)?;
+fn vector3(values: &Option<Vec<f64>>, name: &str) -> Result<Option<[f64; 3]>> {
+    let Some(values) = values else {
+        return Ok(None);
+    };
     ensure!(values.len() == 3, "{name} must contain 3 values");
-    Ok(values.try_into().expect("length checked"))
+    Ok(Some(values.as_slice().try_into().expect("length checked")))
 }
 
 fn mul3x3(a: [f64; 9], b: [f64; 9]) -> [f64; 9] {
@@ -710,19 +690,24 @@ fn inverse3x3(m: [f64; 9]) -> Result<[f64; 9]> {
 }
 
 impl LensDistortion {
-    fn parse(calibration: Element<'_, '_>) -> Result<Self> {
-        let matrix = numbers(calibration, "camera-matrix")?;
+    fn from_model(calibration: &CameraLensCalibration) -> Result<Self> {
+        let matrix = &calibration.camera_matrix;
+        ensure!(!matrix.is_empty(), "missing camera-matrix");
         ensure!(
             matrix.len() == 9 && matrix[0] > 0.0 && matrix[4] > 0.0,
             "invalid camera matrix"
         );
-        let distortion = numbers(calibration, "distortion-coefficients")?;
+        ensure!(
+            !calibration.distortion_coefficients.is_empty(),
+            "missing distortion-coefficients"
+        );
+        let distortion = &calibration.distortion_coefficients;
         ensure!(
             matches!(distortion.len(), 4 | 5 | 8),
             "unsupported camera distortion model"
         );
         let mut coefficients = [0.0; 8];
-        coefficients[..distortion.len()].copy_from_slice(&distortion);
+        coefficients[..distortion.len()].copy_from_slice(distortion);
         Ok(Self {
             fx: matrix[0],
             fy: matrix[4],
@@ -748,34 +733,8 @@ impl LensDistortion {
     }
 }
 
-fn numbers(node: Element<'_, '_>, name: &str) -> Result<Vec<f64>> {
-    let list = xml::child(node, name)
-        .and_then(|node| node.text())
-        .with_context(|| format!("missing {name}"))?;
-    list.split(|c: char| c == ',' || c.is_whitespace())
-        .filter(|value| !value.is_empty())
-        .map(|value| {
-            let value = value
-                .parse::<f64>()
-                .with_context(|| format!("invalid {name} value"))?;
-            ensure!(value.is_finite(), "non-finite {name} value");
-            Ok(value)
-        })
-        .collect()
-}
-
-fn unsigned_attr(node: Element<'_, '_>, name: &str) -> Result<u32> {
-    node.attribute(name)
-        .unwrap_or("0")
-        .parse()
-        .with_context(|| format!("invalid {name}"))
-}
-
-fn signed_attr(node: Element<'_, '_>, name: &str) -> Result<i64> {
-    node.attribute(name)
-        .unwrap_or("0")
-        .parse()
-        .with_context(|| format!("invalid {name}"))
+fn unsigned(value: i32, name: &str) -> Result<u32> {
+    u32::try_from(value).with_context(|| format!("invalid {name}"))
 }
 
 fn color_map(colors: [Vec<f64>; 3]) -> Result<[[u8; 3]; 256]> {

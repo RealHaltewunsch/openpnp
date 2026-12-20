@@ -9,6 +9,7 @@ use crate::feeder::{Cursor, FeedSlot};
 use crate::geometry::Pose;
 use crate::job::{JobPlan, PlacementTarget};
 use crate::machine::MachineConfiguration;
+use crate::model::{JobOrderHint, ReferencePnpJobProcessor};
 
 #[derive(Debug, Serialize)]
 pub struct Simulation<'a> {
@@ -104,10 +105,33 @@ impl Operation<'_> {
 
 /// Preflight and simulate a complete job. Operations are returned only if all
 /// pending placements have an enabled feeder and a compatible, available tip.
+///
+/// This legacy offline entry point keeps the saved placement rank order.
+/// [`simulate_ordered`] applies the saved job-processor `job-order` hint and is
+/// used by the live runtime path.
 pub fn simulate<'a>(job: &'a JobPlan, config: &'a MachineConfiguration) -> Result<Simulation<'a>> {
     let mut pending = job.pending().collect::<Vec<_>>();
     pending.sort_by_key(|target| target.rank);
+    simulate_pending(pending, config)
+}
 
+/// Preflight and simulate a job in the saved job-processor order.
+///
+/// Tip-based hints keep the saved rank order until the Java multi-nozzle tip
+/// planner is ported.
+pub fn simulate_ordered<'a>(
+    job: &'a JobPlan,
+    config: &'a MachineConfiguration,
+) -> Result<Simulation<'a>> {
+    let processor = config.job_processor().cloned().unwrap_or_default();
+    let pending = ordered_pending(job, config, &processor);
+    simulate_pending(pending, config)
+}
+
+fn simulate_pending<'a>(
+    pending: Vec<&'a PlacementTarget>,
+    config: &'a MachineConfiguration,
+) -> Result<Simulation<'a>> {
     let mut state = SimulationState {
         config,
         feeder_cursors: HashMap::new(),
@@ -129,6 +153,116 @@ pub fn simulate<'a>(job: &'a JobPlan, config: &'a MachineConfiguration) -> Resul
             .with_context(|| format!("placement {} on {}", target.placement_id, target.board_id))?;
     }
     Ok(state.result)
+}
+
+/// Order pending placements with the saved job-processor job order.
+///
+/// Java sorts the unfinished placements before planning
+/// (`ReferencePnpJobProcessor.planJobPlacements`). The sort is stable; the
+/// saved placement rank remains the tie-breaker for equal keys.
+pub(crate) fn ordered_pending<'a>(
+    job: &'a JobPlan,
+    config: &'a MachineConfiguration,
+    processor: &ReferencePnpJobProcessor,
+) -> Vec<&'a PlacementTarget> {
+    let mut pending = job.pending().collect::<Vec<_>>();
+    pending.sort_by_key(|target| target.rank);
+    let part_id = |target: &&PlacementTarget| target.part_id.clone().unwrap_or_default();
+    let part_height = |target: &&PlacementTarget| {
+        target
+            .part_id
+            .as_deref()
+            .and_then(|id| config.part(id))
+            .and_then(|part| part.height_mm)
+            .unwrap_or(0.0)
+    };
+    let board_id = |target: &&PlacementTarget| target.board_id.clone();
+    match processor.job_order {
+        JobOrderHint::NozzleTips
+        | JobOrderHint::NozzleTipsByFlexibility
+        | JobOrderHint::Unsorted => {}
+        JobOrderHint::Part => pending.sort_by_key(part_id),
+        JobOrderHint::PartHeight => {
+            pending.sort_by(|a, b| {
+                part_height(a)
+                    .total_cmp(&part_height(b))
+                    .then_with(|| part_id(a).cmp(&part_id(b)))
+            });
+        }
+        JobOrderHint::PartBoard => {
+            pending.sort_by(|a, b| {
+                part_id(a)
+                    .cmp(&part_id(b))
+                    .then_with(|| board_id(a).cmp(&board_id(b)))
+            });
+        }
+        JobOrderHint::HeightPartBoard => {
+            pending.sort_by(|a, b| {
+                part_height(a)
+                    .total_cmp(&part_height(b))
+                    .then_with(|| part_id(a).cmp(&part_id(b)))
+                    .then_with(|| board_id(a).cmp(&board_id(b)))
+            });
+        }
+        JobOrderHint::BoardPart => {
+            pending.sort_by(|a, b| {
+                board_id(a)
+                    .cmp(&board_id(b))
+                    .then_with(|| part_id(a).cmp(&part_id(b)))
+            });
+        }
+        JobOrderHint::PickLocation => {
+            pending.sort_by(|a, b| {
+                compare_pick_location(config, a, b)
+                    .then_with(|| part_id(a).cmp(&part_id(b)))
+                    .then_with(|| board_id(a).cmp(&board_id(b)))
+            });
+        }
+        JobOrderHint::PickPlaceLocation => {
+            pending.sort_by(|a, b| {
+                compare_pick_location(config, a, b)
+                    .then_with(|| part_id(a).cmp(&part_id(b)))
+                    .then_with(|| a.pose.x_mm.total_cmp(&b.pose.x_mm))
+                    .then_with(|| a.pose.y_mm.total_cmp(&b.pose.y_mm))
+                    .then_with(|| board_id(a).cmp(&board_id(b)))
+                    .then_with(|| a.placement_id.cmp(&b.placement_id))
+            });
+        }
+    }
+    pending
+}
+
+/// Saved feeder pick location of a placement's part, if one is available.
+///
+/// The feeder cursor is cloned so ordering never advances the saved state.
+fn part_pick_location(config: &MachineConfiguration, part_id: Option<&str>) -> Option<(f64, f64)> {
+    let feeders = config.feeders.get(part_id?)?;
+    feeders.iter().find_map(|feeder| {
+        let mut cursor = feeder.cursor();
+        feeder
+            .feed(&mut cursor)
+            .ok()
+            .flatten()
+            .and_then(|slot| slot.pick_pose)
+            .map(|pose| (pose.x_mm, pose.y_mm))
+    })
+}
+
+fn compare_pick_location(
+    config: &MachineConfiguration,
+    a: &&PlacementTarget,
+    b: &&PlacementTarget,
+) -> std::cmp::Ordering {
+    let pick = |target: &&PlacementTarget| part_pick_location(config, target.part_id.as_deref());
+    match (pick(a), pick(b)) {
+        (Some(left), Some(right)) => left
+            .0
+            .total_cmp(&right.0)
+            .then_with(|| left.1.total_cmp(&right.1)),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => std::cmp::Ordering::Equal,
+    }
 }
 
 struct SimulationState<'a> {

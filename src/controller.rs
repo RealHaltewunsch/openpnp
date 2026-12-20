@@ -20,7 +20,8 @@ use serialport::{DataBits, FlowControl, Parity, SerialPort, StopBits};
 use crate::{
     gcode::{CommandSession, DriverMove, GcodeConfiguration, LineEnding, ResponsePatterns},
     model::{
-        AxisKind as ModelAxisKind, AxisType as ModelAxisType, Length, LengthUnit, ReferenceAxis,
+        AxisKind as ModelAxisKind, AxisType as ModelAxisType, Length, LengthUnit,
+        ReferenceActuator, ReferenceAxis,
     },
     motion::{AxisCoordinate, AxisType, AxisUnit},
     routes::{BooleanActuation, NumericActuation},
@@ -93,10 +94,26 @@ impl ActuatorQuery {
             "openpnp-machine",
             |root| {
                 let machine = xml::child(root, "machine").context("missing <machine> element")?;
-                let mut candidates = std::iter::once(machine)
-                    .chain(xml::elements(machine, "heads"))
-                    .flat_map(|owner| xml::elements(owner, "actuators"))
-                    .filter(|actuator| actuator.attribute("id") == Some(actuator_id));
+                let mut models = Vec::new();
+                for actuator in xml::elements(machine, "actuators") {
+                    models.push(ReferenceActuator::parse_with_head(actuator, None)?);
+                }
+                for head in xml::elements(machine, "heads") {
+                    let head_id = head
+                        .attribute("id")
+                        .map(str::trim)
+                        .filter(|id| !id.is_empty())
+                        .map(str::to_owned);
+                    for actuator in xml::elements(head, "actuators") {
+                        models.push(ReferenceActuator::parse_with_head(
+                            actuator,
+                            head_id.clone(),
+                        )?);
+                    }
+                }
+                let mut candidates = models
+                    .into_iter()
+                    .filter(|actuator| actuator.id == actuator_id);
                 let actuator = candidates
                     .next()
                     .with_context(|| format!("unknown actuator {actuator_id:?}"))?;
@@ -105,18 +122,17 @@ impl ActuatorQuery {
                     "duplicate actuator {actuator_id:?}"
                 );
                 ensure!(
-                    actuator.attribute("class")
+                    actuator.class_name.as_deref()
                         == Some("org.openpnp.machine.reference.ReferenceActuator"),
                     "unsupported actuator class for {actuator_id:?}"
                 );
-                let driver_id = xml::required(actuator, "driver-id")?.to_owned();
-                let wait_for_motion = xml::bool_attr(actuator, "coordinated-before-read", true)?;
+                let driver_id = actuator
+                    .driver_id
+                    .context("<actuator> requires driver-id")?;
+                let wait_for_motion = actuator.coordinated_before_read;
                 if wait_for_motion {
                     let axes = xml::elements(machine, "axes")
-                        .map(|axis| {
-                            let id = axis.attribute("id").unwrap_or("?");
-                            ReferenceAxis::parse(axis).with_context(|| format!("axis {id}"))
-                        })
+                        .map(ReferenceAxis::parse)
                         .collect::<Result<Vec<_>>>()?;
                     ensure!(
                         axes.iter()
@@ -125,13 +141,8 @@ impl ActuatorQuery {
                         "actuator {actuator_id:?} requires motion coordination across multiple drivers"
                     );
                 }
-                let name = actuator.attribute("name").unwrap_or(actuator_id).to_owned();
-                let index = actuator
-                    .attribute("index")
-                    .unwrap_or("0")
-                    .parse()
-                    .context("invalid actuator index")?;
-                Ok((driver_id, name, index, wait_for_motion))
+                let name = actuator.name.unwrap_or_else(|| actuator_id.to_owned());
+                Ok((driver_id, name, actuator.index, wait_for_motion))
             },
         )?;
         let gcode = GcodeConfiguration::load(machine_xml)?;

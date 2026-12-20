@@ -148,6 +148,9 @@ pub struct CameraAdvancedCalibration {
     pub distortion_coefficients: Vec<f64>,
     pub rectification_matrix: Vec<f64>,
     pub calibrated_offsets: Option<Location>,
+    pub principal_point_vector: Option<Vec<f64>>,
+    pub camera_origin_vector: Option<Vec<f64>>,
+    pub camera_z_unit_vector: Option<Vec<f64>>,
 }
 
 /// One saved `CapturePropertyHolder` from `OpenPnpCaptureCamera`.
@@ -776,9 +779,32 @@ impl ReferenceCamera {
         self.looking == CameraLooking::Up
     }
 
+    /// True when the saved advanced calibration replaces the old transforms
+    /// and distortion correction.
+    pub fn advanced_calibration_applied(&self) -> bool {
+        self.advanced_calibration.as_ref().is_some_and(|advanced| {
+            advanced.enabled
+                && advanced.overriding_old_transforms_and_distortion_correction_settings
+                && advanced.valid
+        })
+    }
+
+    /// Effective camera settle wait. Fixed-time settling uses the saved time;
+    /// adaptive methods wait at least their timeout so one fresh frame follows
+    /// the whole settle window.
+    pub fn settle_wait_ms(&self) -> i64 {
+        match self.settle_method {
+            None | Some(CameraSettleMethod::FixedTime) => self.settle_time_ms,
+            Some(_) => self.settle_time_ms.max(self.settle_timeout_ms),
+        }
+    }
+
     /// Effective head offset including saved advanced calibration offset, when
-    /// one is present.
+    /// the advanced calibration is applied.
     pub fn calibrated_head_offsets(&self) -> Location {
+        if !self.advanced_calibration_applied() {
+            return self.head_offsets;
+        }
         let Some(advanced) = &self.advanced_calibration else {
             return self.head_offsets;
         };
@@ -838,8 +864,8 @@ fn parse_lens_calibration(entry: Element<'_, '_>) -> Result<CameraLensCalibratio
         ],
     )?;
     ensure!(
-        distortion_coefficients.is_empty() || distortion_coefficients.len() == 5,
-        "lens distortion coefficients require 5 values, got {}",
+        distortion_coefficients.is_empty() || matches!(distortion_coefficients.len(), 4 | 5 | 8),
+        "lens distortion coefficients require 5 values (4 or 8 also accepted), got {}",
         distortion_coefficients.len()
     );
     Ok(CameraLensCalibration {
@@ -867,6 +893,27 @@ fn parse_advanced_calibration(node: Element<'_, '_>) -> Result<CameraAdvancedCal
     );
     let calibrated_offsets =
         optional_child_location(node, &["calibrated-offsets", "calibratedOffsets"])?;
+    let principal_point_vector = optional_child_float_array_any(
+        node,
+        &[
+            "vector-from-phy-cam-to-desired-principal-point-in-phy-cam-ref-frame",
+            "vectorFromPhyCamToDesiredPrincipalPointInPhyCamRefFrame",
+        ],
+    )?;
+    let camera_origin_vector = optional_child_float_array_any(
+        node,
+        &[
+            "vector-from-mach-to-phy-cam-in-mach-ref-frame",
+            "vectorFromMachToPhyCamInMachRefFrame",
+        ],
+    )?;
+    let camera_z_unit_vector = optional_child_float_array_any(
+        node,
+        &[
+            "unit-vector-phy-cam-Z-in-mach-ref-frame",
+            "unitVectorPhyCamZInMachRefFrame",
+        ],
+    )?;
     Ok(CameraAdvancedCalibration {
         enabled: bool_attr_any(node, &["enabled"], false)?,
         overriding_old_transforms_and_distortion_correction_settings: bool_attr_any(
@@ -892,6 +939,9 @@ fn parse_advanced_calibration(node: Element<'_, '_>) -> Result<CameraAdvancedCal
         distortion_coefficients,
         rectification_matrix,
         calibrated_offsets,
+        principal_point_vector,
+        camera_origin_vector,
+        camera_z_unit_vector,
     })
 }
 
@@ -1148,8 +1198,17 @@ fn parse_float_array_node(node: Element<'_, '_>) -> Result<Vec<f64>> {
 }
 
 fn child_float_array_any(parent: Element<'_, '_>, names: &[&str]) -> Result<Vec<f64>> {
+    Ok(optional_child_float_array_any(parent, names)?.unwrap_or_default())
+}
+
+fn optional_child_float_array_any(
+    parent: Element<'_, '_>,
+    names: &[&str],
+) -> Result<Option<Vec<f64>>> {
     match child_node(parent, names) {
-        Some(node) => parse_float_array_node(node).with_context(|| format!("invalid {}", names[0])),
-        None => Ok(Vec::new()),
+        Some(node) => parse_float_array_node(node)
+            .map(Some)
+            .with_context(|| format!("invalid {}", names[0])),
+        None => Ok(None),
     }
 }

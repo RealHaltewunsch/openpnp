@@ -5,8 +5,9 @@ use std::path::Path;
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
 
-use super::{CameraCalibration, CameraFrame};
+use super::{CameraCalibration, CameraFrame, length_mm};
 use crate::{
+    model::{CameraLooking, ReferenceCamera, ReferenceHead, VisualHomingMethod},
     vision::{Detection, DetectionStatus, VisionTask},
     xml,
 };
@@ -31,37 +32,41 @@ pub struct HomeMeasurement {
 
 impl VisualHome {
     pub fn load(machine_xml: &Path) -> Result<Self> {
-        let (head_id, camera_id, nominal_xy_mm, object_z_mm) =
+        let (head_id, camera_id, nominal_xy_mm, object_z_mm, calibration) =
             xml::read(machine_xml, "openpnp-machine", |root| {
                 let machine = xml::child(root, "machine").context("missing machine")?;
-                let head = xml::elements(machine, "heads")
+                let head_node = xml::elements(machine, "heads")
                     .next()
                     .context("missing default head")?;
-                let method = head.attribute("visual-homing-method").unwrap_or("None");
+                let head = ReferenceHead::parse_with_fallback_id(head_node, Some("head-0"))?;
                 ensure!(
-                    method == "ResetToFiducialLocation",
-                    "unsupported visual homing method {method}"
+                    head.visual_homing_method == VisualHomingMethod::ResetToFiducialLocation,
+                    "unsupported visual homing method {}",
+                    head.visual_homing_method.as_str()
                 );
-                let camera = xml::elements(head, "cameras")
+                let camera_node = xml::elements(head_node, "cameras")
                     .next()
                     .context("missing default head camera")?;
+                let camera = ReferenceCamera::parse(camera_node, Some(head.id.clone()))?;
                 ensure!(
-                    camera.attribute("looking").unwrap_or("Down") == "Down",
+                    camera.looking == CameraLooking::Down,
                     "visual homing needs a downward-looking default camera"
                 );
-                let location = xml::child(head, "homing-fiducial-location")
+                let location = xml::child(head_node, "homing-fiducial-location")
                     .context("missing homing fiducial location")?;
                 xml::required(location, "x")?;
                 xml::required(location, "y")?;
-                let nominal = xml::location(head, "homing-fiducial-location")?;
+                let nominal = head.homing_fiducial_location.to_pose()?;
+                let object_z_mm = camera.default_z.map(length_mm).transpose()?.unwrap_or(0.0);
+                let calibration = CameraCalibration::from_model(machine, &camera)?;
                 Ok((
-                    xml::required(head, "id")?.to_owned(),
-                    xml::required(camera, "id")?.to_owned(),
+                    head.id,
+                    camera.id.clone(),
                     [nominal.x_mm, nominal.y_mm],
-                    xml::length_mm(camera, "default-z")?,
+                    object_z_mm,
+                    calibration,
                 ))
             })?;
-        let calibration = CameraCalibration::load(machine_xml, &camera_id)?;
         Ok(Self {
             head_id,
             camera_id,

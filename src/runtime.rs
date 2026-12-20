@@ -54,11 +54,12 @@ use crate::{
     gcode::GcodeConfiguration,
     job::{JobPlan, PlacementStateChange},
     machine::MachineConfiguration,
+    model::ReferencePnpJobProcessor,
     motion::Kinematics,
     routes::{
         BooleanActuation, FeederActuation, RoutePoint, RoutePreview, preview_routes_with_mode,
     },
-    simulation::{Operation, OwnedOperation, Simulation, simulate},
+    simulation::{Operation, OwnedOperation, Simulation, simulate, simulate_ordered},
     spi::concrete::ConfigMachine,
 };
 
@@ -131,6 +132,7 @@ impl<'a> StepPreview<'a> {
 
 pub struct JobRun {
     configured_machine: ConfigMachine,
+    job_processor: ReferencePnpJobProcessor,
     steps: Vec<OwnedOperation>,
     feeders: HashMap<usize, auto_feed::Action>,
     routes: Vec<RoutePreview>,
@@ -145,9 +147,11 @@ impl JobRun {
     /// Resolve every pending placement before dispatching any operations.
     pub fn new(job: &JobPlan, config: &MachineConfiguration) -> Result<Self> {
         let configured_machine = ConfigMachine::from_machine_configuration(config);
+        let job_processor = config.job_processor().cloned().unwrap_or_default();
         Ok(Self::from_plan(
             configured_machine,
-            simulate(job, config)?,
+            job_processor,
+            simulate_ordered(job, config)?,
             Vec::new(),
             HashMap::new(),
         ))
@@ -156,6 +160,11 @@ impl JobRun {
     /// The configuration-backed SPI machine used for this run.
     pub fn configured_machine(&self) -> &ConfigMachine {
         &self.configured_machine
+    }
+
+    /// The saved job-processor settings that selected and validated this run.
+    pub fn job_processor(&self) -> &ReferencePnpJobProcessor {
+        &self.job_processor
     }
 
     /// Preflight pick and place routes and optional mock actuator transitions.
@@ -193,7 +202,12 @@ impl JobRun {
         let configuration = Configuration::load(directory)?;
         let configured_machine = ConfigMachine::from_configuration(&configuration);
         let machine = configuration.machine_configuration();
-        let plan = simulate(job, machine)?;
+        let job_processor = machine.job_processor().cloned().unwrap_or_default();
+        let plan = if live {
+            simulate_ordered(job, machine)?
+        } else {
+            simulate(job, machine)?
+        };
         let path = configuration.machine_xml_path();
         let kinematics = Kinematics::load(&path)?;
         let gcode = GcodeConfiguration::load(&path)?;
@@ -220,7 +234,7 @@ impl JobRun {
         } else {
             HashMap::new()
         };
-        let run = Self::from_plan(configured_machine, plan, routes, feeders);
+        let run = Self::from_plan(configured_machine, job_processor, plan, routes, feeders);
         if options.vacuum {
             actuator::check_roles(&run)?;
         }
@@ -229,12 +243,14 @@ impl JobRun {
 
     fn from_plan(
         configured_machine: ConfigMachine,
+        job_processor: ReferencePnpJobProcessor,
         plan: Simulation<'_>,
         routes: Vec<RoutePreview>,
         feeders: HashMap<usize, auto_feed::Action>,
     ) -> Self {
         Self {
             configured_machine,
+            job_processor,
             feeders,
             routes,
             state: if plan.operations.is_empty() {

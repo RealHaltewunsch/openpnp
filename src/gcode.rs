@@ -11,7 +11,7 @@ use regex::Regex;
 use serde::Serialize;
 
 use crate::{
-    model::ReferenceDriver,
+    model::{AxisKind as ModelAxisKind, ReferenceAxis, ReferenceDriver, ReferenceNozzle},
     motion::{AxisCoordinate, AxisType, AxisUnit},
     xml::{self, Element},
 };
@@ -81,68 +81,47 @@ impl GcodeConfiguration {
                     "duplicate driver {id}"
                 );
             }
-            for axis in xml::elements(machine, "axes") {
-                let Some(driver_id) = axis.attribute("driver-id").filter(|id| !id.is_empty())
-                else {
+            for axis_node in xml::elements(machine, "axes") {
+                let axis = ReferenceAxis::parse(axis_node)?;
+                if axis.kind != ModelAxisKind::Controller {
+                    continue;
+                }
+                let Some(driver_id) = axis.driver_id.as_deref().filter(|id| !id.is_empty()) else {
                     continue;
                 };
                 let Some(driver) = drivers.get_mut(driver_id) else {
                     continue;
                 };
-                let class = axis
-                    .attribute("class")
-                    .and_then(|name| name.rsplit('.').next());
-                if class != Some("ReferenceControllerAxis") {
-                    continue;
-                }
-                let id = xml::required(axis, "id")?.to_owned();
-                let resolution = match xml::child(axis, "resolution")
-                    .and_then(|node| node.text())
-                    .map(str::trim)
-                    .filter(|value| !value.is_empty())
-                {
-                    Some(value) => value
-                        .parse::<f64>()
-                        .with_context(|| format!("invalid resolution for axis {id}"))?,
-                    None => 0.0001,
-                };
-                ensure!(
-                    resolution.is_finite(),
-                    "non-finite resolution for axis {id}"
-                );
-                let resolution = if resolution <= 0.0 {
-                    0.0001
-                } else {
-                    resolution
-                };
-                let command = xml::child(axis, "pre-move-command")
-                    .and_then(|node| node.text())
-                    .map(str::to_owned)
-                    .or_else(|| axis.attribute("pre-move-command").map(str::to_owned))
-                    .filter(|command| !command.trim().is_empty());
-                if let Some(command) = command {
+                if let Some(command) = axis.pre_move_command {
                     ensure!(
                         driver
                             .pre_move_commands
                             .insert(
-                                id.clone(),
+                                axis.id.clone(),
                                 AxisPreMove {
                                     command,
-                                    resolution
+                                    resolution: axis.resolution,
                                 }
                             )
                             .is_none(),
-                        "duplicate pre-move command for axis {id}"
+                        "duplicate pre-move command for axis {}",
+                        axis.id
                     );
                 }
             }
             let mut nozzles = HashMap::new();
             for head in xml::elements(machine, "heads") {
-                for nozzle in xml::elements(head, "nozzles") {
-                    let id = xml::required(nozzle, "id")?;
-                    let name = nozzle.attribute("name").unwrap_or(id);
+                let head_id = head
+                    .attribute("id")
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_owned);
+                for nozzle_node in xml::elements(head, "nozzles") {
+                    let nozzle = ReferenceNozzle::parse_for_head(nozzle_node, head_id.clone())?;
+                    let id = nozzle.id;
+                    let name = nozzle.name.unwrap_or_else(|| id.clone());
                     ensure!(
-                        nozzles.insert(id.into(), name.into()).is_none(),
+                        nozzles.insert(id.clone(), name).is_none(),
                         "duplicate nozzle {id}"
                     );
                 }

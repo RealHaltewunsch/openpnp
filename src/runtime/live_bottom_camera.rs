@@ -14,6 +14,7 @@ use crate::{
     controller::ConnectedController,
     gcode::GcodeConfiguration,
     geometry::Pose,
+    model::{CameraSettleMethod, ReferenceCamera},
     vision::{Detection, VisionClient, VisionHints, VisionTask},
     xml,
 };
@@ -66,70 +67,72 @@ impl LiveBottomCamera {
             "bottom vision is disabled in machine.xml"
         );
         let gcode = GcodeConfiguration::load(machine_xml)?;
-        let (id, pose, settle, light) = xml::read(machine_xml, "openpnp-machine", |root| {
-            let machine = xml::child(root, "machine").context("missing machine")?;
-            let mut candidates = xml::elements(machine, "cameras")
-                .filter(|camera| camera.attribute("looking") == Some("Up"));
-            let camera = candidates
-                .next()
-                .context("missing fixed upward-looking bottom camera")?;
-            ensure!(
-                candidates.next().is_none(),
-                "multiple fixed upward-looking cameras"
-            );
-            let class = xml::required(camera, "class")?;
-            ensure!(
-                !class
-                    .rsplit('.')
-                    .next()
-                    .unwrap_or_default()
-                    .starts_with("Simulated"),
-                "live bottom vision requires a physical upward-looking camera"
-            );
-            ensure!(
-                ["axis-X-id", "axis-Y-id", "axis-Z-id", "axis-rotation-id"]
+        let (pose, settle, light, calibration, transform) =
+            xml::read(machine_xml, "openpnp-machine", |root| {
+                let machine = xml::child(root, "machine").context("missing machine")?;
+                let mut candidates = xml::elements(machine, "cameras")
+                    .map(|camera| Ok((camera, ReferenceCamera::parse(camera, None)?)))
+                    .collect::<Result<Vec<_>>>()?
                     .into_iter()
-                    .all(|key| camera.attribute(key).is_none_or(str::is_empty)),
-                "bottom camera must have a fixed machine pose"
-            );
-            let offsets = xml::child(camera, "head-offsets")
-                .context("bottom camera needs saved head offsets")?;
-            for axis in ["x", "y", "z"] {
-                xml::required(offsets, axis)?;
-            }
-            let pose = crate::camera::saved_camera_offsets(camera)?;
-            let fixed = camera
-                .attribute("settle-time-ms")
-                .unwrap_or("250")
-                .parse::<u64>()
-                .context("invalid bottom camera settle time")?;
-            let settle = if matches!(camera.attribute("settle-method"), None | Some("FixedTime")) {
-                fixed
-            } else {
-                fixed.max(
-                    camera
-                        .attribute("settle-timeout-ms")
-                        .unwrap_or("500")
-                        .parse::<u64>()
-                        .context("invalid bottom camera settle timeout")?,
-                )
-            };
-            Ok((
-                xml::required(camera, "id")?.to_owned(),
-                pose,
-                Duration::from_millis(settle),
-                CameraLight::load(machine, camera, driver_id, &gcode)?,
-            ))
-        })?;
-        let calibration = CameraCalibration::load(machine_xml, &id)?;
-        calibration.scale_mm_per_px(Some(pose.z_mm), Some(pose.z_mm))?;
+                    .filter(|(_, model)| model.looks_up());
+                let (camera_node, model) = candidates
+                    .next()
+                    .context("missing fixed upward-looking bottom camera")?;
+                ensure!(
+                    candidates.next().is_none(),
+                    "multiple fixed upward-looking cameras"
+                );
+                let class = model
+                    .class_name
+                    .as_deref()
+                    .context("<camera> requires class")?;
+                ensure!(
+                    !class
+                        .rsplit('.')
+                        .next()
+                        .unwrap_or_default()
+                        .starts_with("Simulated"),
+                    "live bottom vision requires a physical upward-looking camera"
+                );
+                ensure!(
+                    model.axis_x_id.is_none()
+                        && model.axis_y_id.is_none()
+                        && model.axis_z_id.is_none()
+                        && model.axis_rotation_id.is_none(),
+                    "bottom camera must have a fixed machine pose"
+                );
+                let offsets = xml::child(camera_node, "head-offsets")
+                    .context("bottom camera needs saved head offsets")?;
+                for axis in ["x", "y", "z"] {
+                    xml::required(offsets, axis)?;
+                }
+                let pose = crate::camera::saved_camera_offsets_from_model(&model)?;
+                let fixed = u64::try_from(model.settle_time_ms)
+                    .context("invalid bottom camera settle time")?;
+                let timeout = u64::try_from(model.settle_timeout_ms)
+                    .context("invalid bottom camera settle timeout")?;
+                let settle_ms = match model.settle_method {
+                    None | Some(CameraSettleMethod::FixedTime) => fixed,
+                    Some(_) => fixed.max(timeout),
+                };
+                let calibration = CameraCalibration::from_model(machine, &model)?;
+                calibration.scale_mm_per_px(Some(pose.z_mm), Some(pose.z_mm))?;
+                let transform = CameraImageTransform::from_model(&model)?;
+                Ok((
+                    pose,
+                    Duration::from_millis(settle_ms),
+                    CameraLight::load(machine, camera_node, driver_id, &gcode)?,
+                    calibration,
+                    transform,
+                ))
+            })?;
         Ok(Self {
             device: device.to_owned(),
             pose,
             settle,
             light,
             calibration,
-            transform: CameraImageTransform::load(machine_xml, &id)?,
+            transform,
             client: VisionClient::new(vision_port, Duration::from_secs(10))?,
         })
     }
@@ -268,6 +271,7 @@ mod tests {
         assert!(LiveBottomCamera::load(&file, "D", "", 8765).is_err());
         let camera =
             LiveBottomCamera::load(&file, "DRV165852d288e966d4", "explicit-device", 8765).unwrap();
+        assert_eq!(camera.settle, Duration::from_millis(500));
         assert_eq!(camera.camera_pose().x_mm, 118.799);
         assert_eq!(camera.nozzle_pose(2.0, -37.5).unwrap().z_mm, -8.0);
         assert_eq!(camera.nozzle_pose(2.0, -37.5).unwrap().rotation_deg, -37.5);

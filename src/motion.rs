@@ -11,13 +11,13 @@ use serde::Serialize;
 use crate::{
     geometry::Pose,
     model::{
-        AxisKind as ModelAxisKind, AxisType as ModelAxisType, Length, LengthUnit, ReferenceAxis,
+        AxisKind as ModelAxisKind, AxisType as ModelAxisType, Length, LengthUnit,
+        NozzleRotationMode, ReferenceAxis, ReferenceNozzle,
     },
-    xml::{self, Element},
+    xml,
 };
 
 const CHANNELS: [&str; 4] = ["X", "Y", "Z", "Rotation"];
-const MOUNT_AXES: [&str; 4] = ["axis-X-id", "axis-Y-id", "axis-Z-id", "axis-rotation-id"];
 
 #[derive(Debug)]
 pub struct Kinematics {
@@ -149,36 +149,50 @@ impl Kinematics {
             let machine = xml::child(root, "machine").context("missing <machine> element")?;
             let mut axes = HashMap::new();
             for node in xml::elements(machine, "axes") {
-                let id = xml::required(node, "id")?;
-                let axis = Axis::parse(node, id).with_context(|| format!("axis {id}"))?;
+                let label = node.attribute("id").unwrap_or("?");
+                let model = ReferenceAxis::parse(node).with_context(|| format!("axis {label}"))?;
+                let id = model.id.clone();
+                let axis = Axis::from_model(&model).with_context(|| format!("axis {id}"))?;
                 ensure!(
-                    axes.insert(id.to_owned(), axis).is_none(),
+                    axes.insert(id.clone(), axis).is_none(),
                     "duplicate axis {id}"
                 );
             }
             let mut nozzles = HashMap::new();
             for head in xml::elements(machine, "heads") {
+                let head_id = head
+                    .attribute("id")
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_owned);
                 for node in xml::elements(head, "nozzles") {
-                    let id = xml::required(node, "id")?;
+                    let label = node.attribute("id").unwrap_or("?");
+                    let model = ReferenceNozzle::parse_for_head(node, head_id.clone())
+                        .with_context(|| format!("nozzle {label}"))?;
+                    let id = model.id.clone();
                     let nozzle = NozzleMount {
-                        axes: MOUNT_AXES.map(|name| {
-                            node.attribute(name)
-                                .filter(|value| !value.is_empty())
-                                .map(str::to_owned)
-                        }),
-                        offsets: xml::location(node, "head-offsets")?,
-                        dynamic_safe_z: xml::bool_attr(node, "enable-dynamic-safe-z", false)?,
-                        rotation_mode: node
-                            .attribute("rotation-mode")
-                            .unwrap_or("AbsolutePartAngle")
-                            .to_owned(),
+                        axes: [
+                            model.axis_x_id.clone(),
+                            model.axis_y_id.clone(),
+                            model.axis_z_id.clone(),
+                            model.axis_rotation_id.clone(),
+                        ],
+                        offsets: model.head_offsets.to_pose()?,
+                        dynamic_safe_z: model.enable_dynamic_safe_z,
+                        rotation_mode: match model.rotation_mode {
+                            NozzleRotationMode::AbsolutePartAngle => "AbsolutePartAngle",
+                            NozzleRotationMode::PlacementAngle => "PlacementAngle",
+                            NozzleRotationMode::MinimalRotation => "MinimalRotation",
+                            NozzleRotationMode::LimitedArticulation => "LimitedArticulation",
+                        }
+                        .to_owned(),
                         articulation_tolerance: [
-                            xml::number_attr(node, "max-pick-articulation-angle", 15.0)?,
-                            xml::number_attr(node, "max-alignment-articulation-angle", 30.0)?,
+                            model.max_pick_articulation_angle,
+                            model.max_alignment_articulation_angle,
                         ],
                     };
                     ensure!(
-                        nozzles.insert(id.to_owned(), nozzle).is_none(),
+                        nozzles.insert(id.clone(), nozzle).is_none(),
                         "duplicate nozzle {id}"
                     );
                 }
@@ -891,8 +905,7 @@ impl Kinematics {
 }
 
 impl Axis {
-    fn parse(node: Element<'_, '_>, id: &str) -> Result<Self> {
-        let model = ReferenceAxis::parse(node)?;
+    fn from_model(model: &ReferenceAxis) -> Result<Self> {
         let axis_type = match model.axis_type.context("missing type attribute")? {
             ModelAxisType::X => AxisType::X,
             ModelAxisType::Y => AxisType::Y,
@@ -905,21 +918,19 @@ impl Axis {
                 // 2.0 to disabled soft limits. The motion preview keeps the
                 // saved enabled limits for legacy files, matching prior Rust
                 // behavior until migration is intentionally adopted.
-                let legacy_version = node
-                    .attribute("version")
-                    .is_none_or(|raw| raw.trim().parse::<f64>().is_ok_and(|value| value < 2.0));
+                let legacy_version = model.saved_version < 2.0;
                 let legacy_rotation = matches!(axis_type, AxisType::Rotation) && legacy_version;
                 let low = if model.soft_limit_low_enabled {
                     Some(length_mm(model.soft_limit_low)?)
-                } else if legacy_rotation {
-                    enabled_distance(node, "soft-limit-low-enabled", "soft-limit-low")?
+                } else if legacy_rotation && model.saved_soft_limit_low_enabled {
+                    Some(length_mm(model.saved_soft_limit_low)?)
                 } else {
                     None
                 };
                 let high = if model.soft_limit_high_enabled {
                     Some(length_mm(model.soft_limit_high)?)
-                } else if legacy_rotation {
-                    enabled_distance(node, "soft-limit-high-enabled", "soft-limit-high")?
+                } else if legacy_rotation && model.saved_soft_limit_high_enabled {
+                    Some(length_mm(model.saved_soft_limit_high)?)
                 } else {
                     None
                 };
@@ -928,13 +939,17 @@ impl Axis {
                     "reversed soft limits"
                 );
                 AxisKind::Controller {
-                    driver: model.driver_id.context("missing driver-id attribute")?,
-                    letter: model.letter.context("missing letter attribute")?,
+                    driver: model
+                        .driver_id
+                        .clone()
+                        .context("missing driver-id attribute")?,
+                    letter: model.letter.clone().context("missing letter attribute")?,
                     low,
                     high,
                     limit_rotation: model.limit_rotation,
-                    home: xml::child(node, "home-coordinate")
-                        .map(|_| length_mm(model.home_coordinate))
+                    home: model
+                        .home_coordinate_defined
+                        .then(|| length_mm(model.home_coordinate))
                         .transpose()?,
                     safe_low: model
                         .safe_zone_low_enabled
@@ -960,6 +975,7 @@ impl Axis {
                     terms: vec![(
                         model
                             .input_axis_id
+                            .clone()
                             .context("missing input-axis-id attribute")?,
                         scale,
                     )],
@@ -1015,6 +1031,7 @@ impl Axis {
                 AxisKind::CounterCam {
                     input: model
                         .input_axis_id
+                        .clone()
                         .context("missing input-axis-id attribute")?,
                     cam: Cam {
                         arms_angle_deg,
@@ -1026,16 +1043,20 @@ impl Axis {
             ModelAxisKind::CamClockwise => AxisKind::ClockwiseCam {
                 counter: model
                     .input_axis_id
+                    .clone()
                     .context("missing input-axis-id attribute")?,
             },
             ModelAxisKind::Other => {
-                let class = xml::required(node, "class")?;
+                let class = model
+                    .class_name
+                    .as_deref()
+                    .context("<axis> requires class")?;
                 AxisKind::Unsupported(class.rsplit('.').next().unwrap_or_default().to_owned())
             }
         };
         Ok(Self {
             kind,
-            name: model.name.unwrap_or_else(|| id.to_owned()),
+            name: model.name.clone().unwrap_or_else(|| model.id.clone()),
             axis_type,
         })
     }
@@ -1199,12 +1220,6 @@ fn solve(equations: &[(&Expression, f64)], ids: &[&str]) -> Result<Vec<f64>> {
         "axis mapping has conflicting coordinate constraints"
     );
     Ok(rows[..n].iter().map(|row| row[n]).collect())
-}
-
-fn enabled_distance(node: Element<'_, '_>, attribute: &str, child: &str) -> Result<Option<f64>> {
-    xml::bool_attr(node, attribute, false)?
-        .then(|| xml::length_mm(node, child))
-        .transpose()
 }
 
 fn length_mm(length: Length) -> Result<f64> {

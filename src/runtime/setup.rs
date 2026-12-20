@@ -14,6 +14,7 @@ use crate::{
     capture::capture_rgb,
     controller::{ConnectedController, ControllerQuery, PositionReport, validate_live_move_axes},
     gcode::GcodeConfiguration,
+    model::{AxisKind, CameraLooking, Length, LengthUnit, ReferenceAxis, ReferenceCamera},
     motion::{AxisCoordinate, AxisUnit, Kinematics},
     vision::{VisionClient, VisionHints, VisionTask},
     xml,
@@ -447,53 +448,59 @@ fn fixed_down_camera_mount(
     gcode: &GcodeConfiguration,
 ) -> Result<FixedDownCameraMount> {
     xml::read(machine, "openpnp-machine", |root| {
-        let machine = xml::child(root, "machine").context("missing machine")?;
-        let head = xml::elements(machine, "heads")
+        let machine_element = xml::child(root, "machine").context("missing machine")?;
+        let head = xml::elements(machine_element, "heads")
             .next()
             .context("missing default head")?;
-        let camera = super::actuator::unique(head, "cameras", "id", camera_id)?;
+        let head_id = head
+            .attribute("id")
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned);
+        let camera_node = super::actuator::unique(head, "cameras", "id", camera_id)?;
+        let camera = ReferenceCamera::parse(camera_node, head_id)?;
         ensure!(
-            camera.attribute("looking").unwrap_or("Down") == "Down",
+            camera.looking == CameraLooking::Down,
             "setup needs a downward-looking head camera"
         );
         let xy_ids = [
-            xml::required(camera, "axis-X-id")?.to_owned(),
-            xml::required(camera, "axis-Y-id")?.to_owned(),
-        ];
-        let mut offset = crate::camera::saved_camera_offsets(camera)?;
-        if let Some(id) = camera.attribute("axis-Z-id").filter(|id| !id.is_empty()) {
-            let axis = super::actuator::unique(machine, "axes", "id", id)?;
+            camera
+                .axis_x_id
+                .as_deref()
+                .context("<camera> requires axis-X-id")?,
+            camera
+                .axis_y_id
+                .as_deref()
+                .context("<camera> requires axis-Y-id")?,
+        ]
+        .map(str::to_owned);
+        let mut offset = crate::camera::saved_camera_offsets(camera_node)?;
+        if let Some(id) = camera.axis_z_id.as_deref().filter(|id| !id.is_empty()) {
+            let axis_node = super::actuator::unique(machine_element, "axes", "id", id)?;
+            let axis = ReferenceAxis::parse(axis_node)?;
             ensure!(
-                axis.attribute("class")
-                    == Some("org.openpnp.machine.reference.axis.ReferenceVirtualAxis"),
+                axis.kind == AxisKind::Virtual,
                 "visual homing requires fixed camera Z"
             );
-            offset.z_mm += xml::length_mm(axis, "home-coordinate")?;
+            offset.z_mm += length_mm(axis.home_coordinate)?;
         }
         ensure!(offset.z_mm.is_finite(), "invalid homing camera Z");
-        let settle = camera
-            .attribute("settle-time-ms")
-            .unwrap_or("250")
-            .parse::<u64>()
-            .context("invalid homing camera settle time")?;
-        let settle = if matches!(camera.attribute("settle-method"), None | Some("FixedTime")) {
-            settle
-        } else {
-            settle.max(
-                camera
-                    .attribute("settle-timeout-ms")
-                    .unwrap_or("500")
-                    .parse()
-                    .context("invalid homing camera settle timeout")?,
-            )
-        };
+        let settle = camera.settle_wait_ms();
+        let settle = u64::try_from(settle).context("invalid homing camera settle time")?;
         Ok(FixedDownCameraMount {
             xy_ids,
             offset,
             settle: Duration::from_millis(settle),
-            light: CameraLight::load(machine, camera, driver_id, gcode)?,
+            light: CameraLight::load(machine_element, camera_node, driver_id, gcode)?,
         })
     })
+}
+
+fn length_mm(length: Length) -> Result<f64> {
+    match length.units() {
+        Some(_) => Ok(length.convert_to_units(LengthUnit::Millimeters)?.value()),
+        None => Ok(length.value()),
+    }
 }
 
 /// Traverse X/Y at the existing, configured Safe Z for every nozzle. The

@@ -1,6 +1,7 @@
 //! Shared strict actuator resolution for offline previews.
 use crate::{
     gcode::GcodeConfiguration,
+    model::{ReferenceActuator, ReferenceCamera},
     routes::{BooleanActuation, FeederActuation, NumericActuation},
     xml::{self, Element},
 };
@@ -38,50 +39,32 @@ pub(super) fn boolean_actuator_node(
     actuator: Element<'_, '_>,
     gcode: &GcodeConfiguration,
 ) -> Result<[BooleanActuation; 2]> {
-    let (id, name, driver_id, index) = actuator_parameters(owner, actuator, "Boolean")?;
-    let [off, on] = gcode.boolean_commands(driver_id, id, name, index)?;
+    let model = ReferenceActuator::parse_with_head(actuator, None)?;
+    ensure_unique_actuator(owner, &model)?;
+    boolean_actuation(&model, gcode)
+}
+
+/// Validate a parsed actuator model as one Boolean ReferenceActuator and
+/// render its configured G-code commands.
+pub(super) fn boolean_actuation(
+    model: &ReferenceActuator,
+    gcode: &GcodeConfiguration,
+) -> Result<[BooleanActuation; 2]> {
+    validate_actuator(model, "Boolean")?;
+    let name = model.name.as_deref().context("<actuator> requires name")?;
+    let driver_id = model
+        .driver_id
+        .as_deref()
+        .context("<actuator> requires driver-id")?;
+    let [off, on] = gcode.boolean_commands(driver_id, &model.id, name, model.index)?;
     let action = |on, commands| BooleanActuation {
         driver_id: driver_id.into(),
-        actuator_id: id.into(),
+        actuator_id: model.id.clone(),
         on,
         commands,
         dwell_ms: 0,
     };
     Ok([action(false, off), action(true, on)])
-}
-
-fn actuator_parameters<'a>(
-    owner: Element<'a, '_>,
-    actuator: Element<'a, '_>,
-    value_type: &str,
-) -> Result<(&'a str, &'a str, &'a str, i32)> {
-    let name = xml::required(actuator, "name")?;
-    let id = xml::required(actuator, "id")?;
-    // G-code templates address actuators by ID without a head qualifier.
-    let machine =
-        xml::child(owner.document().root_element(), "machine").context("missing machine")?;
-    let count = std::iter::once(machine)
-        .chain(xml::elements(machine, "heads"))
-        .flat_map(|owner| xml::elements(owner, "actuators"))
-        .filter(|node| node.attribute("id") == Some(id))
-        .count();
-    ensure!(
-        count == 1,
-        "ambiguous actuator ID {id:?} across machine and heads"
-    );
-    ensure!(
-        actuator.attribute("class") == Some("org.openpnp.machine.reference.ReferenceActuator")
-            && actuator.attribute("value-type") == Some(value_type)
-            && !xml::bool_attr(actuator, "interlock-actuator", false)?,
-        "expected a {value_type} ReferenceActuator without interlocks"
-    );
-    let driver_id = xml::required(actuator, "driver-id")?;
-    let index = actuator
-        .attribute("index")
-        .unwrap_or("0")
-        .parse()
-        .context("invalid actuator index")?;
-    Ok((id, name, driver_id, index))
 }
 
 pub(super) fn numeric_actuator_node(
@@ -90,13 +73,73 @@ pub(super) fn numeric_actuator_node(
     value: f64,
     gcode: &GcodeConfiguration,
 ) -> Result<NumericActuation> {
-    let (id, name, driver_id, index) = actuator_parameters(owner, actuator, "Double")?;
+    let model = ReferenceActuator::parse_with_head(actuator, None)?;
+    ensure_unique_actuator(owner, &model)?;
+    validate_actuator(&model, "Double")?;
+    let name = model.name.as_deref().context("<actuator> requires name")?;
+    let driver_id = model
+        .driver_id
+        .as_deref()
+        .context("<actuator> requires driver-id")?;
     Ok(NumericActuation {
         driver_id: driver_id.into(),
-        actuator_id: id.into(),
+        actuator_id: model.id.clone(),
         value,
-        commands: gcode.numeric_actuator_commands(driver_id, id, name, index, value)?,
+        commands: gcode.numeric_actuator_commands(
+            driver_id,
+            &model.id,
+            name,
+            model.index,
+            value,
+        )?,
     })
+}
+
+fn validate_actuator(model: &ReferenceActuator, value_type: &str) -> Result<()> {
+    ensure!(
+        model.class_name.as_deref() == Some("org.openpnp.machine.reference.ReferenceActuator")
+            && model.value_type.as_str() == value_type
+            && !model.interlock_actuator,
+        "expected a {value_type} ReferenceActuator without interlocks"
+    );
+    Ok(())
+}
+
+fn actuator_models(owner: Element<'_, '_>) -> Result<Vec<ReferenceActuator>> {
+    // G-code templates address actuators by ID without a head qualifier.
+    let machine =
+        xml::child(owner.document().root_element(), "machine").context("missing machine")?;
+    let mut models = Vec::new();
+    for actuator in xml::elements(machine, "actuators") {
+        models.push(ReferenceActuator::parse_with_head(actuator, None)?);
+    }
+    for head in xml::elements(machine, "heads") {
+        let head_id = head
+            .attribute("id")
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned);
+        for actuator in xml::elements(head, "actuators") {
+            models.push(ReferenceActuator::parse_with_head(
+                actuator,
+                head_id.clone(),
+            )?);
+        }
+    }
+    Ok(models)
+}
+
+fn ensure_unique_actuator(owner: Element<'_, '_>, model: &ReferenceActuator) -> Result<()> {
+    let count = actuator_models(owner)?
+        .iter()
+        .filter(|other| other.id == model.id)
+        .count();
+    ensure!(
+        count == 1,
+        "ambiguous actuator ID {:?} across machine and heads",
+        model.id
+    );
+    Ok(())
 }
 
 /// Catch both direct actuator reuse and different IDs resolving to identical
@@ -170,23 +213,26 @@ impl CameraLight {
         gcode: &GcodeConfiguration,
     ) -> Result<Self> {
         use crate::controller::validate_camera_light;
-        let before = xml::bool_attr(camera, "before-capture-light-on", true)?;
-        let after = xml::bool_attr(camera, "after-capture-light-off", false)?;
+        let model = ReferenceCamera::parse(camera, None)?;
+        let before = model.before_capture_light_on;
+        let after = model.after_capture_light_off;
         let mut light_on = None;
         let mut light_off = None;
-        if let Some(id) = camera
-            .attribute("light-actuator-id")
+        if let Some(id) = model
+            .light_actuator_id
+            .as_deref()
             .filter(|id| !id.is_empty() && (before || after))
         {
-            let (owner, actuator) = std::iter::once(machine)
-                .chain(xml::elements(machine, "heads"))
-                .find_map(|owner| {
-                    xml::elements(owner, "actuators")
-                        .find(|actuator| actuator.attribute("id") == Some(id))
-                        .map(|actuator| (owner, actuator))
-                })
+            let models = actuator_models(machine)?;
+            let mut matching = models.iter().filter(|actuator| actuator.id == id);
+            let actuator = matching
+                .next()
                 .with_context(|| format!("missing camera light actuator {id}"))?;
-            let [off, on] = boolean_actuator_node(owner, actuator, gcode)?;
+            ensure!(
+                matching.next().is_none(),
+                "ambiguous actuator ID {id:?} across machine and heads"
+            );
+            let [off, on] = boolean_actuation(actuator, gcode)?;
             if before {
                 validate_camera_light(&on, driver_id)?;
                 light_on = Some(on);

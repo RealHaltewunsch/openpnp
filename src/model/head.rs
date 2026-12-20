@@ -208,6 +208,18 @@ impl ReferenceHead {
         let max_location = child_optional_location_any(entry, &["max-location", "maxLocation"])?;
         let z_probe_actuator_name =
             child_string_any(entry, &["z-probe-actuator-name", "zProbeActuatorName"])?;
+        ensure!(
+            entry
+                .children()
+                .filter(|node| {
+                    node.is_element()
+                        && (node.has_tag_name("pump-actuator-name")
+                            || node.has_tag_name("pumpActuatorName"))
+                })
+                .count()
+                <= 1,
+            "ambiguous pump-actuator-name"
+        );
         let pump_actuator_name =
             child_string_any(entry, &["pump-actuator-name", "pumpActuatorName"])?;
         let homing_fiducial_location = child_location_any(

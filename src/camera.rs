@@ -11,7 +11,7 @@ use serde::Serialize;
 
 use crate::{
     geometry::Pose,
-    model::{CameraLooking, Length, LengthUnit, ReferenceCamera},
+    model::{AxisKind, CameraLooking, Length, LengthUnit, ReferenceAxis, ReferenceCamera},
     vision::{Detection, DetectionStatus},
     xml::{self, Element},
 };
@@ -54,25 +54,18 @@ pub struct MeasuredFeature {
 
 impl CameraCalibration {
     pub fn load(machine_xml: impl AsRef<Path>, camera_id: &str) -> Result<Self> {
-        read_camera(machine_xml.as_ref(), camera_id, Self::parse)
+        read_camera(machine_xml.as_ref(), camera_id, |machine, camera| {
+            let model = ReferenceCamera::parse(camera, None)?;
+            Self::from_model(machine, &model)
+        })
     }
 
-    fn parse(machine: Element<'_, '_>, camera: Element<'_, '_>) -> Result<Self> {
-        let model = ReferenceCamera::parse(camera, None)?;
-        Self::from_model(machine, camera, &model)
-    }
-
-    fn from_model(
-        machine: Element<'_, '_>,
-        camera: Element<'_, '_>,
-        model: &ReferenceCamera,
-    ) -> Result<Self> {
+    pub(crate) fn from_model(machine: Element<'_, '_>, model: &ReferenceCamera) -> Result<Self> {
         let primary = pose_from_location(model.units_per_pixel, "units-per-pixel")?;
         let virtual_z = model.axis_z_id.as_deref().is_some_and(|id| {
             xml::elements(machine, "axes").any(|axis| {
-                axis.attribute("id") == Some(id)
-                    && axis.attribute("class")
-                        == Some("org.openpnp.machine.reference.axis.ReferenceVirtualAxis")
+                ReferenceAxis::parse(axis)
+                    .is_ok_and(|axis| axis.id == id && axis.kind == AxisKind::Virtual)
             })
         });
         let head_offsets = pose_from_location(model.head_offsets, "head-offsets")?;
@@ -81,7 +74,7 @@ impl CameraCalibration {
         } else {
             None
         };
-        let advanced = crate::camera_image::AdvancedCalibration::parse(camera)?;
+        let advanced = crate::camera_image::AdvancedCalibration::from_model(model)?;
         let default_z_mm = model.default_z.map(length_mm).transpose()?;
         let mut calibration = Self {
             primary: ScaleSample {
@@ -252,8 +245,8 @@ pub fn camera_profiles(machine_xml: impl AsRef<Path>) -> Result<Vec<CameraProfil
                     id: model.id.clone(),
                     name: model.name.clone().unwrap_or_else(|| model.id.clone()),
                     looking_down: model.looking == CameraLooking::Down,
-                    transform: crate::camera_image::CameraImageTransform::parse(camera),
-                    calibration: CameraCalibration::from_model(machine, camera, &model),
+                    transform: crate::camera_image::CameraImageTransform::from_model(&model),
+                    calibration: CameraCalibration::from_model(machine, &model),
                 })
             })
             .collect()
@@ -269,19 +262,28 @@ fn cameras<'a, 'input>(machine: Element<'a, 'input>) -> impl Iterator<Item = Ele
 /// Camera pose including calibration offsets saved by advanced lens calibration.
 pub(crate) fn saved_camera_offsets(camera: Element<'_, '_>) -> Result<Pose> {
     let model = ReferenceCamera::parse(camera, None)?;
+    saved_camera_offsets_from_model(&model)
+}
+
+pub(crate) fn saved_camera_offsets_from_model(model: &ReferenceCamera) -> Result<Pose> {
     let mut pose = pose_from_location(model.head_offsets, "head-offsets")?;
-    if let Some(advanced) = crate::camera_image::AdvancedCalibration::parse(camera)? {
-        if let Some(calibrated) = advanced.calibrated_offsets() {
-            pose.x_mm += calibrated.x_mm;
-            pose.y_mm += calibrated.y_mm;
-            pose.z_mm += calibrated.z_mm;
-            pose.rotation_deg += calibrated.rotation_deg;
+    if model.advanced_calibration_applied() {
+        if let Some(calibrated) = model
+            .advanced_calibration
+            .as_ref()
+            .and_then(|advanced| advanced.calibrated_offsets)
+        {
+            let offset = pose_from_location(calibrated, "calibrated-offsets")?;
+            pose.x_mm += offset.x_mm;
+            pose.y_mm += offset.y_mm;
+            pose.z_mm += offset.z_mm;
+            pose.rotation_deg += offset.rotation_deg;
         }
     }
     Ok(pose)
 }
 
-fn pose_from_location(location: crate::model::Location, name: &str) -> Result<Pose> {
+pub(crate) fn pose_from_location(location: crate::model::Location, name: &str) -> Result<Pose> {
     let mm = location
         .convert_to_units(LengthUnit::Millimeters)
         .with_context(|| format!("invalid {name}"))?;
@@ -293,7 +295,7 @@ fn pose_from_location(location: crate::model::Location, name: &str) -> Result<Po
     })
 }
 
-fn length_mm(length: Length) -> Result<f64> {
+pub(crate) fn length_mm(length: Length) -> Result<f64> {
     length
         .convert_to_units(LengthUnit::Millimeters)
         .map(Length::value)

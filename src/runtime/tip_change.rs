@@ -9,6 +9,10 @@ use super::actuator::unique;
 use crate::{
     gcode::{DriverMove, GcodeConfiguration},
     geometry::Pose,
+    model::{
+        NozzleTip, ReferenceNozzle, VisionCalibration, VisionCalibrationTrigger,
+        ZCalibrationTrigger,
+    },
     motion::{AxisCoordinate, AxisType, Kinematics},
     xml,
 };
@@ -180,60 +184,65 @@ fn preview_rack_path(
         let head = xml::elements(machine, "heads")
             .next()
             .context("missing default head")?;
-        let nozzle = unique(head, "nozzles", "id", nozzle_id)?;
+        let head_id = head
+            .attribute("id")
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned);
+        let nozzle_node = unique(head, "nozzles", "id", nozzle_id)?;
+        let nozzle = ReferenceNozzle::parse_for_head(nozzle_node, head_id)?;
         ensure!(
-            nozzle.attribute("class") == Some("org.openpnp.machine.reference.ReferenceNozzle")
-                && xml::bool_attr(nozzle, "changer-enabled", false)?,
+            nozzle.class_name.as_deref() == Some("org.openpnp.machine.reference.ReferenceNozzle")
+                && nozzle.changer_enabled,
             "tip change preview requires a ReferenceNozzle with its changer enabled"
         );
         ensure!(
-            xml::elements(nozzle, "compatible-nozzle-tip-ids")
-                .any(|tip| tip.text().is_some_and(|id| id.trim() == tip_id)),
+            nozzle
+                .compatible_nozzle_tip_ids
+                .iter()
+                .any(|id| id == tip_id),
             "nozzle {nozzle_id} does not list tip {tip_id} as compatible"
         );
-        let tip = unique(machine, "nozzle-tips", "id", tip_id)?;
+        let tip_node = unique(machine, "nozzle-tips", "id", tip_id)?;
+        let tip = NozzleTip::parse(tip_node)?;
         ensure!(
-            tip.attribute("class") == Some("org.openpnp.machine.reference.ReferenceNozzleTip")
+            tip.class_name.as_deref() == Some("org.openpnp.machine.reference.ReferenceNozzleTip")
                 && !tip
-                    .attribute("name")
+                    .name
+                    .as_deref()
                     .unwrap_or(tip_id)
                     .starts_with("unloaded"),
             "tip change preview requires a physical ReferenceNozzleTip"
         );
         ensure!(
-            matches!(
-                tip.attribute("z-calibration-trigger"),
-                None | Some("Manual")
-            ) && !xml::child(tip, "calibration")
-                .map(|node| xml::bool_attr(node, "enabled", false))
-                .transpose()?
-                .unwrap_or(false),
+            tip.z_calibration_trigger == ZCalibrationTrigger::Manual && !tip.calibration.enabled,
             "calibrated nozzle-tip changer paths are unsupported"
         );
-        let vision_mode = tip.attribute("vision-calibration");
-        let has_offset = xml::child(tip, "vision-calibration-offset").is_some();
+        let vision_mode = tip.vision_calibration;
+        let has_offset = tip.vision_calibration_offset.is_some();
         let offset = if use_saved_vision {
             ensure!(
                 matches!(
                     vision_mode,
-                    Some(
-                        "FirstLocation"
-                            | "SecondLocation"
-                            | "ThirdLocation"
-                            | "LastLocation"
-                            | "TouchLocation"
-                    )
+                    VisionCalibration::FirstLocation
+                        | VisionCalibration::SecondLocation
+                        | VisionCalibration::ThirdLocation
+                        | VisionCalibration::LastLocation
+                        | VisionCalibration::TouchLocation
                 ) && has_offset,
                 "saved vision preview requires an enabled slot calibration and a stored offset"
             );
             ensure!(
                 matches!(
-                    tip.attribute("vision-calibration-trigger"),
-                    None | Some("Manual" | "MachineHome")
+                    tip.vision_calibration_trigger,
+                    VisionCalibrationTrigger::Manual | VisionCalibrationTrigger::MachineHome
                 ),
                 "saved vision preview cannot refresh a calibration triggered by a tip change"
             );
-            let offset = xml::location(tip, "vision-calibration-offset")?;
+            let offset = tip
+                .vision_calibration_offset
+                .context("stored offset")?
+                .to_pose()?;
             ensure!(
                 offset.z_mm == 0.0 && offset.rotation_deg == 0.0,
                 "saved slot vision offset must contain only XY translation"
@@ -241,31 +250,35 @@ fn preview_rack_path(
             offset
         } else {
             ensure!(
-                matches!(vision_mode, None | Some("None")) && !has_offset,
+                vision_mode == VisionCalibration::None && !has_offset,
                 "calibrated nozzle-tip changer paths are unsupported without offline saved vision preview"
             );
             Pose::default()
         };
-        for name in [
-            "changer-actuator-post-step-one",
-            "changer-actuator-post-step-two",
-            "changer-actuator-post-step-three",
+        for (name, value) in [
+            (
+                "changer-actuator-post-step-one",
+                &tip.changer_actuator_post_step_one,
+            ),
+            (
+                "changer-actuator-post-step-two",
+                &tip.changer_actuator_post_step_two,
+            ),
+            (
+                "changer-actuator-post-step-three",
+                &tip.changer_actuator_post_step_three,
+            ),
         ] {
-            ensure!(
-                xml::child(tip, name)
-                    .and_then(|node| node.text())
-                    .is_none_or(|value| value.trim().is_empty()),
-                "tip-change actuator {name} is unsupported"
-            );
+            ensure!(value.is_none(), "tip-change actuator {name} is unsupported");
         }
         let mut waypoints = Vec::new();
-        for key in [
-            "changer-start-location",
-            "changer-mid-location",
-            "changer-mid-location-2",
-            "changer-end-location",
+        for (key, location) in [
+            ("changer-start-location", tip.changer_start_location),
+            ("changer-mid-location", tip.changer_mid_location),
+            ("changer-mid-location-2", tip.changer_mid_location_2),
+            ("changer-end-location", tip.changer_end_location),
         ] {
-            let mut pose = xml::location(tip, key)?;
+            let mut pose = location.to_pose()?;
             pose.x_mm += offset.x_mm;
             pose.y_mm += offset.y_mm;
             let initialized = (pose != Pose::default()).then_some(pose);
@@ -278,19 +291,11 @@ fn preview_rack_path(
             waypoints.push((key, initialized));
         }
         let mut factors = Vec::new();
-        for key in [
-            "changer-start-to-mid-speed",
-            "changer-mid-to-mid-2-speed",
-            "changer-mid-2-to-end-speed",
+        for (key, factor) in [
+            ("changer-start-to-mid-speed", tip.changer_start_to_mid_speed),
+            ("changer-mid-to-mid-2-speed", tip.changer_mid_to_mid2_speed),
+            ("changer-mid-2-to-end-speed", tip.changer_mid2_to_end_speed),
         ] {
-            let factor = if let Some(node) = xml::child(tip, key) {
-                node.text()
-                    .with_context(|| format!("empty {key}"))?
-                    .trim()
-                    .parse::<f64>()?
-            } else {
-                1.0
-            };
             ensure!(
                 factor.is_finite() && factor > 0.0 && factor <= 1.0,
                 "invalid {key}"
@@ -412,6 +417,7 @@ mod execution {
     };
     use crate::{
         controller::{ControllerQuery, validate_live_move_axes},
+        model::ReferenceNozzle,
         motion::{AxisType, Kinematics},
         xml,
     };
@@ -650,15 +656,8 @@ mod execution {
         let nozzle = xml::elements(head, "nozzles")
             .next()
             .context("missing nozzle")?;
-        let nozzle_id = nozzle
-            .attribute("id")
-            .context("missing nozzle ID")?
-            .to_owned();
-        let tip = nozzle
-            .attribute("current-nozzle-tip-id")
-            .filter(|tip| !tip.is_empty())
-            .map(str::to_owned);
-        Ok((nozzle_id, tip))
+        let nozzle = ReferenceNozzle::parse_for_head(nozzle, None)?;
+        Ok((nozzle.id, nozzle.current_nozzle_tip_id))
     }
 
     /// Identify the physical state to verify for this machine's completed change.

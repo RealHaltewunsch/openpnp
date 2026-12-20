@@ -158,9 +158,18 @@ pub struct ReferenceAxis {
     pub driver_id: Option<String>,
     pub letter: Option<String>,
     pub home_coordinate: Length,
+    /// True when the saved XML contained a `<home-coordinate>` child.
+    pub home_coordinate_defined: bool,
 
     // ReferenceControllerAxis fields.
     pub version: f64,
+    /// Version before Java's controller-axis migration was applied.
+    pub saved_version: f64,
+    /// Soft-limit values before Java's controller-axis migration was applied.
+    pub saved_soft_limit_low_enabled: bool,
+    pub saved_soft_limit_high_enabled: bool,
+    pub saved_soft_limit_low: Length,
+    pub saved_soft_limit_high: Length,
     pub backlash_compensation_method: BacklashCompensationMethod,
     pub acceptable_tolerance: Length,
     pub backlash_offset: Length,
@@ -227,6 +236,8 @@ impl ReferenceAxis {
         };
         let driver_id = optional_attr(entry, &["driver-id", "driverId"]);
         let letter = optional_attr(entry, &["letter"]);
+        let home_coordinate_defined =
+            child_node(entry, &["home-coordinate", "homeCoordinate"]).is_some();
         let home_coordinate = child_length_any(entry, &["home-coordinate", "homeCoordinate"])?
             .unwrap_or_else(|| Length::new(0.0, LengthUnit::Millimeters));
 
@@ -266,7 +277,11 @@ impl ReferenceAxis {
             &["invert-linear-rotational", "invertLinearRotational"],
             false,
         )?;
-        let pre_move_command = child_string_any(entry, &["pre-move-command", "preMoveCommand"])?;
+        let pre_move_command =
+            match child_string_any(entry, &["pre-move-command", "preMoveCommand"])? {
+                Some(command) => Some(command),
+                None => optional_attr(entry, &["pre-move-command", "preMoveCommand"]),
+            };
         let mut soft_limit_low = child_length_any(entry, &["soft-limit-low", "softLimitLow"])?
             .unwrap_or_else(|| Length::new(0.0, LengthUnit::Millimeters));
         let mut soft_limit_low_enabled = bool_attr_any(
@@ -322,6 +337,11 @@ impl ReferenceAxis {
         };
 
         // Java's @Commit migration for ReferenceControllerAxis.
+        let saved_version = version;
+        let saved_soft_limit_low_enabled = soft_limit_low_enabled;
+        let saved_soft_limit_high_enabled = soft_limit_high_enabled;
+        let saved_soft_limit_low = soft_limit_low;
+        let saved_soft_limit_high = soft_limit_high;
         let mut version = version;
         if kind == AxisKind::Controller && version < 2.0 {
             version = 2.0;
@@ -399,7 +419,13 @@ impl ReferenceAxis {
             driver_id,
             letter,
             home_coordinate,
+            home_coordinate_defined,
             version,
+            saved_version,
+            saved_soft_limit_low_enabled,
+            saved_soft_limit_high_enabled,
+            saved_soft_limit_low,
+            saved_soft_limit_high,
             backlash_compensation_method,
             acceptable_tolerance,
             backlash_offset,

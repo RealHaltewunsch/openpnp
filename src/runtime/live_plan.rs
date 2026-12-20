@@ -18,6 +18,10 @@ use crate::{
     feeder::{AUTO_FEEDER, SLOT_AUTO_FEEDER, SLOT_SCHULTZ_FEEDER},
     gcode::{DriverMove, GcodeConfiguration},
     job::JobPlan,
+    model::{
+        AxisKind, AxisType as ModelAxisType, BacklashCompensationMethod, Length, LengthUnit,
+        ReferenceAxis, ReferenceDriver, ReferenceHead, ReferenceNozzle,
+    },
     motion::{AxisCoordinate, AxisType, Kinematics},
     routes::{BooleanActuation, FeederActuation, NumericActuation},
     simulation::OwnedOperation,
@@ -164,49 +168,70 @@ impl LivePlan {
         ) = xml::read(&path, "openpnp-machine", |root| {
             let machine = xml::child(root, "machine").context("missing machine")?;
             require_class(machine, "org.openpnp.machine.reference.ReferenceMachine")?;
-            let head = single(machine, "heads")?;
-            require_class(head, "org.openpnp.machine.reference.ReferenceHead")?;
-            let driver = single(machine, "drivers")?;
+            let axes = xml::elements(machine, "axes")
+                .map(ReferenceAxis::parse)
+                .collect::<Result<Vec<_>>>()?;
+            let head_element = single(machine, "heads")?;
+            let head = ReferenceHead::parse_with_fallback_id(head_element, Some("head-0"))?;
             ensure!(
-                driver.attribute("id") == Some(driver_id),
+                head.class_name.as_deref() == Some("org.openpnp.machine.reference.ReferenceHead"),
+                "live jobs require org.openpnp.machine.reference.ReferenceHead"
+            );
+            let nozzles = xml::elements(head_element, "nozzles")
+                .map(|node| ReferenceNozzle::parse_for_head(node, Some(head.id.clone())))
+                .collect::<Result<Vec<_>>>()?;
+            let driver_element = single(machine, "drivers")?;
+            let driver = ReferenceDriver::parse(driver_element, None)
+                .with_context(|| format!("driver {driver_id}"))?;
+            ensure!(
+                driver.id == driver_id,
                 "live job driver does not match the configured driver"
             );
-            let position_confirmation = match driver.attribute("class") {
+            let position_confirmation = match driver.class_name.as_deref() {
                 Some("org.openpnp.machine.reference.driver.GcodeDriver") => None,
                 Some("org.openpnp.machine.reference.driver.GcodeAsyncDriver") => {
                     ensure!(
-                        xml::bool_attr(driver, "reported-location-confirmation", true)?,
+                        driver.reported_location_confirmation,
                         "live GcodeAsyncDriver requires reported-location-confirmation"
                     );
-                    let z = xml::elements(machine, "axes")
+                    let z = axes
+                        .iter()
                         .find(|axis| {
-                            axis.attribute("driver-id") == Some(driver_id)
-                                && axis.attribute("type") == Some("Z")
+                            axis.driver_id.as_deref() == Some(driver_id)
+                                && axis.axis_type == Some(ModelAxisType::Z)
                         })
                         .context("missing live controller Z axis")?;
-                    let bound = |flag, key| -> Result<Option<f64>> {
-                        xml::bool_attr(z, flag, false)?
-                            .then(|| xml::length_mm(z, key))
-                            .transpose()
+                    let bound = |enabled: bool, value: Length| -> Result<Option<f64>> {
+                        if enabled {
+                            Ok(Some(length_mm(value)?))
+                        } else {
+                            Ok(None)
+                        }
                     };
                     Some(PositionConfirmation {
-                        z_safe_low: bound("safe-zone-low-enabled", "safe-zone-low")?,
-                        z_safe_high: bound("safe-zone-high-enabled", "safe-zone-high")?,
+                        z_safe_low: bound(z.safe_zone_low_enabled, z.safe_zone_low)?,
+                        z_safe_high: bound(z.safe_zone_high_enabled, z.safe_zone_high)?,
                     })
                 }
                 class => bail!("unsupported live controller driver {class:?}"),
             };
             ensure!(
-                matches!(driver.attribute("units"), None | Some("Millimeters")),
+                driver.units == LengthUnit::Millimeters,
                 "live job driver must use millimeters"
             );
             ensure!(
-                !(xml::bool_attr(driver, "supporting-pre-move", false)?
-                    && xml::bool_attr(driver, "using-letter-variables", true)?),
+                !(driver.supporting_pre_move && driver.using_letter_variables),
                 "driver {driver_id} configuration error: cannot enable both using-letter-variables and supporting-pre-move"
             );
-            let (nozzle_ids, shared_z) = checked_nozzles(machine, head, driver_id)?;
-            let configured_driver_feed = xml::number_attr(driver, "max-feed-rate", 0.0)?;
+            let (nozzle_ids, shared_z) = checked_nozzles(&nozzles, &axes, driver_id)?;
+            // Keep the legacy G-code behavior: an omitted max-feed-rate is unlimited.
+            let configured_driver_feed = if driver_element.attribute("max-feed-rate").is_some()
+                || driver_element.attribute("maxFeedRate").is_some()
+            {
+                driver.max_feed_rate
+            } else {
+                0.0
+            };
             ensure!(
                 configured_driver_feed >= 0.0,
                 "negative driver max-feed-rate"
@@ -216,7 +241,7 @@ impl LivePlan {
             } else {
                 configured_driver_feed
             };
-            let backlash = read_backlash(machine, driver_id)?;
+            let backlash = read_backlash(&axes, driver_id)?;
 
             let mut pockets = HashMap::new();
             let mut vision_feeders = Vec::new();
@@ -258,14 +283,13 @@ impl LivePlan {
                 }
             }
             let mut initial_tips = HashMap::new();
-            for nozzle_id in &nozzle_ids {
-                let nozzle = unique(head, "nozzles", "id", nozzle_id)?;
+            for nozzle in &nozzles {
                 initial_tips.insert(
-                    nozzle_id.clone(),
+                    nozzle.id.clone(),
                     nozzle
-                        .attribute("current-nozzle-tip-id")
-                        .filter(|tip| !tip.is_empty())
-                        .map(str::to_owned),
+                        .current_nozzle_tip_id
+                        .clone()
+                        .filter(|tip| !tip.is_empty()),
                 );
             }
             Ok((
@@ -1391,34 +1415,23 @@ fn direction(value: f64) -> f64 {
 }
 
 fn read_backlash(
-    machine: Element<'_, '_>,
+    axes: &[ReferenceAxis],
     driver_id: &str,
 ) -> Result<HashMap<String, DirectionalSneakUp>> {
-    xml::elements(machine, "axes")
+    axes.iter()
         .filter(|axis| {
-            axis.attribute("driver-id") == Some(driver_id)
-                && axis.attribute("backlash-compensation-method") == Some("DirectionalSneakUp")
+            axis.driver_id.as_deref() == Some(driver_id)
+                && axis.backlash_compensation_method
+                    == BacklashCompensationMethod::DirectionalSneakUp
         })
         .map(|axis| {
-            let id = xml::required(axis, "id")?;
-            let read = |key| -> Result<f64> {
-                let value = xml::child(axis, key)
-                    .with_context(|| format!("backlash axis {id} needs explicit {key}"))?;
-                xml::required(value, "value")?;
-                xml::length_mm(axis, key)
-            };
-            let offset = read("backlash-offset")?;
-            let distance = read("sneak-up-offset")?;
-            xml::required(axis, "backlash-speed-factor")?;
-            let speed_factor = xml::number_attr(axis, "backlash-speed-factor", 0.0)?;
-            let axis_feed_limit = read("feedrate-per-second")? * 60.0;
-            let home = read("home-coordinate")?;
-            let resolution = xml::child(axis, "resolution")
-                .and_then(|value| value.text())
-                .map(str::trim)
-                .unwrap_or("0.0001")
-                .parse::<f64>()
-                .context("invalid backlash axis resolution")?;
+            let id = axis.id.as_str();
+            let offset = length_mm(axis.backlash_offset)?;
+            let distance = length_mm(axis.sneak_up_offset)?;
+            let speed_factor = axis.backlash_speed_factor;
+            let axis_feed_limit = length_mm(axis.feedrate_per_second)? * 60.0;
+            let home = length_mm(axis.home_coordinate)?;
+            let resolution = axis.resolution;
             ensure!(
                 offset != 0.0
                     && distance >= offset.abs()
@@ -1432,12 +1445,11 @@ fn read_backlash(
                 "axis {id} has invalid DirectionalSneakUp geometry or speed"
             );
             ensure!(
-                xml::bool_attr(axis, "soft-limit-low-enabled", false)?
-                    && xml::bool_attr(axis, "soft-limit-high-enabled", false)?,
+                axis.soft_limit_low_enabled && axis.soft_limit_high_enabled,
                 "backlash axis {id} requires both controller soft limits"
             );
-            read("soft-limit-low")?;
-            read("soft-limit-high")?;
+            length_mm(axis.soft_limit_low)?;
+            length_mm(axis.soft_limit_high)?;
             Ok((
                 id.to_owned(),
                 DirectionalSneakUp {
@@ -1453,6 +1465,25 @@ fn read_backlash(
         .collect()
 }
 
+fn length_mm(length: Length) -> Result<f64> {
+    length
+        .convert_to_units(LengthUnit::Millimeters)
+        .map(Length::value)
+        .context("converting axis length to millimeters")
+}
+
+fn unique_axis<'a>(axes: &'a [ReferenceAxis], id: &str) -> Result<&'a ReferenceAxis> {
+    let mut matches = axes.iter().filter(|axis| axis.id == id);
+    let axis = matches
+        .next()
+        .with_context(|| format!("missing axes entry with id {id:?}"))?;
+    ensure!(
+        matches.next().is_none(),
+        "ambiguous axes entry with id {id:?}"
+    );
+    Ok(axis)
+}
+
 fn vacuum_check(nozzle_id: &str, holding: bool) -> LiveAction {
     LiveAction::CheckVacuum {
         nozzle_id: nozzle_id.to_owned(),
@@ -1463,11 +1494,10 @@ fn vacuum_check(nozzle_id: &str, holding: bool) -> LiveAction {
 type SharedZ = (f64, f64);
 
 fn checked_nozzles(
-    machine: Element<'_, '_>,
-    head: Element<'_, '_>,
+    nozzles: &[ReferenceNozzle],
+    axes: &[ReferenceAxis],
     driver_id: &str,
 ) -> Result<(Vec<String>, Option<SharedZ>)> {
-    let nozzles: Vec<_> = xml::elements(head, "nozzles").collect();
     ensure!(
         (1..=2).contains(&nozzles.len()),
         "live job supports one or two nozzles"
@@ -1478,69 +1508,96 @@ fn checked_nozzles(
     let mut rotations = HashSet::new();
     let mut inverted_nozzles = 0;
     for nozzle in nozzles {
-        require_class(nozzle, "org.openpnp.machine.reference.ReferenceNozzle")?;
-        ids.push(xml::required(nozzle, "id")?.to_owned());
         ensure!(
-            !xml::bool_attr(nozzle, "nozzle-tip-changed-on-manual-feed", false)?,
+            nozzle.class_name.as_deref() == Some("org.openpnp.machine.reference.ReferenceNozzle"),
+            "live jobs require org.openpnp.machine.reference.ReferenceNozzle"
+        );
+        ids.push(nozzle.id.clone());
+        ensure!(
+            !nozzle.nozzle_tip_changed_on_manual_feed,
             "manual-feed nozzle tip changes are unsupported for live jobs"
         );
-        let x = xml::required(nozzle, "axis-X-id")?;
-        let y = xml::required(nozzle, "axis-Y-id")?;
-        let rotation = xml::required(nozzle, "axis-rotation-id")?;
-        let z = unique(machine, "axes", "id", xml::required(nozzle, "axis-Z-id")?)?;
-        let z_id = if z.attribute("class")
-            == Some("org.openpnp.machine.reference.axis.ReferenceMappedAxis")
-        {
+        let x = nozzle
+            .axis_x_id
+            .as_deref()
+            .with_context(|| format!("nozzle {} needs axis-X-id", nozzle.id))?;
+        let y = nozzle
+            .axis_y_id
+            .as_deref()
+            .with_context(|| format!("nozzle {} needs axis-Y-id", nozzle.id))?;
+        let rotation = nozzle
+            .axis_rotation_id
+            .as_deref()
+            .with_context(|| format!("nozzle {} needs axis-rotation-id", nozzle.id))?;
+        let z = unique_axis(
+            axes,
+            nozzle
+                .axis_z_id
+                .as_deref()
+                .with_context(|| format!("nozzle {} needs axis-Z-id", nozzle.id))?,
+        )?;
+        let z_id = if z.kind == AxisKind::Mapped {
             ensure!(
-                paired && z.attribute("type") == Some("Z"),
+                paired && z.axis_type == Some(ModelAxisType::Z),
                 "live jobs need a direct Z axis or a paired inverted Z mapping"
             );
-            let input = xml::length_mm_or(z, "map-input-1", 1.0)?
-                - xml::length_mm_or(z, "map-input-0", 0.0)?;
-            let output = xml::length_mm_or(z, "map-output-1", 1.0)?
-                - xml::length_mm_or(z, "map-output-0", 0.0)?;
+            let input = length_mm(z.map_input_1)? - length_mm(z.map_input_0)?;
+            let output = length_mm(z.map_output_1)? - length_mm(z.map_output_0)?;
             ensure!(
                 input.is_finite() && output.is_finite() && input != 0.0 && output == -input,
                 "paired nozzle Z mapping must be a linear inversion"
             );
             inverted_nozzles += 1;
-            xml::required(z, "input-axis-id")?
+            z.input_axis_id
+                .as_deref()
+                .context("mapped axis requires input-axis-id")?
         } else {
-            xml::required(z, "id")?
+            z.id.as_str()
         };
-        for (id, axis_type) in [(x, "X"), (y, "Y"), (z_id, "Z"), (rotation, "Rotation")] {
-            let axis = unique(machine, "axes", "id", id)?;
-            require_class(
-                axis,
-                "org.openpnp.machine.reference.axis.ReferenceControllerAxis",
-            )?;
-            let letter = xml::required(axis, "letter")?;
+        for (id, axis_type, label) in [
+            (x, ModelAxisType::X, "X"),
+            (y, ModelAxisType::Y, "Y"),
+            (z_id, ModelAxisType::Z, "Z"),
+            (rotation, ModelAxisType::Rotation, "Rotation"),
+        ] {
+            let axis = unique_axis(axes, id)?;
             ensure!(
-                axis.attribute("type") == Some(axis_type)
-                    && axis.attribute("driver-id") == Some(driver_id)
-                    && (letter == axis_type
-                        || (axis_type == "Rotation" && matches!(letter, "A" | "B" | "C"))),
-                "live job requires a dedicated {axis_type} controller axis for nozzle {}",
-                xml::required(nozzle, "id")?
+                axis.class_name.as_deref()
+                    == Some("org.openpnp.machine.reference.axis.ReferenceControllerAxis"),
+                "live jobs require org.openpnp.machine.reference.axis.ReferenceControllerAxis"
             );
-            let method = axis.attribute("backlash-compensation-method");
-            let no_directional_correction = method == Some("DirectionalCompensation")
-                && xml::length_mm(axis, "backlash-offset")? == 0.0;
+            let letter = axis
+                .letter
+                .as_deref()
+                .with_context(|| format!("axis {id} requires letter"))?;
             ensure!(
-                matches!(method, None | Some("None"))
+                axis.axis_type == Some(axis_type)
+                    && axis.driver_id.as_deref() == Some(driver_id)
+                    && (letter == label
+                        || (axis_type == ModelAxisType::Rotation
+                            && matches!(letter, "A" | "B" | "C"))),
+                "live job requires a dedicated {label} controller axis for nozzle {}",
+                nozzle.id
+            );
+            let method = axis.backlash_compensation_method;
+            let no_directional_correction = method
+                == BacklashCompensationMethod::DirectionalCompensation
+                && length_mm(axis.backlash_offset)? == 0.0;
+            ensure!(
+                matches!(method, BacklashCompensationMethod::None)
                     || no_directional_correction
-                    || (matches!(axis_type, "X" | "Y") && method == Some("DirectionalSneakUp")),
+                    || (matches!(axis_type, ModelAxisType::X | ModelAxisType::Y)
+                        && method == BacklashCompensationMethod::DirectionalSneakUp),
                 "axis {id} needs unsupported backlash compensation"
             );
             // ReferenceControllerAxis::isRotationalOnController uses this flag to
             // classify feed-rate contributions. Pure absolute C coordinates keep
             // the declared rotational unit and sign on millimeter-mode drivers.
-            let inverted_classification = xml::bool_attr(axis, "invert-linear-rotational", false)?;
             ensure!(
-                !inverted_classification || axis_type == "Rotation",
+                !axis.invert_linear_rotational || axis_type == ModelAxisType::Rotation,
                 "axis {id} classifies a linear coordinate as controller rotation"
             );
-            if axis_type == "Rotation" {
+            if axis_type == ModelAxisType::Rotation {
                 ensure!(
                     rotations.insert(letter),
                     "live nozzles require independent rotation axes"
@@ -1556,8 +1613,8 @@ fn checked_nozzles(
     }
 
     ensure!(
-        xml::elements(machine, "axes")
-            .filter(|axis| axis.attribute("driver-id") == Some(driver_id))
+        axes.iter()
+            .filter(|axis| axis.driver_id.as_deref() == Some(driver_id))
             .count()
             == 3 + ids.len(),
         "live job has unexpected controller axes"
@@ -1568,19 +1625,13 @@ fn checked_nozzles(
             "paired live nozzles require one direct and one inverted Z mapping"
         );
         let [_, _, z_id] = shared_axes.context("paired nozzles have no shared Z axis")?;
-        let z = unique(machine, "axes", "id", z_id)?;
+        let z = unique_axis(axes, z_id)?;
         ensure!(
-            xml::bool_attr(z, "safe-zone-low-enabled", false)?
-                && xml::bool_attr(z, "safe-zone-high-enabled", false)?,
+            z.safe_zone_low_enabled && z.safe_zone_high_enabled,
             "paired live nozzles require a bounded controller Safe Z zone"
         );
-        for bound in ["safe-zone-low", "safe-zone-high"] {
-            let limit = xml::child(z, bound)
-                .with_context(|| format!("shared controller Z is missing {bound}"))?;
-            xml::required(limit, "value")?;
-        }
-        let low = xml::length_mm(z, "safe-zone-low")?;
-        let high = xml::length_mm(z, "safe-zone-high")?;
+        let low = length_mm(z.safe_zone_low)?;
+        let high = length_mm(z.safe_zone_high)?;
         ensure!(low <= high, "reversed shared controller Safe Z zone");
         Some((low, high))
     } else {

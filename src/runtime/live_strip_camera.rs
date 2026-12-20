@@ -3,12 +3,16 @@ use std::{path::Path, thread, time::Duration};
 use anyhow::{Context, Result, ensure};
 
 use crate::{
-    camera::CameraCalibration,
+    camera::{CameraCalibration, length_mm},
     camera_image::CameraImageTransform,
     capture::capture_rgb,
     controller::{ConnectedController, ControllerQuery},
     gcode::GcodeConfiguration,
     geometry::Pose,
+    model::{
+        AxisKind, CameraLooking, CameraSettleMethod, ReferenceAxis, ReferenceCamera,
+        ReferenceNozzle,
+    },
     motion::Kinematics,
     xml,
 };
@@ -37,75 +41,82 @@ impl LiveStripCamera {
         );
         ControllerQuery::load(machine_xml, driver_id)?.validate_live_start()?;
         let gcode = GcodeConfiguration::load(machine_xml)?;
-        let (id, offsets, settle, light) = xml::read(machine_xml, "openpnp-machine", |root| {
-            let machine = xml::child(root, "machine").context("missing machine")?;
-            let head = xml::elements(machine, "heads")
-                .next()
-                .context("missing default head")?;
-            let camera = xml::elements(head, "cameras")
-                .next()
-                .context("missing default head camera")?;
-            ensure!(
-                camera.attribute("looking").unwrap_or("Down") == "Down",
-                "strip vision requires a downward-looking head camera"
-            );
-            for axis in ["axis-X-id", "axis-Y-id"] {
-                let id = xml::required(camera, axis)?;
-                let letter = if axis == "axis-X-id" { "X" } else { "Y" };
-                let controller_axis = super::actuator::unique(machine, "axes", "id", id)?;
+        let (offsets, settle, light, calibration, transform) = xml::read(
+            machine_xml,
+            "openpnp-machine",
+            |root| {
+                let machine = xml::child(root, "machine").context("missing machine")?;
+                let head = xml::elements(machine, "heads")
+                    .next()
+                    .context("missing default head")?;
+                let camera_node = xml::elements(head, "cameras")
+                    .next()
+                    .context("missing default head camera")?;
+                let model = ReferenceCamera::parse(camera_node, None)?;
                 ensure!(
-                    controller_axis.attribute("class")
-                        == Some("org.openpnp.machine.reference.axis.ReferenceControllerAxis")
-                        && controller_axis.attribute("driver-id") == Some(driver_id)
-                        && controller_axis.attribute("letter") == Some(letter)
-                        && xml::bool_attr(controller_axis, "soft-limit-low-enabled", false)?
-                        && xml::bool_attr(controller_axis, "soft-limit-high-enabled", false)?,
-                    "strip camera requires direct {letter} with controller soft limits on {driver_id}"
+                    model.looking == CameraLooking::Down,
+                    "strip vision requires a downward-looking head camera"
                 );
-                for nozzle in xml::elements(head, "nozzles") {
+                for (key, letter, axis_id) in [
+                    ("axis-X-id", "X", model.axis_x_id.as_deref()),
+                    ("axis-Y-id", "Y", model.axis_y_id.as_deref()),
+                ] {
+                    let id = axis_id.with_context(|| format!("<camera> requires {key}"))?;
+                    let controller_axis = super::actuator::unique(machine, "axes", "id", id)?;
+                    let axis = ReferenceAxis::parse(controller_axis)?;
                     ensure!(
-                        nozzle.attribute(axis) == Some(id),
-                        "strip camera and nozzles must share {letter}"
+                        axis.kind == AxisKind::Controller
+                            && axis.driver_id.as_deref() == Some(driver_id)
+                            && axis.letter.as_deref() == Some(letter)
+                            && axis.soft_limit_low_enabled
+                            && axis.soft_limit_high_enabled,
+                        "strip camera requires direct {letter} with controller soft limits on {driver_id}"
                     );
+                    for nozzle in xml::elements(head, "nozzles") {
+                        let nozzle = ReferenceNozzle::parse_for_head(nozzle, None)?;
+                        let shared = if letter == "X" {
+                            nozzle.axis_x_id.as_deref()
+                        } else {
+                            nozzle.axis_y_id.as_deref()
+                        };
+                        ensure!(
+                            shared == Some(id),
+                            "strip camera and nozzles must share {letter}"
+                        );
+                    }
                 }
-            }
-            let mut offsets = crate::camera::saved_camera_offsets(camera)?;
-            if let Some(id) = camera.attribute("axis-Z-id").filter(|id| !id.is_empty()) {
-                let axis = super::actuator::unique(machine, "axes", "id", id)?;
-                ensure!(
-                    axis.attribute("class")
-                        == Some("org.openpnp.machine.reference.axis.ReferenceVirtualAxis"),
-                    "strip camera requires fixed physical Z"
-                );
-                offsets.z_mm += xml::length_mm(axis, "home-coordinate")?;
-                ensure!(offsets.z_mm.is_finite(), "invalid fixed strip camera Z");
-            }
-            let fixed_ms = camera
-                .attribute("settle-time-ms")
-                .unwrap_or("250")
-                .parse::<u64>()
-                .context("invalid strip camera settle time")?;
-            let settle_ms = if matches!(camera.attribute("settle-method"), None | Some("FixedTime"))
-            {
-                fixed_ms
-            } else {
-                // Capture one fresh frame after the entire configured adaptive-settle window.
-                let timeout = camera
-                    .attribute("settle-timeout-ms")
-                    .unwrap_or("500")
-                    .parse::<u64>()
+                let mut offsets = crate::camera::saved_camera_offsets_from_model(&model)?;
+                if let Some(id) = model.axis_z_id.as_deref() {
+                    let axis_node = super::actuator::unique(machine, "axes", "id", id)?;
+                    let axis = ReferenceAxis::parse(axis_node)?;
+                    ensure!(
+                        axis.kind == AxisKind::Virtual,
+                        "strip camera requires fixed physical Z"
+                    );
+                    offsets.z_mm += length_mm(axis.home_coordinate)?;
+                    ensure!(offsets.z_mm.is_finite(), "invalid fixed strip camera Z");
+                }
+                let fixed = u64::try_from(model.settle_time_ms)
+                    .context("invalid strip camera settle time")?;
+                let timeout = u64::try_from(model.settle_timeout_ms)
                     .context("invalid strip camera settle timeout")?;
-                fixed_ms.max(timeout)
-            };
-            Ok((
-                xml::required(camera, "id")?.to_owned(),
-                offsets,
-                Duration::from_millis(settle_ms),
-                CameraLight::load(machine, camera, driver_id, &gcode)?,
-            ))
-        })?;
-        let calibration = CameraCalibration::load(machine_xml, &id)?;
-        calibration.scale_mm_per_px(None, Some(offsets.z_mm))?;
+                // Capture one fresh frame after the entire configured adaptive-settle window.
+                let settle_ms = match model.settle_method {
+                    None | Some(CameraSettleMethod::FixedTime) => fixed,
+                    Some(_) => fixed.max(timeout),
+                };
+                let calibration = CameraCalibration::from_model(machine, &model)?;
+                calibration.scale_mm_per_px(None, Some(offsets.z_mm))?;
+                let transform = CameraImageTransform::from_model(&model)?;
+                Ok((
+                    offsets,
+                    Duration::from_millis(settle_ms),
+                    CameraLight::load(machine, camera_node, driver_id, &gcode)?,
+                    calibration,
+                    transform,
+                ))
+            },
+        )?;
         Ok(Self {
             device: device.to_owned(),
             driver_id: driver_id.to_owned(),
@@ -113,7 +124,7 @@ impl LiveStripCamera {
             settle,
             light,
             calibration,
-            transform: CameraImageTransform::load(machine_xml, &id)?,
+            transform,
             kinematics: Kinematics::load(machine_xml)?,
         })
     }
