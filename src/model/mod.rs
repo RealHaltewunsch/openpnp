@@ -8,6 +8,7 @@
 
 mod area;
 mod board;
+mod camera;
 mod fiducial;
 mod footprint;
 mod job;
@@ -25,6 +26,10 @@ mod vision_settings;
 
 pub use area::{Area, AreaUnit};
 pub use board::Board;
+pub use camera::{
+    CameraAdvancedCalibration, CameraBackgroundScenario, CameraCaptureProperty,
+    CameraLensCalibration, CameraLooking, CameraSettleMethod, FocusSensingMethod, ReferenceCamera,
+};
 pub use fiducial::Fiducial;
 pub use footprint::{Footprint, Pad};
 pub(crate) use job::ID_SEPARATOR;

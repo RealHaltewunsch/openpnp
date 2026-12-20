@@ -11,7 +11,9 @@ use crate::feeder::Feeder;
 use crate::xml::{self, Element};
 
 pub use crate::feeder::{DragAxis, DragFeedPreview, DragFeedStep, preview_drag_feeder};
-pub use crate::model::{NozzleRotationMode, NozzleTip, Package, Part, ReferenceNozzle};
+pub use crate::model::{
+    NozzleRotationMode, NozzleTip, Package, Part, ReferenceCamera, ReferenceNozzle,
+};
 
 const STARTER_FILES: [(&str, &[u8]); 3] = [
     (
@@ -83,6 +85,7 @@ pub struct MachineConfiguration {
     pub(crate) feeders: HashMap<String, Vec<Feeder>>,
     pub(crate) nozzles: Vec<Nozzle>,
     pub(crate) reference_nozzles: HashMap<String, ReferenceNozzle>,
+    pub(crate) reference_cameras: HashMap<String, ReferenceCamera>,
     pub(crate) nozzle_tips: HashMap<String, NozzleTip>,
     pub(crate) structure: MachineStructure,
 }
@@ -196,6 +199,14 @@ impl MachineConfiguration {
         self.reference_nozzles.get(id)
     }
 
+    pub fn reference_cameras(&self) -> &HashMap<String, ReferenceCamera> {
+        &self.reference_cameras
+    }
+
+    pub fn reference_camera(&self, id: &str) -> Option<&ReferenceCamera> {
+        self.reference_cameras.get(id)
+    }
+
     pub fn nozzle_tips(&self) -> &HashMap<String, NozzleTip> {
         &self.nozzle_tips
     }
@@ -268,6 +279,7 @@ impl MachineConfiguration {
             let machine = xml::child(root, "machine").context("missing <machine> element")?;
             let nozzle_tips = load_nozzle_tips(machine)?;
             let (nozzles, reference_nozzles) = load_nozzles(machine, &nozzle_tips)?;
+            let reference_cameras = load_reference_cameras(machine)?;
             Ok(Self {
                 parts,
                 packages,
@@ -275,6 +287,7 @@ impl MachineConfiguration {
                 feeders: feeders(machine)?,
                 nozzles,
                 reference_nozzles,
+                reference_cameras,
                 nozzle_tips,
                 structure: parse_machine_structure(machine),
             })
@@ -313,6 +326,36 @@ fn feeders(machine: Element<'_, '_>) -> Result<HashMap<String, Vec<Feeder>>> {
         }
     }
     Ok(feeders)
+}
+
+fn load_reference_cameras(machine: Element<'_, '_>) -> Result<HashMap<String, ReferenceCamera>> {
+    let mut cameras = HashMap::new();
+    for camera in xml::elements(machine, "cameras") {
+        let id = xml::required(camera, "id")?.trim().to_owned();
+        ensure!(!id.is_empty(), "camera requires an ID");
+        ensure!(!cameras.contains_key(&id), "duplicate camera ID {id:?}");
+        let parsed =
+            ReferenceCamera::parse(camera, None).with_context(|| format!("camera {id}"))?;
+        ensure!(parsed.id == id, "camera ID changed while parsing {id:?}");
+        cameras.insert(id, parsed);
+    }
+    for head in xml::elements(machine, "heads") {
+        let head_id = head
+            .attribute("id")
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned);
+        for camera in xml::elements(head, "cameras") {
+            let id = xml::required(camera, "id")?.trim().to_owned();
+            ensure!(!id.is_empty(), "camera requires an ID");
+            ensure!(!cameras.contains_key(&id), "duplicate camera ID {id:?}");
+            let parsed = ReferenceCamera::parse(camera, head_id.clone())
+                .with_context(|| format!("camera {id}"))?;
+            ensure!(parsed.id == id, "camera ID changed while parsing {id:?}");
+            cameras.insert(id, parsed);
+        }
+    }
+    Ok(cameras)
 }
 
 fn load_nozzle_tips(machine: Element<'_, '_>) -> Result<HashMap<String, NozzleTip>> {

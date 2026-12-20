@@ -8,6 +8,7 @@ use serde::Serialize;
 use crate::{
     gcode::GcodeConfiguration,
     geometry::Pose,
+    model::CvPipeline,
     routes::{BooleanActuation, FeederActuation, NumericActuation},
     xml::{self, Element},
 };
@@ -21,6 +22,8 @@ pub(crate) const SLOT_SCHULTZ_FEEDER: &str =
     "org.openpnp.machine.reference.feeder.SlotSchultzFeeder";
 pub(crate) const DRAG_FEEDER: &str = "org.openpnp.machine.reference.feeder.ReferenceDragFeeder";
 pub(crate) const LEVER_FEEDER: &str = "org.openpnp.machine.reference.feeder.ReferenceLeverFeeder";
+pub(crate) const PUSH_PULL_FEEDER: &str =
+    "org.openpnp.machine.reference.feeder.ReferencePushPullFeeder";
 
 pub(crate) fn slot_assignment<'a, 'input>(
     machine: Element<'a, 'input>,
@@ -356,11 +359,592 @@ impl AutoFeeder {
     }
 }
 
+/// Java `FeederVisionHelper.PipelineType` used by the push-pull feeder.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
+pub enum PushPullPipelineType {
+    #[default]
+    ColorKeyed,
+    CircularSymmetry,
+}
+
+impl PushPullPipelineType {
+    fn parse(value: &str) -> Result<Self> {
+        match value.trim() {
+            "ColorKeyed" => Ok(Self::ColorKeyed),
+            "CircularSymmetry" => Ok(Self::CircularSymmetry),
+            other => bail!("invalid pipeline-type {other:?}"),
+        }
+    }
+}
+
+/// Java `ReferencePushPullFeeder.CalibrationTrigger`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
+pub enum PushPullCalibrationTrigger {
+    None,
+    OnFirstUse,
+    #[default]
+    UntilConfident,
+    OnEachTapeFeed,
+}
+
+impl PushPullCalibrationTrigger {
+    fn parse(value: &str) -> Result<Self> {
+        match value.trim() {
+            "None" => Ok(Self::None),
+            "OnFirstUse" => Ok(Self::OnFirstUse),
+            "UntilConfident" => Ok(Self::UntilConfident),
+            "OnEachTapeFeed" => Ok(Self::OnEachTapeFeed),
+            other => bail!("unsupported calibration-trigger {other:?}"),
+        }
+    }
+}
+
+/// Java `ReferencePushPullFeeder.OcrWrongPartAction`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
+pub enum PushPullOcrWrongPartAction {
+    None,
+    SwapFeeders,
+    #[default]
+    SwapOrCreate,
+    ChangePart,
+    ChangePartAndClone,
+}
+
+impl PushPullOcrWrongPartAction {
+    fn parse(value: &str) -> Result<Self> {
+        match value.trim() {
+            "None" => Ok(Self::None),
+            "SwapFeeders" => Ok(Self::SwapFeeders),
+            "SwapOrCreate" => Ok(Self::SwapOrCreate),
+            "ChangePart" => Ok(Self::ChangePart),
+            "ChangePartAndClone" => Ok(Self::ChangePartAndClone),
+            other => bail!("invalid ocr-wrong-part-action {other:?}"),
+        }
+    }
+}
+
+/// Saved `RegionOfInterest` for OCR on a push-pull feeder.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct PushPullRegionOfInterest {
+    pub upper_left_corner: Pose,
+    pub upper_right_corner: Pose,
+    pub lower_left_corner: Pose,
+    pub rectify: bool,
+    pub offsets: Option<Pose>,
+}
+
+/// Saved `ReferencePushPullFeeder` configuration.
+///
+/// Mirrors the Java fields used for pick-location calculation, tape pump/pull
+/// motion, vision calibration settings and OCR. OpenCV execution and actuator
+/// calibration are not part of this model.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PushPullFeeder {
+    pub location: Pose,
+    pub rotation_in_feeder: f64,
+    pub normalize_pick_location: bool,
+    pub snap_to_axis: bool,
+    pub hole1_location: Pose,
+    pub hole2_location: Pose,
+    pub used_as_template: bool,
+    pub calibrate_motion_x: bool,
+    pub calibrate_motion_y: bool,
+    pub feed_start_location: Pose,
+    pub feed_mid1_location: Pose,
+    pub feed_mid2_location: Pose,
+    pub feed_mid3_location: Pose,
+    pub feed_end_location: Pose,
+    pub part_pitch_mm: f64,
+    pub feed_pitch_mm: f64,
+    pub feed_multiplier: u64,
+    pub feed_speed_push1: f64,
+    pub feed_speed_push2: f64,
+    pub feed_speed_push3: f64,
+    pub feed_speed_push_end: f64,
+    pub feed_speed_pull3: f64,
+    pub feed_speed_pull2: f64,
+    pub feed_speed_pull1: f64,
+    pub feed_speed_pull0: f64,
+    pub included_push1: bool,
+    pub included_push2: bool,
+    pub included_push3: bool,
+    pub included_push_end: bool,
+    pub included_multi0: bool,
+    pub included_multi1: bool,
+    pub included_multi2: bool,
+    pub included_multi3: bool,
+    pub included_multi_end: bool,
+    pub included_pull0: bool,
+    pub included_pull1: bool,
+    pub included_pull2: bool,
+    pub included_pull3: bool,
+    pub delay0: i32,
+    pub delay1: i32,
+    pub delay2: i32,
+    pub delay3: i32,
+    pub delay4: i32,
+    pub additive_rotation: bool,
+    pub actuator_name: Option<String>,
+    pub peel_off_actuator_name: Option<String>,
+    pub feed_count: u64,
+    pub pipeline: Option<CvPipeline>,
+    pub pipeline_type: PushPullPipelineType,
+    pub ocr_font_name: String,
+    pub ocr_font_size_pt: f64,
+    pub ocr_region: Option<PushPullRegionOfInterest>,
+    pub ocr_wrong_part_action: PushPullOcrWrongPartAction,
+    pub ocr_discover_on_job_start: bool,
+    pub ocr_stop_after_wrong_part: bool,
+    pub precision_wanted_mm: f64,
+    pub calibration_count: i32,
+    pub sum_of_errors_mm: f64,
+    pub sum_of_error_squares_mm: f64,
+    pub calibration_tolerance_mm: f64,
+    pub sprocket_hole_tolerance_mm: f64,
+    pub row_location_tolerance_mm: f64,
+    pub row_z_location_tolerance_mm: f64,
+    pub calibrate_max_passes: i32,
+    pub calibrate_tolerance_mm: f64,
+    pub calibrate_min_statistic: i32,
+    pub calibration_trigger: PushPullCalibrationTrigger,
+    pub feed_options: FeedOptions,
+    pub retries: FeederRetries,
+}
+
+impl PushPullFeeder {
+    /// Parse a standalone `<feeder>` entry with the push-pull class name.
+    pub fn from_xml(source: &str) -> Result<Self> {
+        xml::parse_source(Path::new("pushpull-feeder.xml"), source, "feeder", |node| {
+            let class = node
+                .attribute("class")
+                .and_then(|class| class.rsplit('.').next());
+            ensure!(
+                matches!(class, None | Some("ReferencePushPullFeeder")),
+                "expected a ReferencePushPullFeeder"
+            );
+            Self::parse(node, node.attribute("id").unwrap_or("pushpull"))
+        })
+    }
+
+    pub(crate) fn parse(node: Element<'_, '_>, id: &str) -> Result<Self> {
+        let coordinates = |name: &str| -> Result<Pose> {
+            let pose = xml::location(node, name)
+                .with_context(|| format!("push-pull feeder {id} {name}"))?;
+            ensure!(
+                [pose.x_mm, pose.y_mm, pose.z_mm, pose.rotation_deg]
+                    .into_iter()
+                    .all(f64::is_finite),
+                "push-pull feeder {id} has non-finite {name} coordinates"
+            );
+            Ok(pose)
+        };
+        let location = coordinates("location")?;
+        let hole1_location = coordinates("hole-1-location")?;
+        let hole2_location = coordinates("hole-2-location")?;
+        let feed_start_location = coordinates("feed-start-location")?;
+        let feed_mid1_location = coordinates("feed-mid-1-location")?;
+        let feed_mid2_location = coordinates("feed-mid-2-location")?;
+        let feed_mid3_location = coordinates("feed-mid-3-location")?;
+        let feed_end_location = coordinates("feed-end-location")?;
+        let part_pitch_mm = xml::length_mm_or(node, "part-pitch", 4.0)
+            .with_context(|| format!("push-pull feeder {id} part-pitch"))?;
+        let feed_pitch_mm = xml::length_mm_or(node, "feed-pitch", 4.0)
+            .with_context(|| format!("push-pull feeder {id} feed-pitch"))?;
+        ensure!(
+            part_pitch_mm.is_finite() && part_pitch_mm > 0.0,
+            "push-pull feeder {id} part-pitch must be finite and positive"
+        );
+        ensure!(
+            feed_pitch_mm.is_finite() && feed_pitch_mm > 0.0,
+            "push-pull feeder {id} feed-pitch must be finite and positive"
+        );
+        let feed_multiplier = match node.attribute("feed-multiplier") {
+            Some(raw) => raw.trim().parse::<u64>().with_context(|| {
+                format!("push-pull feeder {id} invalid feed-multiplier {raw:?}")
+            })?,
+            None => 1,
+        };
+        ensure!(
+            feed_multiplier > 0,
+            "push-pull feeder {id} feed-multiplier must be positive"
+        );
+        let rotation_in_feeder = xml::number_attr(node, "rotation-in-feeder", 0.0)
+            .with_context(|| format!("push-pull feeder {id} rotation-in-feeder"))?;
+        let speed = |name: &str| -> Result<f64> {
+            let value = if let Some(child) = xml::child(node, name) {
+                let text = child
+                    .text()
+                    .with_context(|| format!("empty push-pull feeder {id} {name}"))?
+                    .trim();
+                text.parse::<f64>()
+                    .with_context(|| format!("invalid push-pull feeder {id} {name} {text:?}"))?
+            } else {
+                xml::number_attr(node, name, 1.0)?
+            };
+            ensure!(
+                value.is_finite() && value > 0.0,
+                "push-pull feeder {id} {name} must be finite and positive"
+            );
+            Ok(value)
+        };
+        let feed_count = match node.attribute("feed-count") {
+            Some(raw) => raw
+                .trim()
+                .parse::<u64>()
+                .with_context(|| format!("push-pull feeder {id} invalid feed-count {raw:?}"))?,
+            None => 0,
+        };
+        let int_attr = |name: &str, default: i32| -> Result<i32> {
+            match node.attribute(name) {
+                Some(raw) => raw
+                    .trim()
+                    .parse::<i32>()
+                    .with_context(|| format!("push-pull feeder {id} invalid {name} {raw:?}")),
+                None => Ok(default),
+            }
+        };
+        let calibration_count = int_attr("calibration-count", 0)?;
+        ensure!(
+            calibration_count >= 0,
+            "push-pull feeder {id} calibration-count must not be negative"
+        );
+        let calibrate_max_passes = int_attr("calibrate-max-passes", 3)?;
+        let calibrate_min_statistic = int_attr("calibrate-min-statistic", 2)?;
+        ensure!(
+            calibrate_max_passes >= 0 && calibrate_min_statistic >= 0,
+            "push-pull feeder {id} calibration limits must not be negative"
+        );
+        let number_attr = |name: &str, default: f64| -> Result<f64> {
+            xml::number_attr(node, name, default)
+                .with_context(|| format!("push-pull feeder {id} {name}"))
+        };
+        let precision_wanted_mm = xml::length_mm_or(node, "precision-wanted", 0.1)
+            .with_context(|| format!("push-pull feeder {id} precision-wanted"))?;
+        ensure!(
+            precision_wanted_mm.is_finite() && precision_wanted_mm > 0.0,
+            "push-pull feeder {id} precision-wanted must be finite and positive"
+        );
+        let sum_of_errors_mm = xml::length_mm_or(node, "sum-of-errors", 0.0)
+            .with_context(|| format!("push-pull feeder {id} sum-of-errors"))?;
+        let sum_of_error_squares_mm = xml::length_mm_or(node, "sum-of-error-squares", 0.0)
+            .with_context(|| format!("push-pull feeder {id} sum-of-error-squares"))?;
+        ensure!(
+            sum_of_errors_mm.is_finite() && sum_of_error_squares_mm.is_finite(),
+            "push-pull feeder {id} calibration sums must be finite"
+        );
+        for (name, value) in [
+            (
+                "calibration-tolerance-mm",
+                number_attr("calibration-tolerance-mm", 1.95)?,
+            ),
+            (
+                "sprocket-hole-tolerance-mm",
+                number_attr("sprocket-hole-tolerance-mm", 0.6)?,
+            ),
+            (
+                "row-location-tolerance-mm",
+                number_attr("row-location-tolerance-mm", 4.0)?,
+            ),
+            (
+                "row-Z-location-tolerance-mm",
+                number_attr("row-Z-location-tolerance-mm", 1.0)?,
+            ),
+            (
+                "calibrate-tolerance-mm",
+                number_attr("calibrate-tolerance-mm", 0.3)?,
+            ),
+            ("ocr-font-size-pt", number_attr("ocr-font-size-pt", 7.0)?),
+        ] {
+            ensure!(
+                value.is_finite() && value >= 0.0,
+                "push-pull feeder {id} {name} must be finite and not negative"
+            );
+        }
+        let pipeline = xml::child(node, "pipeline")
+            .map(CvPipeline::parse_node)
+            .transpose()
+            .with_context(|| format!("push-pull feeder {id} pipeline"))?;
+        let ocr_region = match xml::child(node, "ocr-region") {
+            Some(region) => Some(PushPullRegionOfInterest {
+                upper_left_corner: ocr_corner(region, "upper-left-corner", id)?,
+                upper_right_corner: ocr_corner(region, "upper-right-corner", id)?,
+                lower_left_corner: ocr_corner(region, "lower-left-corner", id)?,
+                rectify: xml::bool_attr(region, "rectify", false)?,
+                offsets: if xml::child(region, "offsets").is_some() {
+                    Some(xml::location(region, "offsets")?)
+                } else {
+                    None
+                },
+            }),
+            None => None,
+        };
+        let pipeline_type = match node.attribute("pipeline-type") {
+            Some(value) => PushPullPipelineType::parse(value)?,
+            None => PushPullPipelineType::default(),
+        };
+        let calibration_trigger = match node.attribute("calibration-trigger") {
+            Some(value) => PushPullCalibrationTrigger::parse(value)?,
+            None => PushPullCalibrationTrigger::default(),
+        };
+        let ocr_wrong_part_action = match node.attribute("ocr-wrong-part-action") {
+            Some(value) => PushPullOcrWrongPartAction::parse(value)?,
+            None => PushPullOcrWrongPartAction::default(),
+        };
+        let optional_name = |name: &str| -> Option<String> {
+            node.attribute(name)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned)
+        };
+        let model = Self {
+            location,
+            rotation_in_feeder,
+            normalize_pick_location: xml::bool_attr(node, "normalize-pick-location", true)?,
+            snap_to_axis: xml::bool_attr(node, "snap-to-axis", true)?,
+            hole1_location,
+            hole2_location,
+            used_as_template: xml::bool_attr(node, "used-as-template", false)?,
+            calibrate_motion_x: xml::bool_attr(node, "calibrate-motion-x", true)?,
+            calibrate_motion_y: xml::bool_attr(node, "calibrate-motion-y", true)?,
+            feed_start_location,
+            feed_mid1_location,
+            feed_mid2_location,
+            feed_mid3_location,
+            feed_end_location,
+            part_pitch_mm,
+            feed_pitch_mm,
+            feed_multiplier,
+            feed_speed_push1: speed("feed-speed-push-1")?,
+            feed_speed_push2: speed("feed-speed-push-2")?,
+            feed_speed_push3: speed("feed-speed-push-3")?,
+            feed_speed_push_end: speed("feed-speed-push-end")?,
+            feed_speed_pull3: speed("feed-speed-pull-3")?,
+            feed_speed_pull2: speed("feed-speed-pull-2")?,
+            feed_speed_pull1: speed("feed-speed-pull-1")?,
+            feed_speed_pull0: speed("feed-speed-pull-0")?,
+            included_push1: xml::bool_attr(node, "included-push-1", false)?,
+            included_push2: xml::bool_attr(node, "included-push-2", false)?,
+            included_push3: xml::bool_attr(node, "included-push-3", false)?,
+            included_push_end: xml::bool_attr(node, "included-push-end", true)?,
+            included_multi0: xml::bool_attr(node, "included-multi-0", true)?,
+            included_multi1: xml::bool_attr(node, "included-multi-1", false)?,
+            included_multi2: xml::bool_attr(node, "included-multi-2", false)?,
+            included_multi3: xml::bool_attr(node, "included-multi-3", false)?,
+            included_multi_end: xml::bool_attr(node, "included-multi-end", true)?,
+            included_pull0: xml::bool_attr(node, "included-pull-0", true)?,
+            included_pull1: xml::bool_attr(node, "included-pull-1", false)?,
+            included_pull2: xml::bool_attr(node, "included-pull-2", false)?,
+            included_pull3: xml::bool_attr(node, "included-pull-3", false)?,
+            delay0: int_attr("delay-0", 0)?,
+            delay1: int_attr("delay-1", 0)?,
+            delay2: int_attr("delay-2", 0)?,
+            delay3: int_attr("delay-3", 0)?,
+            delay4: int_attr("delay-4", 0)?,
+            additive_rotation: xml::bool_attr(node, "additive-rotation", true)?,
+            actuator_name: optional_name("actuator-name"),
+            peel_off_actuator_name: optional_name("peel-off-actuator-name"),
+            feed_count,
+            pipeline,
+            pipeline_type,
+            ocr_font_name: node
+                .attribute("ocr-font-name")
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .unwrap_or("Liberation Mono")
+                .to_owned(),
+            ocr_font_size_pt: number_attr("ocr-font-size-pt", 7.0)?,
+            ocr_region,
+            ocr_wrong_part_action,
+            ocr_discover_on_job_start: xml::bool_attr(node, "ocr-discover-on-job-start", true)?,
+            ocr_stop_after_wrong_part: xml::bool_attr(node, "ocr-stop-after-wrong-part", false)?,
+            precision_wanted_mm,
+            calibration_count,
+            sum_of_errors_mm,
+            sum_of_error_squares_mm,
+            calibration_tolerance_mm: number_attr("calibration-tolerance-mm", 1.95)?,
+            sprocket_hole_tolerance_mm: number_attr("sprocket-hole-tolerance-mm", 0.6)?,
+            row_location_tolerance_mm: number_attr("row-location-tolerance-mm", 4.0)?,
+            row_z_location_tolerance_mm: number_attr("row-Z-location-tolerance-mm", 1.0)?,
+            calibrate_max_passes,
+            calibrate_tolerance_mm: number_attr("calibrate-tolerance-mm", 0.3)?,
+            calibrate_min_statistic,
+            calibration_trigger,
+            feed_options: FeedOptions::parse(node.attribute("feed-options").unwrap_or("Normal"))?,
+            retries: FeederRetries::parse(node, id)?,
+        };
+        Ok(model)
+    }
+
+    pub fn is_vision_enabled(&self) -> bool {
+        self.calibration_trigger != PushPullCalibrationTrigger::None
+    }
+
+    pub fn supports_feed_options(&self) -> bool {
+        true
+    }
+
+    /// Java push-pull allows taking a part back unless the next feed is skipped.
+    pub fn can_take_back_part(&self) -> bool {
+        self.feed_options != FeedOptions::SkipNext
+    }
+
+    /// Number of parts produced by one tape feed cycle.
+    /// Mirrors `FeederVisionHelper.getPartsPerFeedCycle`.
+    pub fn parts_per_feed_cycle(&self) -> Result<u64> {
+        ensure!(
+            self.part_pitch_mm.is_finite()
+                && self.part_pitch_mm > 0.0
+                && self.feed_pitch_mm.is_finite()
+                && self.feed_pitch_mm > 0.0,
+            "push-pull feeder pitches must be finite and positive"
+        );
+        ensure!(
+            self.feed_multiplier > 0,
+            "push-pull feeder feed-multiplier must be positive"
+        );
+        let feeds_per_part = (self.part_pitch_mm / self.feed_pitch_mm).ceil();
+        let parts_per_cycle = (feeds_per_part * self.feed_pitch_mm / self.part_pitch_mm).ceil();
+        let scaled = parts_per_cycle * self.feed_multiplier as f64;
+        ensure!(
+            scaled.is_finite() && scaled >= 1.0 && scaled <= u64::MAX as f64,
+            "push-pull feeder parts-per-feed-cycle is out of range"
+        );
+        Ok((scaled + 0.5).floor() as u64)
+    }
+
+    /// Number of physical tape actuations for one feed call.
+    pub fn feeds_per_cycle(&self) -> Result<u64> {
+        let feeds_per_part = (self.part_pitch_mm / self.feed_pitch_mm).ceil();
+        ensure!(
+            feeds_per_part.is_finite() && feeds_per_part >= 0.0,
+            "push-pull feeder feeds-per-part is out of range"
+        );
+        (feeds_per_part as u64)
+            .checked_mul(self.feed_multiplier)
+            .context("push-pull feeder feed multiplier overflow")
+    }
+
+    /// Java `isPrecisionSufficient`.
+    pub fn is_precision_sufficient(&self) -> bool {
+        if self.calibration_count < self.calibrate_min_statistic {
+            return false;
+        }
+        let confidence = self.precision_confidence_limit_mm();
+        confidence / self.precision_wanted_mm <= 1.0
+    }
+
+    pub fn precision_average_mm(&self) -> f64 {
+        if self.calibration_count > 0 {
+            self.sum_of_errors_mm / self.calibration_count as f64
+        } else {
+            0.0
+        }
+    }
+
+    /// Mirrors Java `getPrecisionConfidenceLimit` including its scatter formula.
+    pub fn precision_confidence_limit_mm(&self) -> f64 {
+        if self.calibration_count >= 2 {
+            let count = self.calibration_count as f64;
+            let variance = self.sum_of_error_squares_mm / (count - 1.0);
+            let scatter = (variance / count.sqrt()).max(0.0).sqrt();
+            scatter * 1.64
+        } else {
+            0.0
+        }
+    }
+
+    pub fn add_calibration_error_mm(&mut self, error_mm: f64) {
+        self.sum_of_errors_mm += error_mm;
+        self.sum_of_error_squares_mm += error_mm * error_mm;
+        self.calibration_count += 1;
+    }
+
+    pub fn reset_calibration_statistics(&mut self) {
+        self.sum_of_errors_mm = 0.0;
+        self.sum_of_error_squares_mm = 0.0;
+        self.calibration_count = 0;
+    }
+
+    /// Java `getPickLocation(partInCycle, visionOffset)` using the EIA-481
+    /// sprocket-hole orientation and feeder-local part pitch offsets.
+    pub fn pick_location_for_feed_count(
+        &self,
+        feed_count: u64,
+        vision_offset: Option<Pose>,
+    ) -> Result<Pose> {
+        let parts = self.parts_per_feed_cycle()?;
+        ensure!(parts > 0, "push-pull feeder has no parts per feed cycle");
+        let part_in_cycle = ((feed_count % parts + parts - 1) % parts) + 1;
+        let offset_pitches = (parts - part_in_cycle) % parts;
+        let (hx, hy) = (
+            self.hole2_location.x_mm - self.hole1_location.x_mm,
+            self.hole2_location.y_mm - self.hole1_location.y_mm,
+        );
+        let distance = hx.hypot(hy);
+        let (ux, uy) = if distance.is_finite() && distance > 0.0 {
+            (hx / distance, hy / distance)
+        } else {
+            (0.0, 1.0)
+        };
+        let rotation_tape = uy.atan2(ux).to_degrees();
+        let mut transform = self.location;
+        transform.rotation_deg = rotation_tape;
+        if let Some(offset) = vision_offset {
+            transform.x_mm -= offset.x_mm;
+            transform.y_mm -= offset.y_mm;
+            transform.z_mm -= offset.z_mm;
+            transform.rotation_deg -= offset.rotation_deg;
+        }
+        let local = Pose {
+            x_mm: self.part_pitch_mm * offset_pitches as f64,
+            y_mm: 0.0,
+            z_mm: 0.0,
+            rotation_deg: self.rotation_in_feeder,
+        };
+        let (sin, cos) = transform.rotation_deg.to_radians().sin_cos();
+        let rotated = Pose {
+            x_mm: local.x_mm * cos - local.y_mm * sin,
+            y_mm: local.x_mm * sin + local.y_mm * cos,
+            ..local
+        };
+        let pose = Pose {
+            x_mm: rotated.x_mm + transform.x_mm,
+            y_mm: rotated.y_mm + transform.y_mm,
+            z_mm: rotated.z_mm + transform.z_mm,
+            rotation_deg: rotated.rotation_deg + transform.rotation_deg,
+        };
+        ensure!(
+            [pose.x_mm, pose.y_mm, pose.z_mm, pose.rotation_deg]
+                .into_iter()
+                .all(f64::is_finite),
+            "push-pull feeder pick location is not finite"
+        );
+        Ok(pose)
+    }
+
+    pub fn pick_location(&self) -> Result<Pose> {
+        self.pick_location_for_feed_count(self.feed_count, None)
+    }
+}
+
+fn ocr_corner(region: Element<'_, '_>, name: &str, id: &str) -> Result<Pose> {
+    let pose = xml::location(region, name)
+        .with_context(|| format!("push-pull feeder {id} ocr-region {name}"))?;
+    ensure!(
+        [pose.x_mm, pose.y_mm, pose.z_mm, pose.rotation_deg]
+            .into_iter()
+            .all(f64::is_finite),
+        "push-pull feeder {id} has non-finite ocr-region {name} coordinates"
+    );
+    Ok(pose)
+}
+
 #[derive(Debug)]
 enum Geometry {
     Fixed(Option<Pose>),
     Tube(TubeFeeder),
     Auto(AutoFeeder),
+    PushPull(Box<PushPullFeeder>),
     Drag(Drag),
     Lever(Lever),
     Tray(Tray),
@@ -468,6 +1052,12 @@ impl Feeder {
             }
             Some("ReferenceDragFeeder") => Geometry::Drag(Drag::parse(node, id)?),
             Some("ReferenceLeverFeeder") => Geometry::Lever(Lever::parse(node, id)?),
+            Some("ReferencePushPullFeeder") => {
+                let push_pull = PushPullFeeder::parse(node, id)?;
+                initial.count = push_pull.feed_count;
+                initial.mode = push_pull.feed_options;
+                Geometry::PushPull(Box::new(push_pull))
+            }
             _ => Geometry::Unmodeled,
         };
         Ok(Self {
@@ -561,6 +1151,27 @@ impl Feeder {
                 return Ok(Some(FeedSlot {
                     pocket: None,
                     pick_pose: auto.location,
+                }));
+            }
+            Geometry::PushPull(push_pull) => {
+                // Java advances the feed count after a normal feed and keeps
+                // the current count for SkipNext/Disable feeds.
+                match cursor.mode {
+                    FeedOptions::Normal => {
+                        cursor.count = cursor
+                            .count
+                            .checked_add(1)
+                            .context("push-pull feed count overflow")?;
+                    }
+                    FeedOptions::SkipNext => cursor.mode = FeedOptions::Normal,
+                    FeedOptions::Disable => {}
+                }
+                let pick_pose = push_pull
+                    .pick_location_for_feed_count(cursor.count, None)
+                    .with_context(|| format!("push-pull feeder {}", self.id))?;
+                return Ok(Some(FeedSlot {
+                    pocket: Some(cursor.count),
+                    pick_pose: Some(pick_pose),
                 }));
             }
             Geometry::Drag(drag) => {
@@ -1043,6 +1654,100 @@ pub struct TubeFeederPreview {
     pub feeder_id: String,
     pub location: Option<Pose>,
     pub feed_options: FeedOptions,
+}
+
+/// Deterministic offline data for one `ReferencePushPullFeeder` feed call.
+///
+/// No vision offset is available offline. `vision_calibration_required` is
+/// true when Java would call the camera pipeline before feeding.
+#[derive(Clone, Debug, Serialize)]
+pub struct PushPullFeederPreview {
+    pub feeder_id: String,
+    pub feed_number: u64,
+    pub feed_options: FeedOptions,
+    pub parts_per_feed_cycle: u64,
+    pub feeds_per_cycle: u64,
+    pub feed_count_before: u64,
+    pub feed_count_after: u64,
+    pub skipped: bool,
+    pub physical_feed: bool,
+    pub vision_calibration_required: bool,
+    pub precision_sufficient: bool,
+    pub pick_location_before: Pose,
+    pub pick_location: Pose,
+    pub hole1_location: Pose,
+    pub hole2_location: Pose,
+    pub feed_start_location: Pose,
+    pub feed_end_location: Pose,
+}
+
+/// Preview one `ReferencePushPullFeeder` feed call. `feed_number` is one-based
+/// and accounts for the saved `feed-count` and `SkipNext` state transition.
+///
+/// Actuator command generation is not part of this preview yet.
+pub fn preview_push_pull_feeder(
+    machine_xml: impl AsRef<Path>,
+    feeder_id: &str,
+    feed_number: u64,
+) -> Result<PushPullFeederPreview> {
+    ensure!(feed_number >= 1, "feed number must be one-based");
+    let path = machine_xml.as_ref();
+    xml::read(path, "openpnp-machine", |root| {
+        let machine = xml::child(root, "machine").context("missing <machine> element")?;
+        let feeder = unique_feeder_node(
+            machine,
+            feeder_id,
+            PUSH_PULL_FEEDER,
+            "ReferencePushPullFeeder",
+        )?;
+        let push_pull = PushPullFeeder::parse(feeder, feeder_id)?;
+        let parts = push_pull.parts_per_feed_cycle()?;
+        let feeds = push_pull.feeds_per_cycle()?;
+        let saved = push_pull.feed_count;
+        let (before, after, skipped, physical_feed) = match push_pull.feed_options {
+            FeedOptions::Normal => {
+                let before = saved
+                    .checked_add(feed_number - 1)
+                    .context("push-pull feed count overflow")?;
+                let after = before
+                    .checked_add(1)
+                    .context("push-pull feed count overflow")?;
+                (before, after, false, before % parts == 0)
+            }
+            FeedOptions::SkipNext if feed_number == 1 => (saved, saved, true, false),
+            FeedOptions::SkipNext => {
+                let before = saved
+                    .checked_add(feed_number - 2)
+                    .context("push-pull feed count overflow")?;
+                let after = before
+                    .checked_add(1)
+                    .context("push-pull feed count overflow")?;
+                (before, after, false, before % parts == 0)
+            }
+            FeedOptions::Disable => (saved, saved, true, false),
+        };
+        let pick_location_before = push_pull.pick_location_for_feed_count(before, None)?;
+        let pick_location = push_pull.pick_location_for_feed_count(after, None)?;
+        Ok(PushPullFeederPreview {
+            feeder_id: feeder_id.to_owned(),
+            feed_number,
+            feed_options: push_pull.feed_options,
+            parts_per_feed_cycle: parts,
+            feeds_per_cycle: feeds,
+            feed_count_before: before,
+            feed_count_after: after,
+            skipped,
+            physical_feed,
+            vision_calibration_required: push_pull.is_vision_enabled(),
+            precision_sufficient: push_pull.is_precision_sufficient(),
+            pick_location_before,
+            pick_location,
+            hole1_location: push_pull.hole1_location,
+            hole2_location: push_pull.hole2_location,
+            feed_start_location: push_pull.feed_start_location,
+            feed_end_location: push_pull.feed_end_location,
+        })
+    })
 }
 
 /// Preview one saved `ReferenceAutoFeeder` feed without opening a controller.

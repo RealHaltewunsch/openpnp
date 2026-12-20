@@ -4,8 +4,9 @@ use std::{collections::HashMap, path::Path};
 use super::actuator::{boolean_actuator_node, numeric_actuator_node, unique};
 use crate::{
     feeder::{
-        AUTO_FEEDER, AutoFeeder, DRAG_FEEDER, LEVER_FEEDER, SLOT_AUTO_FEEDER, SLOT_SCHULTZ_FEEDER,
-        preview_drag_feed_for_node, preview_lever_feed_for_node, slot_assignment, slot_pick_pose,
+        AUTO_FEEDER, AutoFeeder, DRAG_FEEDER, LEVER_FEEDER, PUSH_PULL_FEEDER, PushPullFeeder,
+        SLOT_AUTO_FEEDER, SLOT_SCHULTZ_FEEDER, preview_drag_feed_for_node,
+        preview_lever_feed_for_node, slot_assignment, slot_pick_pose,
     },
     gcode::GcodeConfiguration,
     geometry::Pose,
@@ -240,12 +241,25 @@ pub(super) fn plan(
         let mut actions = HashMap::new();
         let mut feeders = HashMap::new();
         let mut actuator_counts: HashMap<&str, u64> = HashMap::new();
+        let mut previewed_push_pull = 0usize;
         for (index, operation) in simulation.operations.iter().enumerate() {
             let Operation::Feed { feeder_id, .. } = operation else {
                 continue;
             };
             let node = unique(machine, "feeders", "id", feeder_id)?;
             let feeder_class = node.attribute("class");
+            if feeder_class == Some(PUSH_PULL_FEEDER) {
+                if allow_no_auto_feeders {
+                    anyhow::bail!(
+                        "live ReferencePushPullFeeder {feeder_id} feed is unsupported; use the offline preview"
+                    );
+                }
+                PushPullFeeder::parse(node, feeder_id)
+                    .with_context(|| format!("push-pull feeder {feeder_id}"))?;
+                ensure_matching_pick(simulation, index, feeder_id)?;
+                previewed_push_pull += 1;
+                continue;
+            }
             if matches!(feeder_class, Some(DRAG_FEEDER | LEVER_FEEDER)) {
                 let lever = feeder_class == Some(LEVER_FEEDER);
                 let kind = if lever { "lever" } else { "drag" };
@@ -383,7 +397,10 @@ pub(super) fn plan(
             }
         }
         ensure!(
-            allow_no_auto_feeders || !feeders.is_empty() || !actuator_counts.is_empty(),
+            allow_no_auto_feeders
+                || !feeders.is_empty()
+                || !actuator_counts.is_empty()
+                || previewed_push_pull > 0,
             "no active ReferenceAutoFeeder in this plan"
         );
         Ok(actions)
