@@ -6,7 +6,7 @@ Ziel ist ein vollständiger Windows-x64-Port von OpenPnP in Rust mit
 MSI-Auslieferung und **0 Java-Dateien im Branch**. Bestehende
 Maschinenkonfigurationen, Jobs, Bauteil- und Paketdaten müssen weiter
 funktionieren. Der Ausgangscommit hatte 795 Java-Dateien. Der aktuelle Stand
-hat 774 nach 21 Löschungen ungenutzter Klassen.
+hat 770 nach 25 Löschungen ungenutzter oder ersetzter Klassen.
 
 **Fokus:** Es geht um den allgemeinen OpenPnP-Port, nicht um Blade10, eine
 einzelne Leiterplatte oder eine bestimmte Maschine. Zuerst wird die Struktur
@@ -84,14 +84,14 @@ unter Windows ausführen. macOS und Linux liegen außerhalb dieses Port-Auftrags
 
 ### Java-Abbau nach Funktionsbereichen (Stand 20. Dezember 2026)
 
-`git ls-files '*.java' | wc -l` ergibt **774** Java-Dateien (707 unter
+`git ls-files '*.java' | wc -l` ergibt **770** Java-Dateien (703 unter
 `src/main/java`, 62 unter `src/test/java`, 6 Skript-Beispiele unter
 `src/test/resources/config/ScriptingTest`, 1
 `vision-service/scripts/nozzle/NozzleReplay.java`). Am 20. Dezember 2026
-wurden 17 nachweislich ungenutzte Klassen entfernt (siehe Arbeitspaket
-unten). Die übrigen Klassen ohne direkte Erwähnung sind überwiegend
-JUnit-Testklassen sowie Importer-, JAXB- oder Pipeline-Klassen, die per
-Reflection, Paket-Scan, JAXB oder XML-Klassenname geladen werden.
+wurden 21 nachweislich ungenutzte oder ersetzte Klassen entfernt (siehe
+Arbeitspakete unten). Die übrigen Klassen ohne direkte Erwähnung sind
+überwiegend JUnit-Testklassen sowie Importer-, JAXB- oder Pipeline-Klassen,
+die per Reflection, Paket-Scan, JAXB oder XML-Klassenname geladen werden.
 
 Legacy-Klassennamen in gespeicherten XML-Dateien bleiben lesbar:
 `GcodeDriver`/`GcodeAsyncDriver` in `src/controller.rs:378`, `src/gcode.rs:55`,
@@ -880,6 +880,63 @@ Java-Dateien entfernt: **17**; verbleibend: **774** (`git ls-files '*.java'`:
   verbleibende Laufzeit-XML-Pfade (Feeder-Live-Prüfungen, G-code-
   Treiberelement-Bearbeitung) und nicht umgesetzte Jobprozessor-Einstellungen
   schrittweise anbinden.
+
+**Arbeitspaket 20. Dezember 2026 (Weitere Jobprozessor-Einstellungen, restliche Live-XML-Pfade und CSV-Importer-Portierung, Commit/Push nach Abschluss):**
+Java-Dateien entfernt: **4**; verbleibend: **770** (`git ls-files '*.java'`:
+703 unter `src/main/java`).
+- `src/simulation.rs`, `src/runtime/live_bottom_camera.rs`, `src/runtime/live.rs`,
+  `tests/job_processor_settings.rs`: Die gespeicherte Planner-Strategie und
+  `optimize-multiple-nozzles` steuern die Reisekosten-Reihenfolge (Minimize und
+  StartAsPlanned optimieren, FullyAsPlanned und deaktivierte Optimierung
+  behalten die Auftragsreihenfolge). Fixtures ohne `<planner>`-Element und
+  tipp-basierte bzw. ungesortete Auftragsreihenfolgen behalten die bisherige
+  Reihenfolge, weil der Java-Mehrdüsen-Tipp-Planer nicht portiert ist.
+  `max-vision-retries` wiederholt Bottom-Vision-Inferenzversuche bis
+  `max(1, max-vision-retries)` und gibt den letzten Fehler zurück.
+- `src/model/job_processor.rs`-Einstellungen `max-placement-retries`,
+  `feeder-fault-limit`, `feeder-fault-window-size`, `stepping-to-next-motion`
+  und `pre-rotate-all-nozzles` werden geladen, an `JobRun` angeboten und
+  geprüft, haben aber noch keine Laufzeitwirkung: Rust stoppt bei nicht
+  bestätigten Fehlern ohne verzögerte Fehlerwiederholung mit Nebenwirkungen,
+  führt einzelne Düsen sequenziell ohne untergeordneten Vorrotationsschritt
+  aus und hat keine Pause-/Schrittsteuerung wie das Java-JobPanel.
+- `src/model/nozzle.rs`, `src/runtime/actuator.rs`, `src/runtime/auto_feed.rs`,
+  `src/runtime/vacuum.rs`, `src/runtime/live_vacuum.rs`, `src/runtime/setup.rs`,
+  `src/runtime/live_strip_camera.rs`, `src/runtime/live_tray.rs`,
+  `src/runtime/tip_change.rs`, `src/runtime/vacuum.rs`, `src/feeder.rs`,
+  `src/controller.rs`, `tests/live_xml_models.rs`: Aktor-, Kopf-, Düsen-,
+  Achsen- und Treiberdaten in weiteren Live-Pfaden kommen aus den Modellen;
+  `ReferenceNozzle` prüft doppelte `vacuum-actuator-name`- und
+  `vacuum-sense-actuator-name`-Kinder. `CameraLight::from_model` ersetzt
+  Rohknoten in Setup und Strip-Kamera, die alte `CameraLight::load`-Signatur
+  bleibt für den Bottom-Kamera-Pfad erhalten.
+- Verbleibende Roh-XML-Pfade: `src/runtime/live_plan.rs` liest Feeder-Elemente
+  weiterhin roh (feeder-spezifische Live-Prüfungen haben noch kein gemeinsames
+  Modell), `src/controller.rs` liest Treiberelemente für Bearbeitung mit
+  Quellpositionen und explizite Achslängen-Syntaxprüfungen, `live_tray.rs`
+  liest Tray-Attribute für exakte Quellbereiche und Migrationen, `feeder.rs`
+  liest Maschinen-Speed, Slot-/Feeder-Bank-Struktur und Achsen-Soft-Limit-
+  Anwesenheit. `NozzleTip` hat noch keine Anwesenheitsflags für Vakuumlevel.
+- `src/import.rs`, `src/main.rs`, `tests/import.rs`: DipTrace-CSV und
+  Labcenter-Proteus-PKP sind in Rust portiert (Header, Anführungszeichen,
+  optionale Stock-Codes, Thou-Einheiten, Seiten- und Rotationsregeln); CLI
+  `import` bietet `dip-trace-csv`, `proteus-pkp` und `--stock-codes`.
+  `--unmirrored-bottom-x` gilt nur noch für KiCad-Formate.
+- Entfernte Java-Klassen (jeweils ohne Java-Test- oder direkte Aufrufreferenz):
+  `gui/support/SvgIcon.java` (durch frühere GUI-Löschungen verwaist),
+  `gui/importer/AltiumCsvImporter.java` (Altium-CSV in Rust ersetzt),
+  `gui/importer/DipTraceImporter.java` und
+  `gui/importer/LabcenterProteusImporter.java` (beide in Rust portiert; nur per
+  BoardImporter-Paket-Scan geladen). `ReferenceCsvImporter` und
+  `EagleBoardImporter` bleiben mangels Rust-Ersatz bestehen.
+- Prüfung: `cargo test --locked --all-features`, Clippy mit `-D warnings`,
+  `cargo fmt --all --check` und `git diff --check` bestanden (nach Korrektur
+  der Reisekosten-Optimierung, damit `tests/runtime.rs` die bisherige
+  Reihenfolge behält). Commit `e77d663` und Push auf `codex/rust-port`.
+- Nächster offener Schritt: Feeder-Live-Pfade in `live_plan.rs` auf ein
+  gemeinsames Feeder-Modell umstellen, verzögerte Platzierungs-/Feeder-Fehler
+  mit Retry- und Fault-Grenzen portieren, offene Importer (`ReferenceCsv`,
+  `EagleBoard`) prüfen und weitere vollständig ersetzte Java-Klassen entfernen.
 
 ### Bisheriger Funktionsstand
 
