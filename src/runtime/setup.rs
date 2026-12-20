@@ -455,7 +455,7 @@ fn fixed_down_camera_mount(
             xml::required(camera, "axis-X-id")?.to_owned(),
             xml::required(camera, "axis-Y-id")?.to_owned(),
         ];
-        let mut offset = xml::location(camera, "head-offsets")?;
+        let mut offset = crate::camera::saved_camera_offsets(camera)?;
         if let Some(id) = camera.attribute("axis-Z-id").filter(|id| !id.is_empty()) {
             let axis = super::actuator::unique(machine, "axes", "id", id)?;
             ensure!(

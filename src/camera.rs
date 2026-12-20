@@ -19,6 +19,8 @@ pub struct CameraCalibration {
     primary: ScaleSample,
     depth: Option<DepthCalibration>,
     fixed_camera_z_mm: Option<f64>,
+    advanced: Option<crate::camera_image::AdvancedCalibration>,
+    default_z_mm: Option<f64>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -68,6 +70,10 @@ impl CameraCalibration {
         } else {
             None
         };
+        let advanced = crate::camera_image::AdvancedCalibration::parse(camera)?;
+        let default_z_mm = xml::child(camera, "default-z")
+            .map(|_| xml::length_mm(camera, "default-z"))
+            .transpose()?;
         let depth_enabled = xml::bool_attr(camera, "enable-units-per-pixel-3-d", false)?;
         let mut calibration = Self {
             primary: ScaleSample {
@@ -76,8 +82,11 @@ impl CameraCalibration {
             },
             depth: None,
             fixed_camera_z_mm,
+            advanced,
+            default_z_mm,
         };
-        if depth_enabled
+        if calibration.advanced.is_none()
+            && depth_enabled
             && [
                 "units-per-pixel-secondary",
                 "default-z",
@@ -122,6 +131,9 @@ impl CameraCalibration {
         object_z_mm: Option<f64>,
         physical_camera_z_mm: Option<f64>,
     ) -> Result<[f64; 2]> {
+        if let Some(advanced) = &self.advanced {
+            return advanced.scale_mm_per_px(object_z_mm, self.default_z_mm);
+        }
         let mut scale = self.primary.scale_mm_per_px;
         if let Some(depth) = self.depth {
             let camera_z = physical_camera_z_mm
@@ -240,6 +252,20 @@ fn cameras<'a, 'input>(machine: Element<'a, 'input>) -> impl Iterator<Item = Ele
     xml::elements(machine, "cameras").chain(head_cameras)
 }
 
+/// Camera pose including calibration offsets saved by advanced lens calibration.
+pub(crate) fn saved_camera_offsets(camera: Element<'_, '_>) -> Result<crate::geometry::Pose> {
+    let mut pose = xml::location(camera, "head-offsets")?;
+    if let Some(advanced) = crate::camera_image::AdvancedCalibration::parse(camera)? {
+        if let Some(calibrated) = advanced.calibrated_offsets() {
+            pose.x_mm += calibrated.x_mm;
+            pose.y_mm += calibrated.y_mm;
+            pose.z_mm += calibrated.z_mm;
+            pose.rotation_deg += calibrated.rotation_deg;
+        }
+    }
+    Ok(pose)
+}
+
 pub(crate) fn read_camera<T>(
     machine_xml: &Path,
     camera_id: &str,
@@ -258,4 +284,34 @@ pub(crate) fn read_camera<T>(
         );
         parse(machine, camera)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn adds_advanced_calibrated_offsets_to_saved_camera_pose() {
+        let fixture =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/advanced-camera.xml");
+        let (top, bottom) = xml::read(&fixture, "openpnp-machine", |root| {
+            let machine = xml::child(root, "machine").context("missing machine")?;
+            let camera = |id: &str| {
+                cameras(machine)
+                    .find(|camera| camera.attribute("id") == Some(id))
+                    .with_context(|| format!("missing camera {id}"))
+            };
+            Ok((
+                saved_camera_offsets(camera("ADV_TOP")?)?,
+                saved_camera_offsets(camera("ADV_BOTTOM")?)?,
+            ))
+        })
+        .unwrap();
+        assert!((top.x_mm - 0.20619568506610086).abs() < 1e-12);
+        assert!((top.y_mm + 0.788088272974758).abs() < 1e-12);
+        assert_eq!(top.z_mm, 0.0);
+        assert!((bottom.x_mm - 167.61969593673106).abs() < 1e-9);
+        assert!((bottom.y_mm - 106.40042350782377).abs() < 1e-9);
+        assert!((bottom.z_mm - 4.826666666666666).abs() < 1e-12);
+    }
 }

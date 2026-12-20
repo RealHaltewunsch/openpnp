@@ -69,7 +69,7 @@ impl LiveStripCamera {
                     );
                 }
             }
-            let mut offsets = xml::location(camera, "head-offsets")?;
+            let mut offsets = crate::camera::saved_camera_offsets(camera)?;
             if let Some(id) = camera.attribute("axis-Z-id").filter(|id| !id.is_empty()) {
                 let axis = super::actuator::unique(machine, "axes", "id", id)?;
                 ensure!(

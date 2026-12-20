@@ -97,7 +97,7 @@ impl LiveBottomCamera {
             for axis in ["x", "y", "z"] {
                 xml::required(offsets, axis)?;
             }
-            let pose = xml::location(camera, "head-offsets")?;
+            let pose = crate::camera::saved_camera_offsets(camera)?;
             let fixed = camera
                 .attribute("settle-time-ms")
                 .unwrap_or("250")
