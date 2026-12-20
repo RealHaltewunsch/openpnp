@@ -5,11 +5,12 @@ use openpnp::{
     configuration::Configuration,
     geometry::Side,
     model::{
-        BackgroundCalibrationMethod, CameraLooking, CameraSettleMethod, FocusSensingMethod,
-        HolderKind, LengthUnit, Location, NozzleRotationMode, NozzleTip, Panel, Placement,
-        RecalibrationTrigger, ReferenceActuator, ReferenceCamera, ReferenceDriver, ReferenceHead,
-        ReferenceNozzle, RunoutCompensationAlgorithm, VacuumMeasurementMethod, VisionCalibration,
-        VisionCalibrationTrigger, VisionSettings, VisionSettingsKind, ZCalibrationTrigger,
+        AxisKind, BackgroundCalibrationMethod, CameraLooking, CameraSettleMethod,
+        FocusSensingMethod, HolderKind, LengthUnit, Location, NozzleRotationMode, NozzleTip, Panel,
+        Placement, RecalibrationTrigger, ReferenceActuator, ReferenceAxis, ReferenceCamera,
+        ReferenceDriver, ReferenceHead, ReferenceNozzle, RunoutCompensationAlgorithm,
+        VacuumMeasurementMethod, VisionCalibration, VisionCalibrationTrigger, VisionSettings,
+        VisionSettingsKind, ZCalibrationTrigger,
     },
     spi::{
         AxisType, Looking,
@@ -844,6 +845,13 @@ fn sorted_reference_drivers(configuration: &Configuration) -> Vec<&ReferenceDriv
     drivers
 }
 
+/// Configured reference axes sorted by axis ID.
+fn sorted_reference_axes(configuration: &Configuration) -> Vec<&ReferenceAxis> {
+    let mut axes: Vec<_> = configuration.reference_axes().values().collect();
+    axes.sort_unstable_by(|left, right| left.id.cmp(&right.id));
+    axes
+}
+
 /// Read-only saved feeder details from `machine.xml` for display. The public
 /// `ConfigFeeder` API only exposes identity and retry counters, so the desktop
 /// panel reads tolerant class/location/feed-option details from the saved file
@@ -1106,6 +1114,8 @@ fn show_configured_machine(
     show_reference_actuators(ui, configuration);
     ui.add_space(10.0);
     show_reference_drivers(ui, configuration);
+    ui.add_space(10.0);
+    show_reference_axes(ui, configuration);
 }
 
 fn show_head_nozzles(ui: &mut egui::Ui, index: usize, head: &ConfigHead) {
@@ -1574,6 +1584,161 @@ fn show_reference_drivers(ui: &mut egui::Ui, configuration: &Configuration) {
                 });
         });
     }
+}
+
+fn show_reference_axes(ui: &mut egui::Ui, configuration: &Configuration) {
+    ui.label(RichText::new("Reference axes").strong());
+    let axes = sorted_reference_axes(configuration);
+    if axes.is_empty() {
+        ui.label(RichText::new("No reference axes are configured.").color(MUTED));
+        return;
+    }
+    ui.small(format!("{} reference axis/axes in machine.xml", axes.len()));
+    for (index, axis) in axes.iter().enumerate() {
+        ui.push_id(("reference_axis", index), |ui| {
+            let name = axis.name.as_deref().unwrap_or("-");
+            let title = format!(
+                "{} ({}) — {}",
+                name,
+                axis.id,
+                format_reference_axis_summary(axis)
+            );
+            egui::CollapsingHeader::new(title)
+                .default_open(false)
+                .show(ui, |ui| {
+                    ui.label(format!(
+                        "Class: {}; kind: {}",
+                        or_dash(axis.class_name.as_deref()),
+                        axis_kind_label(axis.kind)
+                    ));
+                    ui.label(format!(
+                        "Motion and rates: {}",
+                        format_reference_axis_motion(axis)
+                    ));
+                    ui.label(format!(
+                        "Limits and safe zone: {}",
+                        format_reference_axis_limits(axis)
+                    ));
+                    ui.label(format!(
+                        "Backlash and homing: {}",
+                        format_reference_axis_backlash(axis)
+                    ));
+                    ui.label(format!(
+                        "Linear transform: {}",
+                        format_reference_axis_transform(axis)
+                    ));
+                    ui.label(format!(
+                        "Mapped and cam: {}",
+                        format_reference_axis_mapped_cam(axis)
+                    ));
+                });
+        });
+    }
+}
+
+fn axis_kind_label(kind: AxisKind) -> &'static str {
+    match kind {
+        AxisKind::Controller => "Controller",
+        AxisKind::LinearTransform => "LinearTransform",
+        AxisKind::Virtual => "Virtual",
+        AxisKind::Mapped => "Mapped",
+        AxisKind::CamClockwise => "CamClockwise",
+        AxisKind::CamCounterClockwise => "CamCounterClockwise",
+        AxisKind::Other => "Other",
+    }
+}
+
+fn format_reference_axis_summary(axis: &ReferenceAxis) -> String {
+    format!(
+        "{}; type {}; driver {}; letter {}; resolution {}",
+        axis_kind_label(axis.kind),
+        or_dash(axis.axis_type.map(|kind| kind.as_str())),
+        or_dash(axis.driver_id.as_deref()),
+        or_dash(axis.letter.as_deref()),
+        axis.resolution
+    )
+}
+
+fn format_reference_axis_motion(axis: &ReferenceAxis) -> String {
+    format!(
+        "home {}; feed {}; acceleration {}; jerk {}; resolution {}; version {}; pre-move {}",
+        format_optional_length(Some(axis.home_coordinate)),
+        format_optional_length(Some(axis.feedrate_per_second)),
+        format_optional_length(Some(axis.acceleration_per_second_2)),
+        format_optional_length(Some(axis.jerk_per_second_3)),
+        axis.resolution,
+        axis.version,
+        or_dash(axis.pre_move_command.as_deref())
+    )
+}
+
+fn format_reference_axis_limits(axis: &ReferenceAxis) -> String {
+    format!(
+        "soft low {} ({}), high {} ({}); safe zone low {} ({}), high {} ({})",
+        format_optional_length(Some(axis.soft_limit_low)),
+        yes_no(axis.soft_limit_low_enabled),
+        format_optional_length(Some(axis.soft_limit_high)),
+        yes_no(axis.soft_limit_high_enabled),
+        format_optional_length(Some(axis.safe_zone_low)),
+        yes_no(axis.safe_zone_low_enabled),
+        format_optional_length(Some(axis.safe_zone_high)),
+        yes_no(axis.safe_zone_high_enabled)
+    )
+}
+
+fn format_reference_axis_backlash(axis: &ReferenceAxis) -> String {
+    format!(
+        "method {}; acceptable tolerance {}; backlash offset {}; sneak-up offset {}; speed factor {}; limit rotation {}; wrap around {}; invert linear rotational {}",
+        axis.backlash_compensation_method.as_str(),
+        format_optional_length(Some(axis.acceptable_tolerance)),
+        format_optional_length(Some(axis.backlash_offset)),
+        format_optional_length(Some(axis.sneak_up_offset)),
+        axis.backlash_speed_factor,
+        yes_no(axis.limit_rotation),
+        yes_no(axis.wrap_around_rotation),
+        yes_no(axis.invert_linear_rotational)
+    )
+}
+
+fn format_reference_axis_transform(axis: &ReferenceAxis) -> String {
+    let coefficients = match axis.linear_transform_coefficients() {
+        Ok(values) => format!(
+            "[{:.6}, {:.6}, {:.6}, {:.6}, {:.6}]",
+            values[0], values[1], values[2], values[3], values[4]
+        ),
+        Err(error) => format!("invalid ({error})"),
+    };
+    format!(
+        "primary input {}; inputs X {} Y {} Z {} rotation {}; factors X {} Y {} Z {} rotation {}; offset {}; compensation {}; mm coefficients {}",
+        or_dash(axis.primary_input_axis_id()),
+        or_dash(axis.input_axis_x_id.as_deref()),
+        or_dash(axis.input_axis_y_id.as_deref()),
+        or_dash(axis.input_axis_z_id.as_deref()),
+        or_dash(axis.input_axis_rotation_id.as_deref()),
+        axis.factor_x,
+        axis.factor_y,
+        axis.factor_z,
+        axis.factor_rotation,
+        format_optional_length(Some(axis.offset)),
+        yes_no(axis.compensation),
+        coefficients
+    )
+}
+
+fn format_reference_axis_mapped_cam(axis: &ReferenceAxis) -> String {
+    format!(
+        "mapped input {}; map {} -> {}, {} -> {}; scale {:.6}; cam radius {}; arms angle {}; wheel radius {}; wheel gap {}",
+        or_dash(axis.input_axis_id.as_deref()),
+        format_optional_length(Some(axis.map_input_0)),
+        format_optional_length(Some(axis.map_output_0)),
+        format_optional_length(Some(axis.map_input_1)),
+        format_optional_length(Some(axis.map_output_1)),
+        axis.mapped_scale(),
+        format_optional_length(Some(axis.cam_radius)),
+        axis.cam_arms_angle,
+        format_optional_length(Some(axis.cam_wheel_radius)),
+        format_optional_length(Some(axis.cam_wheel_gap))
+    )
 }
 
 fn format_reference_driver_summary(driver: &ReferenceDriver) -> String {
@@ -2590,6 +2755,9 @@ mod tests {
         format_reference_actuator_coordination, format_reference_actuator_interlock,
         format_reference_actuator_profiles, format_reference_actuator_states,
         format_reference_actuator_summary, format_reference_actuator_values,
+        format_reference_axis_backlash, format_reference_axis_limits,
+        format_reference_axis_mapped_cam, format_reference_axis_motion,
+        format_reference_axis_summary, format_reference_axis_transform,
         format_reference_camera_calibration, format_reference_camera_capture,
         format_reference_camera_mounting, format_reference_camera_optics,
         format_reference_camera_settling, format_reference_camera_summary,
@@ -2607,8 +2775,8 @@ mod tests {
     };
     use openpnp::configuration::Configuration;
     use openpnp::model::{
-        LengthUnit, Location, NozzleTip, ReferenceActuator, ReferenceCamera, ReferenceDriver,
-        ReferenceHead, ReferenceNozzle, VisionSettings,
+        LengthUnit, Location, NozzleTip, ReferenceActuator, ReferenceAxis, ReferenceCamera,
+        ReferenceDriver, ReferenceHead, ReferenceNozzle, VisionSettings,
     };
     use openpnp::spi::concrete::ConfigMachine;
     use std::path::Path;
@@ -3037,6 +3205,100 @@ mod tests {
             ]
         );
         assert_eq!(MainPanel::default(), MainPanel::Job);
+    }
+
+    #[test]
+    fn summarizes_reference_axes_without_panicking() {
+        let controller = ReferenceAxis::from_xml(
+            r#"<axis class="org.openpnp.machine.reference.axis.ReferenceControllerAxis"
+                id="AX1" name="Lift" type="Z" driver-id="D1" letter="U"
+                version="2.0" backlash-compensation-method="DirectionalSneakUp"
+                backlash-speed-factor="0.4" limit-rotation="true"
+                wrap-around-rotation="true" invert-linear-rotational="true"
+                soft-limit-low-enabled="true" soft-limit-high-enabled="true"
+                safe-zone-low-enabled="true" safe-zone-high-enabled="true">
+              <home-coordinate value="0.5" units="Millimeters"/>
+              <acceptable-tolerance value="1" units="Millimeters"/>
+              <backlash-offset value="0.25" units="Millimeters"/>
+              <sneak-up-offset value="0.1" units="Millimeters"/>
+              <soft-limit-low value="-5" units="Millimeters"/>
+              <soft-limit-high value="100" units="Millimeters"/>
+              <safe-zone-low value="-1" units="Millimeters"/>
+              <safe-zone-high value="90" units="Millimeters"/>
+              <feedrate-per-second value="10" units="Millimeters"/>
+              <acceleration-per-second-2 value="20" units="Millimeters"/>
+              <jerk-per-second-3 value="30" units="Millimeters"/>
+              <resolution>0.005</resolution>
+              <pre-move-command>G4 P10</pre-move-command>
+            </axis>"#,
+        )
+        .unwrap();
+        let summary = format_reference_axis_summary(&controller);
+        assert!(summary.contains("Controller"));
+        assert!(summary.contains("type Z"));
+        assert!(summary.contains("driver D1"));
+        assert!(summary.contains("letter U"));
+        let motion = format_reference_axis_motion(&controller);
+        assert!(motion.contains("feed"));
+        assert!(motion.contains("pre-move G4 P10"));
+        let limits = format_reference_axis_limits(&controller);
+        assert!(limits.contains("soft low"));
+        assert!(limits.contains("safe zone low"));
+        let backlash = format_reference_axis_backlash(&controller);
+        assert!(backlash.contains("DirectionalSneakUp"));
+        assert!(backlash.contains("limit rotation yes"));
+        assert!(format_reference_axis_transform(&controller).contains("mm coefficients"));
+        assert!(!format_reference_axis_mapped_cam(&controller).is_empty());
+
+        let transform = ReferenceAxis::from_xml(
+            r#"<axis class="org.openpnp.machine.reference.axis.ReferenceLinearTransformAxis"
+                id="T1" name="Tilt" type="Rotation" input-axis-Y-id="Y0"
+                factor-x="1.0" factor-y="0.5" compensation="true">
+              <offset value="2" units="Millimeters"/>
+            </axis>"#,
+        )
+        .unwrap();
+        let transform_details = format_reference_axis_transform(&transform);
+        assert!(transform_details.contains("inputs X - Y Y0"));
+        assert!(transform_details.contains("factors X 1 Y 0.5"));
+        assert!(transform_details.contains("compensation yes"));
+        assert!(transform_details.contains("mm coefficients"));
+
+        let mapped = ReferenceAxis::from_xml(
+            r#"<axis class="org.openpnp.machine.reference.axis.ReferenceMappedAxis"
+                id="M1" type="X" input-axis-id="X0">
+              <map-input-0 value="0" units="Millimeters"/>
+              <map-output-0 value="10" units="Millimeters"/>
+              <map-input-1 value="10" units="Millimeters"/>
+              <map-output-1 value="0" units="Millimeters"/>
+            </axis>"#,
+        )
+        .unwrap();
+        let mapped_details = format_reference_axis_mapped_cam(&mapped);
+        assert!(mapped_details.contains("mapped input X0"));
+        assert!(mapped_details.contains("scale -1.000000"));
+
+        let cam = ReferenceAxis::from_xml(
+            r#"<axis class="org.openpnp.machine.reference.axis.ReferenceCamCounterClockwiseAxis"
+                id="C1" type="Rotation" input-axis-id="X0">
+              <cam-radius value="30" units="Millimeters"/>
+              <cam-arms-angle>90</cam-arms-angle>
+              <cam-wheel-radius value="2" units="Millimeters"/>
+              <cam-wheel-gap value="0.5" units="Millimeters"/>
+            </axis>"#,
+        )
+        .unwrap();
+        let cam_details = format_reference_axis_mapped_cam(&cam);
+        assert!(cam_details.contains("cam radius"));
+        assert!(cam_details.contains("arms angle 90"));
+
+        let bare = ReferenceAxis::from_xml(r#"<axis id="Bare"/>"#).unwrap();
+        assert!(!format_reference_axis_summary(&bare).is_empty());
+        assert!(!format_reference_axis_motion(&bare).is_empty());
+        assert!(!format_reference_axis_limits(&bare).is_empty());
+        assert!(!format_reference_axis_backlash(&bare).is_empty());
+        assert!(!format_reference_axis_transform(&bare).is_empty());
+        assert!(!format_reference_axis_mapped_cam(&bare).is_empty());
     }
 
     #[test]

@@ -5,6 +5,8 @@
 //! or machine access are rejected with an explicit error instead of succeeding
 //! silently. Disabled stages are skipped.
 
+use std::collections::{HashMap, VecDeque};
+
 use anyhow::{Context, Result, bail, ensure};
 use image::{Rgb, RgbImage};
 
@@ -16,9 +18,15 @@ pub const EXECUTABLE_STAGE_CLASSES: &[&str] = &[
     "org.openpnp.vision.pipeline.stages.BlurGaussian",
     "org.openpnp.vision.pipeline.stages.BlurMedian",
     "org.openpnp.vision.pipeline.stages.ConvertColor",
+    "org.openpnp.vision.pipeline.stages.DetectCirclesHough",
     "org.openpnp.vision.pipeline.stages.DetectEdgesLaplacian",
     "org.openpnp.vision.pipeline.stages.DetectEdgesRobertsCross",
+    "org.openpnp.vision.pipeline.stages.DetectLinesHough",
+    "org.openpnp.vision.pipeline.stages.DrawCircles",
+    "org.openpnp.vision.pipeline.stages.DrawContours",
     "org.openpnp.vision.pipeline.stages.DrawImageCenter",
+    "org.openpnp.vision.pipeline.stages.FilterContours",
+    "org.openpnp.vision.pipeline.stages.FindContours",
     "org.openpnp.vision.pipeline.stages.HistogramEqualize",
     "org.openpnp.vision.pipeline.stages.MaskCircle",
     "org.openpnp.vision.pipeline.stages.MaskHsv",
@@ -31,6 +39,106 @@ pub const EXECUTABLE_STAGE_CLASSES: &[&str] = &[
     "org.openpnp.vision.pipeline.stages.ThresholdAdaptive",
 ];
 
+/// A point in image pixel coordinates.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ImagePoint {
+    pub x: f64,
+    pub y: f64,
+}
+
+/// One detected contour from `FindContours` or `FilterContours`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DetectedContour {
+    pub points: Vec<ImagePoint>,
+    /// Polygon area in square pixels (always non-negative).
+    pub area: f64,
+    /// True when the contour encloses a hole in the foreground.
+    pub is_hole: bool,
+}
+
+impl DetectedContour {
+    /// Axis-aligned bounds as `(min_x, min_y, max_x, max_y)`.
+    pub fn bounding_box(&self) -> Option<(f64, f64, f64, f64)> {
+        let first = self.points.first()?;
+        let mut bounds = (first.x, first.y, first.x, first.y);
+        for point in &self.points[1..] {
+            bounds.0 = bounds.0.min(point.x);
+            bounds.1 = bounds.1.min(point.y);
+            bounds.2 = bounds.2.max(point.x);
+            bounds.3 = bounds.3.max(point.y);
+        }
+        Some(bounds)
+    }
+
+    /// Closed perimeter length in pixels.
+    pub fn perimeter(&self) -> f64 {
+        if self.points.len() < 2 {
+            return 0.0;
+        }
+        let mut length = 0.0;
+        for index in 0..self.points.len() {
+            let a = self.points[index];
+            let b = self.points[(index + 1) % self.points.len()];
+            length += (a.x - b.x).hypot(a.y - b.y);
+        }
+        length
+    }
+}
+
+/// A detected circle, matching Java `Result.Circle` semantics.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DetectedCircle {
+    pub x: f64,
+    pub y: f64,
+    pub diameter: f64,
+}
+
+/// One detected line segment.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DetectedLine {
+    pub x1: f64,
+    pub y1: f64,
+    pub x2: f64,
+    pub y2: f64,
+}
+
+impl DetectedLine {
+    pub fn length(&self) -> f64 {
+        (self.x2 - self.x1).hypot(self.y2 - self.y1)
+    }
+}
+
+/// Stage result data stored under the stage name.
+#[derive(Clone, Debug, PartialEq)]
+pub enum PipelineStageResult {
+    Contours(Vec<DetectedContour>),
+    Circles(Vec<DetectedCircle>),
+    Lines(Vec<DetectedLine>),
+}
+
+impl PipelineStageResult {
+    pub fn contours(&self) -> Option<&[DetectedContour]> {
+        match self {
+            Self::Contours(contours) => Some(contours),
+            _ => None,
+        }
+    }
+
+    pub fn circles(&self) -> Option<&[DetectedCircle]> {
+        match self {
+            Self::Circles(circles) => Some(circles),
+            _ => None,
+        }
+    }
+
+    pub fn lines(&self) -> Option<&[DetectedLine]> {
+        match self {
+            Self::Lines(lines) => Some(lines),
+            _ => None,
+        }
+    }
+}
+
 /// Output of one pipeline run.
 #[derive(Clone, Debug)]
 pub struct PipelineExecutionOutput {
@@ -41,6 +149,15 @@ pub struct PipelineExecutionOutput {
     pub skipped_stages: Vec<String>,
     /// Non-fatal model validation warnings, such as unknown properties.
     pub warnings: Vec<String>,
+    /// Detector results keyed by stage name.
+    pub results: HashMap<String, PipelineStageResult>,
+}
+
+impl PipelineExecutionOutput {
+    /// Return the detector/result data saved by `stage_name`.
+    pub fn result(&self, stage_name: &str) -> Option<&PipelineStageResult> {
+        self.results.get(stage_name)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -72,6 +189,7 @@ pub fn execute_pipeline(pipeline: &CvPipeline, image: RgbImage) -> Result<Pipeli
         format: ImageFormat::Color,
         completed_stages: Vec::new(),
         skipped_stages: Vec::new(),
+        results: HashMap::new(),
     };
     let mut warnings = Vec::new();
     for saved in &pipeline.stages {
@@ -102,6 +220,7 @@ pub fn execute_pipeline(pipeline: &CvPipeline, image: RgbImage) -> Result<Pipeli
         completed_stages: state.completed_stages,
         skipped_stages: state.skipped_stages,
         warnings,
+        results: state.results,
     })
 }
 
@@ -110,6 +229,7 @@ struct ExecutionState {
     format: ImageFormat,
     completed_stages: Vec<String>,
     skipped_stages: Vec<String>,
+    results: HashMap<String, PipelineStageResult>,
 }
 
 fn execute_stage(stage: &CvStage, state: &mut ExecutionState) -> Result<()> {
@@ -131,6 +251,12 @@ fn execute_stage(stage: &CvStage, state: &mut ExecutionState) -> Result<()> {
         "HistogramEqualize" => histogram_equalize(stage, state),
         "DetectEdgesRobertsCross" => detect_edges_roberts_cross(state),
         "DetectEdgesLaplacian" => detect_edges_laplacian(state),
+        "FindContours" => find_contours(stage, state),
+        "FilterContours" => filter_contours(stage, state),
+        "DetectCirclesHough" => detect_circles_hough(stage, state),
+        "DetectLinesHough" => detect_lines_hough(stage, state),
+        "DrawContours" => draw_contours(stage, state),
+        "DrawCircles" => draw_circles(stage, state),
         _ => {
             let reason = stage_descriptor(&stage.class_name)
                 .map(|descriptor| match descriptor.execution {
@@ -797,6 +923,817 @@ fn detect_edges_laplacian(state: &mut ExecutionState) -> Result<()> {
     }
     state.image = output;
     Ok(())
+}
+
+fn find_contours(stage: &CvStage, state: &mut ExecutionState) -> Result<()> {
+    let mode = string_property_any(stage, &["retrievalMode", "retrieval-mode"])?
+        .unwrap_or_else(|| "List".to_owned());
+    let include_holes = match mode.as_str() {
+        "External" => false,
+        "List" | "Tree" | "ConnectedComponent" => true,
+        "FloodFill" => {
+            bail!("FindContours retrievalMode \"FloodFill\" is not ported in Rust")
+        }
+        other => bail!("unknown retrievalMode {other:?}"),
+    };
+    let approximation =
+        string_property_any(stage, &["approximationMethod", "approximation-method"])?
+            .unwrap_or_else(|| "None".to_owned());
+    let simplify = match approximation.as_str() {
+        "None" => false,
+        "Simple" => true,
+        "Tc89Kcos" | "Tc89L1" => {
+            bail!("FindContours approximationMethod \"{approximation}\" is not ported in Rust")
+        }
+        other => bail!("unknown approximationMethod {other:?}"),
+    };
+    let (width, height) = state.image.dimensions();
+    let (w, h) = (width as usize, height as usize);
+    let foreground: Vec<bool> = state
+        .image
+        .pixels()
+        .map(|pixel| luminance(pixel.0) > 127)
+        .collect();
+    let mut contours = Vec::new();
+    for start in component_starts(&foreground, w, h, true, false) {
+        let mut points = trace_boundary(&foreground, w, h, start);
+        if simplify {
+            points = simplify_collinear(points);
+        }
+        let area = polygon_area(&points);
+        contours.push(DetectedContour {
+            points,
+            area,
+            is_hole: false,
+        });
+    }
+    if include_holes {
+        let background: Vec<bool> = foreground.iter().map(|value| !value).collect();
+        for start in component_starts(&background, w, h, true, true) {
+            let mut points = trace_boundary(&background, w, h, start);
+            if simplify {
+                points = simplify_collinear(points);
+            }
+            let area = polygon_area(&points);
+            contours.push(DetectedContour {
+                points,
+                area,
+                is_hole: true,
+            });
+        }
+    }
+    state
+        .results
+        .insert(stage.name.clone(), PipelineStageResult::Contours(contours));
+    Ok(())
+}
+
+/// Find the top-left-most pixel of each foreground or enclosed background
+/// component using 8-connected flood fill. Border-touching background
+/// components are skipped because they are not holes.
+fn component_starts(
+    mask: &[bool],
+    width: usize,
+    height: usize,
+    value: bool,
+    enclosed_only: bool,
+) -> Vec<(i32, i32)> {
+    let mut visited = vec![false; mask.len()];
+    let mut starts = Vec::new();
+    let mut queue = VecDeque::new();
+    for y in 0..height {
+        for x in 0..width {
+            let index = y * width + x;
+            if visited[index] || mask[index] != value {
+                continue;
+            }
+            let mut touches_border = x == 0 || y == 0 || x + 1 == width || y + 1 == height;
+            visited[index] = true;
+            queue.push_back((x as i32, y as i32));
+            while let Some((cx, cy)) = queue.pop_front() {
+                for (dx, dy) in [
+                    (-1, -1),
+                    (0, -1),
+                    (1, -1),
+                    (-1, 0),
+                    (1, 0),
+                    (-1, 1),
+                    (0, 1),
+                    (1, 1),
+                ] {
+                    let nx = cx + dx;
+                    let ny = cy + dy;
+                    if nx < 0 || ny < 0 || nx >= width as i32 || ny >= height as i32 {
+                        continue;
+                    }
+                    let neighbor = ny as usize * width + nx as usize;
+                    if visited[neighbor] || mask[neighbor] != value {
+                        continue;
+                    }
+                    visited[neighbor] = true;
+                    touches_border |=
+                        nx == 0 || ny == 0 || nx as usize + 1 == width || ny as usize + 1 == height;
+                    queue.push_back((nx, ny));
+                }
+            }
+            if !enclosed_only || !touches_border {
+                starts.push((x as i32, y as i32));
+            }
+        }
+    }
+    starts
+}
+
+fn trace_boundary(
+    mask: &[bool],
+    width: usize,
+    height: usize,
+    start: (i32, i32),
+) -> Vec<ImagePoint> {
+    const DIRS: [(i32, i32); 8] = [
+        (0, -1),
+        (1, -1),
+        (1, 0),
+        (1, 1),
+        (0, 1),
+        (-1, 1),
+        (-1, 0),
+        (-1, -1),
+    ];
+    let inside =
+        |x: i32, y: i32| -> bool { x >= 0 && y >= 0 && x < width as i32 && y < height as i32 };
+    let filled = |x: i32, y: i32| -> bool { inside(x, y) && mask[y as usize * width + x as usize] };
+    let mut points = vec![start];
+    let mut current = start;
+    let mut backtrack = (start.0 - 1, start.1);
+    let limit = width.saturating_mul(height).saturating_mul(4).max(16);
+    for _ in 0..limit {
+        let dx = backtrack.0 - current.0;
+        let dy = backtrack.1 - current.1;
+        let back_dir = DIRS
+            .iter()
+            .position(|&(dir_x, dir_y)| dir_x == dx && dir_y == dy)
+            .unwrap_or(6);
+        let mut found = None;
+        for step in 1..=8 {
+            let dir = (back_dir + step) % 8;
+            let (step_x, step_y) = DIRS[dir];
+            let next = (current.0 + step_x, current.1 + step_y);
+            if filled(next.0, next.1) {
+                found = Some((next, dir));
+                break;
+            }
+        }
+        let Some((next, dir)) = found else {
+            break;
+        };
+        if next == start {
+            break;
+        }
+        points.push(next);
+        let previous = (dir + 7) % 8;
+        let (prev_x, prev_y) = DIRS[previous];
+        backtrack = (current.0 + prev_x, current.1 + prev_y);
+        current = next;
+    }
+    points
+        .into_iter()
+        .map(|(x, y)| ImagePoint {
+            x: f64::from(x),
+            y: f64::from(y),
+        })
+        .collect()
+}
+
+fn simplify_collinear(points: Vec<ImagePoint>) -> Vec<ImagePoint> {
+    if points.len() <= 3 {
+        return points;
+    }
+    let mut simplified = Vec::with_capacity(points.len());
+    for index in 0..points.len() {
+        let previous = points[(index + points.len() - 1) % points.len()];
+        let current = points[index];
+        let next = points[(index + 1) % points.len()];
+        let cross = (current.x - previous.x) * (next.y - current.y)
+            - (current.y - previous.y) * (next.x - current.x);
+        if cross.abs() > 1e-9 {
+            simplified.push(current);
+        }
+    }
+    if simplified.is_empty() {
+        points
+    } else {
+        simplified
+    }
+}
+
+fn polygon_area(points: &[ImagePoint]) -> f64 {
+    if points.len() < 3 {
+        return 0.0;
+    }
+    let mut twice = 0.0;
+    for index in 0..points.len() {
+        let a = points[index];
+        let b = points[(index + 1) % points.len()];
+        twice += a.x * b.y - b.x * a.y;
+    }
+    twice.abs() * 0.5
+}
+
+fn filter_contours(stage: &CvStage, state: &mut ExecutionState) -> Result<()> {
+    let Some(stage_name) =
+        string_property_any(stage, &["contoursStageName", "contours-stage-name"])?
+    else {
+        return Ok(());
+    };
+    if stage_name.trim().is_empty() {
+        return Ok(());
+    }
+    let _ = string_property_any(stage, &["propertyName", "property-name"])?;
+    let contours = contours_from_stage(stage, state, &stage_name)?;
+    let min_area = number_property_any(stage, &["minArea", "min-area"])?.unwrap_or(-1.0);
+    let max_area = number_property_any(stage, &["maxArea", "max-area"])?.unwrap_or(-1.0);
+    ensure!(
+        min_area >= -1.0 && max_area >= -1.0,
+        "contour areas must be -1 or greater"
+    );
+    let minimum = if min_area < 0.0 {
+        f64::MIN_POSITIVE
+    } else {
+        min_area
+    };
+    let maximum = if max_area < 0.0 {
+        f64::INFINITY
+    } else {
+        max_area
+    };
+    let filtered: Vec<_> = contours
+        .into_iter()
+        .filter(|contour| contour.area >= minimum && contour.area <= maximum)
+        .collect();
+    state
+        .results
+        .insert(stage.name.clone(), PipelineStageResult::Contours(filtered));
+    Ok(())
+}
+
+fn draw_contours(stage: &CvStage, state: &mut ExecutionState) -> Result<()> {
+    let stage_name = string_property_any(stage, &["contoursStageName", "contours-stage-name"])?
+        .context("requires property \"contoursStageName\"")?;
+    ensure!(!stage_name.trim().is_empty(), "requires contoursStageName");
+    let contours = contours_from_stage(stage, state, &stage_name)?;
+    let thickness = int_property_any(stage, &["thickness"])?.unwrap_or(1);
+    ensure!(
+        thickness >= 1,
+        "thickness must be positive, got {thickness}"
+    );
+    let index = int_property_any(stage, &["index"])?.unwrap_or(-1);
+    let explicit_color = stage
+        .property_value("color")
+        .is_some()
+        .then(|| color_property(stage, "color"))
+        .transpose()?
+        .flatten()
+        .map(|color| [color.r, color.g, color.b]);
+    let selected: Vec<usize> = if index < 0 {
+        (0..contours.len()).collect()
+    } else {
+        let index = index as usize;
+        ensure!(
+            index < contours.len(),
+            "contour index {index} is out of range for {} contour(s)",
+            contours.len()
+        );
+        vec![index]
+    };
+    for contour_index in selected {
+        let color = explicit_color.unwrap_or_else(|| indexed_color(contour_index as i32));
+        draw_polygon(
+            &mut state.image,
+            &contours[contour_index].points,
+            thickness,
+            color,
+        );
+    }
+    Ok(())
+}
+
+fn draw_circles(stage: &CvStage, state: &mut ExecutionState) -> Result<()> {
+    let Some(stage_name) = string_property_any(stage, &["circlesStageName", "circles-stage-name"])?
+    else {
+        return Ok(());
+    };
+    if stage_name.trim().is_empty() {
+        return Ok(());
+    }
+    let circles = circles_from_stage(stage, state, &stage_name)?;
+    let thickness = int_property_any(stage, &["thickness"])?.unwrap_or(1);
+    ensure!(
+        thickness >= 1,
+        "thickness must be positive, got {thickness}"
+    );
+    let explicit_color = if stage.property_value("color").is_some() {
+        Some(color_property(stage, "color")?.context("invalid color")?)
+    } else {
+        None
+    };
+    let explicit_center = if stage.property_value("centerColor").is_some() {
+        Some(color_property(stage, "centerColor")?.context("invalid centerColor")?)
+    } else {
+        None
+    };
+    for (index, circle) in circles.iter().enumerate() {
+        ensure!(
+            circle.x.is_finite() && circle.y.is_finite() && circle.diameter.is_finite(),
+            "circle {index} has non-finite coordinates"
+        );
+        let color = explicit_color
+            .map(|color| [color.r, color.g, color.b])
+            .unwrap_or_else(|| indexed_color(index as i32));
+        let center_color = explicit_center
+            .map(|color| [color.r, color.g, color.b])
+            .unwrap_or_else(|| complementary_color(color));
+        let cx = circle.x.round() as i64;
+        let cy = circle.y.round() as i64;
+        let radius = (circle.diameter / 2.0).trunc().max(0.0) as i64;
+        draw_circle_outline(&mut state.image, cx, cy, radius, thickness, color);
+        draw_mark(&mut state.image, cx, cy, 3, center_color);
+    }
+    Ok(())
+}
+
+fn contours_from_stage(
+    stage: &CvStage,
+    state: &ExecutionState,
+    stage_name: &str,
+) -> Result<Vec<DetectedContour>> {
+    let name = stage_name.trim();
+    ensure!(!name.is_empty(), "contoursStageName must not be empty");
+    let result = state.results.get(name).with_context(|| {
+        format!(
+            "stage {}: earlier stage {name:?} does not contain contours (no saved result)",
+            stage.name
+        )
+    })?;
+    match result {
+        PipelineStageResult::Contours(contours) => Ok(contours.clone()),
+        _ => bail!(
+            "stage {}: earlier stage {name:?} does not contain contours",
+            stage.name
+        ),
+    }
+}
+
+fn circles_from_stage(
+    stage: &CvStage,
+    state: &ExecutionState,
+    stage_name: &str,
+) -> Result<Vec<DetectedCircle>> {
+    let name = stage_name.trim();
+    ensure!(!name.is_empty(), "circlesStageName must not be empty");
+    let result = state.results.get(name).with_context(|| {
+        format!(
+            "stage {}: earlier stage {name:?} does not contain circles (no saved result)",
+            stage.name
+        )
+    })?;
+    match result {
+        PipelineStageResult::Circles(circles) => Ok(circles.clone()),
+        _ => bail!(
+            "stage {}: earlier stage {name:?} does not contain circles",
+            stage.name
+        ),
+    }
+}
+
+fn detect_circles_hough(stage: &CvStage, state: &mut ExecutionState) -> Result<()> {
+    let min_distance = int_property_any(stage, &["minDistance", "min-distance"])?.unwrap_or(10);
+    ensure!(
+        min_distance >= 1,
+        "minDistance must be positive, got {min_distance}"
+    );
+    let min_diameter = int_property_any(stage, &["minDiameter", "min-diameter"])?.unwrap_or(10);
+    let max_diameter = int_property_any(stage, &["maxDiameter", "max-diameter"])?.unwrap_or(100);
+    ensure!(
+        min_diameter >= 1 && max_diameter >= min_diameter,
+        "invalid diameter range {min_diameter}..={max_diameter}"
+    );
+    let min_radius = (min_diameter / 2).max(1);
+    let max_radius = (max_diameter / 2).max(min_radius);
+    let dp = number_property_any(stage, &["dp"])?.unwrap_or(1.0);
+    ensure!(dp.is_finite() && dp > 0.0, "dp must be finite and positive");
+    let param1 = number_property_any(stage, &["param1"])?.unwrap_or(80.0);
+    let param2 = number_property_any(stage, &["param2"])?.unwrap_or(10.0);
+    ensure!(
+        param1.is_finite() && param1 >= 0.0 && param2.is_finite() && param2 >= 0.0,
+        "param1 and param2 must be finite and not negative"
+    );
+    let edge_threshold = param1.max(1.0);
+    let (width, height) = state.image.dimensions();
+    let (w, h) = (width as usize, height as usize);
+    let gray: Vec<f64> = state
+        .image
+        .pixels()
+        .map(|pixel| {
+            0.299 * f64::from(pixel.0[0])
+                + 0.587 * f64::from(pixel.0[1])
+                + 0.114 * f64::from(pixel.0[2])
+        })
+        .collect();
+    let mut edges = Vec::new();
+    for y in 0..h {
+        for x in 0..w {
+            let sample = |dx: i64, dy: i64| -> f64 {
+                let sx = border_index(x as i64 + dx, w, Border::Replicate);
+                let sy = border_index(y as i64 + dy, h, Border::Replicate);
+                gray[sy * w + sx]
+            };
+            let gx = (sample(1, -1) + 2.0 * sample(1, 0) + sample(1, 1))
+                - (sample(-1, -1) + 2.0 * sample(-1, 0) + sample(-1, 1));
+            let gy = (sample(-1, 1) + 2.0 * sample(0, 1) + sample(1, 1))
+                - (sample(-1, -1) + 2.0 * sample(0, -1) + sample(1, -1));
+            let magnitude = gx.hypot(gy);
+            if magnitude >= edge_threshold && magnitude > 0.0 {
+                edges.push((x as f64, y as f64, gx / magnitude, gy / magnitude));
+            }
+        }
+    }
+    let radii = u64::from((max_radius - min_radius + 1) as u32);
+    ensure!(
+        (edges.len() as u64).saturating_mul(radii).saturating_mul(2) <= 20_000_000,
+        "circle search is too large: {} edge pixels and {} radii",
+        edges.len(),
+        radii
+    );
+    let mut votes: HashMap<(i32, i32, i64), u32> = HashMap::new();
+    for &(px, py, nx, ny) in &edges {
+        for radius in min_radius..=max_radius {
+            for sign in [-1.0_f64, 1.0_f64] {
+                let cx = px + sign * nx * radius as f64;
+                let cy = py + sign * ny * radius as f64;
+                if cx < -0.5
+                    || cy < -0.5
+                    || cx > (w as f64 - 1.0) + 0.5
+                    || cy > (h as f64 - 1.0) + 0.5
+                {
+                    continue;
+                }
+                let bin_x = (cx / dp).round();
+                let bin_y = (cy / dp).round();
+                let snapped_x = bin_x * dp;
+                let snapped_y = bin_y * dp;
+                if snapped_x < 0.0
+                    || snapped_y < 0.0
+                    || snapped_x > (w as f64 - 1.0)
+                    || snapped_y > (h as f64 - 1.0)
+                {
+                    continue;
+                }
+                *votes
+                    .entry((bin_x as i32, bin_y as i32, radius))
+                    .or_insert(0) += 1;
+            }
+        }
+    }
+    // OpenCV's gradient Hough transform accumulates circle centres across all
+    // radii. Collapse the per-radius votes before peak selection so that a
+    // single edge does not create a high-scoring false centre near borders.
+    let mut center_votes: HashMap<(i32, i32), u32> = HashMap::new();
+    for (&(bin_x, bin_y, _), &count) in &votes {
+        *center_votes.entry((bin_x, bin_y)).or_insert(0) += count;
+    }
+    let mut candidates = Vec::new();
+    for &(bin_x, bin_y) in center_votes.keys() {
+        let mut score = 0_u32;
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                if let Some(count) = center_votes.get(&(bin_x + dx, bin_y + dy)) {
+                    score = score.saturating_add(*count);
+                }
+            }
+        }
+        if f64::from(score) < param2 {
+            continue;
+        }
+        let mut best_radius = min_radius;
+        let mut best_votes = 0_u32;
+        for radius in min_radius..=max_radius {
+            let mut radius_votes = 0_u32;
+            for dx in -1..=1 {
+                for dy in -1..=1 {
+                    if let Some(count) = votes.get(&(bin_x + dx, bin_y + dy, radius)) {
+                        radius_votes = radius_votes.saturating_add(*count);
+                    }
+                }
+            }
+            if radius_votes > best_votes {
+                best_votes = radius_votes;
+                best_radius = radius;
+            }
+        }
+        candidates.push((score, best_radius, bin_x, bin_y));
+    }
+    candidates.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| a.2.cmp(&b.2))
+            .then_with(|| a.3.cmp(&b.3))
+    });
+    let mut accepted: Vec<(f64, f64, i64)> = Vec::new();
+    for (_, radius, bin_x, bin_y) in candidates {
+        let x = f64::from(bin_x) * dp;
+        let y = f64::from(bin_y) * dp;
+        let separated = accepted
+            .iter()
+            .all(|&(other_x, other_y, _)| (other_x - x).hypot(other_y - y) >= min_distance as f64);
+        if separated {
+            accepted.push((x, y, radius));
+        }
+    }
+    // Candidates are already ordered by accumulator score, matching OpenCV's
+    // strongest-circle-first result order.
+    let circles = accepted
+        .into_iter()
+        .map(|(x, y, radius)| DetectedCircle {
+            x,
+            y,
+            diameter: radius as f64 * 2.0,
+        })
+        .collect();
+    state
+        .results
+        .insert(stage.name.clone(), PipelineStageResult::Circles(circles));
+    Ok(())
+}
+
+fn detect_lines_hough(stage: &CvStage, state: &mut ExecutionState) -> Result<()> {
+    let rho_step = number_property_any(stage, &["rho"])?.unwrap_or(0.5);
+    let theta_step =
+        number_property_any(stage, &["theta"])?.unwrap_or(std::f64::consts::PI / 180.0);
+    let threshold = int_property_any(stage, &["threshold"])?.unwrap_or(1000);
+    let min_line_length_percent =
+        number_property_any(stage, &["minLineLength", "min-line-length"])?.unwrap_or(30.0);
+    let max_line_gap_percent =
+        number_property_any(stage, &["maxLineGap", "max-line-gap"])?.unwrap_or(5.0);
+    ensure!(
+        rho_step.is_finite() && rho_step > 0.0,
+        "rho must be finite and positive"
+    );
+    ensure!(
+        theta_step.is_finite() && theta_step > 0.0,
+        "theta must be finite and positive"
+    );
+    ensure!(threshold >= 0, "threshold must not be negative");
+    ensure!(
+        min_line_length_percent.is_finite()
+            && min_line_length_percent >= 0.0
+            && max_line_gap_percent.is_finite()
+            && max_line_gap_percent >= 0.0,
+        "line length/gap percentages must be finite and not negative"
+    );
+    let theta_bins = (std::f64::consts::PI / theta_step).ceil() as usize;
+    ensure!(
+        (1..=4096).contains(&theta_bins),
+        "theta resolution creates {theta_bins} Hough angle bins"
+    );
+    let (width, height) = state.image.dimensions();
+    let (w, h) = (width as f64, height as f64);
+    let diagonal = w.hypot(h);
+    let min_length = diagonal * min_line_length_percent / 100.0;
+    let max_gap = diagonal * max_line_gap_percent / 100.0;
+    let mut points = Vec::new();
+    for (x, y, pixel) in state.image.enumerate_pixels() {
+        if luminance(pixel.0) >= 128 {
+            points.push((f64::from(x), f64::from(y)));
+        }
+    }
+    let mut lines = Vec::new();
+    if !points.is_empty() {
+        let max_rho = diagonal.max(1.0);
+        let rho_bins = ((2.0 * max_rho) / rho_step).ceil() as usize + 1;
+        ensure!(
+            rho_bins <= 20_000,
+            "rho resolution creates {rho_bins} Hough distance bins"
+        );
+        let accumulator_len = theta_bins.saturating_mul(rho_bins);
+        ensure!(
+            accumulator_len <= 4_000_000,
+            "Hough accumulator is too large ({theta_bins} x {rho_bins})"
+        );
+        let mut accumulator = vec![0_u32; accumulator_len];
+        for theta_index in 0..theta_bins {
+            let angle = theta_index as f64 * theta_step;
+            let (sin, cos) = angle.sin_cos();
+            let row = theta_index * rho_bins;
+            for &(x, y) in &points {
+                let rho = x * cos + y * sin;
+                let bin = ((rho + max_rho) / rho_step).round();
+                if bin < 0.0 || bin >= rho_bins as f64 {
+                    continue;
+                }
+                accumulator[row + bin as usize] += 1;
+            }
+        }
+        let minimum_votes = threshold.max(1) as u32;
+        let mut peaks = Vec::new();
+        for theta_index in 0..theta_bins {
+            let row = theta_index * rho_bins;
+            for rho_index in 0..rho_bins {
+                let count = accumulator[row + rho_index];
+                if count >= minimum_votes {
+                    peaks.push((count, theta_index, rho_index));
+                }
+            }
+        }
+        peaks.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.2.cmp(&b.2))
+        });
+        let mut selected_peaks: Vec<(f64, f64)> = Vec::new();
+        let gap_limit = max_gap.max(1.0);
+        for (_, theta_index, rho_index) in peaks {
+            if lines.len() >= 1024 {
+                break;
+            }
+            let angle = theta_index as f64 * theta_step;
+            let rho = rho_index as f64 * rho_step - max_rho;
+            let duplicate_peak = selected_peaks.iter().any(|&(other_angle, other_rho)| {
+                let mut difference = (angle - other_angle).abs();
+                if difference > std::f64::consts::PI {
+                    difference = 2.0 * std::f64::consts::PI - difference;
+                }
+                difference <= theta_step * 1.5 && (rho - other_rho).abs() <= rho_step * 2.0
+            });
+            if duplicate_peak {
+                continue;
+            }
+            let (sin, cos) = angle.sin_cos();
+            let tolerance = (rho_step * 1.5).max(1.0);
+            let mut along = Vec::new();
+            for &(x, y) in &points {
+                if (x * cos + y * sin - rho).abs() <= tolerance {
+                    along.push(-x * sin + y * cos);
+                }
+            }
+            if along.is_empty() {
+                continue;
+            }
+            along.sort_by(f64::total_cmp);
+            let mut groups = Vec::new();
+            let mut start = along[0];
+            let mut previous = along[0];
+            for &value in &along[1..] {
+                if value - previous > gap_limit {
+                    groups.push((start, previous));
+                    start = value;
+                }
+                previous = value;
+            }
+            groups.push((start, previous));
+            let mut found_for_peak = false;
+            for (start, end) in groups {
+                if end <= start || end - start + 1.0 < min_length {
+                    continue;
+                }
+                let x1 = (rho * cos - start * sin).clamp(0.0, w - 1.0);
+                let y1 = (rho * sin + start * cos).clamp(0.0, h - 1.0);
+                let x2 = (rho * cos - end * sin).clamp(0.0, w - 1.0);
+                let y2 = (rho * sin + end * cos).clamp(0.0, h - 1.0);
+                lines.push(DetectedLine { x1, y1, x2, y2 });
+                found_for_peak = true;
+            }
+            if found_for_peak {
+                selected_peaks.push((angle, rho));
+            }
+        }
+    }
+    state
+        .results
+        .insert(stage.name.clone(), PipelineStageResult::Lines(lines));
+    Ok(())
+}
+
+fn draw_polygon(image: &mut RgbImage, points: &[ImagePoint], thickness: i64, color: [u8; 3]) {
+    if points.is_empty() {
+        return;
+    }
+    if points.len() == 1 {
+        draw_mark(
+            image,
+            points[0].x.round() as i64,
+            points[0].y.round() as i64,
+            thickness,
+            color,
+        );
+        return;
+    }
+    for index in 0..points.len() {
+        let a = points[index];
+        let b = points[(index + 1) % points.len()];
+        draw_line(
+            image,
+            a.x.round() as i64,
+            a.y.round() as i64,
+            b.x.round() as i64,
+            b.y.round() as i64,
+            thickness,
+            color,
+        );
+    }
+}
+
+fn draw_line(
+    image: &mut RgbImage,
+    x0: i64,
+    y0: i64,
+    x1: i64,
+    y1: i64,
+    thickness: i64,
+    color: [u8; 3],
+) {
+    let dx = (x1 - x0).abs();
+    let sx = if x0 < x1 { 1 } else { -1 };
+    let dy = -(y1 - y0).abs();
+    let sy = if y0 < y1 { 1 } else { -1 };
+    let mut error = dx + dy;
+    let (mut x, mut y) = (x0, y0);
+    loop {
+        draw_mark(image, x, y, thickness, color);
+        if x == x1 && y == y1 {
+            break;
+        }
+        let doubled = 2 * error;
+        if doubled >= dy {
+            error += dy;
+            x += sx;
+        }
+        if doubled <= dx {
+            error += dx;
+            y += sy;
+        }
+    }
+}
+
+fn draw_circle_outline(
+    image: &mut RgbImage,
+    cx: i64,
+    cy: i64,
+    radius: i64,
+    thickness: i64,
+    color: [u8; 3],
+) {
+    if radius <= 0 {
+        draw_mark(image, cx, cy, thickness, color);
+        return;
+    }
+    let mut x = radius;
+    let mut y = 0_i64;
+    let mut error = 0_i64;
+    while x >= y {
+        for (px, py) in [
+            (x, y),
+            (y, x),
+            (-y, x),
+            (-x, y),
+            (-x, -y),
+            (-y, -x),
+            (y, -x),
+            (x, -y),
+        ] {
+            draw_mark(image, cx + px, cy + py, thickness, color);
+        }
+        y += 1;
+        if error <= 0 {
+            error += 2 * y + 1;
+        }
+        if error > 0 {
+            x -= 1;
+            error -= 2 * x + 1;
+        }
+    }
+}
+
+fn complementary_color([r, g, b]: [u8; 3]) -> [u8; 3] {
+    let red = f64::from(r) / 255.0;
+    let green = f64::from(g) / 255.0;
+    let blue = f64::from(b) / 255.0;
+    let max = red.max(green).max(blue);
+    let min = red.min(green).min(blue);
+    let delta = max - min;
+    if delta.abs() < 1e-9 {
+        return [r, g, b];
+    }
+    let lightness = (max + min) * 0.5;
+    let saturation = delta / (1.0 - (2.0 * lightness - 1.0).abs());
+    let hue = if (max - red).abs() < 1e-9 {
+        ((green - blue) / delta).rem_euclid(6.0)
+    } else if (max - green).abs() < 1e-9 {
+        ((blue - red) / delta) + 2.0
+    } else {
+        ((red - green) / delta) + 4.0
+    } * 60.0;
+    hsl_to_rgb((hue + 180.0).rem_euclid(360.0), saturation, lightness)
 }
 
 fn string_property(stage: &CvStage, name: &str) -> Result<Option<String>> {

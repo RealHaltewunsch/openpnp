@@ -10,18 +10,14 @@ use serde::Serialize;
 
 use crate::{
     geometry::Pose,
+    model::{
+        AxisKind as ModelAxisKind, AxisType as ModelAxisType, Length, LengthUnit, ReferenceAxis,
+    },
     xml::{self, Element},
 };
 
 const CHANNELS: [&str; 4] = ["X", "Y", "Z", "Rotation"];
 const MOUNT_AXES: [&str; 4] = ["axis-X-id", "axis-Y-id", "axis-Z-id", "axis-rotation-id"];
-const INPUT_AXES: [&str; 4] = [
-    "input-axis-X-id",
-    "input-axis-Y-id",
-    "input-axis-Z-id",
-    "input-axis-rotation-id",
-];
-const FACTORS: [&str; 4] = ["factor-x", "factor-y", "factor-z", "factor-rotation"];
 
 #[derive(Debug)]
 pub struct Kinematics {
@@ -896,81 +892,120 @@ impl Kinematics {
 
 impl Axis {
     fn parse(node: Element<'_, '_>, id: &str) -> Result<Self> {
-        let class = xml::required(node, "class")?
-            .rsplit('.')
-            .next()
-            .unwrap_or_default();
-        let axis_type = match xml::required(node, "type")? {
-            "X" => AxisType::X,
-            "Y" => AxisType::Y,
-            "Z" => AxisType::Z,
-            "Rotation" => AxisType::Rotation,
-            kind => bail!("unknown axis type {kind:?}"),
+        let model = ReferenceAxis::parse(node)?;
+        let axis_type = match model.axis_type.context("missing type attribute")? {
+            ModelAxisType::X => AxisType::X,
+            ModelAxisType::Y => AxisType::Y,
+            ModelAxisType::Z => AxisType::Z,
+            ModelAxisType::Rotation => AxisType::Rotation,
         };
-        let kind = match class {
-            "ReferenceControllerAxis" => {
-                let low = enabled_distance(node, "soft-limit-low-enabled", "soft-limit-low")?;
-                let high = enabled_distance(node, "soft-limit-high-enabled", "soft-limit-high")?;
+        let kind = match model.kind {
+            ModelAxisKind::Controller => {
+                // Java's model migrates controller rotation axes before version
+                // 2.0 to disabled soft limits. The motion preview keeps the
+                // saved enabled limits for legacy files, matching prior Rust
+                // behavior until migration is intentionally adopted.
+                let legacy_version = node
+                    .attribute("version")
+                    .is_none_or(|raw| raw.trim().parse::<f64>().is_ok_and(|value| value < 2.0));
+                let legacy_rotation = matches!(axis_type, AxisType::Rotation) && legacy_version;
+                let low = if model.soft_limit_low_enabled {
+                    Some(length_mm(model.soft_limit_low)?)
+                } else if legacy_rotation {
+                    enabled_distance(node, "soft-limit-low-enabled", "soft-limit-low")?
+                } else {
+                    None
+                };
+                let high = if model.soft_limit_high_enabled {
+                    Some(length_mm(model.soft_limit_high)?)
+                } else if legacy_rotation {
+                    enabled_distance(node, "soft-limit-high-enabled", "soft-limit-high")?
+                } else {
+                    None
+                };
                 ensure!(
                     !low.zip(high).is_some_and(|(lo, hi)| lo > hi),
                     "reversed soft limits"
                 );
                 AxisKind::Controller {
-                    driver: xml::required(node, "driver-id")?.into(),
-                    letter: xml::required(node, "letter")?.into(),
+                    driver: model.driver_id.context("missing driver-id attribute")?,
+                    letter: model.letter.context("missing letter attribute")?,
                     low,
                     high,
-                    limit_rotation: xml::bool_attr(node, "limit-rotation", false)?,
+                    limit_rotation: model.limit_rotation,
                     home: xml::child(node, "home-coordinate")
-                        .map(|_| xml::length_mm(node, "home-coordinate"))
+                        .map(|_| length_mm(model.home_coordinate))
                         .transpose()?,
-                    safe_low: enabled_distance(node, "safe-zone-low-enabled", "safe-zone-low")?,
-                    safe_high: enabled_distance(node, "safe-zone-high-enabled", "safe-zone-high")?,
+                    safe_low: model
+                        .safe_zone_low_enabled
+                        .then(|| length_mm(model.safe_zone_low))
+                        .transpose()?,
+                    safe_high: model
+                        .safe_zone_high_enabled
+                        .then(|| length_mm(model.safe_zone_high))
+                        .transpose()?,
                 }
             }
-            "ReferenceVirtualAxis" => AxisKind::Virtual {
-                home: xml::length_mm(node, "home-coordinate")?,
+            ModelAxisKind::Virtual => AxisKind::Virtual {
+                home: length_mm(model.home_coordinate)?,
             },
-            "ReferenceMappedAxis" => {
-                let input_0 = xml::length_mm_or(node, "map-input-0", 0.0)?;
-                let input_1 = xml::length_mm_or(node, "map-input-1", 1.0)?;
-                let output_0 = xml::length_mm_or(node, "map-output-0", 0.0)?;
-                let output_1 = xml::length_mm_or(node, "map-output-1", 1.0)?;
+            ModelAxisKind::Mapped => {
+                let input_0 = length_mm(model.map_input_0)?;
+                let input_1 = length_mm(model.map_input_1)?;
+                let output_0 = length_mm(model.map_output_0)?;
+                let output_1 = length_mm(model.map_output_1)?;
                 let scale = (output_1 - output_0) / (input_1 - input_0);
                 ensure!(scale.is_finite() && scale != 0.0, "degenerate mapped axis");
                 AxisKind::Linear {
-                    terms: vec![(xml::required(node, "input-axis-id")?.into(), scale)],
+                    terms: vec![(
+                        model
+                            .input_axis_id
+                            .context("missing input-axis-id attribute")?,
+                        scale,
+                    )],
                     offset: output_0 - input_0 * scale,
                 }
             }
-            "ReferenceLinearTransformAxis" => {
+            ModelAxisKind::LinearTransform => {
                 let mut terms = Vec::new();
-                for (name, factor) in INPUT_AXES.into_iter().zip(FACTORS) {
-                    let amount = node
-                        .attribute(factor)
-                        .unwrap_or("0")
-                        .parse::<f64>()
-                        .with_context(|| format!("invalid {factor}"))?;
-                    ensure!(amount.is_finite(), "non-finite {factor}");
-                    if amount != 0.0 {
-                        terms.push((xml::required(node, name)?.into(), amount));
+                for (name, input, factor) in [
+                    (
+                        "input-axis-X-id",
+                        model.input_axis_x_id.as_deref(),
+                        model.factor_x,
+                    ),
+                    (
+                        "input-axis-Y-id",
+                        model.input_axis_y_id.as_deref(),
+                        model.factor_y,
+                    ),
+                    (
+                        "input-axis-Z-id",
+                        model.input_axis_z_id.as_deref(),
+                        model.factor_z,
+                    ),
+                    (
+                        "input-axis-rotation-id",
+                        model.input_axis_rotation_id.as_deref(),
+                        model.factor_rotation,
+                    ),
+                ] {
+                    ensure!(factor.is_finite(), "non-finite factor");
+                    if factor != 0.0 {
+                        let input = input.with_context(|| format!("missing {name}"))?;
+                        terms.push((input.to_owned(), factor));
                     }
                 }
                 AxisKind::Linear {
                     terms,
-                    offset: xml::length_mm(node, "offset")?,
+                    offset: length_mm(model.offset)?,
                 }
             }
-            "ReferenceCamCounterClockwiseAxis" => {
-                let radius_mm = xml::length_mm_or(node, "cam-radius", 24.0)?;
-                let arms_angle_deg = xml::child(node, "cam-arms-angle")
-                    .and_then(|value| value.text())
-                    .unwrap_or("180")
-                    .trim()
-                    .parse::<f64>()
-                    .context("invalid cam arms angle")?;
-                let wheel_offset_mm = xml::length_mm(node, "cam-wheel-radius")?
-                    + xml::length_mm(node, "cam-wheel-gap")?;
+            ModelAxisKind::CamCounterClockwise => {
+                let radius_mm = length_mm(model.cam_radius)?;
+                let arms_angle_deg = model.cam_arms_angle;
+                let wheel_offset_mm =
+                    length_mm(model.cam_wheel_radius)? + length_mm(model.cam_wheel_gap)?;
                 ensure!(
                     radius_mm > 0.0
                         && (0.0..=180.0).contains(&arms_angle_deg)
@@ -978,7 +1013,9 @@ impl Axis {
                     "invalid cam geometry"
                 );
                 AxisKind::CounterCam {
-                    input: xml::required(node, "input-axis-id")?.into(),
+                    input: model
+                        .input_axis_id
+                        .context("missing input-axis-id attribute")?,
                     cam: Cam {
                         arms_angle_deg,
                         radius_mm,
@@ -986,14 +1023,19 @@ impl Axis {
                     },
                 }
             }
-            "ReferenceCamClockwiseAxis" => AxisKind::ClockwiseCam {
-                counter: xml::required(node, "input-axis-id")?.into(),
+            ModelAxisKind::CamClockwise => AxisKind::ClockwiseCam {
+                counter: model
+                    .input_axis_id
+                    .context("missing input-axis-id attribute")?,
             },
-            class => AxisKind::Unsupported(class.to_owned()),
+            ModelAxisKind::Other => {
+                let class = xml::required(node, "class")?;
+                AxisKind::Unsupported(class.rsplit('.').next().unwrap_or_default().to_owned())
+            }
         };
         Ok(Self {
             kind,
-            name: node.attribute("name").unwrap_or(id).to_owned(),
+            name: model.name.unwrap_or_else(|| id.to_owned()),
             axis_type,
         })
     }
@@ -1163,6 +1205,13 @@ fn enabled_distance(node: Element<'_, '_>, attribute: &str, child: &str) -> Resu
     xml::bool_attr(node, attribute, false)?
         .then(|| xml::length_mm(node, child))
         .transpose()
+}
+
+fn length_mm(length: Length) -> Result<f64> {
+    match length.units() {
+        Some(_) => Ok(length.convert_to_units(LengthUnit::Millimeters)?.value()),
+        None => Ok(length.value()),
+    }
 }
 
 fn pose_array(pose: Pose) -> [f64; 4] {

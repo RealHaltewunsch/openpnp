@@ -1,0 +1,323 @@
+use image::{Rgb, RgbImage};
+use openpnp::model::{CvPipeline, CvStage};
+use openpnp::vision::pipeline_exec::{PipelineStageResult, execute_pipeline, is_stage_executable};
+
+fn stage(class_name: &str, name: &str) -> CvStage {
+    CvStage::new(class_name, name).unwrap()
+}
+
+fn run(
+    pipeline: &CvPipeline,
+    image: RgbImage,
+) -> openpnp::vision::pipeline_exec::PipelineExecutionOutput {
+    execute_pipeline(pipeline, image).unwrap()
+}
+
+fn solid(width: u32, height: u32, color: [u8; 3]) -> RgbImage {
+    RgbImage::from_pixel(width, height, Rgb(color))
+}
+
+fn fill_rect(image: &mut RgbImage, x0: u32, y0: u32, x1: u32, y1: u32, color: [u8; 3]) {
+    for y in y0..=y1 {
+        for x in x0..=x1 {
+            image.put_pixel(x, y, Rgb(color));
+        }
+    }
+}
+
+fn fill_circle(image: &mut RgbImage, cx: f64, cy: f64, radius: f64, color: [u8; 3]) {
+    for (x, y, pixel) in image.enumerate_pixels_mut() {
+        let dx = f64::from(x) + 0.5 - cx;
+        let dy = f64::from(y) + 0.5 - cy;
+        if dx * dx + dy * dy <= radius * radius {
+            *pixel = Rgb(color);
+        }
+    }
+}
+
+#[test]
+fn find_contours_detects_components_and_simplifies_boundaries() {
+    let mut image = solid(20, 12, [0, 0, 0]);
+    fill_rect(&mut image, 3, 4, 8, 7, [255, 255, 255]);
+
+    let mut pipeline = CvPipeline::new();
+    pipeline
+        .add_stage(stage("FindContours", "contours"))
+        .unwrap();
+    let output = run(&pipeline, image.clone());
+    assert_eq!(output.completed_stages, ["contours"]);
+    assert_eq!(output.image, image);
+    let result = output.result("contours").unwrap();
+    let Some(PipelineStageResult::Contours(contours)) = Some(result) else {
+        panic!("expected contour result");
+    };
+    assert_eq!(contours.len(), 1);
+    let contour = &contours[0];
+    assert!(!contour.is_hole);
+    assert!(contour.points.len() > 4);
+    assert_eq!(contour.bounding_box(), Some((3.0, 4.0, 8.0, 7.0)));
+    assert!((contour.area - 15.0).abs() < 1e-9, "{}", contour.area);
+    assert!(contour.perimeter() > 10.0);
+
+    let mut simplified = CvPipeline::new();
+    let mut find = stage("FindContours", "contours");
+    find.set_string_property("approximationMethod", "Simple")
+        .unwrap();
+    simplified.add_stage(find).unwrap();
+    let output = run(&simplified, image);
+    let contour = &output.result("contours").unwrap().contours().unwrap()[0];
+    assert_eq!(contour.points.len(), 4, "{:?}", contour.points);
+    assert!((contour.area - 15.0).abs() < 1e-9);
+}
+
+#[test]
+fn find_contours_reports_enclosed_holes_only_for_non_external_modes() {
+    let mut image = solid(20, 12, [255, 255, 255]);
+    fill_rect(&mut image, 5, 4, 10, 7, [0, 0, 0]);
+
+    let mut external = CvPipeline::new();
+    let mut find = stage("FindContours", "outer");
+    find.set_string_property("retrievalMode", "External")
+        .unwrap();
+    external.add_stage(find).unwrap();
+    let output = run(&external, image.clone());
+    let contours = output.result("outer").unwrap().contours().unwrap();
+    assert_eq!(contours.len(), 1);
+    assert!(contours.iter().all(|contour| !contour.is_hole));
+
+    let mut all = CvPipeline::new();
+    all.add_stage(stage("FindContours", "all")).unwrap();
+    let output = run(&all, image);
+    let contours = output.result("all").unwrap().contours().unwrap();
+    assert_eq!(contours.len(), 2);
+    assert!(contours.iter().any(|contour| contour.is_hole));
+    let hole = contours.iter().find(|contour| contour.is_hole).unwrap();
+    assert_eq!(hole.bounding_box(), Some((5.0, 4.0, 10.0, 7.0)));
+}
+
+#[test]
+fn filter_contours_keeps_area_matches_and_draw_contours_draws_closed_outline() {
+    let mut image = solid(24, 12, [0, 0, 0]);
+    fill_rect(&mut image, 2, 3, 5, 5, [255, 255, 255]);
+    fill_rect(&mut image, 14, 3, 21, 9, [255, 255, 255]);
+
+    let mut filtered = CvPipeline::new();
+    filtered
+        .add_stage(stage("FindContours", "contours"))
+        .unwrap();
+    let mut filter = stage("FilterContours", "filtered");
+    filter
+        .set_string_property("contoursStageName", "contours")
+        .unwrap();
+    filter.set_number_property("minArea", 20.0).unwrap();
+    filter.set_number_property("maxArea", 100.0).unwrap();
+    filtered.add_stage(filter).unwrap();
+    let output = run(&filtered, image.clone());
+    let contours = output.result("filtered").unwrap().contours().unwrap();
+    assert_eq!(contours.len(), 1);
+    assert_eq!(contours[0].bounding_box(), Some((14.0, 3.0, 21.0, 9.0)));
+
+    let mut empty = filtered;
+    empty
+        .stage_mut("filtered")
+        .unwrap()
+        .set_number_property("minArea", 500.0)
+        .unwrap();
+    let output = run(&empty, image.clone());
+    assert!(
+        output
+            .result("filtered")
+            .unwrap()
+            .contours()
+            .unwrap()
+            .is_empty()
+    );
+
+    let mut draw = CvPipeline::new();
+    draw.add_stage(stage("FindContours", "contours")).unwrap();
+    let mut fill = stage("SetColor", "fill");
+    fill.set_color_property("color", [0, 0, 0, 255]).unwrap();
+    draw.add_stage(fill).unwrap();
+    let mut outline = stage("DrawContours", "draw");
+    outline
+        .set_string_property("contoursStageName", "contours")
+        .unwrap();
+    outline
+        .set_color_property("color", [255, 0, 0, 255])
+        .unwrap();
+    outline.set_integer_property("index", 1).unwrap();
+    draw.add_stage(outline).unwrap();
+    let output = run(&draw, image.clone());
+    assert_eq!(output.image.get_pixel(2, 3).0, [0, 0, 0]);
+    assert_eq!(output.image.get_pixel(14, 3).0, [255, 0, 0]);
+    assert_eq!(output.image.get_pixel(21, 9).0, [255, 0, 0]);
+    assert_eq!(output.image.get_pixel(17, 6).0, [0, 0, 0]);
+    assert!(
+        output
+            .image
+            .pixels()
+            .all(|pixel| pixel.0 == [0, 0, 0] || pixel.0 == [255, 0, 0])
+    );
+
+    let mut out_of_range = draw;
+    out_of_range
+        .stage_mut("draw")
+        .unwrap()
+        .set_integer_property("index", 5)
+        .unwrap();
+    let error = execute_pipeline(&out_of_range, image).unwrap_err();
+    assert!(format!("{error:#}").contains("out of range"));
+}
+
+#[test]
+fn detect_circles_hough_and_draw_circles_use_stage_results() {
+    let mut image = solid(41, 41, [0, 0, 0]);
+    fill_circle(&mut image, 20.5, 20.5, 8.0, [255, 255, 255]);
+
+    let mut detect = CvPipeline::new();
+    let mut circles = stage("DetectCirclesHough", "circles");
+    circles.set_integer_property("minDiameter", 12).unwrap();
+    circles.set_integer_property("maxDiameter", 20).unwrap();
+    circles.set_integer_property("minDistance", 5).unwrap();
+    circles.set_number_property("param1", 20.0).unwrap();
+    circles.set_number_property("param2", 5.0).unwrap();
+    detect.add_stage(circles).unwrap();
+    let output = run(&detect, image.clone());
+    let found = output.result("circles").unwrap().circles().unwrap();
+    assert!(!found.is_empty(), "expected a circle");
+    let circle = found[0];
+    assert!((circle.x - 20.5).abs() <= 1.5, "{circle:?}");
+    assert!((circle.y - 20.5).abs() <= 1.5, "{circle:?}");
+    assert!(
+        (14.0..=18.0).contains(&circle.diameter),
+        "unexpected diameter {circle:?}"
+    );
+
+    let mut draw = detect;
+    let mut draw_circles = stage("DrawCircles", "draw");
+    draw_circles
+        .set_string_property("circlesStageName", "circles")
+        .unwrap();
+    draw_circles
+        .set_color_property("color", [255, 0, 0, 255])
+        .unwrap();
+    draw_circles
+        .set_color_property("centerColor", [0, 255, 0, 255])
+        .unwrap();
+    draw.add_stage(draw_circles).unwrap();
+    let output = run(&draw, image.clone());
+    let drawn = output.result("circles").unwrap().circles().unwrap()[0];
+    let cx = drawn.x.round() as u32;
+    let cy = drawn.y.round() as u32;
+    assert_eq!(output.image.get_pixel(cx, cy).0, [0, 255, 0]);
+    let red = output
+        .image
+        .pixels()
+        .filter(|pixel| pixel.0 == [255, 0, 0])
+        .count();
+    assert!(red >= 20, "expected drawn red outline pixels, got {red}");
+
+    let mut no_name = CvPipeline::new();
+    no_name.add_stage(stage("DrawCircles", "draw")).unwrap();
+    let output = run(&no_name, image.clone());
+    assert_eq!(output.image, image);
+}
+
+#[test]
+fn detect_lines_hough_finds_horizontal_and_vertical_lines() {
+    let mut horizontal = solid(32, 32, [0, 0, 0]);
+    fill_rect(&mut horizontal, 5, 10, 26, 10, [255, 255, 255]);
+    let mut pipeline = CvPipeline::new();
+    let mut lines = stage("DetectLinesHough", "lines");
+    lines.set_number_property("rho", 1.0).unwrap();
+    lines
+        .set_number_property("theta", std::f64::consts::PI / 180.0)
+        .unwrap();
+    lines.set_integer_property("threshold", 10).unwrap();
+    lines.set_number_property("minLineLength", 20.0).unwrap();
+    lines.set_number_property("maxLineGap", 5.0).unwrap();
+    pipeline.add_stage(lines).unwrap();
+    let output = run(&pipeline, horizontal);
+    let found = output.result("lines").unwrap().lines().unwrap();
+    assert!(!found.is_empty(), "expected a horizontal line");
+    let line = found
+        .iter()
+        .find(|line| line.length() >= 15.0 && (line.y1 - line.y2).abs() <= 1.0)
+        .expect("horizontal line");
+    assert!((line.y1 - 10.0).abs() <= 1.0, "{line:?}");
+    assert!((line.x1 - line.x2).abs() >= 15.0, "{line:?}");
+
+    let mut vertical = solid(32, 32, [0, 0, 0]);
+    fill_rect(&mut vertical, 12, 4, 12, 27, [255, 255, 255]);
+    let output = run(&pipeline, vertical);
+    let found = output.result("lines").unwrap().lines().unwrap();
+    let line = found
+        .iter()
+        .find(|line| line.length() >= 15.0 && (line.x1 - line.x2).abs() <= 1.0)
+        .expect("vertical line");
+    assert!((line.x1 - 12.0).abs() <= 1.0, "{line:?}");
+}
+
+#[test]
+fn detector_and_drawing_stages_report_errors_and_stay_out_of_catalog_summary() {
+    for class in [
+        "org.openpnp.vision.pipeline.stages.FindContours",
+        "org.openpnp.vision.pipeline.stages.FilterContours",
+        "org.openpnp.vision.pipeline.stages.DrawContours",
+        "org.openpnp.vision.pipeline.stages.DetectCirclesHough",
+        "org.openpnp.vision.pipeline.stages.DrawCircles",
+        "org.openpnp.vision.pipeline.stages.DetectLinesHough",
+    ] {
+        assert!(is_stage_executable(class), "{class}");
+    }
+    assert!(!is_stage_executable(
+        "org.openpnp.vision.pipeline.stages.DetectEdgesCanny"
+    ));
+
+    let source = solid(8, 8, [0, 0, 0]);
+    let mut flood = CvPipeline::new();
+    let mut find = stage("FindContours", "contours");
+    find.set_string_property("retrievalMode", "FloodFill")
+        .unwrap();
+    flood.add_stage(find).unwrap();
+    let error = execute_pipeline(&flood, source.clone()).unwrap_err();
+    assert!(format!("{error:#}").contains("FloodFill"));
+
+    let mut approximation = CvPipeline::new();
+    let mut find = stage("FindContours", "contours");
+    find.set_string_property("approximationMethod", "Tc89L1")
+        .unwrap();
+    approximation.add_stage(find).unwrap();
+    let error = execute_pipeline(&approximation, source.clone()).unwrap_err();
+    assert!(format!("{error:#}").contains("not ported"));
+
+    let mut wrong_result = CvPipeline::new();
+    wrong_result
+        .add_stage(stage("Threshold", "binary"))
+        .unwrap();
+    let mut draw = stage("DrawContours", "draw");
+    draw.set_string_property("contoursStageName", "binary")
+        .unwrap();
+    wrong_result.add_stage(draw).unwrap();
+    let error = execute_pipeline(&wrong_result, source.clone()).unwrap_err();
+    assert!(format!("{error:#}").contains("does not contain contours"));
+
+    let mut wrong_circle = CvPipeline::new();
+    wrong_circle
+        .add_stage(stage("Threshold", "binary"))
+        .unwrap();
+    let mut draw = stage("DrawCircles", "draw");
+    draw.set_string_property("circlesStageName", "binary")
+        .unwrap();
+    wrong_circle.add_stage(draw).unwrap();
+    let error = execute_pipeline(&wrong_circle, source.clone()).unwrap_err();
+    assert!(format!("{error:#}").contains("does not contain circles"));
+
+    let mut huge_theta = CvPipeline::new();
+    let mut lines = stage("DetectLinesHough", "lines");
+    lines.set_number_property("theta", 0.0001).unwrap();
+    lines.set_integer_property("threshold", 1).unwrap();
+    huge_theta.add_stage(lines).unwrap();
+    let error = execute_pipeline(&huge_theta, source).unwrap_err();
+    assert!(format!("{error:#}").contains("Hough angle bins"));
+}

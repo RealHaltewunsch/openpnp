@@ -19,6 +19,9 @@ use serialport::{DataBits, FlowControl, Parity, SerialPort, StopBits};
 
 use crate::{
     gcode::{CommandSession, DriverMove, GcodeConfiguration, LineEnding, ResponsePatterns},
+    model::{
+        AxisKind as ModelAxisKind, AxisType as ModelAxisType, Length, LengthUnit, ReferenceAxis,
+    },
     motion::{AxisCoordinate, AxisType, AxisUnit},
     routes::{BooleanActuation, NumericActuation},
     xml::{self, Element},
@@ -109,9 +112,15 @@ impl ActuatorQuery {
                 let driver_id = xml::required(actuator, "driver-id")?.to_owned();
                 let wait_for_motion = xml::bool_attr(actuator, "coordinated-before-read", true)?;
                 if wait_for_motion {
+                    let axes = xml::elements(machine, "axes")
+                        .map(|axis| {
+                            let id = axis.attribute("id").unwrap_or("?");
+                            ReferenceAxis::parse(axis).with_context(|| format!("axis {id}"))
+                        })
+                        .collect::<Result<Vec<_>>>()?;
                     ensure!(
-                        xml::elements(machine, "axes")
-                            .filter_map(|axis| axis.attribute("driver-id"))
+                        axes.iter()
+                            .filter_map(|axis| axis.driver_id.as_deref())
                             .all(|id| id == driver_id),
                         "actuator {actuator_id:?} requires motion coordination across multiple drivers"
                     );
@@ -438,24 +447,31 @@ impl ControllerQuery {
                 .context("invalid controller position report pattern")?;
 
             let letters = xml::bool_attr(driver, "using-letter-variables", true)?;
-            let axes = xml::elements(machine, "axes")
-                .filter(|axis| axis.attribute("driver-id") == Some(driver_id))
-                .map(|axis| {
-                    let letter = xml::required(axis, "letter")?;
-                    let axis_type = xml::required(axis, "type")?;
-                    let unit = if axis_type == "Rotation" {
-                        AxisUnit::Degrees
+            let mut axes = Vec::new();
+            for axis in xml::elements(machine, "axes") {
+                let id = axis.attribute("id").unwrap_or("?");
+                let model = ReferenceAxis::parse(axis).with_context(|| format!("axis {id}"))?;
+                if model.driver_id.as_deref() != Some(driver_id) {
+                    continue;
+                }
+                let letter = model.letter.context("missing letter attribute")?;
+                let axis_type = model.axis_type.context("missing type attribute")?;
+                let unit = if matches!(axis_type, ModelAxisType::Rotation) {
+                    AxisUnit::Degrees
+                } else {
+                    AxisUnit::Millimeters
+                };
+                axes.push(ReportAxis {
+                    id: model.id,
+                    variable: if letters {
+                        letter.clone()
                     } else {
-                        AxisUnit::Millimeters
-                    };
-                    Ok(ReportAxis {
-                        id: xml::required(axis, "id")?.into(),
-                        variable: if letters { letter } else { axis_type }.into(),
-                        letter: letter.into(),
-                        unit,
-                    })
-                })
-                .collect::<Result<Vec<_>>>()?;
+                        axis_type.as_str().to_owned()
+                    },
+                    letter,
+                    unit,
+                });
+            }
             ensure!(!axes.is_empty(), "driver has no configured controller axes");
             Ok(Self {
                 driver_id: driver_id.to_owned(),
@@ -1013,49 +1029,86 @@ impl SetupHome {
             .context("invalid configured homing timeout")?;
         ensure!(timeout > 0, "configured homing timeout must be positive");
 
+        let parsed_axes = xml::elements(machine, "axes")
+            .map(|axis| {
+                let id = axis.attribute("id").unwrap_or("?");
+                let model = ReferenceAxis::parse(axis).with_context(|| format!("axis {id}"))?;
+                Ok((axis, model))
+            })
+            .collect::<Result<Vec<_>>>()?;
         let mut axes = Vec::new();
         for letter in ['X', 'Y', 'Z'] {
-            let mut matching = xml::elements(machine, "axes").filter(|axis| {
-                axis.attribute("driver-id") == Some(driver_id)
-                    && axis.attribute("letter").and_then(single_letter) == Some(letter)
+            let mut matching = parsed_axes.iter().filter(|(_, model)| {
+                model.driver_id.as_deref() == Some(driver_id)
+                    && model.letter.as_deref().and_then(single_letter) == Some(letter)
             });
-            let axis = matching
+            let (axis, model) = matching
                 .next()
                 .with_context(|| format!("missing raw {letter} axis for setup home"))?;
             ensure!(
                 matching.next().is_none(),
                 "duplicate raw {letter} axis for setup home"
             );
+            let expected_type = match letter {
+                'X' => ModelAxisType::X,
+                'Y' => ModelAxisType::Y,
+                'Z' => ModelAxisType::Z,
+                _ => unreachable!(),
+            };
             ensure!(
-                axis.attribute("class")
+                model.class_name.as_deref()
                     == Some("org.openpnp.machine.reference.axis.ReferenceControllerAxis")
-                    && axis.attribute("type").and_then(single_letter) == Some(letter),
+                    && model.kind == ModelAxisKind::Controller
+                    && model.axis_type == Some(expected_type),
                 "setup home requires a raw Cartesian {letter} axis"
             );
-            let coordinate = explicit_axis_length(axis, "home-coordinate")?;
-            let tolerance = xml::length_mm_or(axis, "acceptable-tolerance", 0.01)?;
+            let coordinate =
+                explicit_model_length(*axis, "home-coordinate", model.home_coordinate)?;
+            let tolerance = if xml::child(*axis, "acceptable-tolerance").is_some() {
+                length_mm(model.acceptable_tolerance)?
+            } else {
+                0.01
+            };
             ensure!(
                 tolerance > 0.0,
                 "invalid {letter} home coordinate tolerance"
             );
-            let bound = |flag, name| -> Result<Option<f64>> {
-                xml::bool_attr(axis, flag, false)?
-                    .then(|| explicit_axis_length(axis, name))
-                    .transpose()
+            let bound = |enabled: bool, value: Length, name: &str| -> Result<Option<f64>> {
+                if enabled {
+                    explicit_model_length(*axis, name, value).map(Some)
+                } else {
+                    Ok(None)
+                }
             };
-            let soft_min = bound("soft-limit-low-enabled", "soft-limit-low")?;
-            let soft_max = bound("soft-limit-high-enabled", "soft-limit-high")?;
+            let soft_min = bound(
+                model.soft_limit_low_enabled,
+                model.soft_limit_low,
+                "soft-limit-low",
+            )?;
+            let soft_max = bound(
+                model.soft_limit_high_enabled,
+                model.soft_limit_high,
+                "soft-limit-high",
+            )?;
             let (mut min, mut max) = (soft_min, soft_max);
             if letter == 'Z' {
-                let safe_min = bound("safe-zone-low-enabled", "safe-zone-low")?
-                    .context("setup home needs the configured lower raw Z safe-zone bound")?;
-                let safe_max = bound("safe-zone-high-enabled", "safe-zone-high")?
-                    .context("setup home needs the configured upper raw Z safe-zone bound")?;
+                let safe_min = bound(
+                    model.safe_zone_low_enabled,
+                    model.safe_zone_low,
+                    "safe-zone-low",
+                )?
+                .context("setup home needs the configured lower raw Z safe-zone bound")?;
+                let safe_max = bound(
+                    model.safe_zone_high_enabled,
+                    model.safe_zone_high,
+                    "safe-zone-high",
+                )?
+                .context("setup home needs the configured upper raw Z safe-zone bound")?;
                 min = Some(soft_min.map_or(safe_min, |value| value.max(safe_min)));
                 max = Some(soft_max.map_or(safe_max, |value| value.min(safe_max)));
             }
             let home = HomeAxis {
-                id: xml::required(axis, "id")?.to_owned(),
+                id: model.id.clone(),
                 letter,
                 coordinate,
                 tolerance: tolerance.min(0.05),
@@ -1140,10 +1193,18 @@ fn optional_home_acceleration(line: &str) -> bool {
     precision.parse::<u8>().is_ok_and(|places| places <= 12)
 }
 
-fn explicit_axis_length(axis: Element<'_, '_>, name: &str) -> Result<f64> {
+fn explicit_model_length(axis: Element<'_, '_>, name: &str, value: Length) -> Result<f64> {
     let node = xml::child(axis, name).with_context(|| format!("missing axis {name}"))?;
     xml::required(node, "value")?;
-    xml::length_mm(axis, name)
+    xml::required(node, "units")?;
+    length_mm(value)
+}
+
+fn length_mm(length: Length) -> Result<f64> {
+    match length.units() {
+        Some(_) => Ok(length.convert_to_units(LengthUnit::Millimeters)?.value()),
+        None => Ok(length.value()),
+    }
 }
 
 impl MotionCompletion {
