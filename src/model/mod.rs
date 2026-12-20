@@ -8,6 +8,7 @@
 
 mod actuator;
 mod area;
+mod axis;
 mod board;
 mod camera;
 mod driver;
@@ -33,6 +34,7 @@ pub use actuator::{
     MachineStateActuation, ReferenceActuator,
 };
 pub use area::{Area, AreaUnit};
+pub use axis::{AxisKind, AxisType, BacklashCompensationMethod, ReferenceAxis};
 pub use board::Board;
 pub use camera::{
     CameraAdvancedCalibration, CameraBackgroundScenario, CameraCaptureProperty,

@@ -11,6 +11,7 @@ use regex::Regex;
 use serde::Serialize;
 
 use crate::{
+    model::ReferenceDriver,
     motion::{AxisCoordinate, AxisType, AxisUnit},
     xml::{self, Element},
 };
@@ -494,11 +495,91 @@ impl GcodeConfiguration {
 
 impl Driver {
     fn parse(node: Element<'_, '_>) -> Result<Self> {
+        match ReferenceDriver::parse(node, None) {
+            Ok(model) => Ok(Self::from_reference_driver(&model, node)),
+            Err(error)
+                if format!("{error:#}").contains(
+                    "cannot enable both using-letter-variables and supporting-pre-move",
+                ) =>
+            {
+                // GcodeConfiguration keeps the legacy behavior of loading a
+                // conflicting driver and rejecting it when a move is rendered.
+                Self::parse_pre_move_conflict(node)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn from_reference_driver(model: &ReferenceDriver, node: Element<'_, '_>) -> Self {
+        // The legacy G-code configuration treated an omitted max-feed-rate as
+        // unlimited. ReferenceDriver uses Java's 1000 default, so keep the old
+        // behavior when the attribute was not saved at all.
+        let max_feed_rate = if node.attribute("max-feed-rate").is_some()
+            || node.attribute("maxFeedRate").is_some()
+        {
+            model.max_feed_rate
+        } else {
+            0.0
+        };
+        Self {
+            unit_mm: model.units.millimeters_per_unit(),
+            using_letter_variables: model.using_letter_variables,
+            supporting_pre_move: model.supporting_pre_move,
+            pre_move_commands: HashMap::new(),
+            max_feed_rate,
+            remove_comments: model.remove_comments,
+            commands: model
+                .commands
+                .iter()
+                .map(|command| Command {
+                    kind: command.command_type.as_str().to_owned(),
+                    mount_id: command.head_mountable_id.clone(),
+                    lines: command.lines.clone(),
+                })
+                .collect(),
+        }
+    }
+
+    /// Legacy path for drivers saved with both letter variables and pre-move.
+    /// The model rejects this combination during load; the G-code renderer
+    /// reports the same error when a move is previewed.
+    fn parse_pre_move_conflict(node: Element<'_, '_>) -> Result<Self> {
+        let bool_attr = |hyphen: &str, camel: &str, default: bool| -> Result<bool> {
+            let value = node.attribute(hyphen).or_else(|| node.attribute(camel));
+            value
+                .map(xml::boolean)
+                .transpose()
+                .with_context(|| format!("invalid {hyphen}"))?
+                .map_or(Ok(default), Ok)
+        };
+        let using_letter_variables =
+            bool_attr("using-letter-variables", "usingLetterVariables", true)?;
+        let supporting_pre_move = bool_attr("supporting-pre-move", "supportingPreMove", false)?;
+        let unit_mm = match node.attribute("units") {
+            Some(raw) => crate::model::LengthUnit::parse(raw)
+                .with_context(|| format!("invalid units {raw:?}"))?
+                .millimeters_per_unit(),
+            None => 1.0,
+        };
+        let max_feed_rate = match node
+            .attribute("max-feed-rate")
+            .or_else(|| node.attribute("maxFeedRate"))
+        {
+            Some(raw) => raw
+                .trim()
+                .parse::<f64>()
+                .with_context(|| format!("invalid max-feed-rate {raw:?}"))?,
+            None => 0.0,
+        };
+        ensure!(max_feed_rate.is_finite(), "non-finite max-feed-rate");
+        let remove_comments = bool_attr("remove-comments", "removeComments", false)?;
         let mut commands = Vec::new();
         let mut seen = HashSet::new();
         for command in node.children().filter(|node| node.has_tag_name("command")) {
             let kind = xml::required(command, "type")?;
-            let mount_id = command.attribute("head-mountable-id");
+            let mount_id = command
+                .attribute("head-mountable-id")
+                .or_else(|| command.attribute("headMountableId"));
             ensure!(
                 seen.insert((kind, mount_id)),
                 "duplicate {kind} for {mount_id:?}"
@@ -516,12 +597,12 @@ impl Driver {
             });
         }
         Ok(Self {
-            unit_mm: xml::mm_per_unit(node.attribute("units").unwrap_or("Millimeters"))?,
-            using_letter_variables: xml::bool_attr(node, "using-letter-variables", true)?,
-            supporting_pre_move: xml::bool_attr(node, "supporting-pre-move", false)?,
+            unit_mm,
+            using_letter_variables,
+            supporting_pre_move,
             pre_move_commands: HashMap::new(),
-            max_feed_rate: xml::number_attr(node, "max-feed-rate", 0.0)?,
-            remove_comments: xml::bool_attr(node, "remove-comments", false)?,
+            max_feed_rate,
+            remove_comments,
             commands,
         })
     }

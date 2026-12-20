@@ -12,8 +12,8 @@ use anyhow::{Context, Result, ensure};
 
 use crate::machine::{MachineConfiguration, MachineStructure, Nozzle, Package, Part};
 use crate::model::{
-    Board, NozzleTip, Panel, ReferenceActuator, ReferenceCamera, ReferenceDriver, ReferenceHead,
-    ReferenceNozzle, VisionSettings,
+    Board, NozzleTip, Panel, ReferenceActuator, ReferenceAxis, ReferenceCamera, ReferenceDriver,
+    ReferenceHead, ReferenceNozzle, VisionSettings,
 };
 use crate::xml;
 
@@ -170,6 +170,14 @@ impl Configuration {
 
     pub fn reference_driver(&self, id: &str) -> Option<&ReferenceDriver> {
         self.machine.reference_driver(id)
+    }
+
+    pub fn reference_axes(&self) -> &std::collections::HashMap<String, ReferenceAxis> {
+        self.machine.reference_axes()
+    }
+
+    pub fn reference_axis(&self, id: &str) -> Option<&ReferenceAxis> {
+        self.machine.reference_axis(id)
     }
 
     pub fn nozzle_tips(&self) -> &std::collections::HashMap<String, NozzleTip> {

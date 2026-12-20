@@ -12,8 +12,9 @@ use crate::xml::{self, Element};
 
 pub use crate::feeder::{DragAxis, DragFeedPreview, DragFeedStep, preview_drag_feeder};
 pub use crate::model::{
-    NozzleRotationMode, NozzleTip, Package, Part, ReferenceActuator, ReferenceCamera,
-    ReferenceDriver, ReferenceHead, ReferenceNozzle,
+    AxisKind, AxisType, BacklashCompensationMethod, NozzleRotationMode, NozzleTip, Package, Part,
+    ReferenceActuator, ReferenceAxis, ReferenceCamera, ReferenceDriver, ReferenceHead,
+    ReferenceNozzle,
 };
 
 const STARTER_FILES: [(&str, &[u8]); 3] = [
@@ -90,6 +91,7 @@ pub struct MachineConfiguration {
     pub(crate) reference_heads: HashMap<String, ReferenceHead>,
     pub(crate) reference_actuators: HashMap<String, ReferenceActuator>,
     pub(crate) reference_drivers: HashMap<String, ReferenceDriver>,
+    pub(crate) reference_axes: HashMap<String, ReferenceAxis>,
     pub(crate) nozzle_tips: HashMap<String, NozzleTip>,
     pub(crate) structure: MachineStructure,
 }
@@ -235,6 +237,14 @@ impl MachineConfiguration {
         self.reference_drivers.get(id)
     }
 
+    pub fn reference_axes(&self) -> &HashMap<String, ReferenceAxis> {
+        &self.reference_axes
+    }
+
+    pub fn reference_axis(&self, id: &str) -> Option<&ReferenceAxis> {
+        self.reference_axes.get(id)
+    }
+
     pub fn nozzle_tips(&self) -> &HashMap<String, NozzleTip> {
         &self.nozzle_tips
     }
@@ -311,6 +321,7 @@ impl MachineConfiguration {
             let reference_heads = load_reference_heads(machine)?;
             let reference_actuators = load_reference_actuators(machine)?;
             let reference_drivers = load_reference_drivers(machine)?;
+            let reference_axes = load_reference_axes(machine)?;
             Ok(Self {
                 parts,
                 packages,
@@ -322,6 +333,7 @@ impl MachineConfiguration {
                 reference_heads,
                 reference_actuators,
                 reference_drivers,
+                reference_axes,
                 nozzle_tips,
                 structure: parse_machine_structure(machine),
             })
@@ -472,6 +484,23 @@ fn load_reference_drivers(machine: Element<'_, '_>) -> Result<HashMap<String, Re
         }
     }
     Ok(drivers)
+}
+
+fn load_reference_axes(machine: Element<'_, '_>) -> Result<HashMap<String, ReferenceAxis>> {
+    let mut axes = HashMap::new();
+    for (index, axis) in group_items(machine, "axes", "axis").into_iter().enumerate() {
+        let id = axis
+            .attribute("id")
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned);
+        let parsed = ReferenceAxis::parse(axis)
+            .with_context(|| format!("axis {}", id.as_deref().unwrap_or(&index.to_string())))?;
+        let id = parsed.id.clone();
+        ensure!(!axes.contains_key(&id), "duplicate axis ID {id:?}");
+        axes.insert(id, parsed);
+    }
+    Ok(axes)
 }
 
 fn load_nozzle_tips(machine: Element<'_, '_>) -> Result<HashMap<String, NozzleTip>> {

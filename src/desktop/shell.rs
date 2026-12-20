@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::{collections::HashMap, fs, path::Path};
 
 use eframe::egui::{self, RichText};
 use openpnp::{
@@ -7,8 +7,8 @@ use openpnp::{
     model::{
         BackgroundCalibrationMethod, CameraLooking, CameraSettleMethod, FocusSensingMethod,
         HolderKind, LengthUnit, Location, NozzleRotationMode, NozzleTip, Panel, Placement,
-        RecalibrationTrigger, ReferenceActuator, ReferenceCamera, ReferenceHead, ReferenceNozzle,
-        RunoutCompensationAlgorithm, VacuumMeasurementMethod, VisionCalibration,
+        RecalibrationTrigger, ReferenceActuator, ReferenceCamera, ReferenceDriver, ReferenceHead,
+        ReferenceNozzle, RunoutCompensationAlgorithm, VacuumMeasurementMethod, VisionCalibration,
         VisionCalibrationTrigger, VisionSettings, VisionSettingsKind, ZCalibrationTrigger,
     },
     spi::{
@@ -837,6 +837,138 @@ fn sorted_reference_actuators(configuration: &Configuration) -> Vec<&ReferenceAc
     actuators
 }
 
+/// Configured reference drivers sorted by driver ID.
+fn sorted_reference_drivers(configuration: &Configuration) -> Vec<&ReferenceDriver> {
+    let mut drivers: Vec<_> = configuration.reference_drivers().values().collect();
+    drivers.sort_unstable_by(|left, right| left.id.cmp(&right.id));
+    drivers
+}
+
+/// Read-only saved feeder details from `machine.xml` for display. The public
+/// `ConfigFeeder` API only exposes identity and retry counters, so the desktop
+/// panel reads tolerant class/location/feed-option details from the saved file
+/// without changing the core configuration model.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct FeederDisplayDetail {
+    class_name: Option<String>,
+    feed_options: Option<String>,
+    location: Option<String>,
+    saved_state: Vec<String>,
+}
+
+fn feeder_display_details(configuration: &Configuration) -> HashMap<String, FeederDisplayDetail> {
+    let mut details = HashMap::new();
+    let Ok(source) = fs::read_to_string(configuration.machine_xml_path()) else {
+        return details;
+    };
+    let Ok(document) = roxmltree::Document::parse(&source) else {
+        return details;
+    };
+    let Some(machine) = document
+        .descendants()
+        .find(|node| node.is_element() && node.has_tag_name("machine"))
+    else {
+        return details;
+    };
+    for wrapper in machine.children().filter(|node| {
+        node.is_element() && (node.has_tag_name("feeders") || node.has_tag_name("feeder"))
+    }) {
+        let feeders: Vec<_> = if wrapper.has_tag_name("feeders") {
+            wrapper
+                .children()
+                .filter(|node| node.is_element() && node.has_tag_name("feeder"))
+                .collect()
+        } else {
+            vec![wrapper]
+        };
+        for feeder in feeders {
+            let Some(id) = feeder
+                .attribute("id")
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+            else {
+                continue;
+            };
+            if details.contains_key(id) {
+                continue;
+            }
+            let class_name = feeder
+                .attribute("class")
+                .map(str::trim)
+                .filter(|class| !class.is_empty())
+                .map(|class| class.rsplit('.').next().unwrap_or(class).to_owned());
+            let feed_options = feeder
+                .attribute("feed-options")
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned);
+            let location = feeder
+                .children()
+                .find(|node| node.is_element() && node.has_tag_name("location"))
+                .map(format_saved_location_node);
+            let mut saved_state = Vec::new();
+            for attribute in [
+                "actuator-name",
+                "post-pick-actuator-name",
+                "move-before-feed",
+                "recycle-support",
+                "feed-count",
+                "max-feed-count",
+                "feed-retry-count",
+                "pick-retry-count",
+                "tape-type",
+            ] {
+                if let Some(value) = feeder
+                    .attribute(attribute)
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                {
+                    saved_state.push(format!("{attribute} {value}"));
+                }
+            }
+            for child in feeder.children().filter(|node| node.is_element()) {
+                let name = child.tag_name().name();
+                if !matches!(name, "part-pitch" | "feed-speed" | "part-pitch-mm") {
+                    continue;
+                }
+                let value = child
+                    .attribute("value")
+                    .or_else(|| child.text())
+                    .map(str::trim);
+                if let Some(value) = value.filter(|value| !value.is_empty()) {
+                    let units = child.attribute("units").map(str::trim);
+                    saved_state.push(match units.filter(|units| !units.is_empty()) {
+                        Some(units) => format!("{name} {value} {units}"),
+                        None => format!("{name} {value}"),
+                    });
+                }
+            }
+            details.insert(
+                id.to_owned(),
+                FeederDisplayDetail {
+                    class_name,
+                    feed_options,
+                    location,
+                    saved_state,
+                },
+            );
+        }
+    }
+    details
+}
+
+fn format_saved_location_node(node: roxmltree::Node<'_, '_>) -> String {
+    let units = node.attribute("units").unwrap_or("?");
+    let coordinate = |name: &str| node.attribute(name).unwrap_or("?");
+    format!(
+        "x {} y {} z {} rotation {} ({units})",
+        coordinate("x"),
+        coordinate("y"),
+        coordinate("z"),
+        coordinate("rotation")
+    )
+}
+
 /// Enabled feeders as `(feeder_id, part_id)`, sorted by feeder ID.
 #[cfg(test)]
 fn sorted_feeders(configuration: &Configuration) -> Vec<(&str, &str)> {
@@ -961,7 +1093,7 @@ fn show_configured_machine(
     ui.add_space(10.0);
     show_actuators(ui, "machine_actuators", machine.configured_actuators());
     ui.add_space(10.0);
-    show_feeder_summary(ui, machine);
+    show_feeder_summary(ui, machine, configuration);
     ui.add_space(10.0);
     show_nozzle_tips(ui, configuration);
     ui.add_space(10.0);
@@ -972,6 +1104,8 @@ fn show_configured_machine(
     show_reference_heads(ui, configuration);
     ui.add_space(10.0);
     show_reference_actuators(ui, configuration);
+    ui.add_space(10.0);
+    show_reference_drivers(ui, configuration);
 }
 
 fn show_head_nozzles(ui: &mut egui::Ui, index: usize, head: &ConfigHead) {
@@ -1068,41 +1202,75 @@ fn show_actuators(ui: &mut egui::Ui, id: &str, actuators: &[ConfigActuator]) {
     ui.add_space(6.0);
 }
 
-fn show_feeder_summary(ui: &mut egui::Ui, machine: &ConfigMachine) {
+fn show_feeder_summary(ui: &mut egui::Ui, machine: &ConfigMachine, configuration: &Configuration) {
     ui.label(RichText::new("Feeders").strong());
     let feeders = sorted_configured_feeders(machine);
+    let details = feeder_display_details(configuration);
     if feeders.is_empty() {
         ui.label(RichText::new("No enabled feeders are configured.").color(MUTED));
-    } else {
-        egui::Grid::new("structure_feeders")
-            .striped(true)
-            .num_columns(6)
-            .show(ui, |ui| {
-                for header in [
-                    "ID",
-                    "Name",
-                    "Part",
-                    "Enabled",
-                    "Feed retries",
-                    "Pick retries",
-                ] {
-                    ui.label(RichText::new(header).strong());
-                }
+        return;
+    }
+    egui::Grid::new("structure_feeders")
+        .striped(true)
+        .num_columns(8)
+        .show(ui, |ui| {
+            for header in [
+                "ID",
+                "Name",
+                "Part",
+                "Class/type",
+                "Feed options",
+                "Enabled",
+                "Feed retries",
+                "Pick retries",
+            ] {
+                ui.label(RichText::new(header).strong());
+            }
+            ui.end_row();
+            for feeder in &feeders {
+                let detail = details.get(feeder.configured_id());
+                ui.label(feeder.configured_id());
+                ui.label(feeder.configured_name());
+                ui.label(or_dash(feeder.configured_part_id()));
+                ui.label(or_dash(
+                    detail.and_then(|detail| detail.class_name.as_deref()),
+                ));
+                ui.label(or_dash(
+                    detail.and_then(|detail| detail.feed_options.as_deref()),
+                ));
+                ui.label(if feeder.configured_enabled() {
+                    "yes"
+                } else {
+                    "no"
+                });
+                ui.label(feeder.feed_retry_count().to_string());
+                ui.label(feeder.pick_retry_count().to_string());
                 ui.end_row();
-                for feeder in feeders {
-                    ui.label(feeder.configured_id());
-                    ui.label(feeder.configured_name());
-                    ui.label(or_dash(feeder.configured_part_id()));
-                    ui.label(if feeder.configured_enabled() {
-                        "yes"
-                    } else {
-                        "no"
-                    });
-                    ui.label(feeder.feed_retry_count().to_string());
-                    ui.label(feeder.pick_retry_count().to_string());
-                    ui.end_row();
-                }
+            }
+        });
+    for (index, feeder) in feeders.iter().enumerate() {
+        let Some(detail) = details.get(feeder.configured_id()) else {
+            continue;
+        };
+        let mut parts = Vec::new();
+        if let Some(location) = &detail.location {
+            parts.push(format!("pick location {location}"));
+        }
+        parts.extend(detail.saved_state.iter().cloned());
+        if parts.is_empty() {
+            continue;
+        }
+        ui.push_id(("feeder_saved_state", index), |ui| {
+            egui::CollapsingHeader::new(format!(
+                "Saved feeder state: {} ({})",
+                feeder.configured_id(),
+                feeder.configured_name()
+            ))
+            .default_open(false)
+            .show(ui, |ui| {
+                ui.label(parts.join("; "));
             });
+        });
     }
 }
 
@@ -1356,6 +1524,167 @@ fn show_reference_actuators(ui: &mut egui::Ui, configuration: &Configuration) {
                     ));
                 });
         });
+    }
+}
+
+fn show_reference_drivers(ui: &mut egui::Ui, configuration: &Configuration) {
+    ui.label(RichText::new("Reference drivers").strong());
+    let drivers = sorted_reference_drivers(configuration);
+    if drivers.is_empty() {
+        ui.label(RichText::new("No reference drivers are configured.").color(MUTED));
+        return;
+    }
+    ui.small(format!(
+        "{} reference driver(s) in machine.xml",
+        drivers.len()
+    ));
+    for (index, driver) in drivers.iter().enumerate() {
+        ui.push_id(("reference_driver", index), |ui| {
+            let name = driver.name.as_deref().unwrap_or("-");
+            let title = format!(
+                "{} ({}) — {}",
+                name,
+                driver.id,
+                format_reference_driver_summary(driver)
+            );
+            egui::CollapsingHeader::new(title)
+                .default_open(false)
+                .show(ui, |ui| {
+                    ui.label(format!("Class: {}", or_dash(driver.class_name.as_deref())));
+                    ui.label(format!(
+                        "Communications: {}",
+                        format_reference_driver_communications(driver)
+                    ));
+                    ui.label(format!(
+                        "Motion and rates: {}",
+                        format_reference_driver_motion_rates(driver)
+                    ));
+                    ui.label(format!(
+                        "Async settings: {}",
+                        format_reference_driver_async(driver)
+                    ));
+                    ui.label(format!(
+                        "Commands: {}",
+                        format_reference_driver_commands(driver)
+                    ));
+                    ui.label(format!(
+                        "Axis bindings: {}",
+                        format_reference_driver_axes(driver)
+                    ));
+                });
+        });
+    }
+}
+
+fn format_reference_driver_summary(driver: &ReferenceDriver) -> String {
+    format!(
+        "{}; communications {}; {}; max feed {}; {} command(s); {} axis binding(s)",
+        or_dash(driver.short_class_name().or(driver.class_name.as_deref())),
+        driver.communications.as_str(),
+        driver.motion_control_type.as_str(),
+        driver.max_feed_rate,
+        driver.commands.len(),
+        driver.bound_axis_ids.len()
+    )
+}
+
+fn format_reference_driver_communications(driver: &ReferenceDriver) -> String {
+    format!(
+        "selected {}; serial port {} baud {} data bits {} parity {} stop bits {} flow {} DTR {} RTS {} line ending {}; tcp {}:{} line ending {}; simulated line ending {}",
+        driver.communications.as_str(),
+        text_or_dash(&driver.serial.port_name),
+        driver.serial.baud,
+        driver.serial.data_bits.bit_count(),
+        driver.serial.parity.as_str(),
+        driver.serial.stop_bits.as_str(),
+        driver.serial.flow_control.as_str(),
+        yes_no(driver.serial.set_dtr),
+        yes_no(driver.serial.set_rts),
+        driver.serial.line_ending.as_str(),
+        text_or_dash(&driver.tcp.ip_address),
+        driver.tcp.port,
+        driver.tcp.line_ending.as_str(),
+        driver.simulated.line_ending.as_str()
+    )
+}
+
+fn format_reference_driver_motion_rates(driver: &ReferenceDriver) -> String {
+    format!(
+        "motion {}; units {}; max feed {}; backlash X/Y/Z/R {} / {} / {} / {}; non-squareness {}; backlash feed factor {}; timeout {} ms; connect wait {} ms; dollar wait {} ms; infinity timeout {} ms; keep alive {}; sync initial {}; allow unhomed {}; visual homing {}; escaped chars {}; remove comments {}; compress gcode {} (exclude {}); logging {}; pre-move {}; letter variables {}; homing fiducial {}; firmware {}; reported axes {}; configured axes {}; null feed rate {}",
+        driver.motion_control_type.as_str(),
+        driver.units.short_name(),
+        driver.max_feed_rate,
+        driver.backlash_offset_x,
+        driver.backlash_offset_y,
+        driver.backlash_offset_z,
+        driver.backlash_offset_r,
+        driver.non_squareness_factor,
+        driver.backlash_feed_rate_factor,
+        driver.timeout_milliseconds,
+        driver.connect_wait_time_milliseconds,
+        driver.dollar_wait_time_milliseconds,
+        driver.infinity_timeout_milliseconds,
+        yes_no(driver.connection_keep_alive),
+        yes_no(driver.sync_initial_location),
+        yes_no(driver.allow_unhomed_motion),
+        yes_no(driver.visual_homing_enabled),
+        yes_no(driver.backslash_escaped_characters_enabled),
+        yes_no(driver.remove_comments),
+        yes_no(driver.compress_gcode),
+        text_or_dash(&driver.compression_excludes),
+        yes_no(driver.logging_gcode),
+        yes_no(driver.supporting_pre_move),
+        yes_no(driver.using_letter_variables),
+        format_model_location(driver.homing_fiducial_location),
+        or_dash(driver.detected_firmware.as_deref()),
+        or_dash(driver.reported_axes.as_deref()),
+        or_dash(driver.configured_axes.as_deref()),
+        driver
+            .null_driver_feed_rate_mm_per_minute
+            .map(|rate| rate.to_string())
+            .unwrap_or_else(|| "-".to_owned())
+    )
+}
+
+fn format_reference_driver_async(driver: &ReferenceDriver) -> String {
+    format!(
+        "async {}; polling {} ms; queue timeout {} ms; max queued {}; confirmation flow control {}; reported location confirmation {}; interpolation max/jerk/time/min {} / {} / {} / {}; junction deviation {}",
+        yes_no(driver.is_async_gcode_driver()),
+        driver.writer_polling_interval,
+        driver.writer_queue_timeout,
+        driver.max_commands_queued,
+        yes_no(driver.confirmation_flow_control),
+        yes_no(driver.reported_location_confirmation),
+        driver.interpolation_max_steps,
+        driver.interpolation_jerk_steps,
+        driver.interpolation_time_step,
+        driver.interpolation_min_step,
+        driver.junction_deviation
+    )
+}
+
+fn format_reference_driver_commands(driver: &ReferenceDriver) -> String {
+    if driver.commands.is_empty() {
+        return "none".to_owned();
+    }
+    let commands: Vec<String> = driver
+        .commands
+        .iter()
+        .map(|command| match command.head_mountable_id.as_deref() {
+            Some(mount) if !mount.is_empty() => {
+                format!("{} [{mount}]", command.command_type.as_str())
+            }
+            _ => command.command_type.as_str().to_owned(),
+        })
+        .collect();
+    format!("{} command(s): {}", commands.len(), commands.join(", "))
+}
+
+fn format_reference_driver_axes(driver: &ReferenceDriver) -> String {
+    if driver.bound_axis_ids.is_empty() {
+        "-".to_owned()
+    } else {
+        driver.bound_axis_ids.join(", ")
     }
 }
 
@@ -2255,26 +2584,31 @@ fn holder_kind_label(kind: HolderKind) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::{
-        MainPanel, format_dimensions, format_model_location, format_nozzle_tip_calibration,
-        format_nozzle_tip_changer, format_nozzle_tip_part_detection, format_nozzle_tip_summary,
-        format_reference_actuator_axes, format_reference_actuator_coordination,
-        format_reference_actuator_interlock, format_reference_actuator_profiles,
-        format_reference_actuator_states, format_reference_actuator_summary,
-        format_reference_actuator_values, format_reference_camera_calibration,
-        format_reference_camera_capture, format_reference_camera_mounting,
-        format_reference_camera_optics, format_reference_camera_settling,
-        format_reference_camera_summary, format_reference_camera_transform,
-        format_reference_head_children, format_reference_head_fiducials,
-        format_reference_head_homing, format_reference_head_limits, format_reference_head_summary,
+        MainPanel, feeder_display_details, format_dimensions, format_model_location,
+        format_nozzle_tip_calibration, format_nozzle_tip_changer, format_nozzle_tip_part_detection,
+        format_nozzle_tip_summary, format_reference_actuator_axes,
+        format_reference_actuator_coordination, format_reference_actuator_interlock,
+        format_reference_actuator_profiles, format_reference_actuator_states,
+        format_reference_actuator_summary, format_reference_actuator_values,
+        format_reference_camera_calibration, format_reference_camera_capture,
+        format_reference_camera_mounting, format_reference_camera_optics,
+        format_reference_camera_settling, format_reference_camera_summary,
+        format_reference_camera_transform, format_reference_driver_async,
+        format_reference_driver_axes, format_reference_driver_commands,
+        format_reference_driver_communications, format_reference_driver_motion_rates,
+        format_reference_driver_summary, format_reference_head_children,
+        format_reference_head_fiducials, format_reference_head_homing,
+        format_reference_head_limits, format_reference_head_summary,
         format_reference_nozzle_actuators, format_reference_nozzle_axes,
         format_reference_nozzle_summary, format_vision_pipeline_summary, sorted_configured_feeders,
         sorted_feeders, sorted_nozzle_tips, sorted_reference_actuators, sorted_reference_cameras,
-        sorted_reference_heads, sorted_reference_nozzles, vision_stage_count,
+        sorted_reference_drivers, sorted_reference_heads, sorted_reference_nozzles,
+        vision_stage_count,
     };
     use openpnp::configuration::Configuration;
     use openpnp::model::{
-        LengthUnit, Location, NozzleTip, ReferenceActuator, ReferenceCamera, ReferenceHead,
-        ReferenceNozzle, VisionSettings,
+        LengthUnit, Location, NozzleTip, ReferenceActuator, ReferenceCamera, ReferenceDriver,
+        ReferenceHead, ReferenceNozzle, VisionSettings,
     };
     use openpnp::spi::concrete::ConfigMachine;
     use std::path::Path;
@@ -2598,6 +2932,91 @@ mod tests {
         let actuators = sorted_reference_actuators(&configuration);
         assert!(!actuators.is_empty());
         assert!(actuators.windows(2).all(|pair| pair[0].id <= pair[1].id));
+    }
+
+    #[test]
+    fn summarizes_reference_drivers_and_feeder_details_without_panicking() {
+        let driver = ReferenceDriver::from_xml(
+            r#"<driver class="org.openpnp.machine.reference.driver.GcodeAsyncDriver"
+                id="D1" name="Async" motion-control-type="Simulated3rdOrderControl"
+                communications="tcp" units="Inches" max-feed-rate="1200"
+                connecting-wait="false" supporting-pre-move="false"
+                writer-polling-interval="250" writer-queue-timeout="90000"
+                max-commands-queued="250" interpolation-max-steps="64"
+                interpolation-jerk-steps="8" interpolation-time-step="0.002"
+                interpolation-min-step="8">
+              <serial line-ending-type="CRLF" port-name="COM7" baud="57600"
+                  flow-control="RtsCts" data-bits="Seven" stop-bits="Two" parity="Even"/>
+              <tcp line-ending-type="CR" ip-address="192.168.1.20" port="2323"/>
+              <homing-fiducial-location units="Millimeters" x="1" y="2" z="3" rotation="4"/>
+              <detected-firmware>FIRMWARE_NAME:Test</detected-firmware>
+              <command type="MOVE_TO_COMMAND" head-mountable-id="N1"><text>G1</text></command>
+              <command type="COMMAND_CONFIRM_REGEX"><text>^ok</text></command>
+              <axes><axis id="AX1"/></axes>
+              <junction-deviation value="0.05" units="Millimeters"/>
+            </driver>"#,
+        )
+        .unwrap();
+        let summary = format_reference_driver_summary(&driver);
+        assert!(summary.contains("GcodeAsyncDriver"));
+        assert!(summary.contains("communications tcp"));
+        assert!(summary.contains("Simulated3rdOrderControl"));
+        assert!(summary.contains("2 command(s)"));
+        assert!(summary.contains("1 axis binding(s)"));
+        let communications = format_reference_driver_communications(&driver);
+        assert!(communications.contains("selected tcp"));
+        assert!(communications.contains("serial port COM7 baud 57600"));
+        assert!(communications.contains("data bits 7"));
+        assert!(communications.contains("parity Even"));
+        assert!(communications.contains("tcp 192.168.1.20:2323 line ending CR"));
+        let motion = format_reference_driver_motion_rates(&driver);
+        assert!(motion.contains("motion Simulated3rdOrderControl"));
+        assert!(motion.contains("units \""));
+        assert!(motion.contains("max feed 1200"));
+        assert!(motion.contains("pre-move no"));
+        assert!(motion.contains("firmware FIRMWARE_NAME:Test"));
+        let async_settings = format_reference_driver_async(&driver);
+        assert!(async_settings.contains("async yes"));
+        assert!(async_settings.contains("polling 250 ms"));
+        assert!(async_settings.contains("max queued 250"));
+        assert!(async_settings.contains("junction deviation 0.050mm"));
+        let commands = format_reference_driver_commands(&driver);
+        assert!(commands.contains("2 command(s): MOVE_TO_COMMAND [N1], COMMAND_CONFIRM_REGEX"));
+        assert_eq!(format_reference_driver_axes(&driver), "AX1");
+
+        let bare_driver = ReferenceDriver::from_xml(
+            r#"<driver class="org.openpnp.machine.reference.driver.NullDriver" id="Bare"/>"#,
+        )
+        .unwrap();
+        assert!(!format_reference_driver_summary(&bare_driver).is_empty());
+        assert!(!format_reference_driver_communications(&bare_driver).is_empty());
+        assert!(!format_reference_driver_motion_rates(&bare_driver).is_empty());
+        assert!(!format_reference_driver_async(&bare_driver).is_empty());
+        assert_eq!(format_reference_driver_commands(&bare_driver), "none");
+        assert_eq!(format_reference_driver_axes(&bare_driver), "-");
+
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("src/test/resources/config/JobProcessorTest");
+        let configuration = Configuration::load(fixtures).unwrap();
+        let drivers = sorted_reference_drivers(&configuration);
+        assert!(!drivers.is_empty());
+        assert!(drivers.windows(2).all(|pair| pair[0].id <= pair[1].id));
+        let details = feeder_display_details(&configuration);
+        let feeder = details.get("f0805-1k").unwrap();
+        assert_eq!(feeder.class_name.as_deref(), Some("ReferenceAutoFeeder"));
+        assert_eq!(feeder.feed_options.as_deref(), Some("Normal"));
+        assert!(
+            feeder
+                .location
+                .as_deref()
+                .is_some_and(|location| location.contains("x 145.0"))
+        );
+        assert!(
+            feeder
+                .saved_state
+                .iter()
+                .any(|state| state == "feed-retry-count 3")
+        );
     }
 
     #[test]
