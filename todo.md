@@ -34,10 +34,10 @@ Klassen. Die ältere Funktionsschätzung unten misst diesen Abbau nicht.
      alten Windows-Paket ist offen. Der Windows-PC (`windows-pc`) hat WiX 3 unter
      `%USERPROFILE%\wix`, ein GNU-Devkit und die Rust-1.85-MSVC-Toolchain in
      `%USERPROFILE%\.rustup`, aber keinen MSVC-Linker (keine VS-Build-Tools).
-2. **Produktiven Blade10-Bestückungsablauf in Rust abnehmen.** Den Vorabcheck
-   für U1 mit unveränderter Maschinenkonfiguration wiederholen. DirectShow
-   mit den gespeicherten Kamera-IDs und den Vision-Dienst mit produktiven
-   Modellen prüfen. Die Compact-Abfragen `M3427 T1` und `M3427 T2` am
+2. **Produktiven Blade10-Bestückungsablauf in Rust abnehmen.** Der Vorabcheck
+   für U1 mit unveränderter Maschinenkonfiguration besteht für `9c7bd63f`
+   mit synthetischen Modellen. DirectShow mit den gespeicherten Kamera-IDs und
+   den Vision-Dienst mit produktiven Modellen prüfen. Die Compact-Abfragen `M3427 T1` und `M3427 T2` am
    Controller bestätigen. Danach bei freigegebenem Testaufbau den Ablauf
    vom Homing bis zur bestätigten Ablage samt Fehlerabbruch prüfen.
    `ReferencePnpJobProcessor.java` und die verwendeten Java-Feeder dürfen
@@ -242,16 +242,22 @@ Fully-Qualified-Namen ebenfalls nach (`tests/live_job.rs:73,623,711,1334`,
   `src/desktop/camera*.rs`. Auf Windows: `616bbc318` prüfte FFmpeg-Pfad,
   simulierte Aufnahme und PNG; `7e74fe896` ordnete gespeicherte Profile
   DirectShow-Pfaden zu; die eingebettete Python-Laufzeit startete einen
-  JVM-freien Dienst mit synthetischen Modellen für beide Köpfe. Produktive
-  Vision-Modelle und reale Bottom-Vision-Abnahme stehen offen.
+  JVM-freien Dienst mit synthetischen Modellen für beide Köpfe. Für
+  `9c7bd63f` bestanden lokale Tests, Clippy und fmt sowie 167 Windows-Tests
+  unter x64 GNU; der Blade10-Preflight mit unveränderter Produktionskonfiguration
+  (2x `advanced-calibration enabled/overriding/valid="true"`, synthetische
+  Modelle) endete mit Exit 0, ohne Controller-Verbindung und ohne neue Job-,
+  Journal- oder Sperrdatei; Original- und Kopier-Hashes blieben unverändert.
+  Produktive Vision-Modelle und reale Bottom-Vision-Abnahme stehen offen.
 - **Blocker:** Java-Kamera- und Vision-Aufrufer sowie Wizards sind noch aktiv.
   Rust ersetzt die Kameraerfassung nur über FFmpeg und hat keinen Ersatz für
   Installation und Start des Python-Vision-Dienstes; `VisionServiceController`
   bleibt daher für den Dienstlebenszyklus nötig. OpenCV-Pipelines und
-  `OpenCvVisionProvider` sind nicht portiert. Erweiterte Kamerakalibrierung
-  (`advanced-calibration enabled="true"`) wird bei der Live-Aufnahme abgelehnt
-  und blockiert derzeit den Blade10-Preflight mit unveränderter Konfiguration.
-  Die reale DirectShow-, Licht- und Bottom-Vision-Abnahme an der Maschine steht aus.
+  `OpenCvVisionProvider` sind nicht portiert. Erweiterte Kamerakalibrierung wird
+  im Live-Pfad unterstützt (virtuelle Kameramatrix, Verzeichnungs- und
+  Rektifizierungs-Remap, Maßstab aus virtueller Brennweite und gespeicherte
+  Kalibrierversätze). Die reale DirectShow-, Licht- und Bottom-Vision-Abnahme
+  an der Maschine steht aus.
 
 #### Maschineneinrichtung
 
@@ -342,8 +348,22 @@ Java-Abbau.
 Düsenwechsel im Live-Job), 164 Windows-Tests unter x64 GNU und Clippy bestanden;
 inventar siehe oben. Kein Java-Abbau, nur Portierung und Vorbereitung.
 Nächster offener Schritt: MSVC-Linker auf dem Windows-PC bereitstellen oder
-MSVC-MSI im Workflow abnehmen; danach Blade10-Preflight-Blocker
-`advanced-calibration` lösen.
+MSVC-MSI im Workflow abnehmen.
+
+**Arbeitspaket 20. Dezember 2026 (erweiterte Kamerakalibrierung):** Java-Dateien
+entfernt: 0; verbleibend: **791** (`git ls-files '*.java'`). Rust-Commit:
+`9c7bd63f` (erweiterte Linskalibrierung im Live-Kamerapfad mit virtueller
+Kameramatrix, Remap, Maßstab und Kalibrierversatz). Lokal alle Tests, Clippy
+und fmt bestanden; 167 Windows-Tests unter x64 GNU bestanden; Blade10-Preflight
+mit unveränderter Produktionskonfiguration (2x
+`advanced-calibration enabled/overriding/valid="true"`) und synthetischen
+Modellen bestand mit Exit 0 (`Live preflight passed for 1 pending placements.
+Controller was not opened.`), ohne neue Job-, Journal- oder Sperrdatei und mit
+unveränderten Original- und Kopier-Hashes. Kein Java-Abbau, nur Portierung und
+Vorbereitung. Nächster offener Schritt: Desktop-Prüfung „Check job before
+connecting“ mit unveränderter Konfiguration, reale DirectShow-, Licht- und
+Bottom-Vision-Abnahme sowie Compact-Vakuumabfrage am Controller; parallel
+MSVC-Linker bereitstellen oder MSVC-MSI im Workflow abnehmen.
 
 ### Bisheriger Funktionsstand
 
@@ -353,10 +373,10 @@ MSVC-MSI im Workflow abnehmen; danach Blade10-Preflight-Blocker
 | CLI und Dateikompatibilität | 10 | 5 | 8 | Lesen, Import und Simulation waren vorhanden. Rust nutzt bestehende Konfigurationsordner, bearbeitet Jobs und führt sie aus. Weitere reale Maschinenkonfigurationen und gespeicherte Jobvarianten prüfen. |
 | Maschinensteuerung | 15 | 3 | 8 | Aus einer Positionsabfrage wurde eine persistente Steuerung mit Bewegungsbestätigung, Sensoren und Safe-Z-XY-Jog. Früherer Controller-Test bestätigte Homing und XY. Erweiterte Fehlerfälle, Rückmeldungen und weitere Treiberkonfigurationen prüfen. |
 | Jobausführung | 20 | 3 | 10 | Aus Vorschau und Simulation wurde ein Live-Pick-and-Place-Ablauf mit Vakuumprüfungen, Feedern, Rotationsmodi und Wiederherstellung bestätigter Platzierungen. Passive Düsenwechsel sind im Live-Lauf angebunden und mit Windows-Loopback-Tests geprüft. Hardwareabnahme, weitere Feeder und ein produktiver Maschinenlauf fehlen. |
-| Kamera und Vision | 15 | 4 | 6 | Auf die Einzelbildaufnahme, Kalibrierungsdaten und Inferenz folgten Live-Korrekturen für Sprossenlöcher und Bottom-Vision. Reale Abnahme, Beleuchtungssteuerung, Kalibrierabläufe und lose Teile bleiben offen. |
+| Kamera und Vision | 15 | 4 | 7 | Auf die Einzelbildaufnahme, Kalibrierungsdaten und Inferenz folgten Live-Korrekturen für Sprossenlöcher und Bottom-Vision sowie erweiterte Kamerakalibrierung im Live-Pfad. Reale Abnahme, Beleuchtungssteuerung, Kalibrierabläufe und lose Teile bleiben offen. |
 | Maschineneinrichtung | 10 | 1 | 5 | Rust kann roh homen, die Referenzmarke auf Safe Z anfahren, optisch messen und das XY-System korrigieren. Die kombinierte Sequenz ist mit Testdoppeln geprüft. Abnahme an der Maschine und die vollständige Einrichtung fehlen. |
 | Installer, CI und Release | 15 | 0 | 9 | Windows x64 GNU wurde installiert, gestartet, aktualisiert und deinstalliert. Die reguläre MSVC-Auslieferung und ein signierter Release stehen aus. |
-| **Gesamt** | **100** | **20** | **53** | **+33 Prozentpunkte seit dem Ausgangsstand** |
+| **Gesamt** | **100** | **20** | **54** | **+34 Prozentpunkte seit dem Ausgangsstand** |
 
 - [x] **Einmalig vorgeladenes Teil in Rust aufnehmen.** Der simulierte Live-Job bestätigt `SkipNext`, speichert danach `Normal` und nutzt beim nächsten Pick den Vorschub. Bei einem fehlgeschlagenen Pick bleibt die Konfiguration bytegenau erhalten.
 - [x] **Auto-Feeder mit gespeicherten numerischen Aktorwerten ansteuern.** Die Steuerungstests prüfen die gerenderten Befehle und lehnen Fahrbefehle, ungültige Werte und Überschneidungen mit Boolean-Ausgängen ab.
@@ -378,13 +398,13 @@ MSVC-MSI im Workflow abnehmen; danach Blade10-Preflight-Blocker
 - [ ] Im Windows-Desktop prüfen, dass der Jobfortschritt erst nach bestätigten und protokollierten Platzierungen steigt und bei einem Abbruch sichtbar bleibt. Die Desktop-Prüfung per GUI steht aus.
 - [ ] Unter Windows prüfen, dass der Live-Lauf fehlende oder mehrdeutige DirectShow-Kameras vor dem Öffnen des Controllers meldet. Fehlende Geräte sind auf dem Windows-PC bestätigt (`was not found in DirectShow` für Bottom-Vision und Streifenkamera). Mehrdeutige Anzeigenamen waren mit den zwei real angeschlossenen Kameras nicht auslösbar; nur der Mock-Test `capture_windows` deckt doppelte Namen ab.
 - [ ] Unter Windows prüfen, dass ein über das Machine-Menü gewählter COM-Port für Einrichtung und Live-Job gilt und beim Wechsel der Maschinenkonfiguration zurückgesetzt wird. Die Quellcodeprüfung bestätigt die Weitergabe und das Zurücksetzen bei Verzeichniswechsel; eine Windows-GUI-Prüfung steht aus.
-- [ ] `run --preflight-only` und „Check job before connecting“ im Desktop unter Windows mit der produktiven Konfiguration prüfen. Die Vorprüfung umfasst auch den Controller-Verbindungstyp und die gespeicherte Fiducial-Kamerakalibrierung ohne Controller-Verbindung und ohne Job- oder Journaldateien zu schreiben. CLI mit einer Testkopie (synthetische Modelle, `advanced-calibration` testweise aus) bestätigt: Exit 0, keine Job-, Journal- oder Sperrdatei, Hashes unverändert; ungültiger Verbindungstyp endet mit `missing configured controller connection`. **Blocker mit unveränderter Blade10-Konfiguration:** Beide Kameras haben `advanced-calibration enabled="true"`, daher endet der Preflight mit `this camera uses an advanced lens calibration; use an already transformed frame`. Die Desktop-Prüfung steht aus.
+- [ ] `run --preflight-only` und „Check job before connecting“ im Desktop unter Windows mit der produktiven Konfiguration prüfen. Die Vorprüfung umfasst auch den Controller-Verbindungstyp und die gespeicherte Fiducial-Kamerakalibrierung ohne Controller-Verbindung und ohne Job- oder Journaldateien zu schreiben. CLI mit unveränderter Blade10-Produktionskonfiguration (2x `advanced-calibration enabled="true" overriding-old-transforms-and-distortion-correction-settings="true" valid="true"`, synthetische Modelle) bestätigt für `9c7bd63f`: Exit 0 (`Live preflight passed for 1 pending placements. Controller was not opened.`), keine Job-, Journal- oder Sperrdatei, Hashes von Original und Kopie unverändert; ungültiger Verbindungstyp endet weiterhin mit `missing configured controller connection`. Die Desktop-Prüfung steht aus.
 - [x] **Realen Blade10-Job mit der vorhandenen Windows-Maschinenkonfiguration laden und simulieren.** Für `04bbf2a48` las Rust die Konfiguration und plante auf einer isolierten Kopie für U1 drei Operationen ohne Düsenwechsel. Originaldaten blieben unangetastet und der Controller wurde nicht geöffnet.
 - [x] **Explizites `PartOff=None` unter Windows prüfen.** Für `627b38e9b` bestanden 45 Bibliothekstests und 13 Live-Job-Tests auf Windows x64 GNU. Das Controller-Testdoppel bestätigte bei zwei Platzierungen genau zwei Ventilöffnungen und zwei Abschaltungen sowie vier PartOn-Abfragen.
 - [x] **Vakuumeinstellungen des produktiven Blade10-Profils portieren.** Für `25abacde9` bestanden 45 Bibliothekstests und 14 Live-Job-Tests unter Windows x64 GNU. Das Testdoppel bestätigte die Messung vor dem Rückzug von der Pickhöhe sowie die konfigurierbare PartOn-Messung vor der Ablage. Der reale Blade10-Vorabcheck passiert die Vakuumprüfung.
 - [x] **DirectShow-Geräte auf dem Windows-PC mit portablem FFmpeg erkennen.** Der Windows-Test für `616bbc318` bestätigte die explizite Wahl des FFmpeg-Pfads, die simulierte Aufnahme und PNG-Ausgabe. Mit einer portablen, von WinGet hashgeprüften FFmpeg-Kopie erkannte Rust zwei reale DirectShow-Kameras.
 - [x] **Kamerarollen und vorhandene Windows-Laufzeit ermitteln.** Die registrierten Kamera-IDs ordnen XC-CAMERA der Top-Kamera und Innomaker-U20CAM-1080p-WDR der Bottom-Kamera zu. Die vorhandene eingebettete Python-Laufzeit startete einen JVM-freien Dienst auf einem lokalen Testport. Die mitgelieferten synthetischen Testmodelle meldeten beide Köpfe als bereit. Der Prozess wurde nach dem Vorabcheck beendet.
-- [ ] **Blade10-Vorabcheck und physische Prüfung mit produktiven Modellen fortsetzen.** Der Vorabcheck mit realer Konfiguration und den zugeordneten Kameras erreichte die Compact-Vakuumabfrage `M3427 T1`. Rust erkennt die in der Konfiguration als VAC1/VAC2-Lesebefehle hinterlegten Selektoren `T1` und `T2` jetzt separat. Native Windows- und Controller-Prüfung stehen aus. `camera-devices --machine machine.xml` ordnet auf dem Windows-PC `CAM1607555396816` → `XC-CAMERA` (Top) und `CAM1614803235898` → `Innomaker-U20CAM-1080p-WDR` (Bottom) zu. **Blocker (20. Dezember 2026):** Mit unveränderter Konfiguration scheitert `run --preflight-only` bereits an `advanced-calibration enabled="true"` beider Kameras (`this camera uses an advanced lens calibration; use an already transformed frame`). Erst eine Testkopie ohne diese beiden Flags erreicht mit synthetischen Modellen Exit 0; die Compact-Vakuumabfrage ist mit diesem Stand nicht reproduzierbar.
+- [ ] **Blade10-Vorabcheck und physische Prüfung mit produktiven Modellen fortsetzen.** Der Vorabcheck mit realer Konfiguration und den zugeordneten Kameras erreichte die Compact-Vakuumabfrage `M3427 T1`. Rust erkennt die in der Konfiguration als VAC1/VAC2-Lesebefehle hinterlegten Selektoren `T1` und `T2` jetzt separat. Native Windows- und Controller-Prüfung stehen aus. `camera-devices --machine machine.xml` ordnet auf dem Windows-PC `CAM1607555396816` → `XC-CAMERA` (Top) und `CAM1614803235898` → `Innomaker-U20CAM-1080p-WDR` (Bottom) zu. **Stand 20. Dezember 2026:** Mit unveränderter Produktionskonfiguration (2x `advanced-calibration enabled="true" overriding-old-transforms-and-distortion-correction-settings="true" valid="true"`) und synthetischen Modellen besteht `run --preflight-only` für `9c7bd63f` mit Exit 0 (`Live preflight passed for 1 pending placements. Controller was not opened.`). Der frühere Blocker `advanced-calibration` ist gelöst; die Compact-Vakuumabfrage am Controller und die Abnahme mit produktiven Vision-Modellen stehen aus.
 - [ ] Einen Bestückungsjob an einer autorisierten Maschine vollständig in Rust abnehmen. Referenzfahrt, Einrichtung, Feeder, Kamera, Aufnahme, Korrektur, Ablage und sichere Fehlerbehandlung prüfen.
 - [ ] Unter Windows die neuen Live-Pfade für `ReferenceSlotAutoFeeder` und `SlotSchultzFeeder` mit gespeicherten Bankzuweisungen im Modus `Normal` prüfen. Teilezuordnung, rotierte Pick-Offsets, Anfahrt und Aktorfolge prüfen. Für `ReferenceSlotAutoFeeder` zusätzlich `Disable` und einmaliges `SkipNext` einschließlich Abbruch vor bestätigtem Pick prüfen. Stand 20. Dezember 2026: Die 164 Windows-Tests enthalten Slot-Auto-`SkipNext` samt Fehlpick; für `SlotSchultzFeeder` gibt es noch keinen eigenen Live-Test und keine Bankprüfung.
 - [x] **Passiven Düsenwechsel in den Live-Job integrieren.** Für `920500200` bestanden 164 Rust-Tests unter Windows x64 GNU, darunter 17 Live-Job-Tests und die drei neuen Düsenwechsel-Tests (`live_tip_change_unloads_then_loads_tip_and_persists_confirmed_state`, `live_tip_change_stops_on_mismatched_position_and_keeps_reservation_and_journal`, `live_tip_change_rejects_unsupported_changer_configuration_before_connecting`); Clippy mit `-D warnings` bestand. Der Live-Lauf nutzt dieselbe passive Vorschau wie `tip-change-preview`, prüft jeden gemeldeten Wegpunkt, entlädt vor dem Laden, speichert die Düse erst nach Bestätigung in `machine.xml` und nutzt Vakuumwerte sowie Pick-Toleranzen je Düse. Ein Fehler behält Reservierung und Journal. Aktoren, automatische Kalibrierung und gespeicherte Vision-Versätze stoppen die Vorprüfung; mehrere Düsen sind im Live-Pfad nicht unterstützt.
