@@ -7,7 +7,7 @@ pub mod capture;
 pub mod configuration;
 #[cfg(feature = "controller")]
 pub mod controller;
-mod feeder;
+pub mod feeder;
 pub mod gcode;
 pub mod geometry;
 mod image_tools;

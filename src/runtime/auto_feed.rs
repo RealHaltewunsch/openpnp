@@ -4,8 +4,8 @@ use std::{collections::HashMap, path::Path};
 use super::actuator::{boolean_actuator_node, numeric_actuator_node, unique};
 use crate::{
     feeder::{
-        AUTO_FEEDER, DRAG_FEEDER, SLOT_AUTO_FEEDER, SLOT_SCHULTZ_FEEDER,
-        preview_drag_feed_for_node, slot_assignment, slot_pick_pose,
+        AUTO_FEEDER, DRAG_FEEDER, LEVER_FEEDER, SLOT_AUTO_FEEDER, SLOT_SCHULTZ_FEEDER,
+        preview_drag_feed_for_node, preview_lever_feed_for_node, slot_assignment, slot_pick_pose,
     },
     gcode::GcodeConfiguration,
     geometry::Pose,
@@ -235,31 +235,51 @@ pub(super) fn plan(
             .context("missing head")?;
         let mut actions = HashMap::new();
         let mut feeders = HashMap::new();
-        let mut drag_counts: HashMap<&str, u64> = HashMap::new();
+        let mut actuator_counts: HashMap<&str, u64> = HashMap::new();
         for (index, operation) in simulation.operations.iter().enumerate() {
             let Operation::Feed { feeder_id, .. } = operation else {
                 continue;
             };
             let node = unique(machine, "feeders", "id", feeder_id)?;
-            if node.attribute("class") == Some(DRAG_FEEDER) {
+            let feeder_class = node.attribute("class");
+            if matches!(feeder_class, Some(DRAG_FEEDER | LEVER_FEEDER)) {
+                let lever = feeder_class == Some(LEVER_FEEDER);
+                let kind = if lever { "lever" } else { "drag" };
+                let class_name = if lever {
+                    "ReferenceLeverFeeder"
+                } else {
+                    "ReferenceDragFeeder"
+                };
                 if allow_no_auto_feeders {
                     anyhow::bail!(
-                        "live ReferenceDragFeeder {feeder_id} feed is unsupported; use the offline preview"
+                        "live {class_name} {feeder_id} feed is unsupported; use the offline preview"
                     );
                 }
                 ensure_matching_pick(simulation, index, feeder_id)?;
-                let feed_number = drag_counts.entry(feeder_id).or_insert(0);
+                let feed_number = actuator_counts.entry(feeder_id).or_insert(0);
                 *feed_number += 1;
-                let preview = preview_drag_feed_for_node(
-                    feeder_id,
-                    node,
-                    machine,
-                    head,
-                    gcode,
-                    feed_mm_per_min,
-                    *feed_number,
-                )
-                .with_context(|| format!("drag feeder {feeder_id}"))?;
+                let preview = if lever {
+                    preview_lever_feed_for_node(
+                        feeder_id,
+                        node,
+                        machine,
+                        head,
+                        gcode,
+                        feed_mm_per_min,
+                        *feed_number,
+                    )
+                } else {
+                    preview_drag_feed_for_node(
+                        feeder_id,
+                        node,
+                        machine,
+                        head,
+                        gcode,
+                        feed_mm_per_min,
+                        *feed_number,
+                    )
+                }
+                .with_context(|| format!("{kind} feeder {feeder_id}"))?;
                 let action = if preview.skipped {
                     Action::Skip
                 } else {
@@ -281,16 +301,17 @@ pub(super) fn plan(
                         match &driver_id {
                             Some(existing) => ensure!(
                                 existing == step_driver,
-                                "drag feeder {feeder_id} actuators must share one driver for offline preview"
+                                "{kind} feeder {feeder_id} actuators must share one driver for offline preview"
                             ),
                             None => driver_id = Some(step_driver.clone()),
                         }
                         commands.extend(step_commands.iter().cloned());
                     }
-                    let driver_id = driver_id.context("drag feeder preview has no commands")?;
+                    let driver_id = driver_id
+                        .with_context(|| format!("{kind} feeder preview has no commands"))?;
                     ensure!(
                         !commands.is_empty(),
-                        "drag feeder {feeder_id} preview has no commands"
+                        "{kind} feeder {feeder_id} preview has no commands"
                     );
                     Action::Feed {
                         command: FeederActuation::Numeric(NumericActuation {
@@ -358,7 +379,7 @@ pub(super) fn plan(
             }
         }
         ensure!(
-            allow_no_auto_feeders || !feeders.is_empty() || !drag_counts.is_empty(),
+            allow_no_auto_feeders || !feeders.is_empty() || !actuator_counts.is_empty(),
             "no active ReferenceAutoFeeder in this plan"
         );
         Ok(actions)

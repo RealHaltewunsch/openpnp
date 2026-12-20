@@ -19,6 +19,7 @@ pub(crate) const SLOT_AUTO_FEEDER: &str =
 pub(crate) const SLOT_SCHULTZ_FEEDER: &str =
     "org.openpnp.machine.reference.feeder.SlotSchultzFeeder";
 pub(crate) const DRAG_FEEDER: &str = "org.openpnp.machine.reference.feeder.ReferenceDragFeeder";
+pub(crate) const LEVER_FEEDER: &str = "org.openpnp.machine.reference.feeder.ReferenceLeverFeeder";
 
 pub(crate) fn slot_assignment<'a, 'input>(
     machine: Element<'a, 'input>,
@@ -107,7 +108,7 @@ pub(crate) struct Feeder {
 pub(crate) struct Cursor {
     count: u64,
     mode: FeedMode,
-    drag_feeded_count: u64,
+    feeded_count: u64,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -121,6 +122,7 @@ enum FeedMode {
 enum Geometry {
     Fixed(Option<Pose>),
     Drag(Drag),
+    Lever(Lever),
     Tray(Tray),
     Strip(Strip),
     Unmodeled,
@@ -136,6 +138,19 @@ struct Drag {
     actuator_name: String,
     peel_off_actuator_name: Option<String>,
     backoff_distance_mm: f64,
+    vision_enabled: bool,
+    vision_template_image_name: Option<String>,
+}
+
+#[derive(Debug)]
+struct Lever {
+    location: Pose,
+    feed_start: Pose,
+    feed_end: Pose,
+    part_pitch_mm: f64,
+    feed_speed: f64,
+    actuator_name: String,
+    peel_off_actuator_name: Option<String>,
     vision_enabled: bool,
     vision_template_image_name: Option<String>,
 }
@@ -180,7 +195,7 @@ impl Feeder {
             .and_then(|name| name.rsplit('.').next());
         let mut initial = Cursor {
             count: 0,
-            drag_feeded_count: 0,
+            feeded_count: 0,
             mode: match node.attribute("feed-options").unwrap_or("Normal") {
                 "Normal" => FeedMode::Normal,
                 "SkipNext" => FeedMode::SkipNext,
@@ -209,6 +224,7 @@ impl Feeder {
                 Geometry::Strip(Strip::parse(node)?)
             }
             Some("ReferenceDragFeeder") => Geometry::Drag(Drag::parse(node, id)?),
+            Some("ReferenceLeverFeeder") => Geometry::Lever(Lever::parse(node, id)?),
             _ => Geometry::Unmodeled,
         };
         Ok(Self {
@@ -280,22 +296,28 @@ impl Feeder {
                 }));
             }
             Geometry::Drag(drag) => {
-                let mut pick_pose = drag.location;
-                if cursor.drag_feeded_count == 0 && drag.part_pitch_mm == 2.0 {
-                    cursor.drag_feeded_count = 2;
-                }
-                if cursor.drag_feeded_count > 0 {
-                    cursor.drag_feeded_count -= 1;
-                    if cursor.drag_feeded_count > 0 {
-                        // ReferenceDragFeeder offsets the first 2 mm-pitch part
-                        // by one 2 mm pitch and then picks the next part at the
-                        // saved location.
-                        pick_pose.x_mm -= 2.0 * cursor.drag_feeded_count as f64;
-                    }
-                }
                 return Ok(Some(FeedSlot {
                     pocket: None,
-                    pick_pose: Some(pick_pose),
+                    pick_pose: Some(apply_part_pitch(
+                        cursor,
+                        drag.location,
+                        drag.part_pitch_mm,
+                        true,
+                    )),
+                }));
+            }
+            Geometry::Lever(lever) => {
+                // Java applies the two-part offset only when vision is enabled
+                // and returns the saved pick location otherwise. The two-part
+                // cycle still advances so every second feed is skipped.
+                return Ok(Some(FeedSlot {
+                    pocket: None,
+                    pick_pose: Some(apply_part_pitch(
+                        cursor,
+                        lever.location,
+                        lever.part_pitch_mm,
+                        lever.vision_enabled,
+                    )),
                 }));
             }
             Geometry::Tray(tray) => {
@@ -346,11 +368,45 @@ impl Cursor {
     }
 }
 
-impl Drag {
-    fn parse(node: Element<'_, '_>, id: &str) -> Result<Self> {
+fn apply_part_pitch(
+    cursor: &mut Cursor,
+    location: Pose,
+    part_pitch_mm: f64,
+    apply_offset: bool,
+) -> Pose {
+    let mut pick_pose = location;
+    if cursor.feeded_count == 0 && part_pitch_mm == 2.0 {
+        cursor.feeded_count = 2;
+    }
+    if cursor.feeded_count > 0 {
+        cursor.feeded_count -= 1;
+        if apply_offset && cursor.feeded_count > 0 {
+            // Java's 2 mm pitch feeds two parts at once. Offset the first pick by
+            // one 2 mm pitch, then pick the next part at the saved location.
+            pick_pose.x_mm -= 2.0 * cursor.feeded_count as f64;
+        }
+    }
+    pick_pose
+}
+
+struct ActuatorBasics {
+    location: Pose,
+    feed_start: Pose,
+    feed_end: Pose,
+    part_pitch_mm: f64,
+    feed_speed: f64,
+    actuator_name: String,
+    peel_off_actuator_name: Option<String>,
+    vision_enabled: bool,
+    vision_template_image_name: Option<String>,
+}
+
+impl ActuatorBasics {
+    fn parse(node: Element<'_, '_>, id: &str, kind: &str) -> Result<Self> {
         let required_location = |name: &str| -> Result<Pose> {
-            xml::child(node, name).with_context(|| format!("drag feeder {id} requires {name}"))?;
-            xml::location(node, name).with_context(|| format!("drag feeder {id} {name}"))
+            xml::child(node, name)
+                .with_context(|| format!("{kind} feeder {id} requires {name}"))?;
+            xml::location(node, name).with_context(|| format!("{kind} feeder {id} {name}"))
         };
         let location = required_location("location")?;
         let feed_start = required_location("feed-start-location")?;
@@ -364,39 +420,33 @@ impl Drag {
                 [pose.x_mm, pose.y_mm, pose.z_mm, pose.rotation_deg]
                     .into_iter()
                     .all(f64::is_finite),
-                "drag feeder {id} has non-finite {name} coordinates"
+                "{kind} feeder {id} has non-finite {name} coordinates"
             );
         }
         let part_pitch_mm = xml::length_mm_or(node, "part-pitch", 4.0)
-            .with_context(|| format!("drag feeder {id} part-pitch"))?;
+            .with_context(|| format!("{kind} feeder {id} part-pitch"))?;
         ensure!(
             part_pitch_mm.is_finite() && part_pitch_mm > 0.0,
-            "drag feeder {id} part-pitch must be finite and positive"
+            "{kind} feeder {id} part-pitch must be finite and positive"
         );
         let feed_speed = if let Some(element) = xml::child(node, "feed-speed") {
             let text = element
                 .text()
-                .with_context(|| format!("empty drag feeder {id} feed-speed"))?
+                .with_context(|| format!("empty {kind} feeder {id} feed-speed"))?
                 .trim();
             text.parse::<f64>()
-                .with_context(|| format!("invalid drag feeder {id} feed-speed {text:?}"))?
+                .with_context(|| format!("invalid {kind} feeder {id} feed-speed {text:?}"))?
         } else {
             xml::number_attr(node, "feed-speed", 1.0)?
         };
         ensure!(
             feed_speed.is_finite() && feed_speed > 0.0,
-            "drag feeder {id} feed-speed must be finite and positive"
-        );
-        let backoff_distance_mm = xml::length_mm_or(node, "backoff-distance", 0.0)
-            .with_context(|| format!("drag feeder {id} backoff-distance"))?;
-        ensure!(
-            backoff_distance_mm.is_finite() && backoff_distance_mm >= 0.0,
-            "drag feeder {id} backoff-distance must be finite and not negative"
+            "{kind} feeder {id} feed-speed must be finite and positive"
         );
         let actuator_name = node
             .attribute("actuator-name")
             .filter(|name| !name.trim().is_empty())
-            .with_context(|| format!("drag feeder {id} requires actuator-name"))?
+            .with_context(|| format!("{kind} feeder {id} requires actuator-name"))?
             .trim()
             .to_owned();
         let peel_off_actuator_name = node
@@ -424,7 +474,67 @@ impl Drag {
             feed_speed,
             actuator_name,
             peel_off_actuator_name,
+            vision_enabled,
+            vision_template_image_name,
+        })
+    }
+}
+
+impl Drag {
+    fn parse(node: Element<'_, '_>, id: &str) -> Result<Self> {
+        let ActuatorBasics {
+            location,
+            feed_start,
+            feed_end,
+            part_pitch_mm,
+            feed_speed,
+            actuator_name,
+            peel_off_actuator_name,
+            vision_enabled,
+            vision_template_image_name,
+        } = ActuatorBasics::parse(node, id, "drag")?;
+        let backoff_distance_mm = xml::length_mm_or(node, "backoff-distance", 0.0)
+            .with_context(|| format!("drag feeder {id} backoff-distance"))?;
+        ensure!(
+            backoff_distance_mm.is_finite() && backoff_distance_mm >= 0.0,
+            "drag feeder {id} backoff-distance must be finite and not negative"
+        );
+        Ok(Self {
+            location,
+            feed_start,
+            feed_end,
+            part_pitch_mm,
+            feed_speed,
+            actuator_name,
+            peel_off_actuator_name,
             backoff_distance_mm,
+            vision_enabled,
+            vision_template_image_name,
+        })
+    }
+}
+
+impl Lever {
+    fn parse(node: Element<'_, '_>, id: &str) -> Result<Self> {
+        let ActuatorBasics {
+            location,
+            feed_start,
+            feed_end,
+            part_pitch_mm,
+            feed_speed,
+            actuator_name,
+            peel_off_actuator_name,
+            vision_enabled,
+            vision_template_image_name,
+        } = ActuatorBasics::parse(node, id, "lever")?;
+        Ok(Self {
+            location,
+            feed_start,
+            feed_end,
+            part_pitch_mm,
+            feed_speed,
+            actuator_name,
+            peel_off_actuator_name,
             vision_enabled,
             vision_template_image_name,
         })
@@ -641,6 +751,10 @@ pub struct DragAxis {
     pub unit: String,
 }
 
+pub type LeverFeedPreview = DragFeedPreview;
+pub type LeverFeedStep = DragFeedStep;
+pub type LeverFeedAxis = DragAxis;
+
 #[derive(Clone, Debug)]
 struct ActuatorAxis {
     id: String,
@@ -737,27 +851,27 @@ pub(crate) fn preview_drag_feed_for_node(
         "drag feeder {feeder_id} vision is unsupported in offline feed preview (template {:?})",
         drag.vision_template_image_name
     );
-    let actuator = resolve_drag_actuator(
+    let actuator = resolve_actuator(
+        "drag",
         feeder_id,
         machine,
         head,
         gcode,
         &drag.actuator_name,
         "actuator",
-        true,
     )?;
     let peel_off = drag
         .peel_off_actuator_name
         .as_deref()
         .map(|name| {
-            resolve_drag_actuator(
+            resolve_actuator(
+                "drag",
                 feeder_id,
                 machine,
                 head,
                 gcode,
                 name,
                 "peel-off actuator",
-                false,
             )
         })
         .transpose()?;
@@ -775,7 +889,7 @@ pub(crate) fn preview_drag_feed_for_node(
     let drag_rate = normal_rate * drag.feed_speed;
     let template = load_move_template(machine, &actuator.id, &actuator.driver_id)?;
     let mut steps = vec![
-        render_drag_move(
+        render_actuator_move(
             &template,
             &actuator,
             "feed-start-xy",
@@ -790,7 +904,7 @@ pub(crate) fn preview_drag_feed_for_node(
             actuator.on_commands.clone(),
             actuator.on_value,
         ),
-        render_drag_move(
+        render_actuator_move(
             &template,
             &actuator,
             "feed-start",
@@ -798,7 +912,7 @@ pub(crate) fn preview_drag_feed_for_node(
             &[0, 1, 2, 3],
             normal_rate,
         )?,
-        render_drag_move(
+        render_actuator_move(
             &template,
             &actuator,
             "feed-end",
@@ -837,7 +951,7 @@ pub(crate) fn preview_drag_feed_for_node(
             y_mm: drag.feed_end.y_mm + dy * factor,
             ..drag.feed_end
         };
-        steps.push(render_drag_move(
+        steps.push(render_actuator_move(
             &template,
             &actuator,
             "backoff",
@@ -861,6 +975,180 @@ pub(crate) fn preview_drag_feed_for_node(
     })
 }
 
+/// Preview one saved `ReferenceLeverFeeder` feed without opening a controller.
+/// `feed_number` is one-based and drives the legacy 2 mm two-part pitch cycle.
+pub fn preview_lever_feeder(
+    machine_xml: impl AsRef<Path>,
+    feeder_id: &str,
+    feed_mm_per_min: f64,
+    feed_number: u64,
+) -> Result<LeverFeedPreview> {
+    let path = machine_xml.as_ref();
+    ensure!(feed_number >= 1, "feed number must be one-based");
+    let gcode = GcodeConfiguration::load(path)?;
+    xml::read(path, "openpnp-machine", |root| {
+        let machine = xml::child(root, "machine").context("missing <machine> element")?;
+        let mut feeders = xml::elements(machine, "feeders")
+            .filter(|node| node.attribute("id") == Some(feeder_id));
+        let node = feeders
+            .next()
+            .with_context(|| format!("missing feeder entry with id {feeder_id:?}"))?;
+        ensure!(
+            feeders.next().is_none(),
+            "duplicate feeder ID {feeder_id:?}"
+        );
+        ensure!(
+            node.attribute("class") == Some(LEVER_FEEDER),
+            "feeder {feeder_id:?} is not a ReferenceLeverFeeder"
+        );
+        let head = xml::elements(machine, "heads")
+            .next()
+            .context("missing default head")?;
+        preview_lever_feed_for_node(
+            feeder_id,
+            node,
+            machine,
+            head,
+            &gcode,
+            feed_mm_per_min,
+            feed_number,
+        )
+    })
+}
+
+pub(crate) fn preview_lever_feed_for_node(
+    feeder_id: &str,
+    node: Element<'_, '_>,
+    machine: Element<'_, '_>,
+    head: Element<'_, '_>,
+    gcode: &GcodeConfiguration,
+    feed_mm_per_min: f64,
+    feed_number: u64,
+) -> Result<LeverFeedPreview> {
+    ensure!(
+        feed_mm_per_min.is_finite() && feed_mm_per_min > 0.0,
+        "feed rate must be finite and positive"
+    );
+    ensure!(feed_number >= 1, "feed number must be one-based");
+    let lever = Lever::parse(node, feeder_id)?;
+    ensure!(
+        !lever.vision_enabled,
+        "lever feeder {feeder_id} vision is unsupported in offline feed preview (template {:?})",
+        lever.vision_template_image_name
+    );
+    let actuator = resolve_actuator(
+        "lever",
+        feeder_id,
+        machine,
+        head,
+        gcode,
+        &lever.actuator_name,
+        "actuator",
+    )?;
+    let peel_off = lever
+        .peel_off_actuator_name
+        .as_deref()
+        .map(|name| {
+            resolve_actuator(
+                "lever",
+                feeder_id,
+                machine,
+                head,
+                gcode,
+                name,
+                "peel-off actuator",
+            )
+        })
+        .transpose()?;
+    let skipped = lever.part_pitch_mm == 2.0 && feed_number % 2 == 0;
+    if skipped {
+        return Ok(DragFeedPreview {
+            feeder_id: feeder_id.to_owned(),
+            actuator_id: actuator.id.clone(),
+            skipped: true,
+            steps: Vec::new(),
+        });
+    }
+    let machine_speed = machine_speed(machine)?;
+    let normal_rate = feed_mm_per_min * machine_speed;
+    let lever_rate = normal_rate * lever.feed_speed;
+    let template = load_move_template(machine, &actuator.id, &actuator.driver_id)?;
+    let mut steps = Vec::new();
+    // Java repeats one push/return cycle for every started 4 mm of part pitch.
+    let mut remaining = lever.part_pitch_mm;
+    let mut cycles = 0u32;
+    while remaining > 0.0 {
+        cycles += 1;
+        ensure!(
+            cycles <= 10_000,
+            "lever feeder {feeder_id} part-pitch requires too many feed cycles"
+        );
+        steps.push(render_actuator_move(
+            &template,
+            &actuator,
+            "feed-start-xy",
+            lever.feed_start,
+            &[0, 1],
+            normal_rate,
+        )?);
+        steps.push(actuate_step(
+            &actuator,
+            "actuator",
+            true,
+            actuator.on_commands.clone(),
+            actuator.on_value,
+        ));
+        steps.push(render_actuator_move(
+            &template,
+            &actuator,
+            "feed-end",
+            lever.feed_end,
+            &[0, 1, 2, 3],
+            lever_rate,
+        )?);
+        if let Some(peel_off) = &peel_off {
+            steps.push(actuate_step(
+                peel_off,
+                "peel-off",
+                true,
+                peel_off.on_commands.clone(),
+                peel_off.on_value,
+            ));
+        }
+        steps.push(render_actuator_move(
+            &template,
+            &actuator,
+            "feed-start-return",
+            lever.feed_start,
+            &[0, 1],
+            normal_rate,
+        )?);
+        if let Some(peel_off) = &peel_off {
+            steps.push(actuate_step(
+                peel_off,
+                "peel-off",
+                false,
+                peel_off.off_commands.clone(),
+                peel_off.off_value,
+            ));
+        }
+        steps.push(actuate_step(
+            &actuator,
+            "actuator",
+            false,
+            actuator.off_commands.clone(),
+            actuator.off_value,
+        ));
+        remaining -= 4.0;
+    }
+    Ok(DragFeedPreview {
+        feeder_id: feeder_id.to_owned(),
+        actuator_id: actuator.id,
+        skipped: false,
+        steps,
+    })
+}
+
 fn machine_speed(machine: Element<'_, '_>) -> Result<f64> {
     let speed = xml::number_attr(machine, "speed", 1.0)?;
     ensure!(
@@ -870,31 +1158,32 @@ fn machine_speed(machine: Element<'_, '_>) -> Result<f64> {
     Ok(speed)
 }
 
-fn resolve_drag_actuator(
+fn resolve_actuator(
+    feeder_kind: &str,
     feeder_id: &str,
     machine: Element<'_, '_>,
     head: Element<'_, '_>,
     gcode: &GcodeConfiguration,
     name: &str,
     role: &str,
-    needs_axes: bool,
 ) -> Result<ResolvedActuator> {
+    let needs_axes = role == "actuator";
     let mut actuators = xml::elements(head, "actuators")
         .filter(|actuator| actuator.attribute("name") == Some(name));
-    let actuator = actuators
-        .next()
-        .with_context(|| format!("drag feeder {feeder_id} missing head {role} {name:?}"))?;
+    let actuator = actuators.next().with_context(|| {
+        format!("{feeder_kind} feeder {feeder_id} missing head {role} {name:?}")
+    })?;
     ensure!(
         actuators.next().is_none(),
-        "drag feeder {feeder_id} has ambiguous head {role} {name:?}"
+        "{feeder_kind} feeder {feeder_id} has ambiguous head {role} {name:?}"
     );
     ensure!(
         actuator.attribute("class") == Some("org.openpnp.machine.reference.ReferenceActuator"),
-        "drag feeder {feeder_id} {role} {name:?} must be a ReferenceActuator"
+        "{feeder_kind} feeder {feeder_id} {role} {name:?} must be a ReferenceActuator"
     );
     ensure!(
         !xml::bool_attr(actuator, "interlock-actuator", false)?,
-        "drag feeder {feeder_id} {role} {name:?} uses unsupported interlock"
+        "{feeder_kind} feeder {feeder_id} {role} {name:?} uses unsupported interlock"
     );
     let id = xml::required(actuator, "id")?.to_owned();
     let actuator_name = xml::required(actuator, "name")?.to_owned();
@@ -905,7 +1194,7 @@ fn resolve_drag_actuator(
         .count();
     ensure!(
         occurrences == 1,
-        "drag feeder {feeder_id} has ambiguous actuator ID {id:?} across machine and heads"
+        "{feeder_kind} feeder {feeder_id} has ambiguous actuator ID {id:?} across machine and heads"
     );
     let driver_id = xml::required(actuator, "driver-id")?.to_owned();
     let driver = find_driver(machine, &driver_id)?;
@@ -914,7 +1203,7 @@ fn resolve_drag_actuator(
         .and_then(|class| class.rsplit('.').next());
     ensure!(
         matches!(driver_class, Some("GcodeDriver" | "GcodeAsyncDriver")),
-        "drag feeder {feeder_id} {role} {name:?} needs a G-code driver, got {driver_id:?}"
+        "{feeder_kind} feeder {feeder_id} {role} {name:?} needs a G-code driver, got {driver_id:?}"
     );
     let index = actuator
         .attribute("index")
@@ -931,7 +1220,7 @@ fn resolve_drag_actuator(
         ]
         .into_iter()
         .all(f64::is_finite),
-        "drag feeder {feeder_id} {role} {name:?} has non-finite head offsets"
+        "{feeder_kind} feeder {feeder_id} {role} {name:?} has non-finite head offsets"
     );
     let value_type = actuator.attribute("value-type").unwrap_or("Boolean");
     let (off_commands, on_commands, off_value, on_value) = match value_type {
@@ -944,7 +1233,7 @@ fn resolve_drag_actuator(
             let on_value = xml::number_attr(actuator, "default-on-double", 0.0)?;
             ensure!(
                 off_value != on_value,
-                "drag feeder {feeder_id} {role} {name:?} needs distinct default on/off values"
+                "{feeder_kind} feeder {feeder_id} {role} {name:?} needs distinct default on/off values"
             );
             let off = gcode.numeric_actuator_commands(
                 &driver_id,
@@ -963,7 +1252,7 @@ fn resolve_drag_actuator(
             (off, on, Some(off_value), Some(on_value))
         }
         value_type => bail!(
-            "drag feeder {feeder_id} {role} {name:?} uses unsupported value type {value_type:?}"
+            "{feeder_kind} feeder {feeder_id} {role} {name:?} uses unsupported value type {value_type:?}"
         ),
     };
     let mut axes: [Option<ActuatorAxis>; 4] = [None, None, None, None];
@@ -985,7 +1274,7 @@ fn resolve_drag_actuator(
         let mut matches =
             xml::elements(machine, "axes").filter(|axis| axis.attribute("id") == Some(axis_id));
         let axis = matches.next().with_context(|| {
-            format!("drag feeder {feeder_id} unknown {channel} axis {axis_id:?}")
+            format!("{feeder_kind} feeder {feeder_id} unknown {channel} axis {axis_id:?}")
         })?;
         ensure!(
             matches.next().is_none(),
@@ -994,15 +1283,15 @@ fn resolve_drag_actuator(
         ensure!(
             axis.attribute("class")
                 == Some("org.openpnp.machine.reference.axis.ReferenceControllerAxis"),
-            "drag feeder {feeder_id} requires a direct ReferenceControllerAxis for {role} {name:?} {channel}, got {axis_id:?}"
+            "{feeder_kind} feeder {feeder_id} requires a direct ReferenceControllerAxis for {role} {name:?} {channel}, got {axis_id:?}"
         );
         ensure!(
             xml::required(axis, "type")? == channel,
-            "drag feeder {feeder_id} actuator {name:?} {channel} axis has wrong type"
+            "{feeder_kind} feeder {feeder_id} actuator {name:?} {channel} axis has wrong type"
         );
         ensure!(
             xml::required(axis, "driver-id")? == driver_id,
-            "drag feeder {feeder_id} actuator {name:?} {channel} axis belongs to another driver"
+            "{feeder_kind} feeder {feeder_id} actuator {name:?} {channel} axis belongs to another driver"
         );
         let letter = xml::required(axis, "letter")?.to_owned();
         let (low, high) = if channel == "Rotation" {
@@ -1026,7 +1315,7 @@ fn resolve_drag_actuator(
         };
         ensure!(
             !low.zip(high).is_some_and(|(lo, hi)| lo > hi),
-            "drag feeder {feeder_id} actuator {name:?} {channel} axis has reversed limits"
+            "{feeder_kind} feeder {feeder_id} actuator {name:?} {channel} axis has reversed limits"
         );
         axes[index] = Some(ActuatorAxis {
             id: axis_id.to_owned(),
@@ -1040,14 +1329,14 @@ fn resolve_drag_actuator(
     if needs_axes {
         ensure!(
             axes[0].is_some() && axes[1].is_some(),
-            "drag feeder {feeder_id} actuator {name:?} needs direct X and Y controller axes"
+            "{feeder_kind} feeder {feeder_id} actuator {name:?} needs direct X and Y controller axes"
         );
     }
     let mut letters = std::collections::HashSet::new();
     for axis in axes.iter().flatten() {
         ensure!(
             letters.insert(axis.letter.as_str()),
-            "drag feeder {feeder_id} actuator {name:?} maps multiple channels to letter {}",
+            "{feeder_kind} feeder {feeder_id} actuator {name:?} maps multiple channels to letter {}",
             axis.letter
         );
     }
@@ -1091,7 +1380,7 @@ fn load_move_template(
     );
     ensure!(
         !supporting_pre_move,
-        "drag feeder actuator moves with supporting-pre-move are unsupported in offline preview"
+        "feeder actuator moves with supporting-pre-move are unsupported in offline preview"
     );
     let mut exact = Vec::new();
     let mut defaults = Vec::new();
@@ -1149,7 +1438,7 @@ fn load_move_template(
     })
 }
 
-fn render_drag_move(
+fn render_actuator_move(
     template: &MoveTemplate,
     actuator: &ResolvedActuator,
     target_name: &str,
@@ -1159,7 +1448,7 @@ fn render_drag_move(
 ) -> Result<DragFeedStep> {
     ensure!(
         feed_mm_per_min.is_finite() && feed_mm_per_min > 0.0,
-        "drag feeder move {target_name} needs a finite positive feed rate"
+        "actuator move {target_name} needs a finite positive feed rate"
     );
     let coordinates = [target.x_mm, target.y_mm, target.z_mm, target.rotation_deg];
     let offsets = [
@@ -1274,7 +1563,7 @@ fn render_drag_move(
     }
     ensure!(
         !lines.is_empty(),
-        "drag actuator move template produced no commands"
+        "actuator move template produced no commands"
     );
     Ok(DragFeedStep::Move {
         target: target_name.to_owned(),

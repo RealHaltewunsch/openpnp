@@ -12,6 +12,7 @@ mod fiducial;
 mod footprint;
 mod job;
 mod location;
+mod nozzle_tip;
 mod package;
 mod panel;
 mod part;
@@ -28,6 +29,12 @@ pub use footprint::{Footprint, Pad};
 pub(crate) use job::ID_SEPARATOR;
 pub use job::{Job, JobErrorHandling, LegacyJobLocation};
 pub use location::Location;
+pub use nozzle_tip::{
+    BackgroundCalibrationMethod, CalibrationPipeline, CalibrationPipelineStage, NozzleTip,
+    NozzleTipCalibration, RecalibrationTrigger, RunoutCompensationAlgorithm,
+    RunoutCompensationRecord, VacuumMeasurementMethod, VisionCalibration, VisionCalibrationTrigger,
+    ZCalibrationTrigger,
+};
 pub use package::Package;
 pub use panel::{HolderKind, HolderLocation, Panel};
 pub use part::Part;
@@ -36,8 +43,10 @@ pub use point::Point;
 pub use rectangle::Rectangle;
 pub use units::{Length, LengthUnit};
 pub use vision_settings::{
-    BottomVisionSettings, FiducialVisionSettings, MaxRotation, PartSizeCheckMethod,
-    PipelineParameterAssignment, PipelineStage, PreRotateUsage, VisionPipeline, VisionSettings,
+    BottomVisionSettings, CvPipeline, CvStage, FiducialVisionSettings, MaxRotation,
+    PartSizeCheckMethod, PipelineAttribute, PipelineColor, PipelineLocation, PipelineObject,
+    PipelineParameterAssignment, PipelineProperty, PipelinePropertyKind, PipelineStage,
+    PipelineValue, PipelineXmlNode, PreRotateUsage, VisionPipeline, VisionSettings,
     VisionSettingsKind,
 };
 

@@ -2,7 +2,7 @@ use std::fs;
 use std::path::Path;
 
 use openpnp::configuration::Configuration;
-use openpnp::model::{Length, LengthUnit, VisionSettings};
+use openpnp::model::{Length, LengthUnit, PipelineStage, VisionPipeline, VisionSettings};
 
 fn write_required(directory: &Path) {
     fs::write(
@@ -134,4 +134,117 @@ fn model_round_trips_typed_enums_defaults_and_unknown_classes() {
         settings[2].class_name.as_deref(),
         Some("example.FutureVisionSettings")
     );
+}
+
+#[test]
+fn configuration_loads_structural_pipeline_with_nested_values() {
+    let directory = tempfile::tempdir().unwrap();
+    write_required(directory.path());
+    fs::write(
+        directory.path().join("vision-settings.xml"),
+        r#"<openpnp-vision-settings>
+            <visionSettings class="org.openpnp.model.BottomVisionSettings" id="BVS_Default" enabled="true">
+                <cv-pipeline>
+                    <stages>
+                        <cv-stage class="org.openpnp.vision.pipeline.stages.DrawCircles"
+                                  name="display" enabled="true" circles-stage-name="results" thickness="2">
+                            <color r="255" g="0" b="51" a="255"/>
+                            <custom-property mode="keep"><nested>value</nested></custom-property>
+                        </cv-stage>
+                        <cv-stage class="example.Disabled" name="off" enabled="false"/>
+                    </stages>
+                </cv-pipeline>
+                <pipelineParameterAssignments>
+                    <entry><string>threshold</string><int>120</int></entry>
+                </pipelineParameterAssignments>
+            </visionSettings>
+        </openpnp-vision-settings>"#,
+    )
+    .unwrap();
+    let configuration = Configuration::load(directory.path()).unwrap();
+    let settings = &configuration.vision_settings()[0];
+    let pipeline = settings.pipeline.as_ref().unwrap();
+    assert_eq!(pipeline.stages.len(), 2);
+    let stage = &pipeline.stages[0];
+    assert_eq!(stage.name, "display");
+    assert_eq!(
+        stage.class_name,
+        "org.openpnp.vision.pipeline.stages.DrawCircles"
+    );
+    assert!(stage.enabled);
+    assert_eq!(stage.string_property("circles-stage-name"), Some("results"));
+    assert_eq!(stage.integer_property("thickness"), Some(2));
+    let color = stage.color_property("color").unwrap();
+    assert_eq!((color.r, color.g, color.b, color.a), (255, 0, 51, 255));
+    let custom = stage.object_property("custom-property").unwrap();
+    assert_eq!(custom.attributes[0].name, "mode");
+    assert_eq!(custom.attributes[0].value, "keep");
+    assert_eq!(custom.children[0].name, "nested");
+    assert_eq!(custom.children[0].text.as_deref(), Some("value"));
+    assert!(!pipeline.stages[1].enabled);
+    assert_eq!(settings.pipeline_parameter_assignments.len(), 1);
+
+    let xml = pipeline.to_xml_string().unwrap();
+    assert!(xml.contains("<color r=\"255\" g=\"0\" b=\"51\" a=\"255\"/>"));
+    assert!(xml.contains("<custom-property mode=\"keep\">"));
+    let reparsed = VisionPipeline::from_xml_str(&xml).unwrap();
+    assert_eq!(&reparsed, pipeline);
+}
+
+#[test]
+fn pipeline_model_edits_stages_and_properties_through_public_api() {
+    let mut pipeline = VisionPipeline::from_xml_str(
+        r#"<pipeline><stages><cv-stage class="example.Existing" name="base"/></stages></pipeline>"#,
+    )
+    .unwrap();
+    let mut stage = PipelineStage::new("example.Detect", "detect").unwrap();
+    stage.set_number_property("threshold", 12.5).unwrap();
+    stage.set_color_property("color", [1, 2, 3, 4]).unwrap();
+    stage.set_string_property("label", "part").unwrap();
+    stage.set_integer_property("count", 3).unwrap();
+    stage.set_boolean_property("invert", true).unwrap();
+    pipeline.add_stage(stage).unwrap();
+    let added = pipeline.stage("detect").unwrap();
+    assert_eq!(added.number_property("threshold"), Some(12.5));
+    assert_eq!(added.color_property("color").unwrap().r, 1);
+    assert_eq!(added.string_property("label"), Some("part"));
+    assert_eq!(added.integer_property("count"), Some(3));
+    assert_eq!(added.boolean_property("invert"), Some(true));
+
+    let duplicate = PipelineStage::new("example.Other", "detect").unwrap();
+    let error = pipeline.add_stage(duplicate).unwrap_err();
+    assert!(format!("{error:#}").contains("duplicate pipeline stage name"));
+    assert!(PipelineStage::new("example.Bad", "  ").is_err());
+    assert!(PipelineStage::new("", "bad").is_err());
+
+    pipeline
+        .insert_stage(0, PipelineStage::new("example.First", "first").unwrap())
+        .unwrap();
+    assert_eq!(pipeline.stages[0].name, "first");
+    pipeline.reorder_stage(0, 2).unwrap();
+    assert_eq!(pipeline.stages[2].name, "first");
+    let removed = pipeline.remove_stage("first").unwrap();
+    assert_eq!(removed.name, "first");
+    assert!(pipeline.remove_stage("missing").is_err());
+
+    let editable = pipeline.stage_mut("detect").unwrap();
+    assert!(editable.set_number_property("bad name", 1.0).is_err());
+    assert!(
+        editable
+            .set_number_property("infinite", f64::INFINITY)
+            .is_err()
+    );
+    assert!(editable.remove_property("missing").is_err());
+    assert!(
+        editable
+            .set_color_property("threshold", [1, 2, 3, 4])
+            .is_err()
+    );
+
+    let xml = pipeline.to_xml_string_with_root("pipeline").unwrap();
+    assert!(xml.starts_with("<pipeline>"));
+    let reparsed = VisionPipeline::from_xml_str(&xml).unwrap();
+    assert_eq!(reparsed, pipeline);
+    assert!(pipeline.to_xml_string_with_root("bad").is_err());
+    assert!(VisionPipeline::from_xml_str("<other/>").is_err());
 }
