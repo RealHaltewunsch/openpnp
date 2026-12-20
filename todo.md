@@ -618,6 +618,36 @@ Java-Dateien entfernt: 0; verbleibend: **791** (`git ls-files '*.java'`).
   Desktop-Ansichten für Düsen/Kameras portieren; danach Java-Aufrufer schrittweise
   durch die Rust-Modelle ersetzen.
 
+**Arbeitspaket 20. Dezember 2026 (ReferenceHead, Schultz-/Blinds-Feeder und Desktop-Ansichten, Commit/Push nach Abschluss):**
+Java-Dateien entfernt: 0; verbleibend: **791** (`git ls-files '*.java'`).
+- `src/model/head.rs`, `src/model/mod.rs`, `src/machine.rs`,
+  `src/configuration.rs`, `tests/head_model.rs`: `ReferenceHead` mit
+  ID/Name/Klasse, visueller Homing-Methode, Vakuumpumpensteuerung,
+  Park-/Soft-Limit-/Kalibrierpositionen, Fiduzialgrößen, Düsenlösung und
+  Kind-IDs für Düsen, Kameras und Aktoren portiert. Legacy-camelCase und
+  fehlende Head-IDs mit stabilen Fallback-IDs bleiben lesbar; `Configuration`
+  bietet Zugriffe auf die Referenzköpfe.
+- `src/feeder.rs`, `src/runtime/auto_feed.rs`, `tests/schultz_blinds_feeder.rs`:
+  `SchultzFeeder`, `SlotSchultzFeeder` und `BlindsFeeder` als gespeicherte
+  Modelle mit Aktor-/Retry-/Feed-Optionen, Blind-Geometrie, Fiduzial- und
+  Pocket-Berechnung, Cover-/OCR-Einstellungen und Standard-Pipeline portiert.
+  Offline-Vorschauen und Simulation sind angebunden; Blinds-Cover-Bewegung,
+  OCR und Vision-Kalibrierung bleiben offline.
+- `src/desktop/shell.rs`: Machine Setup zeigt Referenzdüsen mit Head,
+  Achsen, Offsets, Rotationsmodus, Dwell, Wechsel-/Vakuum-/Ausblaseinstellungen
+  und kompatiblen Spitzen sowie Referenzkameras mit Blickrichtung,
+  Auflösung, Offsets, Achsen, Transformationen, Licht- und
+  Kalibrierungsübersicht. Lesende Darstellung ohne visuelle Prüfung.
+- Bekannte Grenzen: Laufzeit-Homing, Pumpen-Timing und Bewegung sind nicht an
+  die neuen Modelle angebunden; Legacy-Aktor-Typmigrationen werden geprüft,
+  nicht automatisch umgeschrieben. Windows nicht erneut geprüft.
+- Prüfung: `cargo test --locked --all-features`, Clippy mit `-D warnings`,
+  `cargo fmt --all --check` und `git diff --check` bestanden. Kein Java-Abbau.
+  Commit `4480ac31` und Push auf `codex/rust-port`.
+- Nächster offener Schritt: Aktor-Konfiguration und restliche Feeder-Modelle
+  portieren, Vision-Stufenausführung ausbauen und Java-Aufrufer schrittweise
+  durch die Rust-Modelle ersetzen.
+
 ### Bisheriger Funktionsstand
 
 | Bereich | Gewicht | Ausgangsstand | Aktuell | Geprüfter Stand und nächste Abnahme |
