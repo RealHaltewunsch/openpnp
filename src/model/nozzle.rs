@@ -173,12 +173,16 @@ impl ReferenceNozzle {
             "nozzle articulation angles must not be negative"
         );
 
-        let vacuum_sense_actuator_name = child_string_any(
+        let vacuum_sense_actuator_name = unique_child_string_any(
             entry,
             &["vacuum-sense-actuator-name", "vacuumSenseActuatorName"],
+            "duplicate vacuum-sense-actuator-name",
         )?;
-        let vacuum_actuator_name =
-            child_string_any(entry, &["vacuum-actuator-name", "vacuumActuatorName"])?;
+        let vacuum_actuator_name = unique_child_string_any(
+            entry,
+            &["vacuum-actuator-name", "vacuumActuatorName"],
+            "ambiguous vacuum-actuator-name",
+        )?;
         let blow_off_actuator_name =
             child_string_any(entry, &["blow-off-actuator-name", "blowOffActuatorName"])?;
 
@@ -436,6 +440,32 @@ fn child_string_any(parent: Element<'_, '_>, names: &[&str]) -> Result<Option<St
         Some(value) => Ok(Some(value.trim().to_owned())),
         None => Ok(None),
     }
+}
+
+fn unique_child_string_any(
+    parent: Element<'_, '_>,
+    names: &[&str],
+    duplicate_error: &str,
+) -> Result<Option<String>> {
+    let mut nodes = parent
+        .children()
+        .filter(|node| node.is_element() && names.iter().any(|name| node.has_tag_name(*name)));
+    let Some(node) = nodes.next() else {
+        return Ok(None);
+    };
+    ensure!(nodes.next().is_none(), "{duplicate_error}");
+    let text = node.text().map(str::trim).unwrap_or("");
+    if !text.is_empty() {
+        return Ok(Some(text.to_owned()));
+    }
+    if let Some(value) = node
+        .attribute("value")
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        return Ok(Some(value.to_owned()));
+    }
+    Ok(None)
 }
 
 fn parse_length_node(node: Element<'_, '_>) -> Result<Length> {

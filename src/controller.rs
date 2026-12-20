@@ -22,8 +22,8 @@ use crate::{
     model::{
         AxisKind as ModelAxisKind, AxisType as ModelAxisType, DriverCommand, DriverCommandType,
         DriverCommunications, DriverLineEnding, Length, LengthUnit, ReferenceActuator,
-        ReferenceAxis, ReferenceDriver, SerialDataBits, SerialFlowControl, SerialParity,
-        SerialStopBits,
+        ReferenceAxis, ReferenceDriver, ReferenceHead, SerialDataBits, SerialFlowControl,
+        SerialParity, SerialStopBits,
     },
     motion::{AxisCoordinate, AxisType, AxisUnit},
     routes::{BooleanActuation, NumericActuation},
@@ -101,15 +101,11 @@ impl ActuatorQuery {
                     models.push(ReferenceActuator::parse_with_head(actuator, None)?);
                 }
                 for head in xml::elements(machine, "heads") {
-                    let head_id = head
-                        .attribute("id")
-                        .map(str::trim)
-                        .filter(|id| !id.is_empty())
-                        .map(str::to_owned);
+                    let head_model = ReferenceHead::parse_with_fallback_id(head, Some("head-0"))?;
                     for actuator in xml::elements(head, "actuators") {
                         models.push(ReferenceActuator::parse_with_head(
                             actuator,
-                            head_id.clone(),
+                            Some(head_model.id.clone()),
                         )?);
                     }
                 }

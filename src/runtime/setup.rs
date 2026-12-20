@@ -14,7 +14,9 @@ use crate::{
     capture::capture_rgb,
     controller::{ConnectedController, ControllerQuery, PositionReport, validate_live_move_axes},
     gcode::GcodeConfiguration,
-    model::{AxisKind, CameraLooking, Length, LengthUnit, ReferenceAxis, ReferenceCamera},
+    model::{
+        AxisKind, CameraLooking, Length, LengthUnit, ReferenceAxis, ReferenceCamera, ReferenceHead,
+    },
     motion::{AxisCoordinate, AxisUnit, Kinematics},
     vision::{VisionClient, VisionHints, VisionTask},
     xml,
@@ -452,13 +454,9 @@ fn fixed_down_camera_mount(
         let head = xml::elements(machine_element, "heads")
             .next()
             .context("missing default head")?;
-        let head_id = head
-            .attribute("id")
-            .map(str::trim)
-            .filter(|id| !id.is_empty())
-            .map(str::to_owned);
+        let head_model = ReferenceHead::parse_with_fallback_id(head, Some("head-0"))?;
         let camera_node = super::actuator::unique(head, "cameras", "id", camera_id)?;
-        let camera = ReferenceCamera::parse(camera_node, head_id)?;
+        let camera = ReferenceCamera::parse(camera_node, Some(head_model.id.clone()))?;
         ensure!(
             camera.looking == CameraLooking::Down,
             "setup needs a downward-looking head camera"
@@ -491,7 +489,7 @@ fn fixed_down_camera_mount(
             xy_ids,
             offset,
             settle: Duration::from_millis(settle),
-            light: CameraLight::load(machine_element, camera_node, driver_id, gcode)?,
+            light: CameraLight::from_model(machine_element, &camera, driver_id, gcode)?,
         })
     })
 }

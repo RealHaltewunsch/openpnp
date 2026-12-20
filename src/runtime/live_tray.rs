@@ -12,6 +12,7 @@ use roxmltree::Document;
 
 use crate::{
     feeder::{AUTO_FEEDER, Feeder, SLOT_AUTO_FEEDER},
+    model::ReferenceNozzle,
     xml::{self, Element},
 };
 
@@ -139,14 +140,14 @@ fn saved_nozzle_tip(source: &str, nozzle_id: &str) -> Result<String> {
     let head = xml::elements(machine, "heads")
         .next()
         .context("missing default head")?;
-    let nozzle = xml::elements(head, "nozzles")
+    let nozzle_node = xml::elements(head, "nozzles")
         .find(|nozzle| nozzle.attribute("id") == Some(nozzle_id))
         .with_context(|| format!("missing nozzle {nozzle_id}"))?;
-    Ok(nozzle
-        .attribute("current-nozzle-tip-id")
+    let nozzle = ReferenceNozzle::parse_for_head(nozzle_node, None)?;
+    nozzle
+        .current_nozzle_tip_id
         .filter(|tip| !tip.is_empty())
-        .context("cannot unload a nozzle without a saved tip")?
-        .to_owned())
+        .context("cannot unload a nozzle without a saved tip")
 }
 
 fn update_cursor(source: &str, feeder_id: &str, pocket: u64, observed: bool) -> Result<String> {

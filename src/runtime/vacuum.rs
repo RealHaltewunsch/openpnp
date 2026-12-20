@@ -230,14 +230,6 @@ fn valve(
         if sensed { " or None" } else { "" }
     );
 
-    ensure!(
-        nozzle_node
-            .children()
-            .filter(|n| n.has_tag_name("vacuum-actuator-name"))
-            .count()
-            <= 1,
-        "ambiguous vacuum-actuator-name"
-    );
     let name = nozzle
         .vacuum_actuator_name
         .as_deref()

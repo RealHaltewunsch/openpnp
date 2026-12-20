@@ -9,7 +9,7 @@ use crate::feeder::{Cursor, FeedSlot};
 use crate::geometry::Pose;
 use crate::job::{JobPlan, PlacementTarget};
 use crate::machine::MachineConfiguration;
-use crate::model::{JobOrderHint, ReferencePnpJobProcessor};
+use crate::model::{JobOrderHint, JobPlannerStrategy, ReferencePnpJobProcessor};
 
 #[derive(Debug, Serialize)]
 pub struct Simulation<'a> {
@@ -229,7 +229,113 @@ pub(crate) fn ordered_pending<'a>(
             });
         }
     }
-    pending
+    apply_planner_strategy(config, pending, processor)
+}
+
+/// Apply the saved planner strategy and multi-nozzle optimization flag.
+///
+/// Java's `SimplePnpJobPlanner` optimizes travel when the strategy is
+/// `Minimize` or `StartAsPlanned` on the first plan, and keeps the planned
+/// order for `FullyAsPlanned`. `optimize-multiple-nozzles=false` disables that
+/// optimization. The Rust planner is single-nozzle and sequential, so it uses
+/// a deterministic nearest-neighbour travel tour over each placement's pick
+/// and place coordinates. Fixtures without a saved `<planner>` element keep
+/// the job-order result for backward compatibility, and the optimized tour is
+/// used only when it strictly reduces travel.
+fn apply_planner_strategy<'a>(
+    config: &MachineConfiguration,
+    pending: Vec<&'a PlacementTarget>,
+    processor: &ReferencePnpJobProcessor,
+) -> Vec<&'a PlacementTarget> {
+    let Some(planner) = &processor.planner else {
+        return pending;
+    };
+    // Tip-based and unsorted orders rely on the saved placement sequence in
+    // the single-nozzle sequential planner; Java's multi-nozzle tip planner is
+    // not ported, so keep their order unchanged.
+    if matches!(
+        processor.job_order,
+        JobOrderHint::NozzleTips | JobOrderHint::NozzleTipsByFlexibility | JobOrderHint::Unsorted
+    ) {
+        return pending;
+    }
+    if !processor.optimize_multiple_nozzles
+        || planner.strategy == JobPlannerStrategy::FullyAsPlanned
+        || pending.len() < 2
+    {
+        return pending;
+    }
+    optimize_travel(config, pending)
+}
+
+fn optimize_travel<'a>(
+    config: &MachineConfiguration,
+    pending: Vec<&'a PlacementTarget>,
+) -> Vec<&'a PlacementTarget> {
+    let Some(points) = pending
+        .iter()
+        .map(|target| placement_travel_points(config, target))
+        .collect::<Option<Vec<_>>>()
+    else {
+        return pending;
+    };
+    let original_cost = tour_cost(&points, &(0..pending.len()).collect::<Vec<_>>());
+    let mut remaining = (0..pending.len()).collect::<Vec<_>>();
+    let mut order = Vec::with_capacity(pending.len());
+    let mut current = (0.0, 0.0);
+    while !remaining.is_empty() {
+        let best = remaining
+            .iter()
+            .copied()
+            .min_by(|&a, &b| {
+                let cost_a = distance(current, points[a].0) + distance(points[a].0, points[a].1);
+                let cost_b = distance(current, points[b].0) + distance(points[b].0, points[b].1);
+                cost_a
+                    .total_cmp(&cost_b)
+                    .then_with(|| pending[a].rank.cmp(&pending[b].rank))
+                    .then_with(|| pending[a].placement_id.cmp(&pending[b].placement_id))
+            })
+            .expect("non-empty remaining placements");
+        remaining.retain(|&index| index != best);
+        order.push(best);
+        current = points[best].1;
+    }
+    let optimized_cost = tour_cost(&points, &order);
+    if optimized_cost + 1e-9 < original_cost {
+        order.into_iter().map(|index| pending[index]).collect()
+    } else {
+        pending
+    }
+}
+
+type TravelPoints = ((f64, f64), (f64, f64));
+
+/// Pick coordinate (saved feeder location) and place coordinate of a target.
+fn placement_travel_points(
+    config: &MachineConfiguration,
+    target: &PlacementTarget,
+) -> Option<TravelPoints> {
+    let pick = part_pick_location(config, target.part_id.as_deref())?;
+    let place = (target.pose.x_mm, target.pose.y_mm);
+    [pick.0, pick.1, place.0, place.1]
+        .iter()
+        .all(|value| value.is_finite())
+        .then_some((pick, place))
+}
+
+fn tour_cost(points: &[TravelPoints], order: &[usize]) -> f64 {
+    let mut current = (0.0, 0.0);
+    let mut cost = 0.0;
+    for &index in order {
+        let (pick, place) = points[index];
+        cost += distance(current, pick) + distance(pick, place);
+        current = place;
+    }
+    cost
+}
+
+fn distance(a: (f64, f64), b: (f64, f64)) -> f64 {
+    (a.0 - b.0).hypot(a.1 - b.1)
 }
 
 /// Saved feeder pick location of a placement's part, if one is available.

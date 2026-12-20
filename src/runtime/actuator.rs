@@ -39,9 +39,18 @@ pub(super) fn boolean_actuator_node(
     actuator: Element<'_, '_>,
     gcode: &GcodeConfiguration,
 ) -> Result<[BooleanActuation; 2]> {
+    let model = checked_actuator(owner, actuator)?;
+    boolean_actuation(&model, gcode)
+}
+
+/// Parse one actuator and reject duplicate IDs across the machine and heads.
+pub(super) fn checked_actuator(
+    owner: Element<'_, '_>,
+    actuator: Element<'_, '_>,
+) -> Result<ReferenceActuator> {
     let model = ReferenceActuator::parse_with_head(actuator, None)?;
     ensure_unique_actuator(owner, &model)?;
-    boolean_actuation(&model, gcode)
+    Ok(model)
 }
 
 /// Validate a parsed actuator model as one Boolean ReferenceActuator and
@@ -67,15 +76,14 @@ pub(super) fn boolean_actuation(
     Ok([action(false, off), action(true, on)])
 }
 
-pub(super) fn numeric_actuator_node(
-    owner: Element<'_, '_>,
-    actuator: Element<'_, '_>,
+/// Validate a parsed actuator model as one Double ReferenceActuator and render
+/// its configured G-code commands.
+pub(super) fn numeric_actuation(
+    model: &ReferenceActuator,
     value: f64,
     gcode: &GcodeConfiguration,
 ) -> Result<NumericActuation> {
-    let model = ReferenceActuator::parse_with_head(actuator, None)?;
-    ensure_unique_actuator(owner, &model)?;
-    validate_actuator(&model, "Double")?;
+    validate_actuator(model, "Double")?;
     let name = model.name.as_deref().context("<actuator> requires name")?;
     let driver_id = model
         .driver_id
@@ -212,8 +220,17 @@ impl CameraLight {
         driver_id: &str,
         gcode: &GcodeConfiguration,
     ) -> Result<Self> {
-        use crate::controller::validate_camera_light;
         let model = ReferenceCamera::parse(camera, None)?;
+        Self::from_model(machine, &model, driver_id, gcode)
+    }
+
+    pub(super) fn from_model(
+        machine: Element<'_, '_>,
+        model: &ReferenceCamera,
+        driver_id: &str,
+        gcode: &GcodeConfiguration,
+    ) -> Result<Self> {
+        use crate::controller::validate_camera_light;
         let before = model.before_capture_light_on;
         let after = model.after_capture_light_off;
         let mut light_on = None;

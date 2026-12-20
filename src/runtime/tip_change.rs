@@ -10,7 +10,7 @@ use crate::{
     gcode::{DriverMove, GcodeConfiguration},
     geometry::Pose,
     model::{
-        NozzleTip, ReferenceNozzle, VisionCalibration, VisionCalibrationTrigger,
+        NozzleTip, ReferenceHead, ReferenceNozzle, VisionCalibration, VisionCalibrationTrigger,
         ZCalibrationTrigger,
     },
     motion::{AxisCoordinate, AxisType, Kinematics},
@@ -184,13 +184,9 @@ fn preview_rack_path(
         let head = xml::elements(machine, "heads")
             .next()
             .context("missing default head")?;
-        let head_id = head
-            .attribute("id")
-            .map(str::trim)
-            .filter(|id| !id.is_empty())
-            .map(str::to_owned);
+        let head_model = ReferenceHead::parse_with_fallback_id(head, Some("head-0"))?;
         let nozzle_node = unique(head, "nozzles", "id", nozzle_id)?;
-        let nozzle = ReferenceNozzle::parse_for_head(nozzle_node, head_id)?;
+        let nozzle = ReferenceNozzle::parse_for_head(nozzle_node, Some(head_model.id))?;
         ensure!(
             nozzle.class_name.as_deref() == Some("org.openpnp.machine.reference.ReferenceNozzle")
                 && nozzle.changer_enabled,

@@ -487,7 +487,13 @@ fn run_live_job(
                     &inspection.inspection_axes,
                     &reported,
                 )?;
-                let detection = camera.capture(&mut controller, part_height, &cancelled);
+                let max_vision_retries = plan.run().job_processor().max_vision_retries;
+                let detection = camera.capture_with_retries(
+                    &mut controller,
+                    part_height,
+                    &cancelled,
+                    max_vision_retries,
+                );
                 for action in &inspection.retract {
                     ensure!(
                         !cancelled(),

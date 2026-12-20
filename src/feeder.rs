@@ -8,7 +8,10 @@ use serde::Serialize;
 use crate::{
     gcode::GcodeConfiguration,
     geometry::Pose,
-    model::CvPipeline,
+    model::{
+        AxisKind, AxisType, CvPipeline, DriverCommandType, Length, LengthUnit, ReferenceActuator,
+        ReferenceAxis, ReferenceDriver, ReferenceHead, ReferenceNozzle, VacuumPumpControl,
+    },
     routes::{BooleanActuation, FeederActuation, NumericActuation},
     xml::{self, Element},
 };
@@ -3397,7 +3400,7 @@ pub fn preview_auto_feeder(
                 .as_deref()
                 .context("requires actuator-name")?;
             Some(resolve_auto_actuator(
-                feeder,
+                feeder_id,
                 machine,
                 head,
                 &gcode,
@@ -3410,7 +3413,7 @@ pub fn preview_auto_feeder(
         };
         let post_pick = if let Some(name) = auto.post_pick_actuator_name.as_deref() {
             Some(resolve_auto_actuator(
-                feeder,
+                feeder_id,
                 machine,
                 head,
                 &gcode,
@@ -3485,8 +3488,54 @@ fn unique_feeder_node<'a, 'input>(
     Ok(node)
 }
 
+fn all_actuator_models(machine: Element<'_, '_>) -> Result<Vec<ReferenceActuator>> {
+    let mut models = Vec::new();
+    for actuator in xml::elements(machine, "actuators") {
+        models.push(ReferenceActuator::parse_with_head(actuator, None)?);
+    }
+    for head in xml::elements(machine, "heads") {
+        let head_model = ReferenceHead::parse_with_fallback_id(head, Some("head-0"))?;
+        for actuator in xml::elements(head, "actuators") {
+            models.push(ReferenceActuator::parse_with_head(
+                actuator,
+                Some(head_model.id.clone()),
+            )?);
+        }
+    }
+    Ok(models)
+}
+
+fn check_actuator_conflicts(head: Element<'_, '_>, name: &str) -> Result<()> {
+    let head_model = ReferenceHead::parse_with_fallback_id(head, Some("head-0"))?;
+    ensure!(
+        head_model.pump_actuator_name.as_deref() != Some(name)
+            || head_model.vacuum_pump_control == VacuumPumpControl::None,
+        "actuator {name} assigned to both feeder and pump"
+    );
+    for nozzle_node in xml::elements(head, "nozzles") {
+        let nozzle = ReferenceNozzle::parse_for_head(nozzle_node, Some(head_model.id.clone()))?;
+        ensure!(
+            nozzle.vacuum_actuator_name.as_deref() != Some(name),
+            "actuator {name} assigned to both feeder and vacuum valve"
+        );
+        ensure!(
+            nozzle.blow_off_actuator_name.as_deref() != Some(name)
+                && nozzle.vacuum_sense_actuator_name.as_deref() != Some(name),
+            "actuator {name} assigned to both feeder and nozzle"
+        );
+    }
+    Ok(())
+}
+
+fn model_length_mm(length: Length) -> Result<f64> {
+    match length.units() {
+        Some(_) => Ok(length.convert_to_units(LengthUnit::Millimeters)?.value()),
+        None => Ok(length.value()),
+    }
+}
+
 fn resolve_auto_actuator(
-    feeder: Element<'_, '_>,
+    feeder_id: &str,
     machine: Element<'_, '_>,
     head: Element<'_, '_>,
     gcode: &GcodeConfiguration,
@@ -3494,72 +3543,57 @@ fn resolve_auto_actuator(
     value: f64,
     legacy: Option<(&str, &str)>,
 ) -> Result<FeederActuation> {
-    let owner = if xml::elements(head, "actuators").any(|a| a.attribute("name") == Some(name)) {
-        let assigned = |node: Element<'_, '_>, field| {
-            xml::child(node, field)
-                .and_then(|n| n.text())
-                .is_some_and(|text| text.trim() == name)
-        };
-        ensure!(
-            !assigned(head, "pump-actuator-name")
-                || head.attribute("vacuum-pump-control") == Some("None"),
-            "actuator {name} assigned to both feeder and pump"
-        );
-        for nozzle in xml::elements(head, "nozzles") {
-            ensure!(
-                !assigned(nozzle, "vacuum-actuator-name"),
-                "actuator {name} assigned to both feeder and vacuum valve"
-            );
-            ensure!(
-                !assigned(nozzle, "blow-off-actuator-name")
-                    && !assigned(nozzle, "vacuum-sense-actuator-name"),
-                "actuator {name} assigned to both feeder and nozzle"
-            );
-        }
+    let head_model = ReferenceHead::parse_with_fallback_id(head, Some("head-0"))?;
+    let head_actuators = xml::elements(head, "actuators")
+        .map(|node| ReferenceActuator::parse_with_head(node, Some(head_model.id.clone())))
+        .collect::<Result<Vec<_>>>()?;
+    let owner = if head_actuators
+        .iter()
+        .any(|actuator| actuator.name.as_deref() == Some(name))
+    {
+        check_actuator_conflicts(head, name)?;
         head
     } else {
         machine
     };
-    let actuator = unique_by_name(owner, "actuators", name)?;
-    let actuator_class = actuator.attribute("class");
+    let actuator_node = unique_by_name(owner, "actuators", name)?;
+    let actuator = ReferenceActuator::parse_with_head(actuator_node, None)?;
     ensure!(
-        actuator_class == Some("org.openpnp.machine.reference.ReferenceActuator"),
-        "auto feeder {} actuator {name:?} must be a ReferenceActuator",
-        feeder.attribute("id").unwrap_or("?")
+        actuator.class_name.as_deref() == Some("org.openpnp.machine.reference.ReferenceActuator"),
+        "auto feeder {feeder_id} actuator {name:?} must be a ReferenceActuator"
     );
     ensure!(
-        !xml::bool_attr(actuator, "interlock-actuator", false)?,
-        "auto feeder {} actuator {name:?} uses unsupported interlock",
-        feeder.attribute("id").unwrap_or("?")
+        !actuator.interlock_actuator,
+        "auto feeder {feeder_id} actuator {name:?} uses unsupported interlock"
     );
-    let id = xml::required(actuator, "id")?;
-    let actuator_name = xml::required(actuator, "name")?;
-    let occurrences = std::iter::once(machine)
-        .chain(xml::elements(machine, "heads"))
-        .flat_map(|owner| xml::elements(owner, "actuators"))
-        .filter(|candidate| candidate.attribute("id") == Some(id))
+    let id = actuator.id.clone();
+    let actuator_name = actuator
+        .name
+        .as_deref()
+        .context("<actuator> requires name")?;
+    let occurrences = all_actuator_models(machine)?
+        .iter()
+        .filter(|candidate| candidate.id == id)
         .count();
     ensure!(
         occurrences == 1,
-        "auto feeder {} has ambiguous actuator ID {id:?} across machine and heads",
-        feeder.attribute("id").unwrap_or("?")
+        "auto feeder {feeder_id} has ambiguous actuator ID {id:?} across machine and heads"
     );
-    let value_type = xml::required(actuator, "value-type")?;
+    let value_type = actuator.value_type.as_str();
     if let Some((legacy_type, legacy_key)) = legacy {
         ensure!(
             legacy_type == value_type,
             "unsupported legacy {legacy_key} would change the saved value type of actuator {name}"
         );
     }
-    let driver_id = xml::required(actuator, "driver-id")?;
-    let index = actuator
-        .attribute("index")
-        .unwrap_or("0")
-        .parse::<i32>()
-        .with_context(|| format!("invalid index on actuator {name:?}"))?;
+    let driver_id = actuator
+        .driver_id
+        .as_deref()
+        .context("<actuator> requires driver-id")?;
+    let index = actuator.index;
     match value_type {
         "Boolean" => {
-            let [off, on] = gcode.boolean_commands(driver_id, id, actuator_name, index)?;
+            let [off, on] = gcode.boolean_commands(driver_id, &id, actuator_name, index)?;
             let (on, commands) = if value != 0.0 {
                 (true, on)
             } else {
@@ -3567,7 +3601,7 @@ fn resolve_auto_actuator(
             };
             Ok(FeederActuation::Boolean(BooleanActuation {
                 driver_id: driver_id.to_owned(),
-                actuator_id: id.to_owned(),
+                actuator_id: id,
                 on,
                 commands,
                 dwell_ms: 0,
@@ -3575,11 +3609,11 @@ fn resolve_auto_actuator(
         }
         "Double" => Ok(FeederActuation::Numeric(NumericActuation {
             driver_id: driver_id.to_owned(),
-            actuator_id: id.to_owned(),
+            actuator_id: id.clone(),
             value,
             commands: gcode.numeric_actuator_commands(
                 driver_id,
-                id,
+                &id,
                 actuator_name,
                 index,
                 value,
@@ -3637,9 +3671,6 @@ struct MoveTemplate {
     remove_comments: bool,
     lines: Vec<String>,
 }
-
-const DRAG_CHANNELS: [&str; 4] = ["X", "Y", "Z", "Rotation"];
-const DRAG_MOUNT_AXES: [&str; 4] = ["axis-X-id", "axis-Y-id", "axis-Z-id", "axis-rotation-id"];
 
 /// Preview one saved `ReferenceDragFeeder` feed without opening a controller.
 /// `feed_number` is one-based and drives the legacy 2 mm two-part pitch cycle.
@@ -4019,49 +4050,56 @@ fn resolve_actuator(
     role: &str,
 ) -> Result<ResolvedActuator> {
     let needs_axes = role == "actuator";
-    let mut actuators = xml::elements(head, "actuators")
-        .filter(|actuator| actuator.attribute("name") == Some(name));
-    let actuator = actuators.next().with_context(|| {
-        format!("{feeder_kind} feeder {feeder_id} missing head {role} {name:?}")
-    })?;
+    let actuator_node = {
+        let mut actuators = xml::elements(head, "actuators")
+            .filter(|actuator| actuator.attribute("name") == Some(name));
+        let actuator = actuators.next().with_context(|| {
+            format!("{feeder_kind} feeder {feeder_id} missing head {role} {name:?}")
+        })?;
+        ensure!(
+            actuators.next().is_none(),
+            "{feeder_kind} feeder {feeder_id} has ambiguous head {role} {name:?}"
+        );
+        actuator
+    };
+    let actuator = ReferenceActuator::parse_with_head(actuator_node, None)?;
+    check_actuator_conflicts(head, name)?;
     ensure!(
-        actuators.next().is_none(),
-        "{feeder_kind} feeder {feeder_id} has ambiguous head {role} {name:?}"
-    );
-    ensure!(
-        actuator.attribute("class") == Some("org.openpnp.machine.reference.ReferenceActuator"),
+        actuator.class_name.as_deref() == Some("org.openpnp.machine.reference.ReferenceActuator"),
         "{feeder_kind} feeder {feeder_id} {role} {name:?} must be a ReferenceActuator"
     );
     ensure!(
-        !xml::bool_attr(actuator, "interlock-actuator", false)?,
+        !actuator.interlock_actuator,
         "{feeder_kind} feeder {feeder_id} {role} {name:?} uses unsupported interlock"
     );
-    let id = xml::required(actuator, "id")?.to_owned();
-    let actuator_name = xml::required(actuator, "name")?.to_owned();
-    let occurrences = std::iter::once(machine)
-        .chain(xml::elements(machine, "heads"))
-        .flat_map(|owner| xml::elements(owner, "actuators"))
-        .filter(|candidate| candidate.attribute("id") == Some(id.as_str()))
+    let id = actuator.id.clone();
+    let actuator_name = actuator.name.clone().context("<actuator> requires name")?;
+    let occurrences = all_actuator_models(machine)?
+        .iter()
+        .filter(|candidate| candidate.id == id)
         .count();
     ensure!(
         occurrences == 1,
         "{feeder_kind} feeder {feeder_id} has ambiguous actuator ID {id:?} across machine and heads"
     );
-    let driver_id = xml::required(actuator, "driver-id")?.to_owned();
-    let driver = find_driver(machine, &driver_id)?;
-    let driver_class = driver
-        .attribute("class")
+    let driver_id = actuator
+        .driver_id
+        .clone()
+        .context("<actuator> requires driver-id")?;
+    let driver_node = find_driver(machine, &driver_id)?;
+    let driver_model = ReferenceDriver::parse_with_duplicate_commands(driver_node, None)?;
+    let driver_class = driver_model
+        .class_name
+        .as_deref()
         .and_then(|class| class.rsplit('.').next());
     ensure!(
         matches!(driver_class, Some("GcodeDriver" | "GcodeAsyncDriver")),
         "{feeder_kind} feeder {feeder_id} {role} {name:?} needs a G-code driver, got {driver_id:?}"
     );
-    let index = actuator
-        .attribute("index")
-        .unwrap_or("0")
-        .parse::<i32>()
-        .with_context(|| format!("invalid index on actuator {name:?}"))?;
-    let head_offsets = xml::location(actuator, "head-offsets")?;
+    let index = actuator.index;
+    let head_offsets = actuator.head_offsets.to_pose().with_context(|| {
+        format!("{feeder_kind} feeder {feeder_id} {role} {name:?} has invalid head offsets")
+    })?;
     ensure!(
         [
             head_offsets.x_mm,
@@ -4073,15 +4111,15 @@ fn resolve_actuator(
         .all(f64::is_finite),
         "{feeder_kind} feeder {feeder_id} {role} {name:?} has non-finite head offsets"
     );
-    let value_type = actuator.attribute("value-type").unwrap_or("Boolean");
+    let value_type = actuator.value_type.as_str();
     let (off_commands, on_commands, off_value, on_value) = match value_type {
         "Boolean" => {
             let [off, on] = gcode.boolean_commands(&driver_id, &id, &actuator_name, index)?;
             (off, on, None, None)
         }
         "Double" => {
-            let off_value = xml::number_attr(actuator, "default-off-double", 0.0)?;
-            let on_value = xml::number_attr(actuator, "default-on-double", 0.0)?;
+            let off_value = actuator.default_off_double;
+            let on_value = actuator.default_on_double;
             ensure!(
                 off_value != on_value,
                 "{feeder_kind} feeder {feeder_id} {role} {name:?} needs distinct default on/off values"
@@ -4106,62 +4144,79 @@ fn resolve_actuator(
             "{feeder_kind} feeder {feeder_id} {role} {name:?} uses unsupported value type {value_type:?}"
         ),
     };
+    let mut machine_axes = Vec::new();
+    for axis_node in xml::elements(machine, "axes") {
+        machine_axes.push((axis_node, ReferenceAxis::parse(axis_node)?));
+    }
     let mut axes: [Option<ActuatorAxis>; 4] = [None, None, None, None];
-    for (index, (channel, attribute)) in DRAG_CHANNELS.into_iter().zip(DRAG_MOUNT_AXES).enumerate()
-    {
-        let legacy = match channel {
-            "X" => "axis-x-id",
-            "Y" => "axis-y-id",
-            "Z" => "axis-z-id",
-            _ => "axis-rotation-id",
-        };
-        let axis_id = actuator
-            .attribute(attribute)
-            .or_else(|| actuator.attribute(legacy))
-            .filter(|value| !value.trim().is_empty());
+    for (index, channel) in ["X", "Y", "Z", "Rotation"].into_iter().enumerate() {
+        let axis_id = match channel {
+            "X" => actuator.axis_x_id.as_deref(),
+            "Y" => actuator.axis_y_id.as_deref(),
+            "Z" => actuator.axis_z_id.as_deref(),
+            _ => actuator.axis_rotation_id.as_deref(),
+        }
+        .filter(|value| !value.trim().is_empty());
         let Some(axis_id) = axis_id else {
             continue;
         };
-        let mut matches =
-            xml::elements(machine, "axes").filter(|axis| axis.attribute("id") == Some(axis_id));
-        let axis = matches.next().with_context(|| {
+        let mut matching = machine_axes.iter().filter(|(_, axis)| axis.id == axis_id);
+        let (axis_node, axis) = matching.next().with_context(|| {
             format!("{feeder_kind} feeder {feeder_id} unknown {channel} axis {axis_id:?}")
         })?;
         ensure!(
-            matches.next().is_none(),
+            matching.next().is_none(),
             "duplicate machine axis {axis_id:?}"
         );
         ensure!(
-            axis.attribute("class")
-                == Some("org.openpnp.machine.reference.axis.ReferenceControllerAxis"),
+            axis.kind == AxisKind::Controller
+                && axis.class_name.as_deref()
+                    == Some("org.openpnp.machine.reference.axis.ReferenceControllerAxis"),
             "{feeder_kind} feeder {feeder_id} requires a direct ReferenceControllerAxis for {role} {name:?} {channel}, got {axis_id:?}"
         );
+        let expected_type = match channel {
+            "X" => AxisType::X,
+            "Y" => AxisType::Y,
+            "Z" => AxisType::Z,
+            _ => AxisType::Rotation,
+        };
         ensure!(
-            xml::required(axis, "type")? == channel,
+            axis.axis_type == Some(expected_type),
             "{feeder_kind} feeder {feeder_id} actuator {name:?} {channel} axis has wrong type"
         );
         ensure!(
-            xml::required(axis, "driver-id")? == driver_id,
+            axis.driver_id.as_deref() == Some(driver_id.as_str()),
             "{feeder_kind} feeder {feeder_id} actuator {name:?} {channel} axis belongs to another driver"
         );
-        let letter = xml::required(axis, "letter")?.to_owned();
+        let letter = axis.letter.clone().context("<axis> requires letter")?;
         let (low, high) = if channel == "Rotation" {
             (None, None)
         } else {
-            let bound = |flag: &str, child: &str| -> Result<Option<f64>> {
-                if xml::bool_attr(axis, flag, false)? {
-                    ensure!(
-                        xml::child(axis, child).is_some(),
-                        "axis {axis_id} enables {flag} without {child}"
-                    );
-                    Ok(Some(xml::length_mm(axis, child)?))
-                } else {
-                    Ok(None)
-                }
-            };
+            let bound =
+                |enabled: bool, flag: &str, child: &str, value: Length| -> Result<Option<f64>> {
+                    if enabled {
+                        ensure!(
+                            xml::child(*axis_node, child).is_some(),
+                            "axis {axis_id} enables {flag} without {child}"
+                        );
+                        Ok(Some(model_length_mm(value)?))
+                    } else {
+                        Ok(None)
+                    }
+                };
             (
-                bound("soft-limit-low-enabled", "soft-limit-low")?,
-                bound("soft-limit-high-enabled", "soft-limit-high")?,
+                bound(
+                    axis.soft_limit_low_enabled,
+                    "soft-limit-low-enabled",
+                    "soft-limit-low",
+                    axis.soft_limit_low,
+                )?,
+                bound(
+                    axis.soft_limit_high_enabled,
+                    "soft-limit-high-enabled",
+                    "soft-limit-high",
+                    axis.soft_limit_high,
+                )?,
             )
         };
         ensure!(
@@ -4170,7 +4225,7 @@ fn resolve_actuator(
         );
         axes[index] = Some(ActuatorAxis {
             id: axis_id.to_owned(),
-            name: axis.attribute("name").unwrap_or(axis_id).to_owned(),
+            name: axis.name.clone().unwrap_or_else(|| axis_id.to_owned()),
             axis: channel,
             letter,
             low,
@@ -4222,30 +4277,21 @@ fn load_move_template(
     actuator_id: &str,
     driver_id: &str,
 ) -> Result<MoveTemplate> {
-    let driver = find_driver(machine, driver_id)?;
-    let using_letter_variables = xml::bool_attr(driver, "using-letter-variables", true)?;
-    let supporting_pre_move = xml::bool_attr(driver, "supporting-pre-move", false)?;
+    let driver_node = find_driver(machine, driver_id)?;
+    let driver = ReferenceDriver::parse_with_duplicate_commands(driver_node, None)?;
     ensure!(
-        !(using_letter_variables && supporting_pre_move),
-        "configuration error: cannot enable both using-letter-variables and supporting-pre-move"
-    );
-    ensure!(
-        !supporting_pre_move,
+        !driver.supporting_pre_move,
         "feeder actuator moves with supporting-pre-move are unsupported in offline preview"
     );
     let mut exact = Vec::new();
     let mut defaults = Vec::new();
-    for command in driver
-        .children()
-        .filter(|node| node.has_tag_name("command"))
-    {
-        if command.attribute("type") != Some("MOVE_TO_COMMAND") {
+    for command in &driver.commands {
+        if command.command_type != DriverCommandType::MoveToCommand {
             continue;
         }
-        match command.attribute("head-mountable-id") {
+        match command.head_mountable_id.as_deref() {
             Some(id) if id == actuator_id => exact.push(command),
-            Some("*") => defaults.push(command),
-            None => defaults.push(command),
+            Some("*") | None => defaults.push(command),
             _ => {}
         }
     }
@@ -4262,27 +4308,27 @@ fn load_move_template(
         );
         defaults[0]
     };
-    let lines = command
-        .children()
-        .filter(|node| node.has_tag_name("text"))
-        .filter_map(|node| node.text())
-        .map(str::to_owned)
-        .collect::<Vec<_>>();
+    let lines = command.lines.clone();
     ensure!(
         !lines.is_empty(),
         "empty MOVE_TO_COMMAND for actuator {actuator_id}"
     );
-    let unit_mm = xml::mm_per_unit(driver.attribute("units").unwrap_or("Millimeters"))?;
-    let max_feed_rate = xml::number_attr(driver, "max-feed-rate", 0.0)?;
+    let unit_mm = model_length_mm(Length::new(1.0, driver.units))
+        .with_context(|| format!("invalid units for driver {driver_id}"))?;
+    let max_feed_rate = if driver.max_feed_rate_specified {
+        driver.max_feed_rate
+    } else {
+        0.0
+    };
     ensure!(
         max_feed_rate.is_finite() && max_feed_rate >= 0.0,
         "invalid max-feed-rate for driver {driver_id}"
     );
-    let remove_comments = xml::bool_attr(driver, "remove-comments", false)?;
+    let remove_comments = driver.remove_comments;
     Ok(MoveTemplate {
         driver_id: driver_id.to_owned(),
         unit_mm,
-        using_letter_variables,
+        using_letter_variables: driver.using_letter_variables,
         max_feed_rate,
         remove_comments,
         lines,

@@ -1,15 +1,16 @@
 //! Fixed-position feeder actuation and post-pick commands.
 use std::{collections::HashMap, path::Path};
 
-use super::actuator::{boolean_actuator_node, numeric_actuator_node, unique};
+use super::actuator::{boolean_actuation, checked_actuator, numeric_actuation, unique};
 use crate::{
     feeder::{
-        AUTO_FEEDER, AutoFeeder, DRAG_FEEDER, LEVER_FEEDER, PUSH_PULL_FEEDER, PushPullFeeder,
-        SLOT_AUTO_FEEDER, SLOT_SCHULTZ_FEEDER, SchultzFeeder, preview_drag_feed_for_node,
-        preview_lever_feed_for_node, slot_assignment, slot_pick_pose,
+        AUTO_FEEDER, AutoFeeder, DRAG_FEEDER, FeedOptions, LEVER_FEEDER, PUSH_PULL_FEEDER,
+        PushPullFeeder, SLOT_AUTO_FEEDER, SLOT_SCHULTZ_FEEDER, SchultzFeeder,
+        preview_drag_feed_for_node, preview_lever_feed_for_node, slot_assignment, slot_pick_pose,
     },
     gcode::GcodeConfiguration,
     geometry::Pose,
+    model::{ReferenceActuator, ReferenceHead, ReferenceNozzle, VacuumPumpControl},
     motion::Kinematics,
     routes::{FeederActuation, NumericActuation, RoutePreview},
     simulation::{Operation, Simulation},
@@ -45,116 +46,172 @@ impl Feeder {
         let class = node.attribute("class");
         let schultz = matches!(class, Some(SCHULTZ_FEEDER | SLOT_SCHULTZ_FEEDER));
         let slot = matches!(class, Some(SLOT_AUTO_FEEDER | SLOT_SCHULTZ_FEEDER));
-        if matches!(class, Some(AUTO_FEEDER | SLOT_AUTO_FEEDER)) {
-            AutoFeeder::parse(node, node.attribute("id").unwrap_or("?"))
-                .context("validating ReferenceAutoFeeder")?;
-        }
-        if schultz {
-            SchultzFeeder::parse(node, node.attribute("id").unwrap_or("?"))
-                .context("validating SchultzFeeder")?;
-        }
-        let mode = node.attribute("feed-options").unwrap_or("Normal");
+        let auto = if matches!(class, Some(AUTO_FEEDER | SLOT_AUTO_FEEDER)) {
+            Some(
+                AutoFeeder::parse(node, node.attribute("id").unwrap_or("?"))
+                    .context("validating ReferenceAutoFeeder")?,
+            )
+        } else {
+            None
+        };
+        let schultz_model = if schultz {
+            Some(
+                SchultzFeeder::parse(node, node.attribute("id").unwrap_or("?"))
+                    .context("validating SchultzFeeder")?,
+            )
+        } else {
+            None
+        };
+        let mode = match (&auto, &schultz_model) {
+            (Some(auto), _) => auto.feed_options,
+            (_, Some(schultz)) => schultz.feed_options,
+            _ => anyhow::bail!("unsupported auto-feeder class {class:?}"),
+        };
         ensure!(
-            mode == "Normal" || (!schultz && matches!(mode, "Disable" | "SkipNext")),
-            "unsupported feed option {mode}"
+            mode == FeedOptions::Normal
+                || (!schultz && matches!(mode, FeedOptions::Disable | FeedOptions::SkipNext)),
+            "unsupported feed option {}",
+            mode.as_str()
         );
+        let move_before_feed_configured = auto.as_ref().is_some_and(|auto| auto.move_before_feed);
         // SchultzFeeder always approaches its saved pick location at Safe Z.
-        let move_before_feed = if schultz || xml::bool_attr(node, "move-before-feed", false)? {
-            let location =
+        let move_before_feed = if schultz || move_before_feed_configured {
+            let location_node =
                 xml::child(node, "location").context("move-before-feed needs a location")?;
             for axis in ["x", "y", "z"] {
-                xml::required(location, axis)?;
+                xml::required(location_node, axis)?;
             }
+            let location = auto
+                .as_ref()
+                .and_then(|auto| auto.location)
+                .or_else(|| schultz_model.as_ref().and_then(|schultz| schultz.location))
+                .context("move-before-feed needs a location")?;
             if slot {
                 let assignment =
                     slot_assignment(machine, node)?.context("no feeder loaded in slot")?;
                 Some(slot_pick_pose(node, assignment)?)
             } else {
-                Some(xml::location(node, "location")?)
+                Some(location)
             }
         } else {
             None
         };
-        let resolve = |name_key: &str,
-                       value_key: &str,
-                       type_key: &str|
+        let head_model = ReferenceHead::parse_with_fallback_id(head, Some("head-0"))?;
+        let head_actuators = xml::elements(head, "actuators")
+            .map(|node| ReferenceActuator::parse_with_head(node, Some(head_model.id.clone())))
+            .collect::<Result<Vec<_>>>()?;
+        let nozzle_models = xml::elements(head, "nozzles")
+            .map(|node| ReferenceNozzle::parse_for_head(node, Some(head_model.id.clone())))
+            .collect::<Result<Vec<_>>>()?;
+        let resolve = |name: &str,
+                       value: f64,
+                       legacy: Option<(&str, &str)>|
          -> Result<FeederActuation> {
-            let name = xml::required(node, name_key)?;
-            // The optional Java double fields default to zero.
-            let value = xml::number_attr(node, value_key, 0.0)?;
-            let owner =
-                if xml::elements(head, "actuators").any(|a| a.attribute("name") == Some(name)) {
-                    // Feed-only previews must also honor the head's reserved outputs.
-                    let assigned = |node: Element<'_, '_>, field| {
-                        xml::child(node, field)
-                            .and_then(|n| n.text())
-                            .is_some_and(|text| text.trim() == name)
-                    };
+            let owner = if head_actuators
+                .iter()
+                .any(|actuator| actuator.name.as_deref() == Some(name))
+            {
+                // Feed-only previews must also honor the head's reserved outputs.
+                ensure!(
+                    head_model.pump_actuator_name.as_deref() != Some(name)
+                        || head_model.vacuum_pump_control == VacuumPumpControl::None,
+                    "actuator {name} assigned to both feeder and pump"
+                );
+                for nozzle in &nozzle_models {
                     ensure!(
-                        !assigned(head, "pump-actuator-name")
-                            || head.attribute("vacuum-pump-control") == Some("None"),
-                        "actuator {name} assigned to both feeder and pump"
+                        nozzle.vacuum_actuator_name.as_deref() != Some(name),
+                        "actuator {name} assigned to both feeder and vacuum valve"
                     );
-                    for nozzle in xml::elements(head, "nozzles") {
-                        ensure!(
-                            !assigned(nozzle, "vacuum-actuator-name"),
-                            "actuator {name} assigned to both feeder and vacuum valve"
-                        );
-                        ensure!(
-                            !assigned(nozzle, "blow-off-actuator-name")
-                                && !assigned(nozzle, "vacuum-sense-actuator-name"),
-                            "actuator {name} assigned to both feeder and nozzle"
-                        );
-                    }
-                    head
-                } else {
-                    machine
-                };
-            let actuator = unique(owner, "actuators", "name", name)?;
-            let value_type = xml::required(actuator, "value-type")?;
+                    ensure!(
+                        nozzle.blow_off_actuator_name.as_deref() != Some(name)
+                            && nozzle.vacuum_sense_actuator_name.as_deref() != Some(name),
+                        "actuator {name} assigned to both feeder and nozzle"
+                    );
+                }
+                head
+            } else {
+                machine
+            };
+            let actuator_node = unique(owner, "actuators", "name", name)?;
+            let actuator = checked_actuator(owner, actuator_node)?;
+            let value_type = actuator.value_type.as_str();
             ensure!(
                 !schultz || value_type == "Double",
                 "SchultzFeeder requires a Double actuator, got {value_type} for {name}"
             );
-            ensure!(
-                node.attribute(type_key)
-                    .is_none_or(|legacy| legacy == value_type),
-                "unsupported legacy {type_key} would change the saved value type of actuator {name}"
-            );
+            if let Some((legacy_type, legacy_key)) = legacy {
+                ensure!(
+                    legacy_type == value_type,
+                    "unsupported legacy {legacy_key} would change the saved value type of actuator {name}"
+                );
+            }
             match value_type {
                 "Boolean" => {
-                    let [off, on] = boolean_actuator_node(owner, actuator, gcode)?;
+                    let [off, on] = boolean_actuation(&actuator, gcode)?;
                     Ok(FeederActuation::Boolean(if value != 0.0 {
                         on
                     } else {
                         off
                     }))
                 }
-                "Double" => Ok(FeederActuation::Numeric(numeric_actuator_node(
-                    owner, actuator, value, gcode,
+                "Double" => Ok(FeederActuation::Numeric(numeric_actuation(
+                    &actuator, value, gcode,
                 )?)),
                 _ => anyhow::bail!("unsupported feeder actuator value type {value_type}"),
             }
         };
-        let feed = (mode != "Disable")
-            .then(|| resolve("actuator-name", "actuator-value", "actuator-type"))
-            .transpose()?;
-        let post_pick = if node
-            .attribute("post-pick-actuator-name")
-            .is_some_and(|s| !s.trim().is_empty())
-        {
-            Some(resolve(
-                "post-pick-actuator-name",
-                if schultz {
-                    "actuator-value"
-                } else {
-                    "post-pick-actuator-value"
-                },
-                "post-pick-actuator-type",
-            )?)
+        let (feed_name, feed_value, feed_legacy) = if let Some(auto) = &auto {
+            (
+                auto.actuator_name.as_deref(),
+                auto.actuator_value,
+                auto.legacy_actuator_type
+                    .as_deref()
+                    .map(|legacy| (legacy, "actuator-type")),
+            )
+        } else if let Some(schultz) = &schultz_model {
+            (
+                schultz.actuator_name.as_deref(),
+                schultz.actuator_value,
+                schultz
+                    .legacy_actuator_type
+                    .as_deref()
+                    .map(|legacy| (legacy, "actuator-type")),
+            )
+        } else {
+            (None, 0.0, None)
+        };
+        let feed = if mode != FeedOptions::Disable {
+            let name = feed_name
+                .with_context(|| format!("<{}> requires actuator-name", node.tag_name().name()))?;
+            Some(resolve(name, feed_value, feed_legacy)?)
+        } else {
+            None
+        };
+        let (post_name, post_value, post_legacy) = if let Some(auto) = &auto {
+            (
+                auto.post_pick_actuator_name.as_deref(),
+                auto.post_pick_actuator_value,
+                auto.legacy_post_pick_actuator_type
+                    .as_deref()
+                    .map(|legacy| (legacy, "post-pick-actuator-type")),
+            )
+        } else if let Some(schultz) = &schultz_model {
+            (
+                schultz.post_pick_actuator_name.as_deref(),
+                schultz.actuator_value,
+                schultz
+                    .legacy_post_pick_actuator_type
+                    .as_deref()
+                    .map(|legacy| (legacy, "post-pick-actuator-type")),
+            )
+        } else {
+            (None, 0.0, None)
+        };
+        let post_pick = if let Some(name) = post_name {
+            Some(resolve(name, post_value, post_legacy)?)
         } else {
             ensure!(
-                schultz || xml::number_attr(node, "post-pick-actuator-value", 0.0)? == 0.0,
+                schultz || post_value == 0.0,
                 "missing post-pick-actuator-name"
             );
             None
@@ -163,7 +220,7 @@ impl Feeder {
             feed,
             move_before_feed,
             post_pick,
-            skip_next: mode == "SkipNext",
+            skip_next: mode == FeedOptions::SkipNext,
         })
     }
 }
@@ -179,9 +236,10 @@ fn checked_approach(
     head: Element<'_, '_>,
     kinematics: &Kinematics,
 ) -> Result<usize> {
-    let nozzle = unique(head, "nozzles", "id", nozzle_id)?;
+    let nozzle_node = unique(head, "nozzles", "id", nozzle_id)?;
+    let nozzle = ReferenceNozzle::parse_for_head(nozzle_node, None)?;
     ensure!(
-        nozzle.attribute("class") == Some("org.openpnp.machine.reference.ReferenceNozzle"),
+        nozzle.class_name.as_deref() == Some("org.openpnp.machine.reference.ReferenceNozzle"),
         "move-before-feed requires a ReferenceNozzle"
     );
     let index = routes

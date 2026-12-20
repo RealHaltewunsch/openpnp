@@ -56,12 +56,8 @@ impl LiveVacuum {
             let head_node = xml::elements(machine, "heads")
                 .next()
                 .context("machine has no default head")?;
-            let head_id = head_node
-                .attribute("id")
-                .map(str::trim)
-                .filter(|id| !id.is_empty())
-                .map(str::to_owned);
             let head_model = ReferenceHead::parse_with_fallback_id(head_node, Some("head-0"))?;
+            let head_id = Some(head_model.id.clone());
             let pump = shared_pump_model(&head_model, |name| {
                 boolean_actuator(head_node, name, &gcode)
             })?;
@@ -79,8 +75,6 @@ impl LiveVacuum {
                         == Some("org.openpnp.machine.reference.ReferenceNozzle"),
                     "live vacuum confirmation requires a ReferenceNozzle"
                 );
-                ensure_no_duplicate_children(nozzle_node, "vacuum-sense-actuator-name")?;
-                ensure_no_duplicate_children(nozzle_node, "vacuum-actuator-name")?;
                 let tip_id = nozzle
                     .current_nozzle_tip_id
                     .as_deref()
@@ -155,12 +149,8 @@ impl LiveVacuum {
             let head_node = xml::elements(machine, "heads")
                 .next()
                 .context("machine has no default head")?;
-            let head_id = head_node
-                .attribute("id")
-                .map(str::trim)
-                .filter(|id| !id.is_empty())
-                .map(str::to_owned);
             let head_model = ReferenceHead::parse_with_fallback_id(head_node, Some("head-0"))?;
+            let head_id = Some(head_model.id.clone());
             let pump = shared_pump_model(&head_model, |name| {
                 boolean_actuator(head_node, name, &gcode)
             })?;
@@ -182,8 +172,6 @@ impl LiveVacuum {
                         == Some("org.openpnp.machine.reference.ReferenceNozzle"),
                     "live vacuum confirmation requires a ReferenceNozzle"
                 );
-                ensure_no_duplicate_children(nozzle_node, "vacuum-sense-actuator-name")?;
-                ensure_no_duplicate_children(nozzle_node, "vacuum-actuator-name")?;
                 let sensor_name = nozzle
                     .vacuum_sense_actuator_name
                     .as_deref()

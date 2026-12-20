@@ -177,11 +177,14 @@ impl LiveBottomCamera {
     }
 
     /// The caller verifies the inspection pose and the controller motion barrier.
-    pub(super) fn capture(
+    /// Capture once and retry the vision inference up to `max_vision_retries`
+    /// times, matching Java's `ReferencePnpJobProcessor.align()` retry loop.
+    pub(super) fn capture_with_retries(
         &self,
         controller: &mut ConnectedController,
         part_height_mm: f64,
         cancelled: &impl Fn() -> bool,
+        max_vision_retries: i32,
     ) -> Result<(CameraFrame, Detection)> {
         self.nozzle_pose(part_height_mm, 0.0)?;
         ensure!(!cancelled(), "cancelled before bottom camera illumination");
@@ -194,10 +197,10 @@ impl LiveBottomCamera {
             ensure!(!cancelled(), "cancelled before capturing bottom camera");
             capture_rgb(&self.device, &self.transform)
         })?;
-        ensure!(!cancelled(), "cancelled before bottom vision inference");
-        let detection =
+        let detection = infer_with_retries(max_vision_retries, cancelled, || {
             self.client
-                .infer_rgb(VisionTask::BottomVision, &image, &VisionHints::default())?;
+                .infer_rgb(VisionTask::BottomVision, &image, &VisionHints::default())
+        })?;
         ensure!(!cancelled(), "cancelled during bottom vision inference");
         // The underside of the held part lies at the camera's calibrated focal Z.
         let frame = self.calibration.frame(
@@ -207,6 +210,25 @@ impl LiveBottomCamera {
         )?;
         Ok((frame, detection))
     }
+}
+
+/// Repeat a vision inference attempt at most `max(1, max_vision_retries)`
+/// times, returning the last inference error if every attempt fails.
+fn infer_with_retries<T>(
+    max_vision_retries: i32,
+    cancelled: &impl Fn() -> bool,
+    mut attempt: impl FnMut() -> Result<T>,
+) -> Result<T> {
+    let attempts = max_vision_retries.max(1) as usize;
+    let mut last_error = None;
+    for _ in 0..attempts {
+        ensure!(!cancelled(), "cancelled before bottom vision inference");
+        match attempt() {
+            Ok(value) => return Ok(value),
+            Err(error) => last_error = Some(error),
+        }
+    }
+    Err(last_error.expect("at least one bottom vision attempt"))
 }
 
 #[cfg(test)]
@@ -300,5 +322,59 @@ mod tests {
         )
         .unwrap();
         assert!(!LiveBottomCamera::enabled(&file).unwrap());
+    }
+
+    #[test]
+    fn retries_bottom_vision_inference_and_returns_the_last_error() {
+        let mut calls = 0;
+        let value = infer_with_retries(3, &|| false, || {
+            calls += 1;
+            if calls < 3 {
+                anyhow::bail!("temporary inference failure {calls}");
+            }
+            Ok(7)
+        })
+        .unwrap();
+        assert_eq!(value, 7);
+        assert_eq!(calls, 3);
+
+        let mut calls = 0;
+        let error = infer_with_retries::<()>(2, &|| false, || {
+            calls += 1;
+            anyhow::bail!("inference failure {calls}")
+        })
+        .unwrap_err();
+        assert_eq!(error.to_string(), "inference failure 2");
+        assert_eq!(calls, 2);
+
+        // Zero or negative retry settings still attempt once like Java's
+        // Math.max(1, maxVisionRetries).
+        for retries in [0, -3] {
+            let mut calls = 0;
+            let value = infer_with_retries(retries, &|| false, || {
+                calls += 1;
+                Ok(1)
+            })
+            .unwrap();
+            assert_eq!(value, 1);
+            assert_eq!(calls, 1);
+        }
+    }
+
+    #[test]
+    fn stops_bottom_vision_retries_when_cancelled() {
+        let cancelled = std::cell::Cell::new(false);
+        let mut calls = 0;
+        let error = infer_with_retries::<()>(3, &|| cancelled.get(), || {
+            calls += 1;
+            cancelled.set(true);
+            anyhow::bail!("first attempt failed")
+        })
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "cancelled before bottom vision inference"
+        );
+        assert_eq!(calls, 1);
     }
 }

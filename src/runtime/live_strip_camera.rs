@@ -10,7 +10,7 @@ use crate::{
     gcode::GcodeConfiguration,
     geometry::Pose,
     model::{
-        AxisKind, CameraLooking, CameraSettleMethod, ReferenceAxis, ReferenceCamera,
+        AxisKind, CameraLooking, CameraSettleMethod, ReferenceAxis, ReferenceCamera, ReferenceHead,
         ReferenceNozzle,
     },
     motion::Kinematics,
@@ -49,10 +49,11 @@ impl LiveStripCamera {
                 let head = xml::elements(machine, "heads")
                     .next()
                     .context("missing default head")?;
+                let head_model = ReferenceHead::parse_with_fallback_id(head, Some("head-0"))?;
                 let camera_node = xml::elements(head, "cameras")
                     .next()
                     .context("missing default head camera")?;
-                let model = ReferenceCamera::parse(camera_node, None)?;
+                let model = ReferenceCamera::parse(camera_node, Some(head_model.id.clone()))?;
                 ensure!(
                     model.looking == CameraLooking::Down,
                     "strip vision requires a downward-looking head camera"
@@ -73,7 +74,8 @@ impl LiveStripCamera {
                         "strip camera requires direct {letter} with controller soft limits on {driver_id}"
                     );
                     for nozzle in xml::elements(head, "nozzles") {
-                        let nozzle = ReferenceNozzle::parse_for_head(nozzle, None)?;
+                        let nozzle =
+                            ReferenceNozzle::parse_for_head(nozzle, Some(head_model.id.clone()))?;
                         let shared = if letter == "X" {
                             nozzle.axis_x_id.as_deref()
                         } else {
@@ -111,7 +113,7 @@ impl LiveStripCamera {
                 Ok((
                     offsets,
                     Duration::from_millis(settle_ms),
-                    CameraLight::load(machine, camera_node, driver_id, &gcode)?,
+                    CameraLight::from_model(machine, &model, driver_id, &gcode)?,
                     calibration,
                     transform,
                 ))

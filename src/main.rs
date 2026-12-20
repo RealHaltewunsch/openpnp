@@ -182,6 +182,9 @@ enum Command {
         /// Preserve KiCad bottom X coordinates from an unmirrored export.
         #[arg(long)]
         unmirrored_bottom_x: bool,
+        /// Proteus PKP files include a stock-code column before Layer.
+        #[arg(long)]
+        stock_codes: bool,
         /// Use the component value as the part ID.
         #[arg(long)]
         value_only: bool,
@@ -610,6 +613,8 @@ enum ImportFormat {
     KicadPos,
     KicadCsv,
     AltiumCsv,
+    DipTraceCsv,
+    ProteusPkp,
 }
 
 #[derive(Args)]
@@ -953,6 +958,7 @@ fn main() -> Result<()> {
             height_mm,
             inches,
             unmirrored_bottom_x,
+            stock_codes,
             value_only,
         } => {
             ensure!(
@@ -960,8 +966,13 @@ fn main() -> Result<()> {
                 "--inches applies to KiCad CSV"
             );
             ensure!(
-                !unmirrored_bottom_x || format != ImportFormat::AltiumCsv,
+                !unmirrored_bottom_x
+                    || matches!(format, ImportFormat::KicadPos | ImportFormat::KicadCsv),
                 "--unmirrored-bottom-x applies to KiCad imports"
+            );
+            ensure!(
+                !stock_codes || format == ImportFormat::ProteusPkp,
+                "--stock-codes applies to Proteus PKP"
             );
             let reader = BufReader::new(
                 File::open(&input).with_context(|| format!("opening {}", input.display()))?,
@@ -975,6 +986,8 @@ fn main() -> Result<()> {
                 ImportFormat::KicadPos => import::kicad_pos(reader, bottom_x),
                 ImportFormat::KicadCsv => import::kicad_csv(reader, inches, bottom_x),
                 ImportFormat::AltiumCsv => import::altium_csv(reader),
+                ImportFormat::DipTraceCsv => import::diptrace_csv(reader),
+                ImportFormat::ProteusPkp => import::proteus_pkp(reader, stock_codes),
             }
             .with_context(|| format!("importing {}", input.display()))?;
             let part_ids = if value_only {
