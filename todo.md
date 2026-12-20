@@ -529,6 +529,36 @@ Java-Dateien entfernt: 0; verbleibend: **791** (`git ls-files '*.java'`).
   Feeder-Typen (z. B. `ReferenceLeverFeeder`) sowie Kamera-/Vision-Pipelines
   bereichsweise portieren.
 
+**Arbeitspaket 20. Dezember 2026 (ReferenceLeverFeeder, Vision-Pipeline-Modell und ReferenceNozzleTip, Commit/Push nach Abschluss):**
+Java-Dateien entfernt: 0; verbleibend: **791** (`git ls-files '*.java'`).
+- `src/feeder.rs`, `src/runtime/auto_feed.rs`, `tests/lever_feeder.rs`:
+  `ReferenceLeverFeeder` als Modell und Offline-Vorschau portiert. Gemeinsamer
+  Aktor-Feeder-Parser für Drag und Lever, Push-/Rücklaufzyklen alle 4 mm,
+  2-mm-Zweiteilung mit übersprungenem zweiten Feed, Abzugs-Aktor,
+  Double-Aktoren, Head-Offsets und Soft-Limits. Die Offline-Vorschau ist in
+  Auto-Feed integriert, die Live-Vorprüfung lehnt sie klar ab. Bei deaktivierter
+  Vision liefert die Simulation wie Java die gespeicherte Pick-Position; der
+  Zwei-Part-Zyklus läuft trotzdem weiter. Tests in `tests/lever_feeder.rs`.
+- `src/model/vision_settings.rs`, `src/model/mod.rs`, `tests/vision_settings.rs`:
+  `VisionSettings` nutzt jetzt ein strukturelles `CvPipeline`-/`CvStage`-Modell
+  mit typisierten Eigenschaften (`PipelineValue`), Attributen, Farben,
+  Positionen und generischen Objekten. Geordnete Eigenschaften, unbekannte
+  XML-Elemente, Bearbeitungs-API und Validierung erhalten das gespeicherte
+  Layout verlustfrei. Die Typen sind über `model` erneut exportiert. Die
+  OpenCV-Stufen werden noch nicht ausgeführt.
+- `src/model/nozzle_tip.rs`, `src/model/mod.rs`, `src/machine.rs`,
+  `src/configuration.rs`, `tests/nozzle_tip.rs`: `ReferenceNozzleTip` mit
+  Wechselgeometrie, Geschwindigkeiten, Teileerkennung, Kalibrierungs-
+  einstellungen und Pipeline-Metadaten portiert. `MachineConfiguration` lädt
+  und speichert die Düsenspitzen; `Configuration` bietet Zugriffe darauf.
+- Prüfung: `cargo test --locked --all-features`, Clippy mit `-D warnings`,
+  `cargo fmt --all --check` und `git diff --check` bestanden. Desktop nicht
+  visuell geprüft, Windows nicht erneut geprüft. Kein Java-Abbau. Commit
+  `26227a11` und Push auf `codex/rust-port`.
+- Nächster offener Schritt: Weitere allgemeine Feeder- und
+  Maschinenkonfigurationen portieren, Düsenspitzen-Wechsel und
+  Vision-Pipeline-Ausführung anbinden sowie weitere Java-Bereiche abbauen.
+
 ### Bisheriger Funktionsstand
 
 | Bereich | Gewicht | Ausgangsstand | Aktuell | Geprüfter Stand und nächste Abnahme |
