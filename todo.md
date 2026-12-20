@@ -770,6 +770,35 @@ Java-Dateien entfernt: 0; verbleibend: **791** (`git ls-files '*.java'`).
   Jobprozessor-Einstellungen portieren, Pipeline-Ergebnisse in
   Vision-Abläufe einbinden und Java-Aufrufer schrittweise ersetzen.
 
+**Arbeitspaket 20. Dezember 2026 (Kamera-Modellanbindung, Jobprozessor-Konfiguration und Pipeline-Katalog im Desktop, Commit/Push nach Abschluss):**
+Java-Dateien entfernt: 0; verbleibend: **791** (`git ls-files '*.java'`).
+- `src/camera.rs`, `tests/camera_model_integration.rs`: Kamera-Kalibrierung
+  und Kameraprofile leiten gespeicherte Werte wie Units-per-Pixel,
+  Head-Offsets, Tiefenkalibrierung, Default-Z, 3D-Flag und Blickrichtung aus
+  `ReferenceCamera` ab; Legacy-camelCase und bisherige Bild-/Kalibrierungs-
+  pfade bleiben erhalten.
+- `src/model/job_processor.rs`, `src/model/mod.rs`, `src/machine.rs`,
+  `src/configuration.rs`, `tests/job_processor_model.rs`:
+  `ReferencePnpJobProcessor` mit gespeicherten Planner- und
+  Jobprozessor-Einstellungen (Job-Reihenfolge, Retry-/Fault-Grenzen,
+  Step-/Mehrdüsen-/Kalibrierungsoptionen, Fiduzial-Ebene, Vorrotation)
+  portiert. Das optionale `<pnp-job-processor>`-Element wird geladen und auf
+  Duplikate geprüft; `Configuration` bietet einen Zugriff.
+- `src/desktop/shell.rs`: Das Vision-Panel zeigt Katalogzusammenfassung,
+  bekannte/unbekannte Stufen, Ausführungsstatus mit Begründung sowie
+  Validierungswarnungen je Pipeline. Lesende Darstellung ohne visuelle
+  Prüfung.
+- Bekannte Grenzen: Laufzeit-Jobplanung nutzt das Jobprozessor-Modell noch
+  nicht; andere Planner-Klassen bleiben nur über den Klassennamen lesbar.
+  Bildtransformationen und erweiterte Kalibrierung nutzen weiterhin ihre
+  bestehenden Parser. Windows nicht erneut geprüft.
+- Prüfung: `cargo test --locked --all-features`, Clippy mit `-D warnings`,
+  `cargo fmt --all --check` und `git diff --check` bestanden. Kein Java-Abbau.
+  Commit `8c2b6a82` und Push auf `codex/rust-port`.
+- Nächster offener Schritt: Jobprozessor-Einstellungen in Planung/Ausführung
+  anbinden, Pipeline-Ergebnisse in Vision-Abläufe einbinden und weitere
+  Java-Aufrufer durch Rust ersetzen.
+
 ### Bisheriger Funktionsstand
 
 | Bereich | Gewicht | Ausgangsstand | Aktuell | Geprüfter Stand und nächste Abnahme |
