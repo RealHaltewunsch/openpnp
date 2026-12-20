@@ -7,7 +7,7 @@ use image::RgbImage;
 
 use crate::{
     camera::{CameraCalibration, CameraFrame},
-    feeder::Strip,
+    feeder::{Feeder, Strip},
     geometry::Pose,
     tape_vision::{TapeSearch, detect_row},
     xml,
@@ -41,29 +41,40 @@ impl StripVision {
         xml::read(machine_xml, "openpnp-machine", |root| {
             let machine = xml::child(root, "machine").context("missing machine")?;
             let feeder = unique(machine, "feeders", "id", feeder_id)?;
+            let nominal = Feeder::parse(feeder, feeder_id)?
+                .strip()
+                .cloned()
+                .ok_or_else(|| {
+                    anyhow::anyhow!("feeder {feeder_id} is not a ReferenceStripFeeder")
+                })?;
             ensure!(
-                feeder.attribute("class")
+                nominal.class_name.as_deref()
                     == Some("org.openpnp.machine.reference.feeder.ReferenceStripFeeder"),
                 "feeder {feeder_id} is not a ReferenceStripFeeder"
             );
             ensure!(
-                xml::bool_attr(feeder, "vision-enabled", true)?,
+                nominal.vision_enabled,
                 "feeder {feeder_id} has vision disabled"
             );
             ensure!(
-                xml::length_mm(feeder, "parallax-diameter")? == 0.0,
+                nominal.parallax_diameter_mm == 0.0,
                 "strip vision parallax is unsupported"
             );
-            let hole = xml::child(feeder, "reference-hole-location")
-                .context("missing reference-hole-location")?;
-            xml::required(hole, "z").context("strip vision needs the saved reference hole Z")?;
-            let extrapolation_mm = xml::length_mm(feeder, "extrapolation-distance")?;
             ensure!(
-                extrapolation_mm >= 0.0,
+                nominal.has_reference_hole,
+                "missing reference-hole-location"
+            );
+            ensure!(
+                nominal.has_reference_hole_z,
+                "strip vision needs the saved reference hole Z"
+            );
+            ensure!(
+                nominal.extrapolation_mm >= 0.0,
                 "strip extrapolation must be nonnegative"
             );
+            let extrapolation_mm = nominal.extrapolation_mm;
             Ok(Self {
-                nominal: Strip::parse(feeder)?,
+                nominal,
                 extrapolation_mm,
                 reference: None,
                 last_observation: None,
@@ -300,6 +311,45 @@ mod tests {
         assert_eq!(pick.z_mm, -5.0);
         assert!((pick.rotation_deg - vision.nominal.pose(7).rotation_deg).abs() > 2.0);
         assert!(vision.next_observation(8).unwrap().is_none());
+    }
+
+    fn load_with(machine: &str) -> Result<StripVision> {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("machine.xml");
+        std::fs::write(&path, machine).unwrap();
+        StripVision::load(&path, "F")
+    }
+
+    #[test]
+    fn rejects_unsupported_strip_vision_model_fields() {
+        let error = |machine: &str| match load_with(machine) {
+            Ok(_) => panic!("unsupported strip vision configuration was accepted"),
+            Err(error) => format!("{error:#}"),
+        };
+        let disabled = MACHINE.replace(
+            "standard-eia-481=\"true\"",
+            "standard-eia-481=\"true\" vision-enabled=\"false\"",
+        );
+        assert!(error(&disabled).contains("feeder F has vision disabled"));
+        let parallax = MACHINE.replace(
+            "<last-hole-location",
+            "<parallax-diameter units=\"Millimeters\" value=\"1\"/>\n<last-hole-location",
+        );
+        assert!(error(&parallax).contains("strip vision parallax is unsupported"));
+        let no_z = MACHINE.replace(" z=\"-5\"", "");
+        assert!(error(&no_z).contains("strip vision needs the saved reference hole Z"));
+        let no_reference = MACHINE.replace(
+            "<reference-hole-location units=\"Millimeters\" x=\"1\" y=\"2\" z=\"-5\"/>",
+            "",
+        );
+        assert!(error(&no_reference).contains("missing reference-hole-location"));
+        let negative = MACHINE.replace(
+            "<last-hole-location",
+            "<extrapolation-distance units=\"Millimeters\" value=\"-1\"/>\n<last-hole-location",
+        );
+        assert!(error(&negative).contains("strip extrapolation must be nonnegative"));
+        let wrong_class = MACHINE.replace("ReferenceStripFeeder", "ReferenceAutoFeeder");
+        assert!(error(&wrong_class).contains("feeder F is not a ReferenceStripFeeder"));
     }
 
     #[test]

@@ -20,8 +20,10 @@ use serialport::{DataBits, FlowControl, Parity, SerialPort, StopBits};
 use crate::{
     gcode::{CommandSession, DriverMove, GcodeConfiguration, LineEnding, ResponsePatterns},
     model::{
-        AxisKind as ModelAxisKind, AxisType as ModelAxisType, Length, LengthUnit,
-        ReferenceActuator, ReferenceAxis,
+        AxisKind as ModelAxisKind, AxisType as ModelAxisType, DriverCommand, DriverCommandType,
+        DriverCommunications, DriverLineEnding, Length, LengthUnit, ReferenceActuator,
+        ReferenceAxis, ReferenceDriver, SerialDataBits, SerialFlowControl, SerialParity,
+        SerialStopBits,
     },
     motion::{AxisCoordinate, AxisType, AxisUnit},
     routes::{BooleanActuation, NumericActuation},
@@ -321,7 +323,8 @@ pub fn write_controller_configuration(
     }
     let document = Document::parse(&content).context("validating updated machine XML")?;
     let (_, driver) = gcode_driver(document.root_element(), driver_id)?;
-    validate_connection(driver)?;
+    let driver = ReferenceDriver::parse_with_duplicate_commands(driver, None)?;
+    connection_from_driver(&driver)?;
 
     let directory = output
         .parent()
@@ -401,46 +404,103 @@ fn gcode_driver<'a, 'input>(
     Ok((machine, driver))
 }
 
-fn validate_connection(driver: Element<'_, '_>) -> Result<(ConnectionSettings, LineEnding)> {
-    let section = xml::required(driver, "communications")?;
-    let connection =
-        xml::child(driver, section).context("missing configured controller connection")?;
-    let settings = match section {
-        "serial" => ConnectionSettings::Serial(SerialSettings::parse(connection)?),
-        "tcp" => ConnectionSettings::Tcp {
-            host: xml::required(connection, "ip-address")?.into(),
-            port: xml::required(connection, "port")?
-                .parse()
-                .context("invalid controller TCP port")?,
-        },
-        kind => bail!("unsupported controller connection {kind:?}"),
-    };
-    let ending = match connection.attribute("line-ending-type").unwrap_or("LF") {
-        "LF" => LineEnding::Lf,
-        "CR" => LineEnding::Cr,
-        "CRLF" => LineEnding::CrLf,
-        kind => bail!("unsupported controller line ending {kind:?}"),
-    };
-    Ok((settings, ending))
+fn connection_from_driver(driver: &ReferenceDriver) -> Result<(ConnectionSettings, LineEnding)> {
+    ensure!(
+        driver.communications_specified,
+        "<driver> requires communications"
+    );
+    match driver.communications {
+        DriverCommunications::Serial => {
+            ensure!(
+                driver.has_serial_section,
+                "missing configured controller connection"
+            );
+            let serial = &driver.serial;
+            let data_bits = match serial.data_bits {
+                SerialDataBits::Five => DataBits::Five,
+                SerialDataBits::Six => DataBits::Six,
+                SerialDataBits::Seven => DataBits::Seven,
+                SerialDataBits::Eight => DataBits::Eight,
+            };
+            let flow_control = match serial.flow_control {
+                SerialFlowControl::Off => FlowControl::None,
+                SerialFlowControl::RtsCts => FlowControl::Hardware,
+                SerialFlowControl::XonXoff => FlowControl::Software,
+            };
+            let parity = match serial.parity {
+                SerialParity::None => Parity::None,
+                SerialParity::Odd => Parity::Odd,
+                SerialParity::Even => Parity::Even,
+                SerialParity::Mark | SerialParity::Space => {
+                    bail!("unsupported serial parity {:?}", serial.parity.as_str())
+                }
+            };
+            let stop_bits = match serial.stop_bits {
+                SerialStopBits::One => StopBits::One,
+                SerialStopBits::Two => StopBits::Two,
+                SerialStopBits::OnePointFive => {
+                    bail!(
+                        "unsupported serial stop bits {:?}",
+                        serial.stop_bits.as_str()
+                    )
+                }
+            };
+            Ok((
+                ConnectionSettings::Serial(SerialSettings {
+                    port: serial.port_name.clone(),
+                    baud: serial.baud,
+                    data_bits,
+                    flow_control,
+                    parity,
+                    stop_bits,
+                    dtr: serial.set_dtr,
+                    rts: serial.set_rts,
+                }),
+                line_ending(serial.line_ending),
+            ))
+        }
+        DriverCommunications::Tcp => {
+            ensure!(
+                driver.has_tcp_section,
+                "missing configured controller connection"
+            );
+            Ok((
+                ConnectionSettings::Tcp {
+                    host: driver.tcp.ip_address.clone(),
+                    port: driver.tcp.port,
+                },
+                line_ending(driver.tcp.line_ending),
+            ))
+        }
+    }
+}
+
+fn line_ending(ending: DriverLineEnding) -> LineEnding {
+    match ending {
+        DriverLineEnding::Cr => LineEnding::Cr,
+        DriverLineEnding::Lf => LineEnding::Lf,
+        DriverLineEnding::CrLf => LineEnding::CrLf,
+    }
 }
 
 impl ControllerQuery {
     /// Load the saved connection and position query for a specific G-code driver.
     pub fn load(machine_xml: impl AsRef<Path>, driver_id: &str) -> Result<Self> {
         xml::read(machine_xml.as_ref(), "openpnp-machine", |root| {
-            let (machine, driver) = gcode_driver(root, driver_id)?;
-            let (settings, line_ending) = validate_connection(driver)?;
-            let milliseconds = driver
-                .attribute("timeout-milliseconds")
-                .unwrap_or("5000")
-                .parse::<u64>()
-                .context("invalid controller timeout")?;
+            let (machine, driver_element) = gcode_driver(root, driver_id)?;
+            let driver = ReferenceDriver::parse_with_duplicate_commands(driver_element, None)?;
+            let (settings, line_ending) = connection_from_driver(&driver)?;
+            let milliseconds = if driver.timeout_milliseconds_specified {
+                u64::try_from(driver.timeout_milliseconds).context("invalid controller timeout")?
+            } else {
+                5000
+            };
             ensure!(milliseconds != 0, "controller timeout must be positive");
 
-            let confirm = command(driver, "COMMAND_CONFIRM_REGEX")
+            let confirm = global_command_text(&driver, DriverCommandType::CommandConfirmRegex)
                 .context("missing controller confirmation pattern")?;
             let standard_fault = r"(?i:(?:error|alarm)(?:[: ].*)?|!!.*)";
-            let error = match command(driver, "COMMAND_ERROR_REGEX") {
+            let error = match global_command_text(&driver, DriverCommandType::CommandErrorRegex) {
                 Some(configured) => {
                     ensure!(!configured.is_empty(), "empty COMMAND_ERROR_REGEX");
                     format!("(?:{configured})|{standard_fault}")
@@ -448,16 +508,16 @@ impl ControllerQuery {
                 None => standard_fault.to_owned(),
             };
             let patterns = ResponsePatterns::new(&confirm, Some(&error))?;
-            let query = command(driver, "GET_POSITION_COMMAND")
+            let query = global_command_text(&driver, DriverCommandType::GetPositionCommand)
                 .context("missing controller position query")?;
             let query = command_lines(&query);
             ensure!(!query.is_empty(), "controller position query is empty");
-            let pattern = command(driver, "POSITION_REPORT_REGEX")
+            let pattern = global_command_text(&driver, DriverCommandType::PositionReportRegex)
                 .context("missing controller position report pattern")?;
             let parser = Regex::new(&format!(r"\A(?:{pattern})\z"))
                 .context("invalid controller position report pattern")?;
 
-            let letters = xml::bool_attr(driver, "using-letter-variables", true)?;
+            let letters = driver.using_letter_variables;
             let mut axes = Vec::new();
             for axis in xml::elements(machine, "axes") {
                 let id = axis.attribute("id").unwrap_or("?");
@@ -489,10 +549,7 @@ impl ControllerQuery {
                 connection: settings,
                 timeout: Duration::from_millis(milliseconds),
                 serial_startup_delay: Duration::from_millis(
-                    driver
-                        .attribute("connect-wait-time-milliseconds")
-                        .unwrap_or("3000")
-                        .parse()
+                    u64::try_from(driver.connect_wait_time_milliseconds)
                         .context("invalid controller startup delay")?,
                 ),
                 line_ending,
@@ -501,36 +558,34 @@ impl ControllerQuery {
                     query,
                     parser,
                     axes,
-                    unit_mm: xml::mm_per_unit(driver.attribute("units").unwrap_or("Millimeters"))?,
+                    unit_mm: length_mm(Length::new(1.0, driver.units))?,
                 },
                 completion: MotionCompletion {
-                    commands: command(driver, "MOVE_TO_COMPLETE_COMMAND")
-                        .map(|value| command_lines(&value))
-                        .unwrap_or_default(),
-                    pattern: command(driver, "MOVE_TO_COMPLETE_REGEX"),
+                    commands: global_command_text(
+                        &driver,
+                        DriverCommandType::MoveToCompleteCommand,
+                    )
+                    .map(|value| command_lines(&value))
+                    .unwrap_or_default(),
+                    pattern: global_command_text(&driver, DriverCommandType::MoveToCompleteRegex),
                 },
                 live: LiveConfiguration {
-                    startup: command(driver, "CONNECT_COMMAND")
+                    startup: global_command_text(&driver, DriverCommandType::ConnectCommand)
                         .map(|value| command_lines(&value))
                         .unwrap_or_default(),
                     ambiguous_command: [
-                        "CONNECT_COMMAND",
-                        "GET_POSITION_COMMAND",
-                        "POSITION_REPORT_REGEX",
-                        "MOVE_TO_COMPLETE_COMMAND",
-                        "MOVE_TO_COMPLETE_REGEX",
-                        "COMMAND_CONFIRM_REGEX",
-                        "COMMAND_ERROR_REGEX",
+                        DriverCommandType::ConnectCommand,
+                        DriverCommandType::GetPositionCommand,
+                        DriverCommandType::PositionReportRegex,
+                        DriverCommandType::MoveToCompleteCommand,
+                        DriverCommandType::MoveToCompleteRegex,
+                        DriverCommandType::CommandConfirmRegex,
+                        DriverCommandType::CommandErrorRegex,
                     ]
                     .into_iter()
-                    .find(|kind| {
-                        driver
-                            .children()
-                            .filter(|node| global_command(*node, kind))
-                            .count()
-                            > 1
-                    }),
-                    setup_home: SetupHome::load(machine, driver, driver_id),
+                    .find(|kind| global_command_count(&driver, *kind) > 1)
+                    .map(DriverCommandType::as_str),
+                    setup_home: SetupHome::load(machine, &driver, driver_id),
                 },
             })
         })
@@ -1001,18 +1056,19 @@ impl LiveConfiguration {
 }
 
 impl SetupHome {
-    fn load(machine: Element<'_, '_>, driver: Element<'_, '_>, driver_id: &str) -> Result<Self> {
-        for kind in ["HOME_COMMAND", "HOME_COMPLETE_REGEX"] {
+    fn load(machine: Element<'_, '_>, driver: &ReferenceDriver, driver_id: &str) -> Result<Self> {
+        for kind in [
+            DriverCommandType::HomeCommand,
+            DriverCommandType::HomeCompleteRegex,
+        ] {
             ensure!(
-                driver
-                    .children()
-                    .filter(|node| global_command(*node, kind))
-                    .count()
-                    <= 1,
-                "ambiguous configured command for controller setup: {kind}"
+                global_command_count(driver, kind) <= 1,
+                "ambiguous configured command for controller setup: {}",
+                kind.as_str()
             );
         }
-        let home = command(driver, "HOME_COMMAND").context("missing configured HOME_COMMAND")?;
+        let home = global_command_text(driver, DriverCommandType::HomeCommand)
+            .context("missing configured HOME_COMMAND")?;
         let mut lines = home
             .lines()
             .map(str::trim)
@@ -1027,16 +1083,13 @@ impl SetupHome {
             live_command_code(first)?.eq_ignore_ascii_case("G28") && lines.next().is_none(),
             "controller setup requires a standalone configured G28"
         );
-        let completion = command(driver, "HOME_COMPLETE_REGEX")
+        let completion = global_command_text(driver, DriverCommandType::HomeCompleteRegex)
             .map(|pattern| {
                 ensure!(!pattern.is_empty(), "empty HOME_COMPLETE_REGEX");
                 Regex::new(&format!(r"\A(?:{pattern})\z")).context("invalid HOME_COMPLETE_REGEX")
             })
             .transpose()?;
-        let timeout = driver
-            .attribute("infinity-timeout-milliseconds")
-            .unwrap_or("60000")
-            .parse::<u64>()
+        let timeout = u64::try_from(driver.infinity_timeout_milliseconds)
             .context("invalid configured homing timeout")?;
         ensure!(timeout > 0, "configured homing timeout must be positive");
 
@@ -1650,63 +1703,29 @@ fn command_lines(value: &str) -> Vec<String> {
         .collect()
 }
 
-fn command(driver: Element<'_, '_>, kind: &str) -> Option<String> {
-    let get = driver.children().find(|node| global_command(*node, kind))?;
-    Some(
-        get.children()
-            .filter(|node| node.has_tag_name("text"))
-            .filter_map(|node| node.text())
-            .collect::<Vec<_>>()
-            .join("\n"),
-    )
+fn global_command(driver: &ReferenceDriver, kind: DriverCommandType) -> Option<&DriverCommand> {
+    driver.commands.iter().find(|command| {
+        command.command_type == kind
+            && matches!(command.head_mountable_id.as_deref(), None | Some("*"))
+    })
 }
 
-fn global_command(node: Element<'_, '_>, kind: &str) -> bool {
-    node.has_tag_name("command")
-        && node.attribute("type") == Some(kind)
-        && matches!(node.attribute("head-mountable-id"), None | Some("*"))
+fn global_command_count(driver: &ReferenceDriver, kind: DriverCommandType) -> usize {
+    driver
+        .commands
+        .iter()
+        .filter(|command| {
+            command.command_type == kind
+                && matches!(command.head_mountable_id.as_deref(), None | Some("*"))
+        })
+        .count()
+}
+
+fn global_command_text(driver: &ReferenceDriver, kind: DriverCommandType) -> Option<String> {
+    global_command(driver, kind).map(DriverCommand::text)
 }
 
 impl SerialSettings {
-    fn parse(node: Element<'_, '_>) -> Result<Self> {
-        let baud = node
-            .attribute("baud")
-            .unwrap_or("115200")
-            .parse()
-            .context("invalid baud rate")?;
-        ensure!(baud > 0, "baud rate must be positive");
-        Ok(Self {
-            port: node.attribute("port-name").unwrap_or_default().into(),
-            baud,
-            flow_control: match node.attribute("flow-control").unwrap_or("Off") {
-                "Off" => FlowControl::None,
-                "RtsCts" => FlowControl::Hardware,
-                "XonXoff" => FlowControl::Software,
-                value => bail!("unsupported serial flow control {value:?}"),
-            },
-            data_bits: match node.attribute("data-bits").unwrap_or("Eight") {
-                "Five" => DataBits::Five,
-                "Six" => DataBits::Six,
-                "Seven" => DataBits::Seven,
-                "Eight" => DataBits::Eight,
-                value => bail!("unsupported serial data bits {value:?}"),
-            },
-            parity: match node.attribute("parity").unwrap_or("None") {
-                "None" => Parity::None,
-                "Odd" => Parity::Odd,
-                "Even" => Parity::Even,
-                value => bail!("unsupported serial parity {value:?}"),
-            },
-            stop_bits: match node.attribute("stop-bits").unwrap_or("One") {
-                "One" => StopBits::One,
-                "Two" => StopBits::Two,
-                value => bail!("unsupported serial stop bits {value:?}"),
-            },
-            dtr: xml::bool_attr(node, "set-dtr", false)?,
-            rts: xml::bool_attr(node, "set-rts", false)?,
-        })
-    }
-
     fn open(&self, override_port: Option<&str>, timeout: Duration) -> Result<Box<dyn SerialPort>> {
         let port = override_port.unwrap_or(&self.port);
         let mut serial = serialport::new(port, self.baud)

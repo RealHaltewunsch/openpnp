@@ -18,6 +18,7 @@ use crate::{
     feeder::{AUTO_FEEDER, SLOT_AUTO_FEEDER, SLOT_SCHULTZ_FEEDER},
     gcode::{DriverMove, GcodeConfiguration},
     job::JobPlan,
+    machine::MachineConfiguration,
     model::{
         AxisKind, AxisType as ModelAxisType, BacklashCompensationMethod, Length, LengthUnit,
         ReferenceAxis, ReferenceDriver, ReferenceHead, ReferenceNozzle,
@@ -147,6 +148,10 @@ impl LivePlan {
                 auto_feed: true,
             },
         )?;
+        let machine_class = MachineConfiguration::load(directory)?
+            .structure()
+            .class_name
+            .clone();
         let active_feeders = run
             .operations()
             .iter()
@@ -167,7 +172,10 @@ impl LivePlan {
             initial_tips,
         ) = xml::read(&path, "openpnp-machine", |root| {
             let machine = xml::child(root, "machine").context("missing machine")?;
-            require_class(machine, "org.openpnp.machine.reference.ReferenceMachine")?;
+            ensure!(
+                machine_class.as_deref() == Some("org.openpnp.machine.reference.ReferenceMachine"),
+                "live jobs require org.openpnp.machine.reference.ReferenceMachine"
+            );
             let axes = xml::elements(machine, "axes")
                 .map(ReferenceAxis::parse)
                 .collect::<Result<Vec<_>>>()?;
@@ -225,9 +233,7 @@ impl LivePlan {
             );
             let (nozzle_ids, shared_z) = checked_nozzles(&nozzles, &axes, driver_id)?;
             // Keep the legacy G-code behavior: an omitted max-feed-rate is unlimited.
-            let configured_driver_feed = if driver_element.attribute("max-feed-rate").is_some()
-                || driver_element.attribute("maxFeedRate").is_some()
-            {
+            let configured_driver_feed = if driver.max_feed_rate_specified {
                 driver.max_feed_rate
             } else {
                 0.0
@@ -1656,14 +1662,6 @@ fn single<'a, 'input>(owner: Element<'a, 'input>, group: &str) -> Result<Element
         "live jobs require one {group} entry"
     );
     Ok(entry)
-}
-
-fn require_class(node: Element<'_, '_>, class: &str) -> Result<()> {
-    ensure!(
-        node.attribute("class") == Some(class),
-        "live jobs require {class}"
-    );
-    Ok(())
 }
 
 #[cfg(test)]

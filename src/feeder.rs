@@ -2236,12 +2236,16 @@ pub(crate) struct Strip {
     pub(crate) reference: Pose,
     pub(crate) last: Pose,
     pub(crate) part_pitch: f64,
+    pub(crate) class_name: Option<String>,
+    pub(crate) parallax_diameter_mm: f64,
+    pub(crate) extrapolation_mm: f64,
+    pub(crate) has_reference_hole: bool,
+    pub(crate) has_reference_hole_z: bool,
     width: f64,
     rotation: f64,
     eia: bool,
     capacity: Option<u64>,
-    #[cfg(feature = "controller")]
-    vision_enabled: bool,
+    pub(crate) vision_enabled: bool,
     #[cfg(feature = "controller")]
     has_saved_hole_coordinates: bool,
 }
@@ -2354,6 +2358,13 @@ impl Feeder {
 
     pub fn cursor(&self) -> Cursor {
         self.initial
+    }
+
+    pub(crate) fn strip(&self) -> Option<&Strip> {
+        match &self.geometry {
+            Geometry::Strip(strip) => Some(strip),
+            _ => None,
+        }
     }
 
     #[cfg(feature = "controller")]
@@ -2820,8 +2831,19 @@ impl Tray {
 
 impl Strip {
     pub(crate) fn parse(node: Element<'_, '_>) -> Result<Self> {
+        let class_name = node
+            .attribute("class")
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned);
         let reference = xml::location(node, "reference-hole-location")?;
         let last = xml::location(node, "last-hole-location")?;
+        let has_reference_hole = xml::child(node, "reference-hole-location").is_some();
+        let has_reference_hole_z = xml::child(node, "reference-hole-location")
+            .and_then(|hole| hole.attribute("z"))
+            .is_some();
+        let parallax_diameter_mm = xml::length_mm(node, "parallax-diameter")?;
+        let extrapolation_mm = xml::length_mm(node, "extrapolation-distance")?;
         let dx = last.x_mm - reference.x_mm;
         let dy = last.y_mm - reference.y_mm;
         let distance = dx.hypot(dy);
@@ -2864,11 +2886,15 @@ impl Strip {
             reference,
             last,
             part_pitch,
+            class_name,
+            parallax_diameter_mm,
+            extrapolation_mm,
+            has_reference_hole,
+            has_reference_hole_z,
             width,
             rotation,
             eia,
             capacity: (maximum > 0).then_some(maximum),
-            #[cfg(feature = "controller")]
             vision_enabled: xml::bool_attr(node, "vision-enabled", true)?,
             #[cfg(feature = "controller")]
             has_saved_hole_coordinates: has_hole_coordinates(

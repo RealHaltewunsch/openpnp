@@ -452,6 +452,12 @@ pub struct ReferenceDriver {
 
     pub motion_control_type: DriverMotionControlType,
     pub communications: DriverCommunications,
+    /// True when the saved driver explicitly named its communications type.
+    pub communications_specified: bool,
+    /// True when the saved XML contained a `<serial>` communications section.
+    pub has_serial_section: bool,
+    /// True when the saved XML contained a `<tcp>` communications section.
+    pub has_tcp_section: bool,
     pub connection_keep_alive: bool,
     pub sync_initial_location: bool,
     pub allow_unhomed_motion: bool,
@@ -461,6 +467,8 @@ pub struct ReferenceDriver {
 
     pub units: LengthUnit,
     pub max_feed_rate: f64,
+    /// True when the saved driver explicitly stored a max feed rate.
+    pub max_feed_rate_specified: bool,
     pub backlash_offset_x: f64,
     pub backlash_offset_y: f64,
     pub backlash_offset_z: f64,
@@ -468,6 +476,8 @@ pub struct ReferenceDriver {
     pub non_squareness_factor: f64,
     pub backlash_feed_rate_factor: f64,
     pub timeout_milliseconds: i32,
+    /// True when the saved driver explicitly stored a command timeout.
+    pub timeout_milliseconds_specified: bool,
     pub connect_wait_time_milliseconds: i32,
     pub dollar_wait_time_milliseconds: i32,
     pub visual_homing_enabled: bool,
@@ -515,6 +525,22 @@ impl ReferenceDriver {
     }
 
     pub(crate) fn parse(entry: Element<'_, '_>, fallback_id: Option<&str>) -> Result<Self> {
+        Self::parse_inner(entry, fallback_id, true)
+    }
+
+    /// Parse a driver for callers that validate duplicate commands themselves.
+    pub(crate) fn parse_with_duplicate_commands(
+        entry: Element<'_, '_>,
+        fallback_id: Option<&str>,
+    ) -> Result<Self> {
+        Self::parse_inner(entry, fallback_id, false)
+    }
+
+    fn parse_inner(
+        entry: Element<'_, '_>,
+        fallback_id: Option<&str>,
+        reject_duplicate_commands: bool,
+    ) -> Result<Self> {
         let class_name =
             optional_attr(entry, &["class"]).or_else(|| optional_attr(entry, &["class-name"]));
         ensure!(class_name.is_some(), "driver requires class");
@@ -536,10 +562,13 @@ impl ReferenceDriver {
                 Some(value) => DriverMotionControlType::parse(value)?,
                 None => DriverMotionControlType::default(),
             };
+        let communications_specified = attr_any(entry, &["communications"]).is_some();
         let communications = match attr_any(entry, &["communications"]) {
             Some(value) => DriverCommunications::parse(value)?,
             None => DriverCommunications::default(),
         };
+        let has_serial_section = child_node(entry, &["serial"]).is_some();
+        let has_tcp_section = child_node(entry, &["tcp"]).is_some();
         let connection_keep_alive = bool_attr_any(
             entry,
             &["connection-keep-alive", "connectionKeepAlive"],
@@ -566,6 +595,7 @@ impl ReferenceDriver {
             }
             None => LengthUnit::Millimeters,
         };
+        let max_feed_rate_specified = attr_any(entry, &["max-feed-rate", "maxFeedRate"]).is_some();
         let max_feed_rate = number_attr_any(entry, &["max-feed-rate", "maxFeedRate"], 1000.0)?;
         ensure!(
             max_feed_rate >= 0.0,
@@ -593,6 +623,8 @@ impl ReferenceDriver {
             backlash_feed_rate_factor >= 0.0,
             "backlash-feed-rate-factor must not be negative"
         );
+        let timeout_milliseconds_specified =
+            attr_any(entry, &["timeout-milliseconds", "timeoutMilliseconds"]).is_some();
         let timeout_milliseconds = int_attr_any(
             entry,
             &["timeout-milliseconds", "timeoutMilliseconds"],
@@ -676,7 +708,7 @@ impl ReferenceDriver {
         let detected_firmware = child_text_any(entry, &["detected-firmware", "detectedFirmware"]);
         let reported_axes = child_text_any(entry, &["reported-axes", "reportedAxes"]);
         let configured_axes = child_text_any(entry, &["configured-axes", "configuredAxes"]);
-        let commands = parse_commands(entry)?;
+        let commands = parse_commands(entry, reject_duplicate_commands)?;
 
         let writer_polling_interval = int_attr_any_wide(
             entry,
@@ -777,6 +809,9 @@ impl ReferenceDriver {
             class_name,
             motion_control_type,
             communications,
+            communications_specified,
+            has_serial_section,
+            has_tcp_section,
             connection_keep_alive,
             sync_initial_location,
             allow_unhomed_motion,
@@ -785,6 +820,7 @@ impl ReferenceDriver {
             simulated,
             units,
             max_feed_rate,
+            max_feed_rate_specified,
             backlash_offset_x,
             backlash_offset_y,
             backlash_offset_z,
@@ -792,6 +828,7 @@ impl ReferenceDriver {
             non_squareness_factor,
             backlash_feed_rate_factor,
             timeout_milliseconds,
+            timeout_milliseconds_specified,
             connect_wait_time_milliseconds,
             dollar_wait_time_milliseconds,
             visual_homing_enabled,
@@ -969,7 +1006,10 @@ fn parse_simulated(entry: Element<'_, '_>) -> Result<DriverSimulatedSettings> {
     Ok(simulated)
 }
 
-fn parse_commands(entry: Element<'_, '_>) -> Result<Vec<DriverCommand>> {
+fn parse_commands(
+    entry: Element<'_, '_>,
+    reject_duplicate_commands: bool,
+) -> Result<Vec<DriverCommand>> {
     let mut commands = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for node in entry
@@ -979,11 +1019,13 @@ fn parse_commands(entry: Element<'_, '_>) -> Result<Vec<DriverCommand>> {
         let raw = xml::required(node, "type")?;
         let command_type = DriverCommandType::parse(raw)?;
         let head_mountable_id = optional_attr(node, &["head-mountable-id", "headMountableId"]);
-        ensure!(
-            seen.insert((command_type, head_mountable_id.clone())),
-            "duplicate {} for {head_mountable_id:?}",
-            command_type.as_str()
-        );
+        if reject_duplicate_commands {
+            ensure!(
+                seen.insert((command_type, head_mountable_id.clone())),
+                "duplicate {} for {head_mountable_id:?}",
+                command_type.as_str()
+            );
+        }
         let lines = node
             .children()
             .filter(|child| child.is_element() && child.has_tag_name("text"))
