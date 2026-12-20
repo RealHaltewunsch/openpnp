@@ -10,6 +10,7 @@ mod actuator;
 mod area;
 mod board;
 mod camera;
+mod driver;
 mod fiducial;
 mod footprint;
 mod head;
@@ -36,6 +37,11 @@ pub use board::Board;
 pub use camera::{
     CameraAdvancedCalibration, CameraBackgroundScenario, CameraCaptureProperty,
     CameraLensCalibration, CameraLooking, CameraSettleMethod, FocusSensingMethod, ReferenceCamera,
+};
+pub use driver::{
+    DriverCommand, DriverCommandType, DriverCommunications, DriverLineEnding,
+    DriverMotionControlType, DriverSerialSettings, DriverSimulatedSettings, DriverTcpSettings,
+    ReferenceDriver, SerialDataBits, SerialFlowControl, SerialParity, SerialStopBits,
 };
 pub use fiducial::Fiducial;
 pub use footprint::{Footprint, Pad};

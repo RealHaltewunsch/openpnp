@@ -7,9 +7,9 @@ use openpnp::{
     model::{
         BackgroundCalibrationMethod, CameraLooking, CameraSettleMethod, FocusSensingMethod,
         HolderKind, LengthUnit, Location, NozzleRotationMode, NozzleTip, Panel, Placement,
-        RecalibrationTrigger, ReferenceCamera, ReferenceNozzle, RunoutCompensationAlgorithm,
-        VacuumMeasurementMethod, VisionCalibration, VisionCalibrationTrigger, VisionSettings,
-        VisionSettingsKind, ZCalibrationTrigger,
+        RecalibrationTrigger, ReferenceActuator, ReferenceCamera, ReferenceHead, ReferenceNozzle,
+        RunoutCompensationAlgorithm, VacuumMeasurementMethod, VisionCalibration,
+        VisionCalibrationTrigger, VisionSettings, VisionSettingsKind, ZCalibrationTrigger,
     },
     spi::{
         AxisType, Looking,
@@ -823,6 +823,20 @@ fn sorted_reference_cameras(configuration: &Configuration) -> Vec<&ReferenceCame
     cameras
 }
 
+/// Configured reference heads sorted by head ID.
+fn sorted_reference_heads(configuration: &Configuration) -> Vec<&ReferenceHead> {
+    let mut heads: Vec<_> = configuration.reference_heads().values().collect();
+    heads.sort_unstable_by(|left, right| left.id.cmp(&right.id));
+    heads
+}
+
+/// Configured reference actuators sorted by actuator ID.
+fn sorted_reference_actuators(configuration: &Configuration) -> Vec<&ReferenceActuator> {
+    let mut actuators: Vec<_> = configuration.reference_actuators().values().collect();
+    actuators.sort_unstable_by(|left, right| left.id.cmp(&right.id));
+    actuators
+}
+
 /// Enabled feeders as `(feeder_id, part_id)`, sorted by feeder ID.
 #[cfg(test)]
 fn sorted_feeders(configuration: &Configuration) -> Vec<(&str, &str)> {
@@ -954,6 +968,10 @@ fn show_configured_machine(
     show_reference_nozzles(ui, configuration);
     ui.add_space(10.0);
     show_reference_cameras(ui, configuration);
+    ui.add_space(10.0);
+    show_reference_heads(ui, configuration);
+    ui.add_space(10.0);
+    show_reference_actuators(ui, configuration);
 }
 
 fn show_head_nozzles(ui: &mut egui::Ui, index: usize, head: &ConfigHead) {
@@ -1242,6 +1260,105 @@ fn show_reference_cameras(ui: &mut egui::Ui, configuration: &Configuration) {
     }
 }
 
+fn show_reference_heads(ui: &mut egui::Ui, configuration: &Configuration) {
+    ui.label(RichText::new("Reference heads").strong());
+    let heads = sorted_reference_heads(configuration);
+    if heads.is_empty() {
+        ui.label(RichText::new("No reference heads are configured.").color(MUTED));
+        return;
+    }
+    ui.small(format!("{} reference head(s) in machine.xml", heads.len()));
+    for (index, head) in heads.iter().enumerate() {
+        ui.push_id(("reference_head", index), |ui| {
+            let name = head.name.as_deref().unwrap_or("-");
+            let title = format!(
+                "{} ({}) — {}",
+                name,
+                head.id,
+                format_reference_head_summary(head)
+            );
+            egui::CollapsingHeader::new(title)
+                .default_open(false)
+                .show(ui, |ui| {
+                    ui.label(format!("Class: {}", or_dash(head.class_name.as_deref())));
+                    ui.label(format!(
+                        "Homing and pump: {}",
+                        format_reference_head_homing(head)
+                    ));
+                    ui.label(format!(
+                        "Park and limits: {}",
+                        format_reference_head_limits(head)
+                    ));
+                    ui.label(format!(
+                        "Fiducials: {}",
+                        format_reference_head_fiducials(head)
+                    ));
+                    ui.label(format!(
+                        "Nozzle solution and children: {}",
+                        format_reference_head_children(head)
+                    ));
+                });
+        });
+    }
+}
+
+fn show_reference_actuators(ui: &mut egui::Ui, configuration: &Configuration) {
+    ui.label(RichText::new("Reference actuators").strong());
+    let actuators = sorted_reference_actuators(configuration);
+    if actuators.is_empty() {
+        ui.label(RichText::new("No reference actuators are configured.").color(MUTED));
+        return;
+    }
+    ui.small(format!(
+        "{} reference actuator(s) in machine.xml",
+        actuators.len()
+    ));
+    for (index, actuator) in actuators.iter().enumerate() {
+        ui.push_id(("reference_actuator", index), |ui| {
+            let name = actuator.name.as_deref().unwrap_or("-");
+            let title = format!(
+                "{} ({}) — {}",
+                name,
+                actuator.id,
+                format_reference_actuator_summary(actuator)
+            );
+            egui::CollapsingHeader::new(title)
+                .default_open(false)
+                .show(ui, |ui| {
+                    ui.label(format!(
+                        "Class: {}; head: {}",
+                        or_dash(actuator.class_name.as_deref()),
+                        or_dash(actuator.head_id.as_deref())
+                    ));
+                    ui.label(format!(
+                        "Driver and values: {}",
+                        format_reference_actuator_values(actuator)
+                    ));
+                    ui.label(format!(
+                        "Coordination: {}",
+                        format_reference_actuator_coordination(actuator)
+                    ));
+                    ui.label(format!(
+                        "Interlock: {}",
+                        format_reference_actuator_interlock(actuator)
+                    ));
+                    ui.label(format!(
+                        "Machine states: {}",
+                        format_reference_actuator_states(actuator)
+                    ));
+                    ui.label(format!(
+                        "Axes and offsets: {}",
+                        format_reference_actuator_axes(actuator)
+                    ));
+                    ui.label(format!(
+                        "Profiles: {}",
+                        format_reference_actuator_profiles(actuator)
+                    ));
+                });
+        });
+    }
+}
+
 fn vision_settings_kind_label(kind: &VisionSettingsKind) -> &'static str {
     match kind {
         VisionSettingsKind::Bottom(_) => "Bottom",
@@ -1322,6 +1439,200 @@ fn format_optional_model_location(location: Option<Location>) -> String {
     location
         .map(format_model_location)
         .unwrap_or_else(|| "-".to_owned())
+}
+
+fn text_or_dash(value: &str) -> &str {
+    if value.is_empty() { "-" } else { value }
+}
+
+fn format_reference_head_summary(head: &ReferenceHead) -> String {
+    format!(
+        "{}; pump {} ({} ms); park {}; {} nozzle(s), {} camera(s), {} actuator(s)",
+        head.visual_homing_method.as_str(),
+        head.vacuum_pump_control.as_str(),
+        head.pump_on_wait_milliseconds,
+        format_model_location(head.park_location),
+        head.nozzle_ids.len(),
+        head.camera_ids.len(),
+        head.actuator_ids.len()
+    )
+}
+
+fn format_reference_head_homing(head: &ReferenceHead) -> String {
+    format!(
+        "visual homing {}; pump control {}; pump wait {} ms; z probe actuator {}; pump actuator {}; homing fiducial {}",
+        head.visual_homing_method.as_str(),
+        head.vacuum_pump_control.as_str(),
+        head.pump_on_wait_milliseconds,
+        or_dash(head.z_probe_actuator_name.as_deref()),
+        or_dash(head.pump_actuator_name.as_deref()),
+        format_model_location(head.homing_fiducial_location)
+    )
+}
+
+fn format_reference_head_limits(head: &ReferenceHead) -> String {
+    format!(
+        "soft limits {}; min {}; max {}; park {}",
+        yes_no(head.soft_limits_enabled),
+        format_optional_model_location(head.min_location),
+        format_optional_model_location(head.max_location),
+        format_model_location(head.park_location)
+    )
+}
+
+fn format_reference_head_fiducials(head: &ReferenceHead) -> String {
+    format!(
+        "homing {}; calibration primary {} (diameter {}); secondary {} (diameter {}); test object diameter {}",
+        format_model_location(head.homing_fiducial_location),
+        format_model_location(head.calibration_primary_fiducial_location),
+        format_optional_length(head.calibration_primary_fiducial_diameter),
+        format_model_location(head.calibration_secondary_fiducial_location),
+        format_optional_length(head.calibration_secondary_fiducial_diameter),
+        format_optional_length(head.calibration_test_object_diameter)
+    )
+}
+
+fn format_reference_head_children(head: &ReferenceHead) -> String {
+    let list = |values: &[String]| {
+        if values.is_empty() {
+            "-".to_owned()
+        } else {
+            values.join(", ")
+        }
+    };
+    format!(
+        "nozzle solution {} (multiplier {}); nozzles [{}]; cameras [{}]; actuators [{}]",
+        or_dash(head.nozzle_solution.map(|solution| solution.as_str())),
+        head.nozzle_solutions_multiplier,
+        list(&head.nozzle_ids),
+        list(&head.camera_ids),
+        list(&head.actuator_ids)
+    )
+}
+
+fn format_reference_actuator_summary(actuator: &ReferenceActuator) -> String {
+    format!(
+        "head {}; driver {} index {}; type {}; {} profile(s)",
+        or_dash(actuator.head_id.as_deref()),
+        or_dash(actuator.driver_id.as_deref()),
+        actuator.index,
+        actuator.value_type.as_str(),
+        actuator
+            .actuator_profiles
+            .as_ref()
+            .map_or(0, |profiles| profiles.profiles.len())
+    )
+}
+
+fn format_reference_actuator_values(actuator: &ReferenceActuator) -> String {
+    format!(
+        "driver {}; index {}; version {}; type {} (confirmed {}); on double {} string {}; off double {} string {}",
+        or_dash(actuator.driver_id.as_deref()),
+        actuator.index,
+        actuator.version,
+        actuator.value_type.as_str(),
+        yes_no(actuator.value_type_confirmed),
+        actuator.default_on_double,
+        text_or_dash(&actuator.default_on_string),
+        actuator.default_off_double,
+        text_or_dash(&actuator.default_off_string)
+    )
+}
+
+fn format_reference_actuator_coordination(actuator: &ReferenceActuator) -> String {
+    format!(
+        "before actuate {} (legacy bool {}); after actuate {} (legacy bool {}); before read {} (legacy bool {})",
+        actuator.coordinated_before_actuate_enum.as_str(),
+        yes_no(actuator.coordinated_before_actuate),
+        actuator.coordinated_after_actuate_enum.as_str(),
+        yes_no(actuator.coordinated_after_actuate),
+        actuator.coordinated_before_read_enum.as_str(),
+        yes_no(actuator.coordinated_before_read)
+    )
+}
+
+fn format_reference_actuator_interlock(actuator: &ReferenceActuator) -> String {
+    let Some(monitor) = &actuator.interlock_monitor else {
+        return format!(
+            "interlock actuator {}; monitor none",
+            yes_no(actuator.interlock_actuator)
+        );
+    };
+    format!(
+        "interlock actuator {}; monitor type {}; axes {} {} {} {}; confirmation {}..{} (pattern {}, regex {}); conditional {} is {}; conditional speed {}..{}",
+        yes_no(actuator.interlock_actuator),
+        monitor
+            .interlock_type
+            .map(|kind| kind.as_str())
+            .unwrap_or("-"),
+        or_dash(monitor.interlock_axis1_id.as_deref()),
+        or_dash(monitor.interlock_axis2_id.as_deref()),
+        or_dash(monitor.interlock_axis3_id.as_deref()),
+        or_dash(monitor.interlock_axis4_id.as_deref()),
+        monitor.confirmation_good_min,
+        monitor.confirmation_good_max,
+        or_dash(monitor.confirmation_pattern.as_deref()),
+        yes_no(monitor.confirmation_by_regex),
+        or_dash(monitor.conditional_actuator_id.as_deref()),
+        monitor.conditional_actuator_state.as_str(),
+        monitor.conditional_speed_min,
+        monitor.conditional_speed_max
+    )
+}
+
+fn format_reference_actuator_states(actuator: &ReferenceActuator) -> String {
+    format!(
+        "enabled {}; homed {}; disabled {}",
+        actuator.enabled_actuation.as_str(),
+        actuator.homed_actuation.as_str(),
+        actuator.disabled_actuation.as_str()
+    )
+}
+
+fn format_reference_actuator_axes(actuator: &ReferenceActuator) -> String {
+    format!(
+        "X {}; Y {}; Z {}; rotation {}; head offsets {}; safe Z {}",
+        or_dash(actuator.axis_x_id.as_deref()),
+        or_dash(actuator.axis_y_id.as_deref()),
+        or_dash(actuator.axis_z_id.as_deref()),
+        or_dash(actuator.axis_rotation_id.as_deref()),
+        format_model_location(actuator.head_offsets),
+        format_optional_length(actuator.safe_z)
+    )
+}
+
+fn format_reference_actuator_profiles(actuator: &ReferenceActuator) -> String {
+    let Some(linked) = &actuator.actuator_profiles else {
+        return "none".to_owned();
+    };
+    let linked_ids: Vec<String> = (1..=6)
+        .map(|number| or_dash(linked.actuator_id(number)).to_owned())
+        .collect();
+    let profiles: Vec<String> = linked
+        .profiles
+        .iter()
+        .map(|profile| {
+            let values = (1..=6)
+                .filter(|number| profile.value(*number).is_some())
+                .count();
+            format!(
+                "{} (default on {}, off {}, {} value(s))",
+                profile.name,
+                yes_no(profile.default_on),
+                yes_no(profile.default_off),
+                values
+            )
+        })
+        .collect();
+    format!(
+        "linked actuators [{}]; profiles {}",
+        linked_ids.join(", "),
+        if profiles.is_empty() {
+            "none".to_owned()
+        } else {
+            profiles.join(", ")
+        }
+    )
 }
 
 fn format_reference_nozzle_summary(nozzle: &ReferenceNozzle) -> String {
@@ -1946,17 +2257,24 @@ mod tests {
     use super::{
         MainPanel, format_dimensions, format_model_location, format_nozzle_tip_calibration,
         format_nozzle_tip_changer, format_nozzle_tip_part_detection, format_nozzle_tip_summary,
-        format_reference_camera_calibration, format_reference_camera_capture,
-        format_reference_camera_mounting, format_reference_camera_optics,
-        format_reference_camera_settling, format_reference_camera_summary,
-        format_reference_camera_transform, format_reference_nozzle_actuators,
-        format_reference_nozzle_axes, format_reference_nozzle_summary,
-        format_vision_pipeline_summary, sorted_configured_feeders, sorted_feeders,
-        sorted_nozzle_tips, sorted_reference_cameras, sorted_reference_nozzles, vision_stage_count,
+        format_reference_actuator_axes, format_reference_actuator_coordination,
+        format_reference_actuator_interlock, format_reference_actuator_profiles,
+        format_reference_actuator_states, format_reference_actuator_summary,
+        format_reference_actuator_values, format_reference_camera_calibration,
+        format_reference_camera_capture, format_reference_camera_mounting,
+        format_reference_camera_optics, format_reference_camera_settling,
+        format_reference_camera_summary, format_reference_camera_transform,
+        format_reference_head_children, format_reference_head_fiducials,
+        format_reference_head_homing, format_reference_head_limits, format_reference_head_summary,
+        format_reference_nozzle_actuators, format_reference_nozzle_axes,
+        format_reference_nozzle_summary, format_vision_pipeline_summary, sorted_configured_feeders,
+        sorted_feeders, sorted_nozzle_tips, sorted_reference_actuators, sorted_reference_cameras,
+        sorted_reference_heads, sorted_reference_nozzles, vision_stage_count,
     };
     use openpnp::configuration::Configuration;
     use openpnp::model::{
-        LengthUnit, Location, NozzleTip, ReferenceCamera, ReferenceNozzle, VisionSettings,
+        LengthUnit, Location, NozzleTip, ReferenceActuator, ReferenceCamera, ReferenceHead,
+        ReferenceNozzle, VisionSettings,
     };
     use openpnp::spi::concrete::ConfigMachine;
     use std::path::Path;
@@ -2159,6 +2477,127 @@ mod tests {
         let cameras = sorted_reference_cameras(&configuration);
         assert_eq!(cameras.len(), 2);
         assert!(cameras.windows(2).all(|pair| pair[0].id <= pair[1].id));
+    }
+
+    #[test]
+    fn summarizes_reference_heads_and_actuators_without_panicking() {
+        let head = ReferenceHead::from_xml(
+            r#"<head id="H1" name="Head One"
+                class="org.openpnp.machine.reference.ReferenceHead"
+                visual-homing-method="ResetToFiducialLocation"
+                vacuum-pump-control="KeepRunning" pump-on-wait-milliseconds="250"
+                nozzle-solution="DualCam" nozzle-solutions-multiplier="2">
+                <park-location units="Millimeters" x="10" y="20" z="-5" rotation="0"/>
+                <soft-limits-enabled>true</soft-limits-enabled>
+                <min-location units="Millimeters" x="0" y="0" z="-50" rotation="0"/>
+                <max-location units="Millimeters" x="200" y="200" z="0" rotation="360"/>
+                <z-probe-actuator-name>Probe</z-probe-actuator-name>
+                <pump-actuator-name>Pump</pump-actuator-name>
+                <homing-fiducial-location units="Millimeters" x="1" y="2" z="0" rotation="0"/>
+                <calibration-primary-fiducial-location units="Millimeters" x="3" y="4" z="0" rotation="0"/>
+                <calibration-primary-fiducial-diameter value="1.5" units="Millimeters"/>
+                <calibration-secondary-fiducial-location units="Millimeters" x="5" y="6" z="0" rotation="0"/>
+                <calibration-secondary-fiducial-diameter value="2" units="Millimeters"/>
+                <calibration-test-object-diameter value="3" units="Millimeters"/>
+                <nozzles><nozzle id="N1"/></nozzles>
+                <cameras><camera id="C1"/></cameras>
+                <actuators><actuator id="A1"/></actuators>
+            </head>"#,
+        )
+        .unwrap();
+        let summary = format_reference_head_summary(&head);
+        assert!(summary.contains("ResetToFiducialLocation"));
+        assert!(summary.contains("KeepRunning"));
+        assert!(summary.contains("1 nozzle(s), 1 camera(s), 1 actuator(s)"));
+        assert!(format_reference_head_homing(&head).contains("pump wait 250 ms"));
+        let limits = format_reference_head_limits(&head);
+        assert!(limits.contains("soft limits yes"));
+        assert!(limits.contains("min"));
+        let fiducials = format_reference_head_fiducials(&head);
+        assert!(fiducials.contains("diameter 1.5"));
+        assert!(fiducials.contains("test object diameter 3"));
+        let children = format_reference_head_children(&head);
+        assert!(children.contains("DualCam (multiplier 2)"));
+        assert!(children.contains("nozzles [N1]"));
+
+        let bare_head = ReferenceHead::from_xml(r#"<head id="Bare"/>"#).unwrap();
+        assert!(!format_reference_head_summary(&bare_head).is_empty());
+        assert!(!format_reference_head_homing(&bare_head).is_empty());
+        assert!(!format_reference_head_limits(&bare_head).is_empty());
+        assert!(!format_reference_head_fiducials(&bare_head).is_empty());
+        assert!(!format_reference_head_children(&bare_head).is_empty());
+
+        let actuator = ReferenceActuator::from_xml(
+            r#"<actuator id="A1" name="Actuator One"
+                class="org.openpnp.machine.reference.ReferenceActuator"
+                driver-id="D1" index="2" version="1.1" value-type="Double"
+                value-type-confirmed="true" default-on-double="2.5"
+                default-on-string="on" default-off-double="0" default-off-string="off"
+                interlock-actuator="true" coordinated-before-actuate-enum="WaitForStillstand"
+                coordinated-after-actuate-enum="CommandStillstand"
+                coordinated-before-read-enum="None"
+                enabled-actuation="ActuateOn" homed-actuation="ActuateOff"
+                disabled-actuation="AssumeUnknown" axis-X-id="AX" axis-Y-id="AY"
+                axis-Z-id="AZ" axis-rotation-id="AR">
+                <head-offsets units="Millimeters" x="1" y="2" z="3" rotation="4"/>
+                <safe-z value="9" units="Millimeters"/>
+                <interlock-monitor interlock-type="SignalAxesParked"
+                    interlock-axis1-id="AX" confirmation-good-min="0"
+                    confirmation-good-max="10" confirmation-pattern="ok"
+                    confirmation-by-regex="true" conditional-actuator-id="A2"
+                    conditional-actuator-state="SwitchedOff"
+                    conditional-speed-min="0" conditional-speed-max="100"/>
+                <actuator-profiles actuator1-id="A1" actuator2-id="A2">
+                    <profile name="P1" default-on="true" default-off="false">
+                        <value1 class="java.lang.Double">1.0</value1>
+                        <value2 class="java.lang.String">two</value2>
+                    </profile>
+                </actuator-profiles>
+            </actuator>"#,
+        )
+        .unwrap();
+        let summary = format_reference_actuator_summary(&actuator);
+        assert!(summary.contains("driver D1 index 2"));
+        assert!(summary.contains("type Double"));
+        assert!(summary.contains("1 profile(s)"));
+        let values = format_reference_actuator_values(&actuator);
+        assert!(values.contains("version 1.1"));
+        assert!(values.contains("on double 2.5 string on"));
+        let coordination = format_reference_actuator_coordination(&actuator);
+        assert!(coordination.contains("before actuate WaitForStillstand"));
+        assert!(coordination.contains("after actuate CommandStillstand"));
+        let interlock = format_reference_actuator_interlock(&actuator);
+        assert!(interlock.contains("interlock actuator yes"));
+        assert!(interlock.contains("monitor type SignalAxesParked"));
+        assert!(interlock.contains("conditional A2 is SwitchedOff"));
+        let states = format_reference_actuator_states(&actuator);
+        assert!(states.contains("enabled ActuateOn"));
+        assert!(states.contains("disabled AssumeUnknown"));
+        let axes = format_reference_actuator_axes(&actuator);
+        assert!(axes.contains("X AX"));
+        assert!(axes.contains("safe Z 9"));
+        let profiles = format_reference_actuator_profiles(&actuator);
+        assert!(profiles.contains("linked actuators [A1, A2, -, -, -, -]"));
+        assert!(profiles.contains("P1 (default on yes, off no, 2 value(s))"));
+
+        let bare_actuator = ReferenceActuator::from_xml(r#"<actuator id="Bare"/>"#).unwrap();
+        assert!(!format_reference_actuator_summary(&bare_actuator).is_empty());
+        assert!(!format_reference_actuator_values(&bare_actuator).is_empty());
+        assert!(!format_reference_actuator_coordination(&bare_actuator).is_empty());
+        assert!(!format_reference_actuator_interlock(&bare_actuator).is_empty());
+        assert!(!format_reference_actuator_states(&bare_actuator).is_empty());
+        assert!(!format_reference_actuator_axes(&bare_actuator).is_empty());
+        assert_eq!(format_reference_actuator_profiles(&bare_actuator), "none");
+
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("src/test/resources/config/JobProcessorTest");
+        let configuration = Configuration::load(fixtures).unwrap();
+        let heads = sorted_reference_heads(&configuration);
+        assert!(!heads.is_empty());
+        assert!(heads.windows(2).all(|pair| pair[0].id <= pair[1].id));
+        let actuators = sorted_reference_actuators(&configuration);
+        assert!(!actuators.is_empty());
+        assert!(actuators.windows(2).all(|pair| pair[0].id <= pair[1].id));
     }
 
     #[test]

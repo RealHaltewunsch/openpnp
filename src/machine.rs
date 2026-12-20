@@ -13,7 +13,7 @@ use crate::xml::{self, Element};
 pub use crate::feeder::{DragAxis, DragFeedPreview, DragFeedStep, preview_drag_feeder};
 pub use crate::model::{
     NozzleRotationMode, NozzleTip, Package, Part, ReferenceActuator, ReferenceCamera,
-    ReferenceHead, ReferenceNozzle,
+    ReferenceDriver, ReferenceHead, ReferenceNozzle,
 };
 
 const STARTER_FILES: [(&str, &[u8]); 3] = [
@@ -89,6 +89,7 @@ pub struct MachineConfiguration {
     pub(crate) reference_cameras: HashMap<String, ReferenceCamera>,
     pub(crate) reference_heads: HashMap<String, ReferenceHead>,
     pub(crate) reference_actuators: HashMap<String, ReferenceActuator>,
+    pub(crate) reference_drivers: HashMap<String, ReferenceDriver>,
     pub(crate) nozzle_tips: HashMap<String, NozzleTip>,
     pub(crate) structure: MachineStructure,
 }
@@ -226,6 +227,14 @@ impl MachineConfiguration {
         self.reference_actuators.get(id)
     }
 
+    pub fn reference_drivers(&self) -> &HashMap<String, ReferenceDriver> {
+        &self.reference_drivers
+    }
+
+    pub fn reference_driver(&self, id: &str) -> Option<&ReferenceDriver> {
+        self.reference_drivers.get(id)
+    }
+
     pub fn nozzle_tips(&self) -> &HashMap<String, NozzleTip> {
         &self.nozzle_tips
     }
@@ -301,6 +310,7 @@ impl MachineConfiguration {
             let reference_cameras = load_reference_cameras(machine)?;
             let reference_heads = load_reference_heads(machine)?;
             let reference_actuators = load_reference_actuators(machine)?;
+            let reference_drivers = load_reference_drivers(machine)?;
             Ok(Self {
                 parts,
                 packages,
@@ -311,6 +321,7 @@ impl MachineConfiguration {
                 reference_cameras,
                 reference_heads,
                 reference_actuators,
+                reference_drivers,
                 nozzle_tips,
                 structure: parse_machine_structure(machine),
             })
@@ -432,6 +443,35 @@ fn load_reference_actuators(
         }
     }
     Ok(actuators)
+}
+
+fn load_reference_drivers(machine: Element<'_, '_>) -> Result<HashMap<String, ReferenceDriver>> {
+    let mut drivers = HashMap::new();
+    for (index, driver) in group_items(machine, "drivers", "driver")
+        .into_iter()
+        .enumerate()
+    {
+        let fallback = format!("driver-{index}");
+        let parsed = ReferenceDriver::parse(driver, Some(&fallback))
+            .with_context(|| format!("driver {fallback}"))?;
+        let id = parsed.id.clone();
+        ensure!(!drivers.contains_key(&id), "duplicate driver ID {id:?}");
+        drivers.insert(id, parsed);
+    }
+    for axis in group_items(machine, "axes", "axis") {
+        let Some(driver_id) = optional_attr(axis, "driver-id") else {
+            continue;
+        };
+        let Some(driver) = drivers.get_mut(&driver_id) else {
+            continue;
+        };
+        let id = xml::required(axis, "id")?.trim().to_owned();
+        ensure!(!id.is_empty(), "axis requires an ID");
+        if !driver.bound_axis_ids.contains(&id) {
+            driver.bound_axis_ids.push(id);
+        }
+    }
+    Ok(drivers)
 }
 
 fn load_nozzle_tips(machine: Element<'_, '_>) -> Result<HashMap<String, NozzleTip>> {

@@ -16,9 +16,14 @@ pub const EXECUTABLE_STAGE_CLASSES: &[&str] = &[
     "org.openpnp.vision.pipeline.stages.BlurGaussian",
     "org.openpnp.vision.pipeline.stages.BlurMedian",
     "org.openpnp.vision.pipeline.stages.ConvertColor",
+    "org.openpnp.vision.pipeline.stages.DetectEdgesLaplacian",
+    "org.openpnp.vision.pipeline.stages.DetectEdgesRobertsCross",
     "org.openpnp.vision.pipeline.stages.DrawImageCenter",
+    "org.openpnp.vision.pipeline.stages.HistogramEqualize",
     "org.openpnp.vision.pipeline.stages.MaskCircle",
+    "org.openpnp.vision.pipeline.stages.MaskHsv",
     "org.openpnp.vision.pipeline.stages.MaskPolygon",
+    "org.openpnp.vision.pipeline.stages.MaskRectangle",
     "org.openpnp.vision.pipeline.stages.Normalize",
     "org.openpnp.vision.pipeline.stages.Rotate",
     "org.openpnp.vision.pipeline.stages.SetColor",
@@ -117,10 +122,15 @@ fn execute_stage(stage: &CvStage, state: &mut ExecutionState) -> Result<()> {
         "BlurMedian" => blur_median(stage, state),
         "MaskCircle" => mask_circle(stage, state),
         "MaskPolygon" => mask_polygon(stage, state),
+        "MaskRectangle" => mask_rectangle(stage, state),
+        "MaskHsv" => mask_hsv(stage, state),
         "SetColor" => set_color(stage, state),
         "Normalize" => normalize(stage, state),
         "Rotate" => rotate(stage, state),
         "DrawImageCenter" => draw_image_center(stage, state),
+        "HistogramEqualize" => histogram_equalize(stage, state),
+        "DetectEdgesRobertsCross" => detect_edges_roberts_cross(state),
+        "DetectEdgesLaplacian" => detect_edges_laplacian(state),
         _ => {
             let reason = stage_descriptor(&stage.class_name)
                 .map(|descriptor| match descriptor.execution {
@@ -464,6 +474,329 @@ fn draw_mark(image: &mut RgbImage, x: i64, y: i64, thickness: i64, color: [u8; 3
             }
         }
     }
+}
+
+fn property_any_value<'a>(stage: &'a CvStage, names: &[&str]) -> Option<&'a PipelineValue> {
+    names.iter().find_map(|name| stage.property_value(name))
+}
+
+fn has_any_property(stage: &CvStage, names: &[&str]) -> bool {
+    property_any_value(stage, names).is_some()
+}
+
+fn string_property_any(stage: &CvStage, names: &[&str]) -> Result<Option<String>> {
+    match property_any_value(stage, names) {
+        None => Ok(None),
+        Some(PipelineValue::String(value)) => Ok(Some(value.clone())),
+        Some(_) => bail!("property {:?} must be a string", names[0]),
+    }
+}
+
+fn int_property_any(stage: &CvStage, names: &[&str]) -> Result<Option<i64>> {
+    match property_any_value(stage, names) {
+        None => Ok(None),
+        Some(PipelineValue::Integer(value)) => Ok(Some(*value)),
+        Some(PipelineValue::Number(value))
+            if value.is_finite()
+                && value.fract() == 0.0
+                && *value >= i64::MIN as f64
+                && *value <= i64::MAX as f64 =>
+        {
+            Ok(Some(*value as i64))
+        }
+        Some(_) => bail!("property {:?} must be an integer", names[0]),
+    }
+}
+
+fn number_property_any(stage: &CvStage, names: &[&str]) -> Result<Option<f64>> {
+    let value = match property_any_value(stage, names) {
+        None => return Ok(None),
+        Some(PipelineValue::Integer(value)) => *value as f64,
+        Some(PipelineValue::Number(value)) if value.is_finite() => *value,
+        Some(_) => bail!("property {:?} must be a finite number", names[0]),
+    };
+    ensure!(value.is_finite(), "property {:?} must be finite", names[0]);
+    Ok(Some(value))
+}
+
+fn bool_property_any(stage: &CvStage, names: &[&str]) -> Result<Option<bool>> {
+    match property_any_value(stage, names) {
+        None => Ok(None),
+        Some(PipelineValue::Boolean(value)) => Ok(Some(*value)),
+        Some(_) => bail!("property {:?} must be a boolean", names[0]),
+    }
+}
+
+fn mask_rectangle(stage: &CvStage, state: &mut ExecutionState) -> Result<()> {
+    let width = int_property_any(stage, &["width"])?.unwrap_or(100);
+    let height = int_property_any(stage, &["height"])?.unwrap_or(100);
+    let (image_width, image_height) = state.image.dimensions();
+    let center_x = i64::from(image_width) / 2;
+    let center_y = i64::from(image_height) / 2;
+    let low_x = center_x - width / 2;
+    let high_x = center_x + width / 2;
+    let low_y = center_y - height / 2;
+    let high_y = center_y + height / 2;
+    let (min_x, max_x) = (low_x.min(high_x), low_x.max(high_x));
+    let (min_y, max_y) = (low_y.min(high_y), low_y.max(high_y));
+    let draw_rectangle = width != 0 && height != 0;
+    let invert = width.saturating_mul(height) < 0;
+    for y in 0..image_height {
+        for x in 0..image_width {
+            let ix = i64::from(x);
+            let iy = i64::from(y);
+            let inside_rectangle =
+                draw_rectangle && ix >= min_x && ix <= max_x && iy >= min_y && iy <= max_y;
+            let keep = inside_rectangle ^ invert;
+            if !keep {
+                *state.image.get_pixel_mut(x, y) = Rgb([0, 0, 0]);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn mask_hsv(stage: &CvStage, state: &mut ExecutionState) -> Result<()> {
+    let auto = bool_property_any(stage, &["auto"])?.unwrap_or(false);
+    ensure!(
+        !auto,
+        "MaskHsv auto histogram adjustment is not ported in Rust; set auto=false"
+    );
+    let fraction =
+        number_property_any(stage, &["fraction-to-mask", "fractionToMask"])?.unwrap_or(0.0);
+    ensure!(
+        (0.0..=1.0).contains(&fraction),
+        "fractionToMask must be between 0.0 and 1.0, got {fraction}"
+    );
+    let channel = |value: i64, name: &str| -> Result<i64> {
+        ensure!(
+            (0..=255).contains(&value),
+            "{name} must be between 0 and 255, got {value}"
+        );
+        Ok(value)
+    };
+    let mut hue_min = channel(
+        int_property_any(stage, &["hue-min", "hueMin"])?.unwrap_or(31),
+        "hueMin",
+    )?;
+    let mut hue_max = channel(
+        int_property_any(stage, &["hue-max", "hueMax"])?.unwrap_or(116),
+        "hueMax",
+    )?;
+    let saturation_min = channel(
+        int_property_any(stage, &["saturation-min", "saturationMin"])?.unwrap_or(0),
+        "saturationMin",
+    )?;
+    let saturation_max = channel(
+        int_property_any(stage, &["saturation-max", "saturationMax"])?.unwrap_or(255),
+        "saturationMax",
+    )?;
+    let value_min = channel(
+        int_property_any(stage, &["value-min", "valueMin"])?.unwrap_or(0),
+        "valueMin",
+    )?;
+    let value_max = channel(
+        int_property_any(stage, &["value-max", "valueMax"])?.unwrap_or(255),
+        "valueMax",
+    )?;
+    let soft_edge = int_property_any(stage, &["soft-edge", "softEdge"])?.unwrap_or(0);
+    ensure!(
+        soft_edge >= 0,
+        "softEdge must not be negative, got {soft_edge}"
+    );
+    let soft_factor = number_property_any(stage, &["soft-factor", "softFactor"])?.unwrap_or(1.0);
+    ensure!(
+        (0.0..=1.0).contains(&soft_factor),
+        "softFactor must be between 0.0 and 1.0, got {soft_factor}"
+    );
+    ensure!(
+        soft_edge == 0 && soft_factor == 1.0,
+        "MaskHsv soft edge/factor is not ported in Rust; set softEdge=0 and softFactor=1.0"
+    );
+    let _property_name = string_property_any(stage, &["property-name", "propertyName"])?;
+    let invert = if has_any_property(stage, &["invert"]) {
+        bool_property_any(stage, &["invert"])?.unwrap_or(false)
+    } else {
+        // Java's @Commit migration: an old-format stage without an invert flag
+        // and with hueMin > hueMax swaps the limits and sets invert=true.
+        if hue_min > hue_max {
+            std::mem::swap(&mut hue_min, &mut hue_max);
+            true
+        } else {
+            false
+        }
+    };
+    let binary_mask = bool_property_any(stage, &["binary-mask", "binaryMask"])?.unwrap_or(false);
+    let source = state.image.clone();
+    let (width, height) = source.dimensions();
+    for y in 0..height {
+        for x in 0..width {
+            let pixel = source.get_pixel(x, y).0;
+            let (hue, saturation, value) = rgb_to_hsv_full(pixel);
+            let hue_in_range = if hue_min <= hue_max {
+                (hue_min as u8..=hue_max as u8).contains(&hue)
+            } else {
+                hue >= hue_min as u8 || hue <= hue_max as u8
+            };
+            let in_range = hue_in_range
+                && (saturation_min as u8..=saturation_max as u8).contains(&saturation)
+                && (value_min as u8..=value_max as u8).contains(&value);
+            let keep = if invert { in_range } else { !in_range };
+            let output = if binary_mask {
+                if keep { [255, 255, 255] } else { [0, 0, 0] }
+            } else if keep {
+                pixel
+            } else {
+                [0, 0, 0]
+            };
+            *state.image.get_pixel_mut(x, y) = Rgb(output);
+        }
+    }
+    if binary_mask {
+        state.format = ImageFormat::Gray;
+    }
+    Ok(())
+}
+
+fn rgb_to_hsv_full([red, green, blue]: [u8; 3]) -> (u8, u8, u8) {
+    let (r, g, b) = (f64::from(red), f64::from(green), f64::from(blue));
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let delta = max - min;
+    if delta == 0.0 {
+        return (0, 0, max.round() as u8);
+    }
+    let hue = if max == r {
+        60.0 * ((g - b) / delta).rem_euclid(6.0)
+    } else if max == g {
+        60.0 * ((b - r) / delta + 2.0)
+    } else {
+        60.0 * ((r - g) / delta + 4.0)
+    };
+    let hue = (hue.rem_euclid(360.0) * 255.0 / 360.0).round() as u8;
+    let saturation = (delta * 255.0 / max).round().clamp(0.0, 255.0) as u8;
+    (hue, saturation, max.round() as u8)
+}
+
+fn histogram_equalize(stage: &CvStage, state: &mut ExecutionState) -> Result<()> {
+    let selection = string_property_any(stage, &["channels-to-equalize", "channelsToEqualize"])?
+        .unwrap_or_else(|| "All".to_owned());
+    let selected = match selection.as_str() {
+        "First" => [true, false, false],
+        "Second" => [false, true, false],
+        "Third" => [false, false, true],
+        "FirstAndSecond" => [true, true, false],
+        "FirstAndThird" => [true, false, true],
+        "SecondAndThird" => [false, true, true],
+        "All" => [true, true, true],
+        other => bail!(
+            "unknown channelsToEqualize {other:?}; expected First, Second, Third, FirstAndSecond, FirstAndThird, SecondAndThird, or All"
+        ),
+    };
+    if state.format == ImageFormat::Gray {
+        equalize_channel(&mut state.image, 0, true);
+    } else {
+        for (channel, selected) in selected.into_iter().enumerate() {
+            if selected {
+                equalize_channel(&mut state.image, channel, false);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn equalize_channel(image: &mut RgbImage, channel: usize, replicate_gray: bool) {
+    let total = u64::from(image.width()) * u64::from(image.height());
+    if total == 0 {
+        return;
+    }
+    let mut histogram = [0u64; 256];
+    for pixel in image.pixels() {
+        let source_channel = if replicate_gray { 0 } else { channel };
+        histogram[usize::from(pixel.0[source_channel])] += 1;
+    }
+    let mut cumulative = [0u64; 256];
+    let mut running = 0;
+    for value in 0..256 {
+        running += histogram[value];
+        cumulative[value] = running;
+    }
+    let cdf_min = cumulative
+        .iter()
+        .copied()
+        .find(|value| *value > 0)
+        .unwrap_or(0);
+    let denominator = total.saturating_sub(cdf_min);
+    let mut lookup = [0u8; 256];
+    for value in 0..256 {
+        lookup[value] = if denominator == 0 {
+            value as u8
+        } else {
+            ((cumulative[value].saturating_sub(cdf_min) as f64 / denominator as f64) * 255.0)
+                .round()
+                .clamp(0.0, 255.0) as u8
+        };
+    }
+    for pixel in image.pixels_mut() {
+        if replicate_gray {
+            let mapped = lookup[usize::from(pixel.0[0])];
+            pixel.0 = [mapped, mapped, mapped];
+        } else {
+            pixel.0[channel] = lookup[usize::from(pixel.0[channel])];
+        }
+    }
+}
+
+fn detect_edges_roberts_cross(state: &mut ExecutionState) -> Result<()> {
+    let source = state.image.clone();
+    let (width, height) = source.dimensions();
+    let (w, h) = (width as usize, height as usize);
+    let mut output = RgbImage::new(width, height);
+    for y in 0..height {
+        for x in 0..width {
+            let mut channels = [0u8; 3];
+            for (channel, value) in channels.iter_mut().enumerate() {
+                let sample = |dx: i64, dy: i64| -> i32 {
+                    let sx = border_index(i64::from(x) + dx, w, Border::Replicate) as u32;
+                    let sy = border_index(i64::from(y) + dy, h, Border::Replicate) as u32;
+                    i32::from(source.get_pixel(sx, sy).0[channel])
+                };
+                let a = sample(0, 0);
+                let b = sample(1, 0);
+                let c = sample(0, 1);
+                let d = sample(1, 1);
+                *value = ((a - d).abs() + (b - c).abs()).min(255) as u8;
+            }
+            *output.get_pixel_mut(x, y) = Rgb(channels);
+        }
+    }
+    state.image = output;
+    Ok(())
+}
+
+fn detect_edges_laplacian(state: &mut ExecutionState) -> Result<()> {
+    let source = state.image.clone();
+    let (width, height) = source.dimensions();
+    let (w, h) = (width as usize, height as usize);
+    let mut output = RgbImage::new(width, height);
+    for y in 0..height {
+        for x in 0..width {
+            let mut channels = [0u8; 3];
+            for (channel, value) in channels.iter_mut().enumerate() {
+                let sample = |dx: i64, dy: i64| -> i32 {
+                    let sx = border_index(i64::from(x) + dx, w, Border::Replicate) as u32;
+                    let sy = border_index(i64::from(y) + dy, h, Border::Replicate) as u32;
+                    i32::from(source.get_pixel(sx, sy).0[channel])
+                };
+                let center = sample(0, 0);
+                let neighbors = sample(-1, 0) + sample(1, 0) + sample(0, -1) + sample(0, 1);
+                *value = (4 * center - neighbors).clamp(0, 255) as u8;
+            }
+            *output.get_pixel_mut(x, y) = Rgb(channels);
+        }
+    }
+    state.image = output;
+    Ok(())
 }
 
 fn string_property(stage: &CvStage, name: &str) -> Result<Option<String>> {
