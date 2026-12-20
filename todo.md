@@ -741,6 +741,35 @@ Java-Dateien entfernt: 0; verbleibend: **791** (`git ls-files '*.java'`).
   einbinden, weitere Pipeline-Stufen ausführen, Desktop-Achsenansicht ergänzen
   und danach Java-Aufrufer schrittweise ersetzen.
 
+**Arbeitspaket 20. Dezember 2026 (Achsenmodell-Anbindung, Detektor-Pipeline-Stufen und Desktop-Achsenansicht, Commit/Push nach Abschluss):**
+Java-Dateien entfernt: 0; verbleibend: **791** (`git ls-files '*.java'`).
+- `src/motion.rs`, `src/controller.rs`, `tests/motion_axis_model.rs`:
+  Bewegungs-Kinematik und Controller-Abfragen leiten Achsentyp, Bindungen,
+  Soft-Limits, Safe-Zones, Home, Linear-/Mapped-/Cam-Transformationen und
+  Einheiten aus `ReferenceAxis` ab. Legacy-camelCase und frühere
+  Rotations-Soft-Limits bleiben kompatibel.
+- `src/vision/pipeline_exec.rs`, `tests/pipeline_detectors.rs`: reine
+  Rust-Stufen `FindContours`, `FilterContours`, `DetectCirclesHough`,
+  `DetectLinesHough`, `DrawContours` und `DrawCircles` mit Ergebnismodellen
+  für Konturen, Kreise und Linien. Kreiszentren werden wie beim OpenCV-
+  Gradienten-Hough über alle Radien akkumuliert; Kandidaten bleiben nach
+  Stimmenzahl geordnet. Filter ohne Fläche ergeben leere Listen; fehlende
+  oder falsche Vorgängerergebnisse liefern klare Fehler.
+- `src/desktop/shell.rs`: Machine Setup zeigt Referenzachsen mit Art, Typ,
+  Treiber, Buchstabe, Auflösung, Bewegungs-/Home-Werten, Soft-Limits,
+  Safe-Zones, Backlash/Homing, Transform-Eingängen/Koeffizienten sowie
+  Mapped-/Cam-Daten.
+- Bekannte Grenzen: Laufzeit-Homing, Beschleunigungsplanung und Controller-
+  Ausführung bleiben unverändert; Detektorstufen sind vereinfachte reine
+  Rust-Umsetzungen und kein OpenCV-Ersatz. Desktop nicht visuell geprüft,
+  Windows nicht erneut geprüft.
+- Prüfung: `cargo test --locked --all-features`, Clippy mit `-D warnings`,
+  `cargo fmt --all --check` und `git diff --check` bestanden. Kein Java-Abbau.
+  Commit `eeb6f1b0` und Push auf `codex/rust-port`.
+- Nächster offener Schritt: Weitere Maschinenkonfigurationen und
+  Jobprozessor-Einstellungen portieren, Pipeline-Ergebnisse in
+  Vision-Abläufe einbinden und Java-Aufrufer schrittweise ersetzen.
+
 ### Bisheriger Funktionsstand
 
 | Bereich | Gewicht | Ausgangsstand | Aktuell | Geprüfter Stand und nächste Abnahme |
