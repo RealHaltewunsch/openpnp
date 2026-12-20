@@ -682,6 +682,36 @@ Java-Dateien entfernt: 0; verbleibend: **791** (`git ls-files '*.java'`).
   weitere Pipeline-Stufen ausführen, Desktop-Ansichten für Kopf/Aktoren
   ergänzen und danach Java-Aufrufer schrittweise ersetzen.
 
+**Arbeitspaket 20. Dezember 2026 (ReferenceDriver-Modell, weitere Pipeline-Stufen und Desktop-Ansichten für Kopf/Aktoren, Commit/Push nach Abschluss):**
+Java-Dateien entfernt: 0; verbleibend: **791** (`git ls-files '*.java'`).
+- `src/model/driver.rs`, `src/model/mod.rs`, `src/machine.rs`,
+  `src/configuration.rs`, `tests/driver_model.rs`: `ReferenceDriver` mit
+  G-code-/Async-Einstellungen, Kommandovorlagen, seriellen/TCP-/simulierten
+  Kommunikationsdaten, Bewegungs-/Kalibrierfeldern, Achsenbindungen und
+  Legacy-Migration portiert. Maschinen- und direkte Treiber werden geladen;
+  fehlende IDs älterer Nicht-G-code-Treiber erhalten stabile `driver-N`-IDs,
+  doppelte IDs werden abgelehnt. `Configuration` bietet Zugriffe auf die
+  Treibermodelle.
+- `src/vision/pipeline_exec.rs`, `tests/pipeline_more.rs`: zusätzliche reine
+  Rust-Stufen `MaskHsv`, `MaskRectangle`, `HistogramEqualize`,
+  `DetectEdgesRobertsCross` und `DetectEdgesLaplacian` mit Eigenschafts-
+  validierung und klaren Fehlern für nicht unterstützte Optionen.
+- `src/desktop/shell.rs`: Machine Setup zeigt Referenzköpfe mit Homing-,
+  Pumpen-, Park-/Soft-Limit-, Fiduzial- und Düsenlösungsdaten sowie
+  Referenzaktoren mit Treiber/Index, Werttyp, Koordination, Interlock,
+  Profilen, Zustands-Aktuierung und Achsen/Offsets.
+- Bekannte Grenzen: Laufzeit-Controller und G-code-Pfade lesen weiterhin
+  eigenständig XML; `subDrivers` und vollständige verschachtelte Achsen sind
+  nicht modelliert. Weitere Pipeline-Stufen wie Canny/HSV-Konvertierung bleiben
+  bewusst nicht ausführbar. Desktop nicht visuell geprüft, Windows nicht erneut
+  geprüft.
+- Prüfung: `cargo test --locked --all-features`, Clippy mit `-D warnings`,
+  `cargo fmt --all --check` und `git diff --check` bestanden. Kein Java-Abbau.
+  Commit `b69cc0ae` und Push auf `codex/rust-port`.
+- Nächster offener Schritt: Achsenmodell portieren, Treibermodell in die
+  G-code-Konfiguration einbinden, Desktop-Treiberansichten ergänzen und danach
+  Java-Aufrufer schrittweise ersetzen.
+
 ### Bisheriger Funktionsstand
 
 | Bereich | Gewicht | Ausgangsstand | Aktuell | Geprüfter Stand und nächste Abnahme |
