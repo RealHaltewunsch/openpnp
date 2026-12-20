@@ -18,6 +18,7 @@ mod placement;
 mod point;
 mod rectangle;
 mod units;
+mod vision_settings;
 
 pub use area::{Area, AreaUnit};
 pub use board::Board;
@@ -31,6 +32,11 @@ pub use placement::{ErrorHandling, Placement, PlacementType};
 pub use point::Point;
 pub use rectangle::Rectangle;
 pub use units::{Length, LengthUnit};
+pub use vision_settings::{
+    BottomVisionSettings, FiducialVisionSettings, MaxRotation, PartSizeCheckMethod,
+    PipelineParameterAssignment, PipelineStage, PreRotateUsage, VisionPipeline, VisionSettings,
+    VisionSettingsKind,
+};
 
 /// An object with a stable OpenPnP identifier.
 ///

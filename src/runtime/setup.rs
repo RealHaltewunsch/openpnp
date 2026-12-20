@@ -1,6 +1,6 @@
 //! Setup-only motion in the controller frame, with all nozzle heights held fixed.
 
-use std::{path::Path, time::Duration};
+use std::{collections::HashMap, path::Path, time::Duration};
 
 use anyhow::{Context, Result, ensure};
 
@@ -380,6 +380,7 @@ pub(super) fn capture_fiducials_on_controller(
     } = *options;
     // Check geometry and rendered XY-only commands for all marks before the first move.
     let mut targets = Vec::with_capacity(marks.len());
+    let mut previous = position_coordinates(&before);
     for mark in marks {
         let target = [
             mark.pose.x_mm - camera.offset.x_mm,
@@ -393,11 +394,15 @@ pub(super) fn capture_fiducials_on_controller(
                 .eq(camera.xy_ids.iter().map(String::as_str)),
             "camera must use the nozzles' direct X/Y controller axes"
         );
-        let moves = gcode.preview_absolute_move(nozzle, &axes, feed_mm_per_min)?;
+        let moves =
+            gcode.preview_absolute_move_with_previous(nozzle, &axes, feed_mm_per_min, &previous)?;
         let [movement] = moves.as_slice() else {
             anyhow::bail!("setup jog must address exactly one driver")
         };
         validate_live_move_axes(movement, &axes)?;
+        for axis in &axes {
+            previous.insert(axis.id.clone(), axis.coordinate);
+        }
         targets.push(target);
     }
 
@@ -535,6 +540,14 @@ pub fn jog_xy_at_safe_z(options: SafeXyOptions<'_>) -> Result<PositionReport> {
     Ok(after)
 }
 
+fn position_coordinates(report: &PositionReport) -> HashMap<String, f64> {
+    report
+        .axes
+        .iter()
+        .map(|axis| (axis.axis_id.clone(), axis.coordinate))
+        .collect()
+}
+
 fn move_xy_at_safe_z(
     controller: &mut ConnectedController,
     reservation: &mut Reservation,
@@ -545,7 +558,8 @@ fn move_xy_at_safe_z(
     ([x, y], feed): ([f64; 2], f64),
 ) -> Result<PositionReport> {
     let (nozzle, target) = kinematics.checked_xy_at_safe_z(driver_id, before, x, y)?;
-    let moves = gcode.preview_absolute_move(nozzle, &target, feed)?;
+    let previous = position_coordinates(before);
+    let moves = gcode.preview_absolute_move_with_previous(nozzle, &target, feed, &previous)?;
     let [movement] = moves.as_slice() else {
         anyhow::bail!("setup jog must address exactly one driver")
     };

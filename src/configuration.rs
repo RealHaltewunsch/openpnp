@@ -11,8 +11,17 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, ensure};
 
 use crate::machine::{MachineConfiguration, MachineStructure, Nozzle, Package, Part};
-use crate::model::{Board, Panel};
-use crate::xml::{self, Element};
+use crate::model::{Board, Panel, VisionSettings};
+use crate::xml;
+
+pub mod edit;
+pub use edit::{
+    LocationEdit, PlacementEdit, PlacementHolderEdit, add_board_reference, add_board_reference_xml,
+    add_panel_reference, add_panel_reference_xml, remove_board_reference,
+    remove_board_reference_xml, remove_panel_reference, remove_panel_reference_xml,
+    update_board_file, update_board_xml, update_panel_file, update_panel_xml,
+    write_configuration_xml,
+};
 
 /// A board referenced from `boards.xml`.
 ///
@@ -42,18 +51,8 @@ pub struct PanelReference {
     pub panel: Panel,
 }
 
-/// A vision-settings entry from `vision-settings.xml`.
-///
-/// Keeps the XML class name so legacy `BottomVisionSettings` and
-/// `FiducialVisionSettings` entries remain distinguishable until their
-/// pipeline payloads are ported.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct VisionSettingsRecord {
-    pub id: String,
-    pub name: Option<String>,
-    pub enabled: bool,
-    pub class_name: Option<String>,
-}
+/// Backward-compatible name for the ported [`VisionSettings`] model.
+pub type VisionSettingsRecord = VisionSettings;
 
 /// Loaded OpenPnP configuration directory.
 #[derive(Debug)]
@@ -62,7 +61,7 @@ pub struct Configuration {
     machine: MachineConfiguration,
     boards: Vec<BoardReference>,
     panels: Vec<PanelReference>,
-    vision_settings: Vec<VisionSettingsRecord>,
+    vision_settings: Vec<VisionSettings>,
     warnings: Vec<String>,
 }
 
@@ -154,12 +153,12 @@ impl Configuration {
         &self.panels
     }
 
-    pub fn vision_settings(&self) -> &[VisionSettingsRecord] {
+    pub fn vision_settings(&self) -> &[VisionSettings] {
         &self.vision_settings
     }
 
     /// Look up a vision-settings record with Java's case-insensitive ID match.
-    pub fn vision_settings_by_id(&self, id: &str) -> Option<&VisionSettingsRecord> {
+    pub fn vision_settings_by_id(&self, id: &str) -> Option<&VisionSettings> {
         let id = id.to_lowercase();
         self.vision_settings
             .iter()
@@ -296,46 +295,10 @@ fn load_model<T>(
     }
 }
 
-fn load_vision_settings(directory: &Path) -> Result<Vec<VisionSettingsRecord>> {
+fn load_vision_settings(directory: &Path) -> Result<Vec<VisionSettings>> {
     let path = directory.join("vision-settings.xml");
     if !path.exists() {
         return Ok(Vec::new());
     }
-    xml::read(&path, "openpnp-vision-settings", |root| {
-        let mut records = Vec::new();
-        let mut ids = HashSet::new();
-        for entry in root.children().filter(|node| node.is_element()) {
-            ensure!(
-                entry.has_tag_name("visionSettings") || entry.has_tag_name("vision-settings"),
-                "unexpected element <{}> in vision-settings.xml",
-                entry.tag_name().name()
-            );
-            let id = xml::required(entry, "id")?.trim().to_owned();
-            ensure!(
-                ids.insert(id.to_lowercase()),
-                "duplicate vision settings ID {id:?}"
-            );
-            records.push(VisionSettingsRecord {
-                id,
-                name: name_attribute(entry),
-                enabled: xml::bool_attr(entry, "enabled", false)?,
-                class_name: class_name(entry),
-            });
-        }
-        Ok(records)
-    })
-}
-
-fn name_attribute(node: Element<'_, '_>) -> Option<String> {
-    node.attribute("name")
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_owned)
-}
-
-fn class_name(node: Element<'_, '_>) -> Option<String> {
-    node.attribute("class")
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_owned)
+    VisionSettings::load(&path)
 }

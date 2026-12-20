@@ -201,8 +201,9 @@ impl LivePlan {
                 "live job driver must use millimeters"
             );
             ensure!(
-                !xml::bool_attr(driver, "supporting-pre-move", false)?,
-                "driver pre-move commands are unsupported for live jobs"
+                !(xml::bool_attr(driver, "supporting-pre-move", false)?
+                    && xml::bool_attr(driver, "using-letter-variables", true)?),
+                "driver {driver_id} configuration error: cannot enable both using-letter-variables and supporting-pre-move"
             );
             let (nozzle_ids, shared_z) = checked_nozzles(machine, head, driver_id)?;
             let configured_driver_feed = xml::number_attr(driver, "max-feed-rate", 0.0)?;
@@ -1174,9 +1175,23 @@ impl LivePlan {
             self.kinematics
                 .checked_raw_coordinate(&axis.id, axis.coordinate)?;
         }
-        let mut movements =
-            self.gcode
-                .preview_absolute_move(nozzle, &requested, feed_mm_per_min)?;
+        let previous = requested
+            .iter()
+            .map(|axis| {
+                let coordinate = current
+                    .iter()
+                    .find(|value| value.id == axis.id)
+                    .context("live move changed axis mappings")?
+                    .coordinate;
+                Ok((axis.id.clone(), coordinate))
+            })
+            .collect::<Result<HashMap<_, _>>>()?;
+        let mut movements = self.gcode.preview_absolute_move_with_previous(
+            nozzle,
+            &requested,
+            feed_mm_per_min,
+            &previous,
+        )?;
         ensure!(
             movements.len() == 1,
             "live move must address exactly one driver"
@@ -1285,9 +1300,23 @@ impl LivePlan {
             return Ok(());
         }
         let (corrected_axes, travel_directions): (Vec<_>, Vec<_>) = final_axes.into_iter().unzip();
-        let preview =
-            self.gcode
-                .preview_absolute_move(nozzle, &corrected_axes, self.feed_mm_per_min)?;
+        let previous = corrected_axes
+            .iter()
+            .map(|axis| {
+                let coordinate = current
+                    .iter()
+                    .find(|value| value.id == axis.id)
+                    .context("missing backlash preposition")?
+                    .coordinate;
+                Ok((axis.id.clone(), coordinate))
+            })
+            .collect::<Result<HashMap<_, _>>>()?;
+        let preview = self.gcode.preview_absolute_move_with_previous(
+            nozzle,
+            &corrected_axes,
+            self.feed_mm_per_min,
+            &previous,
+        )?;
         let [preview] = preview.as_slice() else {
             bail!("backlash corrected target must address one driver");
         };
@@ -2112,6 +2141,40 @@ mod tests {
             place[5],
             LiveAction::CheckVacuum { holding: false, .. }
         ));
+    }
+
+    #[test]
+    fn renders_pre_move_commands_from_reported_positions_and_rejects_flag_conflict() {
+        let pre_move = MACHINE
+            .replace(
+                r#"<driver class="org.openpnp.machine.reference.driver.GcodeDriver" id="D" units="Millimeters">"#,
+                r#"<driver class="org.openpnp.machine.reference.driver.GcodeDriver" id="D" units="Millimeters" supporting-pre-move="true" using-letter-variables="false">"#,
+            )
+            .replace("{C:C%.4f}", "{Rotation:C%.4f}")
+            .replace(
+                r#"id="x" type="X" driver-id="D" letter="X"/>"#,
+                r#"id="x" type="X" driver-id="D" letter="X"><pre-move-command>M42 P9 S{Coordinate:%.3f}</pre-move-command></axis>"#,
+            );
+        let (config, job) = fixture(&pre_move);
+        let plan = LivePlan::prepare(&job, config.path(), "D", 120.0).unwrap();
+        let steps = plan.commands(&reported()).unwrap();
+        let LiveAction::Move { movement, .. } = &steps[1][0] else {
+            panic!("expected pick approach move");
+        };
+        assert_eq!(movement.pre_move_commands, ["M42 P9 S11.000"]);
+
+        let conflict = MACHINE.replace(
+            r#"<driver class="org.openpnp.machine.reference.driver.GcodeDriver" id="D" units="Millimeters">"#,
+            r#"<driver class="org.openpnp.machine.reference.driver.GcodeDriver" id="D" units="Millimeters" supporting-pre-move="true" using-letter-variables="true">"#,
+        );
+        let (config, job) = fixture(&conflict);
+        let error = LivePlan::prepare(&job, config.path(), "D", 120.0)
+            .err()
+            .unwrap();
+        assert!(
+            format!("{error:#}")
+                .contains("cannot enable both using-letter-variables and supporting-pre-move")
+        );
     }
 
     #[test]

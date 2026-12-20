@@ -658,6 +658,7 @@ impl ConnectedController {
                 self.driver_id
             );
             let (command, words, _) = live_move_words(movement)?;
+            let pre_move_commands = validated_pre_move_commands(movement)?;
             for letter in words.keys() {
                 ensure!(
                     self.position
@@ -669,6 +670,9 @@ impl ConnectedController {
                 );
             }
             self.session.transport_mut().started = Instant::now();
+            for pre_move in pre_move_commands {
+                self.session.send(pre_move)?;
+            }
             self.session.send(command)?;
             self.wait_for_motion_completion()
         })();
@@ -1248,6 +1252,24 @@ fn single_letter(letter: &str) -> Option<char> {
         [letter] if letter.is_ascii_alphabetic() => Some(char::from(letter.to_ascii_uppercase())),
         _ => None,
     }
+}
+
+fn validated_pre_move_commands(movement: &DriverMove) -> Result<Vec<&str>> {
+    let mut commands = Vec::with_capacity(movement.pre_move_commands.len());
+    for line in &movement.pre_move_commands {
+        ensure!(
+            !line.contains(['\n', '\r', '\0']),
+            "pre-move requires one controller command per line"
+        );
+        let code = live_command_code(line)?;
+        ensure!(
+            !code.contains(['{', '}', '¿']),
+            "unresolved pre-move controller command variable"
+        );
+        live_words(code).context("invalid pre-move controller command")?;
+        commands.push(code);
+    }
+    Ok(commands)
 }
 
 fn live_move_words(movement: &DriverMove) -> Result<(&str, GcodeWords, f64)> {

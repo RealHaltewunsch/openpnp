@@ -11,7 +11,7 @@ use regex::Regex;
 use serde::Serialize;
 
 use crate::{
-    motion::{AxisCoordinate, AxisUnit},
+    motion::{AxisCoordinate, AxisType, AxisUnit},
     xml::{self, Element},
 };
 
@@ -25,9 +25,17 @@ pub struct GcodeConfiguration {
 struct Driver {
     unit_mm: f64,
     using_letter_variables: bool,
+    supporting_pre_move: bool,
+    pre_move_commands: HashMap<String, AxisPreMove>,
     max_feed_rate: f64,
     remove_comments: bool,
     commands: Vec<Command>,
+}
+
+#[derive(Debug)]
+struct AxisPreMove {
+    command: String,
+    resolution: f64,
 }
 
 #[derive(Debug)]
@@ -37,10 +45,19 @@ struct Command {
     lines: Vec<String>,
 }
 
+#[derive(Debug)]
+struct RenderedMove {
+    commands: Vec<String>,
+    pre_move_commands: Vec<String>,
+}
+
 #[derive(Debug, Serialize)]
 pub struct DriverMove {
     pub driver_id: String,
     pub commands: Vec<String>,
+    /// Commands to send, in order, immediately before the main move command.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub pre_move_commands: Vec<String>,
 }
 
 impl GcodeConfiguration {
@@ -62,6 +79,61 @@ impl GcodeConfiguration {
                     drivers.insert(id.into(), driver).is_none(),
                     "duplicate driver {id}"
                 );
+            }
+            for axis in xml::elements(machine, "axes") {
+                let Some(driver_id) = axis.attribute("driver-id").filter(|id| !id.is_empty())
+                else {
+                    continue;
+                };
+                let Some(driver) = drivers.get_mut(driver_id) else {
+                    continue;
+                };
+                let class = axis
+                    .attribute("class")
+                    .and_then(|name| name.rsplit('.').next());
+                if class != Some("ReferenceControllerAxis") {
+                    continue;
+                }
+                let id = xml::required(axis, "id")?.to_owned();
+                let resolution = match xml::child(axis, "resolution")
+                    .and_then(|node| node.text())
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                {
+                    Some(value) => value
+                        .parse::<f64>()
+                        .with_context(|| format!("invalid resolution for axis {id}"))?,
+                    None => 0.0001,
+                };
+                ensure!(
+                    resolution.is_finite(),
+                    "non-finite resolution for axis {id}"
+                );
+                let resolution = if resolution <= 0.0 {
+                    0.0001
+                } else {
+                    resolution
+                };
+                let command = xml::child(axis, "pre-move-command")
+                    .and_then(|node| node.text())
+                    .map(str::to_owned)
+                    .or_else(|| axis.attribute("pre-move-command").map(str::to_owned))
+                    .filter(|command| !command.trim().is_empty());
+                if let Some(command) = command {
+                    ensure!(
+                        driver
+                            .pre_move_commands
+                            .insert(
+                                id.clone(),
+                                AxisPreMove {
+                                    command,
+                                    resolution
+                                }
+                            )
+                            .is_none(),
+                        "duplicate pre-move command for axis {id}"
+                    );
+                }
             }
             let mut nozzles = HashMap::new();
             for head in xml::elements(machine, "heads") {
@@ -85,6 +157,40 @@ impl GcodeConfiguration {
         coordinates: &[AxisCoordinate],
         feed_mm_per_min: f64,
     ) -> Result<Vec<DriverMove>> {
+        self.preview_absolute_move_internal(
+            nozzle_id,
+            coordinates,
+            feed_mm_per_min,
+            &HashMap::new(),
+            false,
+        )
+    }
+
+    /// Expand a move and its configured pre-move commands.
+    ///
+    /// `previous` holds each axis's current coordinate in the same units as
+    /// [`AxisCoordinate`] (millimeters or degrees). It is required for every
+    /// moving axis that has a configured pre-move command. Callers that do
+    /// not know the previous position must use [`Self::preview_absolute_move`],
+    /// which omits pre-move commands in that case.
+    pub fn preview_absolute_move_with_previous(
+        &self,
+        nozzle_id: &str,
+        coordinates: &[AxisCoordinate],
+        feed_mm_per_min: f64,
+        previous: &HashMap<String, f64>,
+    ) -> Result<Vec<DriverMove>> {
+        self.preview_absolute_move_internal(nozzle_id, coordinates, feed_mm_per_min, previous, true)
+    }
+
+    fn preview_absolute_move_internal(
+        &self,
+        nozzle_id: &str,
+        coordinates: &[AxisCoordinate],
+        feed_mm_per_min: f64,
+        previous: &HashMap<String, f64>,
+        require_previous: bool,
+    ) -> Result<Vec<DriverMove>> {
         ensure!(
             feed_mm_per_min.is_finite() && feed_mm_per_min > 0.0,
             "feed rate must be finite and positive"
@@ -107,12 +213,23 @@ impl GcodeConfiguration {
                     .drivers
                     .get(id)
                     .with_context(|| format!("missing or unsupported G-code driver {id:?}"))?;
-                let commands = driver
-                    .preview(nozzle_id, name, &axes, feed_mm_per_min)
+                let RenderedMove {
+                    commands,
+                    pre_move_commands,
+                } = driver
+                    .preview(
+                        nozzle_id,
+                        name,
+                        &axes,
+                        feed_mm_per_min,
+                        previous,
+                        require_previous,
+                    )
                     .with_context(|| format!("move for driver {id}"))?;
                 Ok(DriverMove {
                     driver_id: id.into(),
                     commands,
+                    pre_move_commands,
                 })
             })
             .collect()
@@ -188,6 +305,7 @@ impl GcodeConfiguration {
         Ok(DriverMove {
             driver_id: driver_id.to_owned(),
             commands,
+            pre_move_commands: Vec::new(),
         })
     }
 
@@ -400,6 +518,8 @@ impl Driver {
         Ok(Self {
             unit_mm: xml::mm_per_unit(node.attribute("units").unwrap_or("Millimeters"))?,
             using_letter_variables: xml::bool_attr(node, "using-letter-variables", true)?,
+            supporting_pre_move: xml::bool_attr(node, "supporting-pre-move", false)?,
+            pre_move_commands: HashMap::new(),
             max_feed_rate: xml::number_attr(node, "max-feed-rate", 0.0)?,
             remove_comments: xml::bool_attr(node, "remove-comments", false)?,
             commands,
@@ -423,7 +543,13 @@ impl Driver {
         nozzle_name: &str,
         axes: &[&AxisCoordinate],
         feed: f64,
-    ) -> Result<Vec<String>> {
+        previous: &HashMap<String, f64>,
+        require_previous: bool,
+    ) -> Result<RenderedMove> {
+        ensure!(
+            !(self.using_letter_variables && self.supporting_pre_move),
+            "configuration error: cannot enable both using-letter-variables and supporting-pre-move"
+        );
         let template = self
             .command("MOVE_TO_COMMAND", nozzle_id)
             .context("missing MOVE_TO_COMMAND")?;
@@ -437,7 +563,89 @@ impl Driver {
             ("FeedRate".to_owned(), Value::Number(rate)),
             ("FeedRateF".to_owned(), Value::Number(rate)),
         ]);
-        self.render_axes(template, axes, vars)
+        let commands = self.render_axes(template, axes, vars)?;
+        let pre_move_commands = if self.supporting_pre_move {
+            self.render_pre_move_commands(axes, previous, require_previous)?
+        } else {
+            Vec::new()
+        };
+        Ok(RenderedMove {
+            commands,
+            pre_move_commands,
+        })
+    }
+
+    fn render_pre_move_commands(
+        &self,
+        axes: &[&AxisCoordinate],
+        previous: &HashMap<String, f64>,
+        require_previous: bool,
+    ) -> Result<Vec<String>> {
+        if self.pre_move_commands.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut ordered = axes.to_vec();
+        ordered.sort_by_key(|axis| match axis.axis_type {
+            AxisType::X => 0,
+            AxisType::Y => 1,
+            AxisType::Z => 2,
+            AxisType::Rotation => 3,
+        });
+        let mut lines = Vec::new();
+        for axis in ordered {
+            let Some(pre_move) = self.pre_move_commands.get(&axis.id) else {
+                continue;
+            };
+            let Some(previous_value) = previous.get(&axis.id).copied() else {
+                ensure!(
+                    !require_previous,
+                    "pre-move command for axis {} requires its previous coordinate",
+                    axis.id
+                );
+                continue;
+            };
+            ensure!(
+                previous_value.is_finite() && axis.coordinate.is_finite(),
+                "non-finite coordinate for pre-move axis {}",
+                axis.id
+            );
+            let previous_driver = self.driver_coordinate(axis, previous_value)?;
+            let target_driver = self.driver_coordinate(axis, axis.coordinate)?;
+            let previous_tick = (previous_driver / pre_move.resolution + 0.5).floor();
+            let target_tick = (target_driver / pre_move.resolution + 0.5).floor();
+            if previous_tick == target_tick {
+                continue;
+            }
+            for line in pre_move.command.lines() {
+                let line = if self.remove_comments {
+                    line.split_once(';').map_or(line, |(code, _)| code)
+                } else {
+                    line
+                };
+                if line.trim().is_empty() {
+                    continue;
+                }
+                let expanded = expand_pre_move(line, previous_driver)?;
+                ensure!(
+                    !expanded.contains(['\n', '\r', '\0']),
+                    "invalid expanded pre-move command"
+                );
+                let expanded = expanded.trim();
+                if !expanded.is_empty() {
+                    lines.push(expanded.to_owned());
+                }
+            }
+        }
+        Ok(lines)
+    }
+
+    fn driver_coordinate(&self, axis: &AxisCoordinate, coordinate: f64) -> Result<f64> {
+        let converted = match axis.unit {
+            AxisUnit::Millimeters => coordinate / self.unit_mm,
+            AxisUnit::Degrees => coordinate,
+        };
+        ensure!(converted.is_finite(), "non-finite driver coordinate");
+        Ok(converted)
     }
 
     fn render_axes<'a>(
@@ -585,6 +793,15 @@ fn expand(
     Ok(buffer)
 }
 
+fn java_double_string(value: f64) -> String {
+    let text = value.to_string();
+    if text.contains(['.', 'e', 'E']) {
+        text
+    } else {
+        format!("{text}.0")
+    }
+}
+
 fn is_optional(name: &str) -> bool {
     if matches!(name, "Acceleration" | "AccelerationF" | "Jerk" | "JerkF") {
         return true;
@@ -592,6 +809,31 @@ fn is_optional(name: &str) -> bool {
     let axis = name.trim_end_matches(['F', 'L']);
     matches!(axis, "X" | "Y" | "Z" | "Rotation")
         || (axis.len() == 1 && axis.bytes().all(|c| c.is_ascii_uppercase()))
+}
+
+fn expand_pre_move(template: &str, previous: f64) -> Result<String> {
+    let mut buffer = String::new();
+    let mut rest = template;
+    while let Some((prefix, marker)) = rest.split_once('{') {
+        buffer.push_str(prefix);
+        let (token, tail) = marker
+            .split_once('}')
+            .context("unclosed pre-move template variable")?;
+        let (name, format) = token.split_once(':').unwrap_or((token, "%s"));
+        ensure!(
+            name == "Coordinate",
+            "unsupported pre-move template variable {{{name}}}"
+        );
+        let formatted = if format == "%s" {
+            java_double_string(previous)
+        } else {
+            format_value(Value::Number(previous), format)?
+        };
+        buffer.push_str(&formatted);
+        rest = tail;
+    }
+    buffer.push_str(rest);
+    Ok(buffer)
 }
 
 fn format_value(value: Value<'_>, format: &str) -> Result<String> {

@@ -55,6 +55,8 @@ pub struct ConfigAxis {
     class_name: Option<String>,
     axis_type: AxisType,
     driver_id: Option<String>,
+    letter: Option<String>,
+    input_axis_id: Option<String>,
     coordinate: f64,
 }
 
@@ -216,6 +218,38 @@ impl ConfigMachine {
         self.class_name.as_deref()
     }
 
+    pub fn configured_id(&self) -> &str {
+        &self.id
+    }
+
+    pub fn configured_name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn configured_drivers(&self) -> &[ConfigDriver] {
+        &self.drivers
+    }
+
+    pub fn configured_axes(&self) -> &[ConfigAxis] {
+        &self.axes
+    }
+
+    pub fn configured_heads(&self) -> &[ConfigHead] {
+        &self.heads
+    }
+
+    pub fn configured_cameras(&self) -> &[ConfigCamera] {
+        &self.cameras
+    }
+
+    pub fn configured_actuators(&self) -> &[ConfigActuator] {
+        &self.actuators
+    }
+
+    pub fn configured_feeders(&self) -> &[ConfigFeeder] {
+        &self.feeders
+    }
+
     pub fn config_feeders(&self) -> Vec<&ConfigFeeder> {
         self.feeders.iter().collect()
     }
@@ -256,6 +290,14 @@ impl ConfigDriver {
         }
     }
 
+    pub fn configured_id(&self) -> &str {
+        &self.id
+    }
+
+    pub fn configured_name(&self) -> &str {
+        &self.name
+    }
+
     pub fn configured_class_name(&self) -> Option<&str> {
         self.class_name.as_deref()
     }
@@ -285,8 +327,18 @@ impl ConfigAxis {
             class_name: info.class_name.clone(),
             axis_type,
             driver_id: info.driver_id.clone(),
+            letter: info.letter.clone(),
+            input_axis_id: info.input_axis_id.clone(),
             coordinate: 0.0,
         }
+    }
+
+    pub fn configured_id(&self) -> &str {
+        &self.id
+    }
+
+    pub fn configured_name(&self) -> &str {
+        &self.name
     }
 
     pub fn configured_class_name(&self) -> Option<&str> {
@@ -296,11 +348,39 @@ impl ConfigAxis {
     pub fn driver_id(&self) -> Option<&str> {
         self.driver_id.as_deref()
     }
+
+    pub fn configured_axis_type(&self) -> AxisType {
+        self.axis_type
+    }
+
+    pub fn configured_coordinate(&self) -> f64 {
+        self.coordinate
+    }
+
+    pub fn configured_letter(&self) -> Option<&str> {
+        self.letter.as_deref()
+    }
+
+    pub fn configured_input_axis_id(&self) -> Option<&str> {
+        self.input_axis_id.as_deref()
+    }
 }
 
 impl ConfigHead {
+    pub fn configured_id(&self) -> &str {
+        &self.id
+    }
+
+    pub fn configured_name(&self) -> &str {
+        &self.name
+    }
+
     pub fn configured_class_name(&self) -> Option<&str> {
         self.class_name.as_deref()
+    }
+
+    pub fn configured_machine_id(&self) -> &str {
+        &self.machine_id
     }
 
     pub fn configured_nozzles(&self) -> &[ConfigNozzle] {
@@ -343,8 +423,24 @@ impl ConfigNozzle {
         }
     }
 
+    pub fn configured_id(&self) -> &str {
+        &self.id
+    }
+
+    pub fn configured_name(&self) -> &str {
+        &self.name
+    }
+
     pub fn configured_class_name(&self) -> Option<&str> {
         self.class_name.as_deref()
+    }
+
+    pub fn configured_loaded_tip(&self) -> Option<&str> {
+        self.loaded_tip.as_deref()
+    }
+
+    pub fn configured_part_id(&self) -> Option<&str> {
+        self.part_id.as_deref()
     }
 
     pub fn compatible_tip_ids(&self) -> &[String] {
@@ -373,8 +469,28 @@ impl ConfigCamera {
         }
     }
 
+    pub fn configured_id(&self) -> &str {
+        &self.id
+    }
+
+    pub fn configured_name(&self) -> &str {
+        &self.name
+    }
+
     pub fn configured_class_name(&self) -> Option<&str> {
         self.class_name.as_deref()
+    }
+
+    pub fn configured_looking(&self) -> Looking {
+        self.looking
+    }
+
+    pub fn configured_width(&self) -> u32 {
+        self.width
+    }
+
+    pub fn configured_height(&self) -> u32 {
+        self.height
     }
 }
 
@@ -389,12 +505,40 @@ impl ConfigActuator {
         }
     }
 
+    pub fn configured_id(&self) -> &str {
+        &self.id
+    }
+
+    pub fn configured_name(&self) -> &str {
+        &self.name
+    }
+
     pub fn configured_class_name(&self) -> Option<&str> {
         self.class_name.as_deref()
+    }
+
+    pub fn configured_driver_id(&self) -> Option<&str> {
+        self.driver_id.as_deref()
     }
 }
 
 impl ConfigFeeder {
+    pub fn configured_id(&self) -> &str {
+        &self.id
+    }
+
+    pub fn configured_name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn configured_part_id(&self) -> Option<&str> {
+        self.part_id.as_deref()
+    }
+
+    pub fn configured_enabled(&self) -> bool {
+        self.enabled
+    }
+
     pub fn feed_retry_count(&self) -> u32 {
         self.feed_retry_count
     }

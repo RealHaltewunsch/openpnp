@@ -6,6 +6,7 @@ use std::{
 
 use super::actuator::{boolean_actuator, unique};
 use crate::{
+    configuration::Configuration,
     gcode::GcodeConfiguration,
     machine::MachineConfiguration,
     routes::{BooleanActuation, RoutePreview},
@@ -38,24 +39,16 @@ pub(super) fn attach(
             );
         }
     }
-    xml::read(
-        &directory.join("packages.xml"),
-        "openpnp-packages",
-        |root| {
-            for package in root.children().filter(|n| n.has_tag_name("package")) {
-                let id = xml::required(package, "id")?;
-                if packages.remove(id) {
-                    ensure!(
-                        xml::number_attr(package, "pick-vacuum-level", 0.0)? == 0.0
-                            && xml::number_attr(package, "place-blow-off-level", 0.0)? == 0.0,
-                        "package {id} needs analog vacuum or blow-off"
-                    );
-                }
-            }
-            ensure!(packages.is_empty(), "missing package for vacuum preview");
-            Ok(())
-        },
-    )?;
+    let configuration = Configuration::load(directory)?;
+    for package_id in &packages {
+        let package = configuration
+            .package(package_id)
+            .with_context(|| "missing package for vacuum preview")?;
+        ensure!(
+            package.pick_vacuum_level == 0.0 && package.place_blow_off_level == 0.0,
+            "package {package_id} needs analog vacuum or blow-off"
+        );
+    }
 
     xml::read(&directory.join("machine.xml"), "openpnp-machine", |root| {
         let machine = xml::child(root, "machine").context("missing machine")?;

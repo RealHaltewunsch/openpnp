@@ -420,10 +420,56 @@ Java-Dateien entfernt: 0; verbleibend: **791** (`git ls-files '*.java'`).
   `git diff --check` bestanden. Neue Tests decken die geladenen Legacy-Modelle
   in `tests/configuration.rs` und die Formatierung in `src/desktop/shell.rs`
   ab. Die Desktop-Oberfläche wurde nicht visuell geprüft; Windows wurde nicht
-  erneut geprüft. Kein Java-Abbau und kein Commit.
+  erneut geprüft. Kein Java-Abbau; Commit `4219fd60`.
 - Nächster offener Schritt: Bearbeiten und verlustfreies Speichern der
   Konfiguration sowie die Anbindung von `ConfigMachine` an Runtime und
   Machine Setup, danach die Feature-Portierung je Java-Bereich fortsetzen.
+
+**Arbeitspaket 20. Dezember 2026 (Konfigurationsbearbeitung und SPI-Anbindung, nicht committet):**
+Java-Dateien entfernt: 0; verbleibend: **791** (`git ls-files '*.java'`).
+- `src/configuration/edit.rs` und `src/configuration.rs`: verlustfreie
+  XML-Bearbeitung für Boards und Panels (Name, Abmessungen, Platzierungsfelder,
+  Legacy-Tags und -Typen), Katalogbearbeitung für `boards.xml`/`panels.xml`
+  sowie atomisches Speichern mit Validierung. Tests in
+  `tests/configuration_edit.rs`.
+- `src/spi/concrete.rs`, `src/runtime.rs`, `src/desktop/shell.rs`: typisierte
+  Zugriffe auf `ConfigMachine`; `JobRun` besitzt die konfigurationsgestützte
+  SPI-Maschine; Machine Setup zeigt die Maschine über diese SPI-Typen.
+- `src/runtime/vacuum.rs`: Vakuumprüfung nutzt `Configuration` und das
+  `Package`-Modell statt direktem `packages.xml`-Parsing.
+- Prüfung: `cargo test --locked --all-features`, Clippy mit
+  `-D warnings`, `cargo fmt --all --check` und `git diff --check` bestanden.
+  Desktop nicht visuell geprüft, Windows nicht erneut geprüft. Kein Java-Abbau
+  und kein Commit für dieses Paket.
+- Nächster offener Schritt: Feature-Portierung je Java-Bereich fortsetzen,
+  zuerst Controller-/Treiberfunktionen (z. B. Pre-Move-Befehle) und weitere
+  Feeder-Typen.
+
+**Arbeitspaket 20. Dezember 2026 (Pre-Move und VisionSettings-Modell, nicht committet):**
+Java-Dateien entfernt: 0; verbleibend: **791** (`git ls-files '*.java'`).
+- `src/gcode.rs`, `src/controller.rs`, `src/runtime/live_plan.rs`,
+  `src/runtime/setup.rs`: `supporting-pre-move` wird nicht mehr pauschal
+  abgelehnt. Der Treiber liest `supporting-pre-move` sowie Achsenbefehle und
+  Auflösung aus `machine.xml`; `using-letter-variables` zusammen mit
+  Pre-Move bleibt ein klarer Konfigurationsfehler. Live- und Setup-Bewegungen
+  liefern die vorherige Achsenkoordinate, setzen `{Coordinate}` ein und senden
+  die Pre-Move-Befehle vor dem Hauptbefehl. Offline-Vorschauen ohne vorherige
+  Position (Routen, CLI, Tip-Change-Vorschau) lassen Pre-Move-Befehle aus;
+  Live-Pfad und Setup verwenden die strenge Variante. Tests in
+  `tests/gcode.rs`, `tests/controller_live.rs` und `src/runtime/live_plan.rs`.
+- `src/model/vision_settings.rs`, `src/model/mod.rs`, `src/configuration.rs`:
+  VisionSettings als Modell mit gemeinsamen Feldern, Bottom-/Fiducial-Typen,
+  ONNX-Erkennung, Pipeline-Metadaten und Parameterzuordnungen portiert; die
+  Konfiguration nutzt das Modell statt eines eigenen Parsers. Die vollständige
+  OpenCV-Pipeline wird noch nicht ausgeführt oder bearbeitet. Tests in
+  `tests/vision_settings.rs` und `tests/configuration.rs`.
+- Prüfung: `cargo test --locked --all-features`, Clippy mit `-D warnings`,
+  `cargo fmt --all --check` und `git diff --check` bestanden. Desktop nicht
+  visuell geprüft, Windows nicht erneut geprüft. Kein Java-Abbau und kein
+  Commit für dieses Paket.
+- Nächster offener Schritt: Pre-Move auch in Offline-Vorschauwegen mit
+  bekannter Ausgangsposition nutzen und danach weitere Feeder-Typen sowie
+  Kamera-/Vision-Pipelines bereichsweise portieren.
 
 ### Bisheriger Funktionsstand
 

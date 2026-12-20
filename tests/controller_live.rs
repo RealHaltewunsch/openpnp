@@ -72,6 +72,7 @@ fn movement() -> DriverMove {
     DriverMove {
         driver_id: DRIVER.to_owned(),
         commands: vec!["G1 Z3.0 F200 ; checked retract".to_owned()],
+        pre_move_commands: Vec::new(),
     }
 }
 
@@ -109,6 +110,29 @@ fn live_motion_waits_for_idle_before_dispatching_confirmed_output() {
     live.execute_move(&movement()).unwrap();
     live.execute_boolean(&boolean(true, 60)).unwrap();
     live.execute_boolean(&boolean(false, 0)).unwrap();
+    peer.join().unwrap();
+}
+
+#[test]
+fn live_move_sends_pre_move_commands_before_the_main_move() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let peer = thread::spawn(move || {
+        let mut firmware = start_firmware(listener);
+        acknowledge(&mut firmware, "M42 P9 S1", "ok\n");
+        acknowledge(&mut firmware, "M42 P9 S0", "ok\n");
+        acknowledge(&mut firmware, "G1 Z3.0 F200", "ok\n");
+        acknowledge(&mut firmware, "M400", "ok\nidle\n");
+    });
+    let mut live = query(port, MACHINE).connect(None).unwrap();
+    live.begin_live().unwrap();
+    let movement = DriverMove {
+        driver_id: DRIVER.to_owned(),
+        commands: vec!["G1 Z3.0 F200".to_owned()],
+        pre_move_commands: vec!["M42 P9 S1".to_owned(), "M42 P9 S0".to_owned()],
+    };
+    live.execute_move(&movement).unwrap();
+    drop(live);
     peer.join().unwrap();
 }
 
@@ -194,6 +218,7 @@ fn setup_home_verifies_raw_xyz_and_preserves_unrelated_rotation() {
         let xy = DriverMove {
             driver_id: DRIVER.to_owned(),
             commands: vec!["G1 X2 Y3 F200".to_owned()],
+            pre_move_commands: Vec::new(),
         };
         if valid {
             assert_eq!(home.unwrap().axes[3].coordinate, 720.0);
@@ -258,6 +283,7 @@ fn live_rebase_requires_equivalent_reported_rotation_and_sends_only_g92() {
         let movement = DriverMove {
             driver_id: DRIVER.to_owned(),
             commands: vec!["G92 C0.0000".to_owned()],
+            pre_move_commands: Vec::new(),
         };
         assert_eq!(controller.rebase_rotation(&movement, &axes).is_ok(), valid);
         drop(controller);

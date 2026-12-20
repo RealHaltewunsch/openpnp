@@ -4,8 +4,11 @@ use eframe::egui::{self, RichText};
 use openpnp::{
     configuration::Configuration,
     geometry::Side,
-    machine::MachineStructure,
     model::{HolderKind, LengthUnit, Location, Panel, Placement},
+    spi::{
+        AxisType, Looking,
+        concrete::{ConfigActuator, ConfigCamera, ConfigHead, ConfigMachine},
+    },
 };
 
 use super::{AMBER, Desktop, MUTED, SURFACE};
@@ -302,8 +305,9 @@ impl Desktop {
                 show_no_configuration(ui, self.config_directory.as_deref(), &mut select_config);
                 return;
             };
+            let machine = ConfigMachine::from_configuration(configuration);
             egui::ScrollArea::both().show(ui, |ui| {
-                show_machine_structure(ui, configuration.machine_structure());
+                show_configured_machine(ui, &machine);
             });
             ui.add_space(12.0);
             ui.label(
@@ -703,15 +707,21 @@ fn sorted_feeders(configuration: &Configuration) -> Vec<(&str, &str)> {
     feeders
 }
 
-fn show_machine_structure(ui: &mut egui::Ui, structure: &MachineStructure) {
+fn show_configured_machine(ui: &mut egui::Ui, machine: &ConfigMachine) {
     ui.heading("Machine structure");
-    if let Some(class_name) = &structure.class_name {
-        ui.small(format!("Machine class: {class_name}"));
-    }
+    ui.small(format!(
+        "Machine: {} ({}){}",
+        machine.configured_name(),
+        machine.configured_id(),
+        machine
+            .configured_class_name()
+            .map(|class_name| format!(" · {class_name}"))
+            .unwrap_or_default()
+    ));
     ui.add_space(8.0);
 
     ui.label(RichText::new("Drivers").strong());
-    if structure.drivers.is_empty() {
+    if machine.configured_drivers().is_empty() {
         ui.label(RichText::new("No drivers are configured.").color(MUTED));
     } else {
         egui::Grid::new("structure_drivers")
@@ -723,11 +733,11 @@ fn show_machine_structure(ui: &mut egui::Ui, structure: &MachineStructure) {
                 ui.label(RichText::new("Class").strong());
                 ui.label(RichText::new("Communications").strong());
                 ui.end_row();
-                for driver in &structure.drivers {
-                    ui.label(or_dash(driver.id.as_deref()));
-                    ui.label(or_dash(driver.name.as_deref()));
-                    ui.label(or_dash(driver.class_name.as_deref()));
-                    ui.label(or_dash(driver.communications.as_deref()));
+                for driver in machine.configured_drivers() {
+                    ui.label(driver.configured_id());
+                    ui.label(driver.configured_name());
+                    ui.label(or_dash(driver.configured_class_name()));
+                    ui.label(or_dash(driver.communications()));
                     ui.end_row();
                 }
             });
@@ -735,7 +745,7 @@ fn show_machine_structure(ui: &mut egui::Ui, structure: &MachineStructure) {
     ui.add_space(10.0);
 
     ui.label(RichText::new("Axes").strong());
-    if structure.axes.is_empty() {
+    if machine.configured_axes().is_empty() {
         ui.label(RichText::new("No axes are configured.").color(MUTED));
     } else {
         egui::Grid::new("structure_axes")
@@ -754,14 +764,14 @@ fn show_machine_structure(ui: &mut egui::Ui, structure: &MachineStructure) {
                     ui.label(RichText::new(header).strong());
                 }
                 ui.end_row();
-                for axis in &structure.axes {
-                    ui.label(or_dash(axis.id.as_deref()));
-                    ui.label(or_dash(axis.name.as_deref()));
-                    ui.label(or_dash(axis.axis_type.as_deref()));
-                    ui.label(or_dash(axis.letter.as_deref()));
-                    ui.label(or_dash(axis.driver_id.as_deref()));
-                    ui.label(or_dash(axis.input_axis_id.as_deref()));
-                    ui.label(or_dash(axis.class_name.as_deref()));
+                for axis in machine.configured_axes() {
+                    ui.label(axis.configured_id());
+                    ui.label(axis.configured_name());
+                    ui.label(axis_type_label(axis.configured_axis_type()));
+                    ui.label(or_dash(axis.configured_letter()));
+                    ui.label(or_dash(axis.driver_id()));
+                    ui.label(or_dash(axis.configured_input_axis_id()));
+                    ui.label(or_dash(axis.configured_class_name()));
                     ui.end_row();
                 }
             });
@@ -769,37 +779,49 @@ fn show_machine_structure(ui: &mut egui::Ui, structure: &MachineStructure) {
     ui.add_space(10.0);
 
     ui.label(RichText::new("Heads").strong());
-    if structure.heads.is_empty() {
+    if machine.configured_heads().is_empty() {
         ui.label(RichText::new("No heads are configured.").color(MUTED));
     } else {
-        for (index, head) in structure.heads.iter().enumerate() {
+        for (index, head) in machine.configured_heads().iter().enumerate() {
             ui.push_id(("machine_head", index), |ui| {
                 let title = format!(
-                    "Head {} ({}) - {}",
-                    or_dash(head.name.as_deref().or(head.id.as_deref())),
-                    or_dash(head.id.as_deref()),
-                    or_dash(head.class_name.as_deref())
+                    "Head {} ({}){}",
+                    head.configured_name(),
+                    head.configured_id(),
+                    head.configured_class_name()
+                        .map(|class_name| format!(" - {class_name}"))
+                        .unwrap_or_default()
                 );
                 egui::CollapsingHeader::new(title)
                     .default_open(true)
                     .show(ui, |ui| {
                         show_head_nozzles(ui, index, head);
-                        show_cameras(ui, &format!("head_cameras_{index}"), &head.cameras);
-                        show_actuators(ui, &format!("head_actuators_{index}"), &head.actuators);
+                        show_cameras(
+                            ui,
+                            &format!("head_cameras_{index}"),
+                            head.configured_cameras(),
+                        );
+                        show_actuators(
+                            ui,
+                            &format!("head_actuators_{index}"),
+                            head.configured_actuators(),
+                        );
                     });
             });
         }
     }
     ui.add_space(10.0);
 
-    show_cameras(ui, "machine_cameras", &structure.cameras);
+    show_cameras(ui, "machine_cameras", machine.configured_cameras());
     ui.add_space(10.0);
-    show_actuators(ui, "machine_actuators", &structure.actuators);
+    show_actuators(ui, "machine_actuators", machine.configured_actuators());
+    ui.add_space(10.0);
+    show_feeder_summary(ui, machine);
 }
 
-fn show_head_nozzles(ui: &mut egui::Ui, index: usize, head: &openpnp::machine::HeadInfo) {
+fn show_head_nozzles(ui: &mut egui::Ui, index: usize, head: &ConfigHead) {
     ui.label(RichText::new("Nozzles").strong());
-    if head.nozzles.is_empty() {
+    if head.configured_nozzles().is_empty() {
         ui.label(RichText::new("No nozzles are configured on this head.").color(MUTED));
     } else {
         egui::Grid::new(format!("head_nozzles_{index}"))
@@ -817,16 +839,20 @@ fn show_head_nozzles(ui: &mut egui::Ui, index: usize, head: &openpnp::machine::H
                     ui.label(RichText::new(header).strong());
                 }
                 ui.end_row();
-                for nozzle in &head.nozzles {
-                    ui.label(or_dash(nozzle.id.as_deref()));
-                    ui.label(or_dash(nozzle.name.as_deref()));
-                    ui.label(or_dash(nozzle.class_name.as_deref()));
-                    ui.label(or_dash(nozzle.loaded_tip.as_deref()));
-                    ui.label(if nozzle.changer_enabled { "yes" } else { "no" });
-                    ui.label(if nozzle.compatible_tips.is_empty() {
+                for nozzle in head.configured_nozzles() {
+                    ui.label(nozzle.configured_id());
+                    ui.label(nozzle.configured_name());
+                    ui.label(or_dash(nozzle.configured_class_name()));
+                    ui.label(or_dash(nozzle.configured_loaded_tip()));
+                    ui.label(if nozzle.changer_enabled() {
+                        "yes"
+                    } else {
+                        "no"
+                    });
+                    ui.label(if nozzle.compatible_tip_ids().is_empty() {
                         "-".to_owned()
                     } else {
-                        nozzle.compatible_tips.join(", ")
+                        nozzle.compatible_tip_ids().join(", ")
                     });
                     ui.end_row();
                 }
@@ -835,24 +861,26 @@ fn show_head_nozzles(ui: &mut egui::Ui, index: usize, head: &openpnp::machine::H
     ui.add_space(6.0);
 }
 
-fn show_cameras(ui: &mut egui::Ui, id: &str, cameras: &[openpnp::machine::CameraInfo]) {
+fn show_cameras(ui: &mut egui::Ui, id: &str, cameras: &[ConfigCamera]) {
     ui.label(RichText::new("Cameras").strong());
     if cameras.is_empty() {
         ui.label(RichText::new("No cameras are configured here.").color(MUTED));
     } else {
         egui::Grid::new(id)
             .striped(true)
-            .num_columns(4)
+            .num_columns(6)
             .show(ui, |ui| {
-                for header in ["ID", "Name", "Looking", "Class"] {
+                for header in ["ID", "Name", "Looking", "Width", "Height", "Class"] {
                     ui.label(RichText::new(header).strong());
                 }
                 ui.end_row();
                 for camera in cameras {
-                    ui.label(or_dash(camera.id.as_deref()));
-                    ui.label(or_dash(camera.name.as_deref()));
-                    ui.label(or_dash(camera.looking.as_deref()));
-                    ui.label(or_dash(camera.class_name.as_deref()));
+                    ui.label(camera.configured_id());
+                    ui.label(camera.configured_name());
+                    ui.label(looking_label(camera.configured_looking()));
+                    ui.label(camera.configured_width().to_string());
+                    ui.label(camera.configured_height().to_string());
+                    ui.label(or_dash(camera.configured_class_name()));
                     ui.end_row();
                 }
             });
@@ -860,28 +888,68 @@ fn show_cameras(ui: &mut egui::Ui, id: &str, cameras: &[openpnp::machine::Camera
     ui.add_space(6.0);
 }
 
-fn show_actuators(ui: &mut egui::Ui, id: &str, actuators: &[openpnp::machine::ActuatorInfo]) {
+fn show_actuators(ui: &mut egui::Ui, id: &str, actuators: &[ConfigActuator]) {
     ui.label(RichText::new("Actuators").strong());
     if actuators.is_empty() {
         ui.label(RichText::new("No actuators are configured here.").color(MUTED));
     } else {
         egui::Grid::new(id)
             .striped(true)
-            .num_columns(3)
+            .num_columns(4)
             .show(ui, |ui| {
-                for header in ["ID", "Name", "Class"] {
+                for header in ["ID", "Name", "Driver", "Class"] {
                     ui.label(RichText::new(header).strong());
                 }
                 ui.end_row();
                 for actuator in actuators {
-                    ui.label(or_dash(actuator.id.as_deref()));
-                    ui.label(or_dash(actuator.name.as_deref()));
-                    ui.label(or_dash(actuator.class_name.as_deref()));
+                    ui.label(actuator.configured_id());
+                    ui.label(actuator.configured_name());
+                    ui.label(or_dash(actuator.configured_driver_id()));
+                    ui.label(or_dash(actuator.configured_class_name()));
                     ui.end_row();
                 }
             });
     }
     ui.add_space(6.0);
+}
+
+fn show_feeder_summary(ui: &mut egui::Ui, machine: &ConfigMachine) {
+    ui.label(RichText::new("Feeders").strong());
+    if machine.configured_feeders().is_empty() {
+        ui.label(RichText::new("No enabled feeders are configured.").color(MUTED));
+    } else {
+        egui::Grid::new("structure_feeders")
+            .striped(true)
+            .num_columns(3)
+            .show(ui, |ui| {
+                for header in ["ID", "Name", "Part"] {
+                    ui.label(RichText::new(header).strong());
+                }
+                ui.end_row();
+                for feeder in machine.configured_feeders() {
+                    ui.label(feeder.configured_id());
+                    ui.label(feeder.configured_name());
+                    ui.label(or_dash(feeder.configured_part_id()));
+                    ui.end_row();
+                }
+            });
+    }
+}
+
+fn axis_type_label(axis_type: AxisType) -> &'static str {
+    match axis_type {
+        AxisType::X => "X",
+        AxisType::Y => "Y",
+        AxisType::Z => "Z",
+        AxisType::Rotation => "Rotation",
+    }
+}
+
+fn looking_label(looking: Looking) -> &'static str {
+    match looking {
+        Looking::Up => "Up",
+        Looking::Down => "Down",
+    }
 }
 
 fn or_dash(value: Option<&str>) -> &str {

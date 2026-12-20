@@ -56,6 +56,7 @@ use crate::{
         BooleanActuation, FeederActuation, RoutePoint, RoutePreview, preview_routes_with_mode,
     },
     simulation::{Operation, OwnedOperation, Simulation, simulate},
+    spi::concrete::ConfigMachine,
 };
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
@@ -126,6 +127,7 @@ impl<'a> StepPreview<'a> {
 }
 
 pub struct JobRun {
+    configured_machine: ConfigMachine,
     steps: Vec<OwnedOperation>,
     feeders: HashMap<usize, auto_feed::Action>,
     routes: Vec<RoutePreview>,
@@ -139,11 +141,18 @@ pub struct JobRun {
 impl JobRun {
     /// Resolve every pending placement before dispatching any operations.
     pub fn new(job: &JobPlan, config: &MachineConfiguration) -> Result<Self> {
+        let configured_machine = ConfigMachine::from_machine_configuration(config);
         Ok(Self::from_plan(
+            configured_machine,
             simulate(job, config)?,
             Vec::new(),
             HashMap::new(),
         ))
+    }
+
+    /// The configuration-backed SPI machine used for this run.
+    pub fn configured_machine(&self) -> &ConfigMachine {
+        &self.configured_machine
     }
 
     /// Preflight pick and place routes and optional mock actuator transitions.
@@ -179,6 +188,7 @@ impl JobRun {
             "feed rate must be finite and positive"
         );
         let configuration = Configuration::load(directory)?;
+        let configured_machine = ConfigMachine::from_configuration(&configuration);
         let machine = configuration.machine_configuration();
         let plan = simulate(job, machine)?;
         let path = configuration.machine_xml_path();
@@ -199,7 +209,7 @@ impl JobRun {
         } else {
             HashMap::new()
         };
-        let run = Self::from_plan(plan, routes, feeders);
+        let run = Self::from_plan(configured_machine, plan, routes, feeders);
         if options.vacuum {
             actuator::check_roles(&run)?;
         }
@@ -207,11 +217,13 @@ impl JobRun {
     }
 
     fn from_plan(
+        configured_machine: ConfigMachine,
         plan: Simulation<'_>,
         routes: Vec<RoutePreview>,
         feeders: HashMap<usize, auto_feed::Action>,
     ) -> Self {
         Self {
+            configured_machine,
             feeders,
             routes,
             state: if plan.operations.is_empty() {
