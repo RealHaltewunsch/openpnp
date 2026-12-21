@@ -9,10 +9,10 @@ impl Desktop {
         {
             ui.heading("Vision");
             ui.add_space(8.0);
-            if ui.button("Open camera window…").clicked() {
+            if ui.button("Open camera tab…").clicked() {
                 open_camera = true;
             }
-            ui.small("The camera window contains the existing camera preview and fiducial measurement tools.");
+            ui.small("The camera tab contains the existing camera preview and fiducial measurement tools.");
             ui.add_space(12.0);
             let Some(configuration) = self.configuration.as_ref() else {
                 show_no_configuration(ui, self.config_directory.as_deref(), &mut select_config);

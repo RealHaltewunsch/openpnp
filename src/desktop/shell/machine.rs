@@ -16,11 +16,11 @@ impl Desktop {
             {
                 if let Some(directory) = self.config_directory.clone() {
                     ui.label(format!("Configuration: {}", directory.display()));
-                    if ui.button("Open machine setup…").clicked() {
+                    if ui.button("Open setup tab").clicked() {
                         commands.push(AppCommand::OpenMachineSetup);
                     }
                     ui.small(
-                        "Safe-Z jog, visual homing, fiducial measurement and passive tip change are available in the setup window.",
+                        "Safe-Z jog, visual homing, fiducial measurement and passive tip change are available in the Setup tab.",
                     );
                 } else {
                     ui.label("No configuration folder selected.");

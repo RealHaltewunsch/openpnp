@@ -298,7 +298,7 @@ impl CameraWindow {
     }
 
     fn inputs(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.menu_button("Open image", |ui| {
                 if ui
                     .button("Raw image…")
@@ -339,7 +339,7 @@ impl CameraWindow {
                             .map(label)
                             .unwrap_or_else(|| "Select input".to_owned()),
                     )
-                    .width(230.0)
+                    .width(200.0)
                     .truncate()
                     .show_ui(ui, |ui| {
                         for (i, camera) in list.devices.iter().enumerate() {
@@ -368,7 +368,7 @@ impl CameraWindow {
                 "No video inputs found. Connect a camera, then refresh.",
             );
         }
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if ui.button("Load machine.xml…").clicked() {
                 if let Some(path) = rfd::FileDialog::new()
                     .set_title("Select machine.xml")
@@ -382,7 +382,7 @@ impl CameraWindow {
                 let label = |i: usize| format!("{} · {}", profiles[i].id, profiles[i].name);
                 let old = self.profile;
                 egui::ComboBox::from_id_salt("camera-profile")
-                    .width(230.0)
+                    .width(200.0)
                     .truncate()
                     .selected_text(
                         self.profile
@@ -436,7 +436,7 @@ impl CameraWindow {
 
     fn actions(&mut self, ui: &mut egui::Ui) {
         let ready = self.pending.is_none() && self.repeat_at.is_none();
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if ui
                 .add_enabled(ready && self.can_capture(), egui::Button::new("Capture"))
                 .clicked()
@@ -580,7 +580,7 @@ impl CameraWindow {
             .pending
             .as_ref()
             .map(|p| p.label)
-            .unwrap_or("Open an image or find a camera and click Capture");
+            .unwrap_or("Open an image or click Capture");
         if self.preview.is_some() && self.pending.is_some() {
             ui.colored_label(MUTED, label);
         }

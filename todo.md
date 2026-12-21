@@ -236,9 +236,35 @@ und dem vorhandenen eframe/egui 0.31.1 abgestimmt werden.
   `--all-features --all-targets -- -D warnings`, `cargo +1.85.0 fmt --all
   --check` und `git diff --check` bestanden. Es wurden keine Java-Dateien
   entfernt; verbleibend: 585. Die Oberfläche wurde nicht visuell geprüft.
+- **Stand 21. Dezember 2026 (Phase 3 visuell geprüft):**
+  Die Desktop-Oberfläche wurde unter Windows x64 GNU mit isolierten Kopien
+  der Konfiguration (`%USERPROFILE%\.openpnp2`-XML-Dateien) und der
+  Beispieljobs `pnp-test` und `EAT001` gestartet und per Screenshot geprüft;
+  Originale und Kopien blieben unverändert, es entstanden keine Job-,
+  Journal- oder Lock-Dateien. Behoben wurden: helles System-Theme (erzwungenes
+  dunkles Theme über `Context::set_theme(Theme::Dark)`, vollständige
+  Widget-/Hintergrundfarben und bessere Kontraste), das unbalancierte
+  Standardlayout (links 24 %, Mitte 50 %, rechts 26 %; rechts oben
+  Boards/Panels/Vision, rechts unten Camera/Setup/Machine Setup, unten Issues
+  and Solutions/Log/Simulation/Live Run), zu schmale Tab-Leisten
+  (`minimum_width` 48, dunklere Tab-Leiste, sichtbare Trenner), gequetschte
+  Job-Platzierungsliste (235/185 px, umgebrochene Seitenfilter), überlaufende
+  Kamera-Bedienelemente (umgebrochene Zeilen, 200-px-Auswahlfelder, kürzerer
+  Leertext), fehlende Pfeilglyphen (`→` durch `->` ersetzt), veraltete
+  Fenster-Texte („Tab“ statt „Fenster“) und lange Board-/Panel-Pfade
+  (Dateiname im Titel, gekürzte Pfadzeilen mit Tooltip). Geprüft mit Rust
+  1.85.0: `cargo +1.85.0 test --locked --all-features` bestand mit 679 Tests
+  (0 Fehler), davon 40 Desktop-Tests; Clippy
+  `--all-features --all-targets -- -D warnings`, `cargo +1.85.0 fmt --all
+  --check` und `git diff --check` bestanden. Es wurden keine Java-Dateien
+  entfernt; verbleibend: 585. Verbleibende Lesbarkeitsgrenze: breite
+  Datentabellen (Parts, Packages, Feeders, Vision, Machine Setup,
+  Boards/Panels) scrollen in schmalen Panels horizontal; das gehört zum
+  Ausbau der Tabellen in Phase 4.
 - **Nächster Schritt:** Panel-Formulare und Tabellen (Parts, Packages,
-  Vision, Feeders, Machine Setup, Boards/Panels) ausbauen, Kamera- und
-  Vision-Zoom/Pan mit Overlays einbinden und die Oberfläche visuell prüfen.
+  Vision, Feeders, Machine Setup, Boards/Panels) ausbauen, lange Zellen
+  lesbar kürzen oder umbrechen und Kamera-/Vision-Zoom/Pan mit Overlays
+  einbinden.
 
 ### Allgemeine Kompatibilitäts- und Abnahmearbeiten
 

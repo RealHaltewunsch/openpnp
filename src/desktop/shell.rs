@@ -159,7 +159,7 @@ impl Desktop {
         let outcome = {
             let Some(report) = &mut self.session.simulation else {
                 ui.label(
-                    RichText::new("No offline simulation yet. Open Job → Simulate… to start one.")
+                    RichText::new("No offline simulation yet. Open Job -> Simulate… to start one.")
                         .color(MUTED),
                 );
                 return;
@@ -193,7 +193,7 @@ impl Desktop {
             }
         }
         ui.label(
-            RichText::new("No live run is prepared. Open Job → Run on machine… to prepare one.")
+            RichText::new("No live run is prepared. Open Job -> Run on machine… to prepare one.")
                 .color(MUTED),
         );
     }
@@ -207,7 +207,8 @@ impl Desktop {
             }
         }
         ui.label(
-            RichText::new("Open Machine → Machine setup… to open the setup controls.").color(MUTED),
+            RichText::new("Open Machine -> Machine setup… to open the setup controls.")
+                .color(MUTED),
         );
     }
 

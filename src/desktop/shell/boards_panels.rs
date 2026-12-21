@@ -22,11 +22,8 @@ impl Desktop {
                 egui::ScrollArea::both().show(ui, |ui| {
                     for (index, reference) in configuration.boards().iter().enumerate() {
                         let board = &reference.board;
-                        let title = format!(
-                            "{} ({})",
-                            reference.name.as_deref().unwrap_or(&reference.reference),
-                            reference.reference
-                        );
+                        let title =
+                            reference_title(reference.name.as_deref(), &reference.reference);
                         ui.push_id(("board_model", index), |ui| {
                             egui::CollapsingHeader::new(title)
                                 .default_open(true)
@@ -69,11 +66,8 @@ impl Desktop {
                 egui::ScrollArea::both().show(ui, |ui| {
                     for (index, reference) in configuration.panels().iter().enumerate() {
                         let panel = &reference.panel;
-                        let title = format!(
-                            "{} ({})",
-                            reference.name.as_deref().unwrap_or(&reference.reference),
-                            reference.reference
-                        );
+                        let title =
+                            reference_title(reference.name.as_deref(), &reference.reference);
                         ui.push_id(("panel_model", index), |ui| {
                             egui::CollapsingHeader::new(title)
                                 .default_open(true)
@@ -99,6 +93,15 @@ impl Desktop {
     }
 }
 
+fn reference_title(name: Option<&str>, reference: &str) -> String {
+    let file_name = reference.rsplit(['/', '\\']).next().unwrap_or(reference);
+    match name.map(str::trim).filter(|name| !name.is_empty()) {
+        Some(name) if name != file_name => format!("{name} ({file_name})"),
+        Some(name) => name.to_owned(),
+        None => file_name.to_owned(),
+    }
+}
+
 fn show_board_model(
     ui: &mut egui::Ui,
     index: usize,
@@ -107,8 +110,9 @@ fn show_board_model(
     reference: Option<(&str, &Path)>,
 ) {
     if let Some((reference, path)) = reference {
-        ui.label(format!("Reference: {reference}"));
-        ui.label(format!("Path: {}", path.display()))
+        ui.add(egui::Label::new(format!("Reference: {reference}")).truncate())
+            .on_hover_text(reference.to_owned());
+        ui.add(egui::Label::new(format!("Path: {}", path.display())).truncate())
             .on_hover_text(path.display().to_string());
     }
     ui.label(format!("Class: {}", or_dash(class_name)));
@@ -136,8 +140,9 @@ fn show_panel_details(
     reference: Option<(&str, &Path)>,
 ) {
     if let Some((reference, path)) = reference {
-        ui.label(format!("Reference: {reference}"));
-        ui.label(format!("Path: {}", path.display()))
+        ui.add(egui::Label::new(format!("Reference: {reference}")).truncate())
+            .on_hover_text(reference.to_owned());
+        ui.add(egui::Label::new(format!("Path: {}", path.display())).truncate())
             .on_hover_text(path.display().to_string());
     }
     ui.label(format!("Class: {}", or_dash(class_name)));

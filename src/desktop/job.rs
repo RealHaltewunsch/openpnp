@@ -29,8 +29,8 @@ impl Desktop {
         }
 
         let visible = egui::SidePanel::left("placements")
-            .default_width(280.0)
-            .min_width(210.0)
+            .default_width(235.0)
+            .min_width(185.0)
             .frame(egui::Frame::default().fill(SURFACE).inner_margin(12))
             .show_inside(ui, |ui| {
                 ui.heading("Placements");
@@ -40,7 +40,7 @@ impl Desktop {
                         .desired_width(f32::INFINITY)
                         .hint_text("Find reference, board or part"),
                 );
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.selectable_value(&mut ui_state.side, None, "Both sides");
                     ui.selectable_value(&mut ui_state.side, Some(Side::Top), "Top");
                     ui.selectable_value(&mut ui_state.side, Some(Side::Bottom), "Bottom");

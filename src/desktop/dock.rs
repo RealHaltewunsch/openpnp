@@ -79,20 +79,13 @@ impl DockLayout {
             let tree = state.main_surface_mut();
             let [job, _left] = tree.split_left(
                 NodeIndex::root(),
-                0.78,
+                0.24,
                 vec![MainPanel::Parts, MainPanel::Packages, MainPanel::Feeders],
             );
-            let [job, _right] = tree.split_right(
+            let [job, right] = tree.split_right(
                 job,
-                0.72,
-                vec![
-                    MainPanel::Boards,
-                    MainPanel::Panels,
-                    MainPanel::Vision,
-                    MainPanel::Camera,
-                    MainPanel::MachineSetup,
-                    MainPanel::Setup,
-                ],
+                0.66,
+                vec![MainPanel::Boards, MainPanel::Panels, MainPanel::Vision],
             );
             let [_job, _bottom] = tree.split_below(
                 job,
@@ -103,6 +96,11 @@ impl DockLayout {
                     MainPanel::Simulation,
                     MainPanel::LiveRun,
                 ],
+            );
+            tree.split_below(
+                right,
+                0.55,
+                vec![MainPanel::Camera, MainPanel::Setup, MainPanel::MachineSetup],
             );
         }
         let mut layout = Self { state };
@@ -203,6 +201,84 @@ mod tests {
                 panel.label()
             );
         }
+    }
+
+    #[test]
+    fn default_layout_groups_panels_and_keeps_job_center_wide() {
+        let layout = DockLayout::new();
+        let surface = layout.state().main_surface();
+        let Some(egui_dock::Node::Horizontal { fraction, .. }) = surface.root_node() else {
+            panic!("root should split the left column from the center");
+        };
+        assert!(
+            (*fraction - 0.24).abs() < 0.01,
+            "left column fraction {fraction}"
+        );
+        let horizontal_fractions: Vec<f32> = surface
+            .iter()
+            .filter_map(|node| match node {
+                egui_dock::Node::Horizontal { fraction, .. } => Some(*fraction),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            horizontal_fractions
+                .iter()
+                .any(|fraction| (*fraction - 0.66).abs() < 0.01),
+            "right column split missing: {horizontal_fractions:?}"
+        );
+
+        let leaves: Vec<Vec<MainPanel>> = surface
+            .iter()
+            .filter_map(|node| match node {
+                egui_dock::Node::Leaf { tabs, .. } if !tabs.is_empty() => Some(tabs.clone()),
+                _ => None,
+            })
+            .collect();
+        let has_leaf =
+            |expected: &[MainPanel]| leaves.iter().any(|tabs| tabs.as_slice() == expected);
+        assert!(has_leaf(&[
+            MainPanel::Parts,
+            MainPanel::Packages,
+            MainPanel::Feeders,
+        ]));
+        assert!(has_leaf(&[
+            MainPanel::Boards,
+            MainPanel::Panels,
+            MainPanel::Vision,
+        ]));
+        assert!(has_leaf(&[
+            MainPanel::Camera,
+            MainPanel::Setup,
+            MainPanel::MachineSetup,
+        ]));
+        assert!(has_leaf(&[
+            MainPanel::IssuesAndSolutions,
+            MainPanel::Log,
+            MainPanel::Simulation,
+            MainPanel::LiveRun,
+        ]));
+        assert!(has_leaf(&[MainPanel::Job]));
+
+        let vertical_fractions: Vec<f32> = surface
+            .iter()
+            .filter_map(|node| match node {
+                egui_dock::Node::Vertical { fraction, .. } => Some(*fraction),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            vertical_fractions
+                .iter()
+                .any(|fraction| (*fraction - 0.72).abs() < 0.01),
+            "job column split missing: {vertical_fractions:?}"
+        );
+        assert!(
+            vertical_fractions
+                .iter()
+                .any(|fraction| (*fraction - 0.55).abs() < 0.01),
+            "right column split missing: {vertical_fractions:?}"
+        );
     }
 
     #[test]
