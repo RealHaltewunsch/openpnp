@@ -175,7 +175,7 @@ und dem vorhandenen eframe/egui 0.31.1 abgestimmt werden.
      bestehen; GNU-Build jetzt und MSVC-Build später prüfen. Alte Oberfläche
      erst entfernen, wenn die neue Oberfläche die Abläufe übernimmt; die
      Oberfläche anschließend visuell prüfen und dokumentieren.
-- **Stand 21. Dezember 2026 (Phase 1 umgesetzt):**
+- **Stand 21. Dezember 2026 (Phase 1 umgesetzt, Commit `7e654033` und Push auf `codex/rust-port`):**
   `egui_extras 0.31.1`, `egui_plot 0.32.1` und `egui_dock 0.16.0` (mit `serde`)
   sind als optionale Abhängigkeiten hinter dem Feature `desktop` eingetragen
   und in `Cargo.lock` aufgelöst; eframe/egui 0.31.1 mit `glow`, `rfd` 0.15.3
