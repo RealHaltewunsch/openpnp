@@ -328,13 +328,13 @@ mod tests {
         let mut desktop = crate::Desktop::default();
         let path = PathBuf::from("samples/EAT001/EAT001.job.xml");
         desktop.open(path.clone());
-        let job = &desktop.job.as_ref().unwrap().1;
+        let job = desktop.job.as_ref().unwrap().1.clone();
         let frame = CameraFrame::new([400, 300], [0.02, 0.01]).unwrap();
         let row = measure(&job.fiducials[0], frame, [5.0, 6.0], [200.0, 150.0]).unwrap();
-        desktop.camera.measurements.record(job, row);
+        desktop.camera.measurements.record(&job, row);
         desktop.camera.close_preview();
         desktop.request_open(path);
-        assert!(desktop.pending_navigation.is_some());
+        assert!(desktop.ui.pending_navigation.is_some());
         assert!(desktop.camera.unexported());
         desktop.camera.review_measurements();
         assert!(desktop.camera.visible);

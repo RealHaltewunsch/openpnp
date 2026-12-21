@@ -1,6 +1,8 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 mod camera;
+mod commands;
+mod dock;
 mod job;
 #[cfg(feature = "controller")]
 mod live_run;
@@ -9,10 +11,11 @@ mod preview;
 #[cfg(feature = "controller")]
 mod setup;
 mod shell;
+mod state;
+mod theme;
 
-use std::collections::BTreeMap;
+use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 use anyhow::Context;
 use eframe::egui::{self, Color32, RichText};
@@ -20,23 +23,15 @@ use openpnp::{
     alignment::{Alignment, read_measurements},
     configuration::Configuration,
     geometry::Side,
-    job::{
-        JobPlan, PlacementStateChange, PlacementTarget, load_job, write_edited_job,
-        write_simulated_job,
-    },
+    job::{PlacementTarget, write_edited_job},
     machine::default_config_directory,
 };
 
+use commands::{AppCommand, CommandQueue};
 use playback::Playback;
-use preview::Preview;
 use shell::MainPanel;
-
-const BACKGROUND: Color32 = Color32::from_rgb(15, 20, 26);
-const SURFACE: Color32 = Color32::from_rgb(23, 31, 40);
-const TEXT: Color32 = Color32::from_rgb(230, 238, 242);
-const MUTED: Color32 = Color32::from_rgb(149, 169, 181);
-const TEAL: Color32 = Color32::from_rgb(88, 220, 187);
-const AMBER: Color32 = Color32::from_rgb(242, 187, 98);
+use state::{Navigation, SessionState, StagedPlacement, UiState};
+use theme::{AMBER, MUTED, TEAL};
 
 fn main() -> eframe::Result<()> {
     let path = std::env::args_os().nth(1).map(PathBuf::from);
@@ -49,27 +44,7 @@ fn main() -> eframe::Result<()> {
             ..Default::default()
         },
         Box::new(move |context| {
-            let mut fonts = egui::FontDefinitions::default();
-            fonts.font_data.insert(
-                "Atkinson Hyperlegible Next".into(),
-                Arc::new(egui::FontData::from_static(include_bytes!(
-                    "fonts/AtkinsonHyperlegibleNext.ttf"
-                ))),
-            );
-            fonts
-                .families
-                .entry(egui::FontFamily::Proportional)
-                .or_default()
-                .insert(0, "Atkinson Hyperlegible Next".into());
-            context.egui_ctx.set_fonts(fonts);
-
-            let mut visuals = egui::Visuals::dark();
-            visuals.panel_fill = SURFACE;
-            visuals.extreme_bg_color = BACKGROUND;
-            visuals.override_text_color = Some(TEXT);
-            visuals.selection.bg_fill = Color32::from_rgb(36, 82, 82);
-            visuals.hyperlink_color = TEAL;
-            context.egui_ctx.set_visuals(visuals);
+            theme::apply_theme(&context.egui_ctx);
 
             let mut app = Desktop::default();
             if let Some(directory) = default_config_directory().filter(|path| path.is_dir()) {
@@ -87,26 +62,22 @@ fn main() -> eframe::Result<()> {
 
 #[derive(Default)]
 struct Desktop {
-    panel: MainPanel,
-    job: Option<(PathBuf, JobPlan)>,
-    error: Option<String>,
-    search: String,
-    side: Option<Side>,
-    only_pending: bool,
-    selection: Option<usize>,
-    preview: Preview,
-    camera: camera::CameraWindow,
-    edits: BTreeMap<usize, StagedPlacement>,
-    pending_navigation: Option<Navigation>,
-    simulation: Option<Playback>,
-    #[cfg(feature = "controller")]
-    live_run: Option<live_run::LiveRun>,
-    #[cfg(feature = "controller")]
-    setup_jog: Option<setup::SetupJog>,
-    config_directory: Option<PathBuf>,
-    configuration: Option<Configuration>,
-    #[cfg(feature = "controller")]
-    serial_port: String,
+    session: SessionState,
+    ui: UiState,
+}
+
+impl Deref for Desktop {
+    type Target = SessionState;
+
+    fn deref(&self) -> &Self::Target {
+        &self.session
+    }
+}
+
+impl DerefMut for Desktop {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.session
+    }
 }
 
 impl Desktop {
@@ -114,52 +85,47 @@ impl Desktop {
         self.load(path, false);
     }
 
-    fn load_configuration(&mut self, directory: &Path) -> anyhow::Result<()> {
-        let configuration = Configuration::load(directory)?;
-        self.config_directory = Some(directory.to_path_buf());
-        self.configuration = Some(configuration);
-        Ok(())
+    fn load(&mut self, path: PathBuf, saved_copy: bool) {
+        if self.session.load(path, saved_copy) {
+            self.ui.selection = None;
+            self.ui.search.clear();
+            self.ui.side = None;
+            self.ui.only_pending = false;
+            self.ui.preview.fit();
+            self.focus_panel(MainPanel::Job);
+        }
     }
 
-    fn load(&mut self, path: PathBuf, saved_copy: bool) {
-        match load_job(&path) {
-            Ok(job) => {
-                // A placement-only save keeps the same mark identities. If a
-                // referenced board changed separately, do not mix the two jobs.
-                let same_marks = saved_copy
-                    && self.job.as_ref().is_some_and(|(_, source)| {
-                        source.fiducials.len() == job.fiducials.len()
-                            && source.fiducials.iter().zip(&job.fiducials).all(|(a, b)| {
-                                a.holder_id == b.holder_id
-                                    && a.fiducial_id == b.fiducial_id
-                                    && a.pose == b.pose
-                                    && a.side == b.side
-                            })
-                    });
-                if !same_marks {
-                    if saved_copy && self.camera.unexported() {
-                        self.error = Some(format!(
-                            "Saved {}. Its fiducials changed, so the original job remains open for measurement export.",
-                            path.display()
-                        ));
-                        return;
-                    }
-                    self.camera.reset_job();
-                }
-                self.job = Some((path, job));
-                self.panel = MainPanel::Job;
-                self.error = None;
-                self.selection = None;
-                self.search.clear();
-                self.side = None;
-                self.only_pending = false;
-                self.preview.fit();
-                self.edits.clear();
-                self.simulation = None;
+    pub(crate) fn focus_panel(&mut self, panel: MainPanel) {
+        self.ui.dock.open(panel);
+    }
+
+    fn start_live_run(&mut self, ctx: &egui::Context) {
+        #[cfg(feature = "controller")]
+        {
+            if self.config_directory.is_none() {
+                self.select_config(ctx);
             }
-            Err(error) => {
-                self.error = Some(format!("{}\n{error:#}", path.display()));
+            if let (Some((source, plan)), Some(config)) = (&self.job, &self.config_directory) {
+                self.live_run = Some(live_run::LiveRun::new(
+                    source.clone(),
+                    config.clone(),
+                    plan.clone(),
+                    self.serial_port.trim().to_owned(),
+                ));
             }
+        }
+        #[cfg(not(feature = "controller"))]
+        let _ = ctx;
+    }
+
+    fn open_machine_setup(&mut self) {
+        #[cfg(feature = "controller")]
+        if let Some(directory) = self.config_directory.clone() {
+            self.setup_jog = Some(setup::SetupJog::new(
+                directory,
+                self.serial_port.trim().to_owned(),
+            ));
         }
     }
 
@@ -203,7 +169,7 @@ impl Desktop {
         if self.edits.is_empty() && !self.camera.unexported() {
             self.open(path);
         } else {
-            self.pending_navigation = Some(Navigation::Open(path));
+            self.ui.pending_navigation = Some(Navigation::Open(path));
         }
     }
 
@@ -230,34 +196,6 @@ impl Desktop {
                 false
             }
         }
-    }
-
-    fn staged_changes(&self, job: &JobPlan) -> Vec<PlacementStateChange> {
-        self.edits
-            .iter()
-            .map(|(index, original)| {
-                let row = &job.placements[*index];
-                PlacementStateChange {
-                    board_id: row.board_id.clone(),
-                    placement_id: row.placement_id.clone(),
-                    enabled: (row.enabled != original.enabled).then_some(row.enabled),
-                    placed: (row.already_placed != original.placed).then_some(row.already_placed),
-                }
-            })
-            .collect()
-    }
-
-    fn export_simulation(&self, output: &Path) -> anyhow::Result<()> {
-        let (Some((source, job)), Some(report)) = (&self.job, &self.simulation) else {
-            anyhow::bail!("no simulation available")
-        };
-        anyhow::ensure!(
-            report.can_export(),
-            "pause after a simulated placement before exporting"
-        );
-        let mut changes = self.staged_changes(job);
-        changes.extend_from_slice(report.completed_placements());
-        write_simulated_job(source, output, &changes)
     }
 
     fn select_simulation_output(&mut self) {
@@ -344,38 +282,8 @@ impl Desktop {
         }
     }
 
-    fn stage(&mut self, index: usize, state: StagedPlacement) {
-        let Some((_, job)) = &mut self.job else {
-            return;
-        };
-        let row = &mut job.placements[index];
-        let before = StagedPlacement {
-            enabled: row.enabled,
-            placed: row.already_placed,
-        };
-        if state != before {
-            let original = self.edits.entry(index).or_insert(before);
-            if *original == state {
-                self.edits.remove(&index);
-            }
-            row.enabled = state.enabled;
-            row.already_placed = state.placed;
-            self.simulation = None;
-        }
-    }
-
-    fn discard_edits(&mut self) {
-        if let Some((_, job)) = &mut self.job {
-            for (index, original) in std::mem::take(&mut self.edits) {
-                job.placements[index].enabled = original.enabled;
-                job.placements[index].already_placed = original.placed;
-            }
-        }
-        self.simulation = None;
-    }
-
     fn confirm_navigation(&mut self, ctx: &egui::Context) {
-        let Some(navigation) = self.pending_navigation.clone() else {
+        let Some(navigation) = self.ui.pending_navigation.clone() else {
             return;
         };
         if self.camera.unexported() {
@@ -387,13 +295,13 @@ impl Desktop {
                     ui.label("The current job has measurements that have not been exported.");
                     ui.horizontal(|ui| {
                         if ui.button("Review measurements").clicked() {
-                            self.pending_navigation = None;
+                            self.ui.pending_navigation = None;
                             self.camera.review_measurements();
                         } else if ui.button("Discard measurements").clicked() {
                             self.camera.reset_job();
                             ctx.request_repaint();
                         } else if ui.button("Cancel").clicked() {
-                            self.pending_navigation = None;
+                            self.ui.pending_navigation = None;
                         }
                     });
                 });
@@ -420,14 +328,14 @@ impl Desktop {
                         }
                         self.complete_navigation(navigation, ctx);
                     } else if ui.button("Cancel").clicked() {
-                        self.pending_navigation = None;
+                        self.ui.pending_navigation = None;
                     }
                 });
             });
     }
 
     fn complete_navigation(&mut self, navigation: Navigation, ctx: &egui::Context) {
-        self.pending_navigation = None;
+        self.ui.pending_navigation = None;
         match navigation {
             Navigation::Open(path) => self.open(path),
             Navigation::Close => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
@@ -440,6 +348,7 @@ impl Desktop {
         };
         let mut open = true;
         let mut export = false;
+        let mut error = None;
         egui::Window::new("Offline simulation")
             .open(&mut open)
             .default_size([540.0, 360.0])
@@ -448,10 +357,13 @@ impl Desktop {
                     .on_disabled_hover_text("Pause after at least one completed placement.")
                     .on_hover_text("Save staged edits and simulated placements in a new job. Feeder and nozzle state are excluded.")
                     .clicked();
-                if let Err(error) = report.show(ui) {
-                    self.error = Some(format!("Offline simulation\n{error:#}"));
+                if let Err(cause) = report.show(ui) {
+                    error = Some(format!("Offline simulation\n{cause:#}"));
                 }
             });
+        if let Some(error) = error {
+            self.error = Some(error);
+        }
         if export {
             self.select_simulation_output();
         }
@@ -478,18 +390,6 @@ fn copy_dialog(source: &Path, title: &str, suffix: &str) -> Option<PathBuf> {
         .set_file_name(format!("{stem}-{suffix}.job.xml"))
         .add_filter("OpenPnP XML", &["xml"])
         .save_file()
-}
-
-#[derive(Clone)]
-enum Navigation {
-    Open(PathBuf),
-    Close,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct StagedPlacement {
-    enabled: bool,
-    placed: bool,
 }
 
 fn matches_search(row: &PlacementTarget, query: &str) -> bool {
@@ -577,12 +477,13 @@ impl eframe::App for Desktop {
             && ctx.input(|input| input.viewport().close_requested())
         {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.pending_navigation = Some(Navigation::Close);
+            self.ui.pending_navigation = Some(Navigation::Close);
         }
+        let mut commands = CommandQueue::new();
         let open_shortcut =
             ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::O));
         if open_shortcut {
-            self.select_file();
+            commands.push(AppCommand::OpenJob);
         }
         let dropped = ctx.input(|input| {
             input
@@ -592,24 +493,30 @@ impl eframe::App for Desktop {
                 .find_map(|file| file.path.clone())
         });
         if let Some(path) = dropped {
-            self.request_open(path);
+            commands.push(AppCommand::OpenPath(path));
         }
         let save_shortcut =
             ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::S));
         if save_shortcut && !self.edits.is_empty() {
-            self.save_copy();
+            commands.push(AppCommand::SaveCopy);
         }
 
-        self.show_shell(ctx);
+        self.show_shell(ctx, &mut commands);
         self.confirm_navigation(ctx);
         self.show_simulation(ctx);
-        self.camera.show(ctx, self.job.as_ref().map(|(_, job)| job));
+        self.session
+            .camera
+            .show(ctx, self.session.job.as_ref().map(|(_, job)| job));
+        for command in commands.drain() {
+            command.apply(self, ctx);
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use openpnp::job::load_job;
     use openpnp::runtime::JobRun;
 
     #[test]

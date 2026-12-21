@@ -19,9 +19,9 @@ use openpnp::{
     vision::pipeline::{self, StageExecutionSupport},
 };
 
-use super::{AMBER, Desktop, MUTED, SURFACE};
-#[cfg(feature = "controller")]
-use super::{live_run, setup};
+use super::Desktop;
+use crate::commands::{AppCommand, CommandQueue};
+use crate::theme::{AMBER, MUTED, SURFACE};
 
 mod boards_panels;
 mod feeders;
@@ -40,72 +40,75 @@ use format::*;
 use vision::*;
 use widgets::*;
 
-/// Top-level sections matching the Java `MainFrame` tabs.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) enum MainPanel {
-    #[default]
-    Job,
-    Panels,
-    Boards,
-    Parts,
-    Packages,
-    Vision,
-    Feeders,
-    MachineSetup,
-    IssuesAndSolutions,
-    Log,
+pub(super) use crate::dock::MainPanel;
+
+struct DesktopTabViewer<'a> {
+    app: &'a mut Desktop,
+    commands: &'a mut CommandQueue,
 }
 
-impl MainPanel {
-    pub(super) const ALL: [Self; 10] = [
-        Self::Job,
-        Self::Panels,
-        Self::Boards,
-        Self::Parts,
-        Self::Packages,
-        Self::Vision,
-        Self::Feeders,
-        Self::MachineSetup,
-        Self::IssuesAndSolutions,
-        Self::Log,
-    ];
+impl egui_dock::TabViewer for DesktopTabViewer<'_> {
+    type Tab = MainPanel;
 
-    pub(super) fn label(self) -> &'static str {
-        match self {
-            Self::Job => "Job",
-            Self::Panels => "Panels",
-            Self::Boards => "Boards",
-            Self::Parts => "Parts",
-            Self::Packages => "Packages",
-            Self::Vision => "Vision",
-            Self::Feeders => "Feeders",
-            Self::MachineSetup => "Machine Setup",
-            Self::IssuesAndSolutions => "Issues and Solutions",
-            Self::Log => "Log",
-        }
+    fn title(&mut self, tab: &mut Self::Tab) -> egui::WidgetText {
+        tab.label().into()
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, tab: &mut Self::Tab) {
+        self.app.show_panel_tab(*tab, ui, self.commands);
+    }
+
+    fn closeable(&mut self, tab: &mut Self::Tab) -> bool {
+        *tab != MainPanel::Job
     }
 }
 
 impl Desktop {
-    pub(super) fn show_shell(&mut self, ctx: &egui::Context) {
-        self.show_toolbar(ctx);
-        self.show_section_tabs(ctx);
-        self.show_error(ctx);
-        match self.panel {
-            MainPanel::Job => self.show_job_panel(ctx),
-            MainPanel::Boards => self.show_boards_panel(ctx),
-            MainPanel::Panels => self.show_panels_panel(ctx),
-            MainPanel::Parts => self.show_parts_panel(ctx),
-            MainPanel::Packages => self.show_packages_panel(ctx),
-            MainPanel::Vision => self.show_vision_panel(ctx),
-            MainPanel::Feeders => self.show_feeders_panel(ctx),
-            MainPanel::MachineSetup => self.show_machine_setup_panel(ctx),
-            MainPanel::IssuesAndSolutions => self.show_issues_panel(ctx),
-            MainPanel::Log => self.show_log_panel(ctx),
+    pub(super) fn show_shell(&mut self, ctx: &egui::Context, commands: &mut CommandQueue) {
+        self.show_toolbar(ctx, commands);
+        self.show_error(ctx, commands);
+        self.show_dock(ctx, commands);
+    }
+
+    fn show_dock(&mut self, ctx: &egui::Context, commands: &mut CommandQueue) {
+        let mut dock_state = self.ui.dock.take_state();
+        {
+            let mut viewer = DesktopTabViewer {
+                app: self,
+                commands,
+            };
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let style = crate::theme::dock_style(ui.style().as_ref());
+                egui_dock::DockArea::new(&mut dock_state)
+                    .style(style)
+                    .show_close_buttons(true)
+                    .show_inside(ui, &mut viewer);
+            });
+        }
+        self.ui.dock.restore_state(dock_state);
+    }
+
+    pub(super) fn show_panel_tab(
+        &mut self,
+        panel: MainPanel,
+        ui: &mut egui::Ui,
+        commands: &mut CommandQueue,
+    ) {
+        match panel {
+            MainPanel::Job => self.show_job_panel(ui, commands),
+            MainPanel::Boards => self.show_boards_panel(ui, commands),
+            MainPanel::Panels => self.show_panels_panel(ui, commands),
+            MainPanel::Parts => self.show_parts_panel(ui, commands),
+            MainPanel::Packages => self.show_packages_panel(ui, commands),
+            MainPanel::Vision => self.show_vision_panel(ui, commands),
+            MainPanel::Feeders => self.show_feeders_panel(ui, commands),
+            MainPanel::MachineSetup => self.show_machine_setup_panel(ui, commands),
+            MainPanel::IssuesAndSolutions => self.show_issues_panel(ui, commands),
+            MainPanel::Log => self.show_log_panel(ui, commands),
         }
     }
 
-    fn show_toolbar(&mut self, ctx: &egui::Context) {
+    fn show_toolbar(&mut self, ctx: &egui::Context, commands: &mut CommandQueue) {
         egui::TopBottomPanel::top("job_toolbar")
             .frame(egui::Frame::default().fill(SURFACE).inner_margin(14))
             .show(ctx, |ui| {
@@ -115,14 +118,14 @@ impl Desktop {
                     ui.menu_button("Job", |ui| {
                         if ui.button("Open job…").clicked() {
                             ui.close_menu();
-                            self.select_file();
+                            commands.push(AppCommand::OpenJob);
                         }
                         if ui
                             .add_enabled(!self.edits.is_empty(), egui::Button::new("Save copy…"))
                             .clicked()
                         {
                             ui.close_menu();
-                            self.save_copy();
+                            commands.push(AppCommand::SaveCopy);
                         }
                         if ui
                             .add_enabled(
@@ -132,14 +135,16 @@ impl Desktop {
                             .clicked()
                         {
                             ui.close_menu();
-                            self.discard_edits();
+                            commands.push(AppCommand::DiscardChanges);
                         }
                         if ui
                             .add_enabled(self.job.is_some(), egui::Button::new("Simulate…"))
                             .clicked()
                         {
                             ui.close_menu();
-                            self.simulate_job(ui.ctx(), false);
+                            commands.push(AppCommand::Simulate {
+                                with_measurements: false,
+                            });
                         }
                         #[cfg(feature = "controller")]
                         if ui
@@ -150,7 +155,7 @@ impl Desktop {
                             .clicked()
                         {
                             ui.close_menu();
-                            self.recover_live_job();
+                            commands.push(AppCommand::RecoverLiveJob);
                         }
                         #[cfg(feature = "controller")]
                         if let Some((_, plan)) = &self.job {
@@ -162,19 +167,7 @@ impl Desktop {
                                 .clicked()
                             {
                                 ui.close_menu();
-                                if self.config_directory.is_none() {
-                                    self.select_config(ui.ctx());
-                                }
-                                if let (Some((source, plan)), Some(config)) =
-                                    (&self.job, &self.config_directory)
-                                {
-                                    self.live_run = Some(live_run::LiveRun::new(
-                                        source.clone(),
-                                        config.clone(),
-                                        plan.clone(),
-                                        self.serial_port.trim().to_owned(),
-                                    ));
-                                }
+                                commands.push(AppCommand::RunOnMachine);
                             }
                         }
                         if ui
@@ -185,19 +178,34 @@ impl Desktop {
                             .clicked()
                         {
                             ui.close_menu();
-                            self.simulate_job(ui.ctx(), true);
+                            commands.push(AppCommand::Simulate {
+                                with_measurements: true,
+                            });
+                        }
+                    });
+                    ui.menu_button("View", |ui| {
+                        for panel in MainPanel::ALL {
+                            if ui.button(panel.label()).clicked() {
+                                ui.close_menu();
+                                commands.push(AppCommand::ShowPanel(panel));
+                            }
+                        }
+                        ui.separator();
+                        if ui.button("Reset layout").clicked() {
+                            ui.close_menu();
+                            commands.push(AppCommand::ResetLayout);
                         }
                     });
                     ui.menu_button("Machine", |ui| {
-                        if let Some(directory) = &self.config_directory {
+                        if let Some(directory) = self.config_directory.clone() {
                             ui.label(directory.display().to_string());
                         }
                         if ui.button("Select configuration folder…").clicked() {
                             ui.close_menu();
-                            self.select_config(ui.ctx());
+                            commands.push(AppCommand::SelectConfiguration);
                         }
                         #[cfg(feature = "controller")]
-                        if let Some(directory) = &self.config_directory {
+                        if self.config_directory.is_some() {
                             ui.label("Serial port override");
                             ui.add(
                                 egui::TextEdit::singleline(&mut self.serial_port)
@@ -205,22 +213,12 @@ impl Desktop {
                             );
                             if ui.button("Machine setup…").clicked() {
                                 ui.close_menu();
-                                self.setup_jog = Some(setup::SetupJog::new(
-                                    directory.clone(),
-                                    self.serial_port.trim().to_owned(),
-                                ));
+                                commands.push(AppCommand::OpenMachineSetup);
                             }
                         }
                     });
                     if ui.button("Camera…").clicked() {
-                        self.camera.open();
-                        if let Some(path) = self
-                            .configuration
-                            .as_ref()
-                            .map(Configuration::machine_xml_path)
-                        {
-                            self.camera.load_default_profiles(ui.ctx(), path);
-                        }
+                        commands.push(AppCommand::OpenCamera);
                     }
                     if let Some((path, job)) = &self.job {
                         ui.separator();
@@ -254,43 +252,19 @@ impl Desktop {
             });
     }
 
-    fn show_section_tabs(&mut self, ctx: &egui::Context) {
-        egui::TopBottomPanel::top("main_sections")
-            .frame(egui::Frame::default().fill(SURFACE).inner_margin(8))
-            .show(ctx, |ui| {
-                egui::ScrollArea::horizontal()
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            for panel in MainPanel::ALL {
-                                if ui
-                                    .selectable_label(self.panel == panel, panel.label())
-                                    .clicked()
-                                {
-                                    self.panel = panel;
-                                }
-                            }
-                        });
-                    });
-            });
-    }
-
-    fn show_error(&mut self, ctx: &egui::Context) {
-        let Some(error) = &self.error else {
+    fn show_error(&mut self, ctx: &egui::Context, commands: &mut CommandQueue) {
+        let Some(error) = self.error.clone() else {
             return;
         };
-        let dismiss = egui::TopBottomPanel::top("job_error")
-            .show(ctx, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    let dismiss = ui.button("Dismiss").clicked();
-                    ui.label(RichText::new(error).color(AMBER));
-                    dismiss
-                })
-                .inner
-            })
-            .inner;
+        let mut dismiss = false;
+        egui::TopBottomPanel::top("job_error").show(ctx, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                dismiss = ui.button("Dismiss").clicked();
+                ui.label(RichText::new(error).color(AMBER));
+            });
+        });
         if dismiss {
-            self.error = None;
+            commands.push(AppCommand::DismissError);
         }
     }
 }

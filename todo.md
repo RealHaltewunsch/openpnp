@@ -45,6 +45,10 @@ Maschine dient nur als Kompatibilitätstest, nicht als Entwurfsziel.
      Panels als klaren Portierungsstand kennzeichnen.
    - Menüs, Konfigurationswechsel, Dialoge und gemeinsame Zustandsverwaltung
      von der einzelnen Jobansicht trennen.
+   - **Hinweis zur Oberfläche:** Die aktuelle eframe/egui-Oberfläche wird als
+     unzureichend bewertet. Die neue Desktop-Oberfläche wird mit egui/eframe
+     neu aufgebaut; Entscheidung und Plan stehen im Abschnitt „Neue
+     Desktop-Oberfläche“.
 4. **Allgemeine OpenPnP-Funktionen bereichsweise portieren und Java abbauen.**
    - Reihenfolge: Controller und Treiber, Achsen und Bewegung, Feeder und
      Zuführung, Kameras und Vision, Düsen und Düsenwechsel, Kalibrierung und
@@ -191,10 +195,30 @@ und dem vorhandenen eframe/egui 0.31.1 abgestimmt werden.
   `src/vision/pipeline_exec.rs` wurden ohne Verhaltensänderung behoben. Es
   wurden keine Java-Dateien entfernt; verbleibend: 585. Die Desktop-Oberfläche
   wurde nicht visuell geprüft.
-- **Nächster Schritt:** Die weitergehende Trennung in App-/UI-Zustand,
-  Befehlsliste, Theme und `egui_dock`-Arbeitsfläche vorbereiten und dann mit
-  dem Dock-Layout und der neuen Shell beginnen; sichtbare UI-Teile erst
-  ersetzen, wenn die Tests der alten Oberfläche abgesichert sind.
+- **Stand 21. Dezember 2026 (Phase 2 umgesetzt):**
+  `src/desktop/state.rs` trennt `SessionState` (Konfiguration, Job, bearbeitete
+  Platzierungen, Simulation, Kamera, Live-Lauf/Einrichtung) von `UiState`
+  (Dock-Layout, Suche, Filter, Auswahl, Vorschau, ausstehende Navigation).
+  `src/desktop/commands.rs` sammelt UI-Aktionen als `AppCommand` in einer
+  `CommandQueue` und wendet sie nach dem Zeichnen an; `main.rs` nutzt dafür
+  `Deref` auf `SessionState`, damit die 26 bestehenden Desktop-Tests erhalten
+  bleiben. `src/desktop/theme.rs` enthält Palette, Schrift/Visuals und
+  Dock-Stil; `src/desktop/dock.rs` definiert `MainPanel` und das
+  `egui_dock`-Standardlayout (Job mittig, links Parts/Packages/Feeders, rechts
+  Boards/Panels/Vision/Machine Setup, unten Issues and Solutions/Log) mit
+  Wiederherstellung geschlossener Tabs und Layout-Reset. `shell.rs` und die
+  Panel-Module zeichnen in Dock-Tabs; die Werkzeugleiste hat ein View-Menü für
+  alle Panels und „Reset layout“. Geprüft mit Rust 1.85.0 auf
+  `x86_64-pc-windows-gnu`: `cargo +1.85.0 test --locked --all-features`
+  bestand mit 675 Tests (0 Fehler), davon 36 Desktop-Tests (26 bestehende und
+  10 neue für Zustand, Befehle, Theme und Dock); Clippy
+  `--all-features --all-targets -- -D warnings`, `cargo +1.85.0 fmt --all
+  --check` und `git diff --check` bestanden. Es wurden keine Java-Dateien
+  entfernt; verbleibend: 585. Die neue Oberfläche wurde nicht visuell geprüft.
+- **Nächster Schritt:** Simulations-, Live-, Setup- und Kamera-Fenster in das
+  Dock-Layout einbinden, danach die Panel-Formulare und Tabellen (Parts,
+  Packages, Vision, Feeders, Machine Setup, Boards/Panels) ausbauen und die
+  Oberfläche visuell prüfen.
 
 ### Allgemeine Kompatibilitäts- und Abnahmearbeiten
 

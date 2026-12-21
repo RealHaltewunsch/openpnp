@@ -3,152 +3,139 @@
 use super::*;
 
 impl Desktop {
-    pub(super) fn show_vision_panel(&mut self, ctx: &egui::Context) {
+    pub(super) fn show_vision_panel(&mut self, ui: &mut egui::Ui, commands: &mut CommandQueue) {
         let mut select_config = false;
         let mut open_camera = false;
-        egui::CentralPanel::default().show(ctx, |ui| {
-        ui.heading("Vision");
-        ui.add_space(8.0);
-        if ui.button("Open camera window…").clicked() {
-            open_camera = true;
-        }
-        ui.small("The camera window contains the existing camera preview and fiducial measurement tools.");
-        ui.add_space(12.0);
-        let Some(configuration) = self.configuration.as_ref() else {
-            show_no_configuration(ui, self.config_directory.as_deref(), &mut select_config);
-            return;
-        };
-        ui.label(format!(
-            "{} vision setting(s) in vision-settings.xml",
-            configuration.vision_settings().len()
-        ));
-        ui.small(format!("Stage catalog: {}", vision_catalog_summary()));
-        if configuration.vision_settings().is_empty() {
-            ui.label(
-                RichText::new("No vision settings are defined in vision-settings.xml.").color(MUTED),
-            );
-        } else {
-            egui::ScrollArea::both().show(ui, |ui| {
-                egui::Grid::new("vision_settings_table")
-                    .striped(true)
-                    .num_columns(6)
-                    .show(ui, |ui| {
-                        for header in [
-                            "ID",
-                            "Name",
-                            "Enabled",
-                            "Kind",
-                            "Class",
-                            "Pipeline stages",
-                        ] {
-                            ui.label(RichText::new(header).strong());
-                        }
-                        ui.end_row();
-                        for settings in configuration.vision_settings() {
-                            ui.label(&settings.id);
-                            ui.label(settings.name.as_deref().unwrap_or("-"));
-                            ui.label(if settings.enabled { "yes" } else { "no" });
-                            ui.label(vision_settings_kind_label(&settings.kind));
-                            ui.label(settings.class_name.as_deref().unwrap_or("-"));
-                            ui.label(vision_stage_count(settings).to_string());
-                            ui.end_row();
-                        }
-                    });
-            });
+        {
+            ui.heading("Vision");
             ui.add_space(8.0);
-            for (index, settings) in configuration.vision_settings().iter().enumerate() {
-                ui.push_id(("vision_settings_details", index), |ui| {
-                    let title = format!(
-                        "{} — {} stage(s), {} parameter assignment(s)",
-                        settings.id,
-                        vision_stage_count(settings),
-                        settings.pipeline_parameter_assignments.len()
-                    );
-                    egui::CollapsingHeader::new(title)
-                        .default_open(false)
+            if ui.button("Open camera window…").clicked() {
+                open_camera = true;
+            }
+            ui.small("The camera window contains the existing camera preview and fiducial measurement tools.");
+            ui.add_space(12.0);
+            let Some(configuration) = self.configuration.as_ref() else {
+                show_no_configuration(ui, self.config_directory.as_deref(), &mut select_config);
+                return;
+            };
+            ui.label(format!(
+                "{} vision setting(s) in vision-settings.xml",
+                configuration.vision_settings().len()
+            ));
+            ui.small(format!("Stage catalog: {}", vision_catalog_summary()));
+            if configuration.vision_settings().is_empty() {
+                ui.label(
+                    RichText::new("No vision settings are defined in vision-settings.xml.")
+                        .color(MUTED),
+                );
+            } else {
+                egui::ScrollArea::both().show(ui, |ui| {
+                    egui::Grid::new("vision_settings_table")
+                        .striped(true)
+                        .num_columns(6)
                         .show(ui, |ui| {
-                            ui.label(format_vision_pipeline_summary(settings));
-                            if let Some(pipeline) = &settings.pipeline {
-                                ui.label(format_vision_pipeline_validation(pipeline));
+                            for header in
+                                ["ID", "Name", "Enabled", "Kind", "Class", "Pipeline stages"]
+                            {
+                                ui.label(RichText::new(header).strong());
                             }
-                            match &settings.pipeline {
-                                None => {
-                                    ui.label(
-                                        RichText::new("No pipeline is saved for this setting.")
-                                            .color(MUTED),
-                                    );
-                                }
-                                Some(pipeline) if pipeline.stages.is_empty() => {
-                                    ui.label(
-                                        RichText::new("The saved pipeline has no stages.")
-                                            .color(MUTED),
-                                    );
-                                }
-                                Some(pipeline) => {
-                                    egui::Grid::new(format!(
-                                        "vision_pipeline_stages_{index}"
-                                    ))
-                                    .striped(true)
-                                    .num_columns(7)
-                                    .show(ui, |ui| {
-                                        for header in [
-                                            "#",
-                                            "Stage name",
-                                            "Enabled",
-                                            "Class",
-                                            "Catalog",
-                                            "Execution",
-                                            "Properties",
-                                        ] {
-                                            ui.label(RichText::new(header).strong());
-                                        }
-                                        ui.end_row();
-                                        for (stage_index, stage) in
-                                            pipeline.stages.iter().enumerate()
-                                        {
-                                            let (known, execution) =
-                                                vision_stage_catalog_status(stage);
-                                            ui.label(stage_index.to_string());
-                                            ui.label(&stage.name);
-                                            ui.label(if stage.enabled {
-                                                "yes"
-                                            } else {
-                                                "no"
-                                            });
-                                            ui.label(&stage.class_name);
-                                            ui.label(known);
-                                            ui.label(execution);
-                                            ui.label(stage.properties.len().to_string());
-                                            ui.end_row();
-                                        }
-                                    });
-                                }
+                            ui.end_row();
+                            for settings in configuration.vision_settings() {
+                                ui.label(&settings.id);
+                                ui.label(settings.name.as_deref().unwrap_or("-"));
+                                ui.label(if settings.enabled { "yes" } else { "no" });
+                                ui.label(vision_settings_kind_label(&settings.kind));
+                                ui.label(settings.class_name.as_deref().unwrap_or("-"));
+                                ui.label(vision_stage_count(settings).to_string());
+                                ui.end_row();
                             }
                         });
                 });
+                ui.add_space(8.0);
+                for (index, settings) in configuration.vision_settings().iter().enumerate() {
+                    ui.push_id(("vision_settings_details", index), |ui| {
+                        let title = format!(
+                            "{} — {} stage(s), {} parameter assignment(s)",
+                            settings.id,
+                            vision_stage_count(settings),
+                            settings.pipeline_parameter_assignments.len()
+                        );
+                        egui::CollapsingHeader::new(title)
+                            .default_open(false)
+                            .show(ui, |ui| {
+                                ui.label(format_vision_pipeline_summary(settings));
+                                if let Some(pipeline) = &settings.pipeline {
+                                    ui.label(format_vision_pipeline_validation(pipeline));
+                                }
+                                match &settings.pipeline {
+                                    None => {
+                                        ui.label(
+                                            RichText::new("No pipeline is saved for this setting.")
+                                                .color(MUTED),
+                                        );
+                                    }
+                                    Some(pipeline) if pipeline.stages.is_empty() => {
+                                        ui.label(
+                                            RichText::new("The saved pipeline has no stages.")
+                                                .color(MUTED),
+                                        );
+                                    }
+                                    Some(pipeline) => {
+                                        egui::Grid::new(format!("vision_pipeline_stages_{index}"))
+                                            .striped(true)
+                                            .num_columns(7)
+                                            .show(ui, |ui| {
+                                                for header in [
+                                                    "#",
+                                                    "Stage name",
+                                                    "Enabled",
+                                                    "Class",
+                                                    "Catalog",
+                                                    "Execution",
+                                                    "Properties",
+                                                ] {
+                                                    ui.label(RichText::new(header).strong());
+                                                }
+                                                ui.end_row();
+                                                for (stage_index, stage) in
+                                                    pipeline.stages.iter().enumerate()
+                                                {
+                                                    let (known, execution) =
+                                                        vision_stage_catalog_status(stage);
+                                                    ui.label(stage_index.to_string());
+                                                    ui.label(&stage.name);
+                                                    ui.label(if stage.enabled {
+                                                        "yes"
+                                                    } else {
+                                                        "no"
+                                                    });
+                                                    ui.label(&stage.class_name);
+                                                    ui.label(known);
+                                                    ui.label(execution);
+                                                    ui.label(stage.properties.len().to_string());
+                                                    ui.end_row();
+                                                }
+                                            });
+                                    }
+                                }
+                            });
+                    });
+                }
             }
+            show_warnings(ui, configuration);
+            ui.add_space(8.0);
+            ui.label(
+                RichText::new(
+                    "Saved vision pipelines are shown read-only. Pipeline editing, OpenCV execution and bottom-vision calibration are not ported to Rust yet.",
+                )
+                .color(MUTED),
+            );
         }
-        show_warnings(ui, configuration);
-        ui.add_space(8.0);
-        ui.label(
-            RichText::new(
-                "Saved vision pipelines are shown read-only. Pipeline editing, OpenCV execution and bottom-vision calibration are not ported to Rust yet.",
-            )
-            .color(MUTED),
-        );
-    });
         if select_config {
-            self.select_config(ctx);
+            commands.push(AppCommand::SelectConfiguration);
         }
         if open_camera {
-            self.camera.open();
-            if let Some(path) = self
-                .configuration
-                .as_ref()
-                .map(Configuration::machine_xml_path)
-            {
-                self.camera.load_default_profiles(ctx, path);
-            }
+            commands.push(AppCommand::OpenCamera);
         }
     }
 }

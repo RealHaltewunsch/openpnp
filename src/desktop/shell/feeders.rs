@@ -3,63 +3,63 @@
 use super::*;
 
 impl Desktop {
-    pub(super) fn show_feeders_panel(&mut self, ctx: &egui::Context) {
+    pub(super) fn show_feeders_panel(&mut self, ui: &mut egui::Ui, commands: &mut CommandQueue) {
         let mut select_config = false;
-        egui::CentralPanel::default().show(ctx, |ui| {
-        ui.heading("Feeders");
-        ui.add_space(8.0);
-        let Some(configuration) = self.configuration.as_ref() else {
-            show_no_configuration(ui, self.config_directory.as_deref(), &mut select_config);
-            return;
-        };
-        let machine = ConfigMachine::from_configuration(configuration);
-        let feeders = sorted_configured_feeders(&machine);
-        ui.label(format!("{} enabled feeder(s)", feeders.len()));
-        if feeders.is_empty() {
-            ui.label(RichText::new("No enabled feeders are configured.").color(MUTED));
-        } else {
-            egui::ScrollArea::both().show(ui, |ui| {
-                egui::Grid::new("feeders_table")
-                    .striped(true)
-                    .num_columns(6)
-                    .show(ui, |ui| {
-                        for header in [
-                            "Feeder ID",
-                            "Name",
-                            "Part ID",
-                            "Enabled",
-                            "Feed retries",
-                            "Pick retries",
-                        ] {
-                            ui.label(RichText::new(header).strong());
-                        }
-                        ui.end_row();
-                        for feeder in feeders {
-                            ui.label(feeder.configured_id());
-                            ui.label(feeder.configured_name());
-                            ui.label(or_dash(feeder.configured_part_id()));
-                            ui.label(if feeder.configured_enabled() {
-                                "yes"
-                            } else {
-                                "no"
-                            });
-                            ui.label(feeder.feed_retry_count().to_string());
-                            ui.label(feeder.pick_retry_count().to_string());
+        {
+            ui.heading("Feeders");
+            ui.add_space(8.0);
+            let Some(configuration) = self.configuration.as_ref() else {
+                show_no_configuration(ui, self.config_directory.as_deref(), &mut select_config);
+                return;
+            };
+            let machine = ConfigMachine::from_configuration(configuration);
+            let feeders = sorted_configured_feeders(&machine);
+            ui.label(format!("{} enabled feeder(s)", feeders.len()));
+            if feeders.is_empty() {
+                ui.label(RichText::new("No enabled feeders are configured.").color(MUTED));
+            } else {
+                egui::ScrollArea::both().show(ui, |ui| {
+                    egui::Grid::new("feeders_table")
+                        .striped(true)
+                        .num_columns(6)
+                        .show(ui, |ui| {
+                            for header in [
+                                "Feeder ID",
+                                "Name",
+                                "Part ID",
+                                "Enabled",
+                                "Feed retries",
+                                "Pick retries",
+                            ] {
+                                ui.label(RichText::new(header).strong());
+                            }
                             ui.end_row();
-                        }
-                    });
-            });
+                            for feeder in feeders {
+                                ui.label(feeder.configured_id());
+                                ui.label(feeder.configured_name());
+                                ui.label(or_dash(feeder.configured_part_id()));
+                                ui.label(if feeder.configured_enabled() {
+                                    "yes"
+                                } else {
+                                    "no"
+                                });
+                                ui.label(feeder.feed_retry_count().to_string());
+                                ui.label(feeder.pick_retry_count().to_string());
+                                ui.end_row();
+                            }
+                        });
+                });
+            }
+            ui.add_space(8.0);
+            ui.label(
+                RichText::new(
+                    "Feeder configuration is shown read-only. Feeder editing and live feeding are not ported to Rust yet.",
+                )
+                .color(MUTED),
+            );
         }
-        ui.add_space(8.0);
-        ui.label(
-            RichText::new(
-                "Feeder configuration is shown read-only. Feeder editing and live feeding are not ported to Rust yet.",
-            )
-            .color(MUTED),
-        );
-    });
         if select_config {
-            self.select_config(ctx);
+            commands.push(AppCommand::SelectConfiguration);
         }
     }
 }

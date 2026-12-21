@@ -3,9 +3,9 @@
 use super::*;
 
 impl Desktop {
-    pub(super) fn show_parts_panel(&mut self, ctx: &egui::Context) {
+    pub(super) fn show_parts_panel(&mut self, ui: &mut egui::Ui, commands: &mut CommandQueue) {
         let mut select_config = false;
-        egui::CentralPanel::default().show(ctx, |ui| {
+        {
             ui.heading("Parts");
             ui.add_space(8.0);
             let Some(configuration) = self.configuration.as_ref() else {
@@ -42,15 +42,15 @@ impl Desktop {
                         });
                 });
             }
-        });
+        }
         if select_config {
-            self.select_config(ctx);
+            commands.push(AppCommand::SelectConfiguration);
         }
     }
 
-    pub(super) fn show_packages_panel(&mut self, ctx: &egui::Context) {
+    pub(super) fn show_packages_panel(&mut self, ui: &mut egui::Ui, commands: &mut CommandQueue) {
         let mut select_config = false;
-        egui::CentralPanel::default().show(ctx, |ui| {
+        {
             ui.heading("Packages");
             ui.add_space(8.0);
             let Some(configuration) = self.configuration.as_ref() else {
@@ -88,9 +88,9 @@ impl Desktop {
                         });
                 });
             }
-        });
+        }
         if select_config {
-            self.select_config(ctx);
+            commands.push(AppCommand::SelectConfiguration);
         }
     }
 }

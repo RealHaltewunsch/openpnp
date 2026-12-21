@@ -8,8 +8,8 @@ use eframe::egui;
 use image::{ImageFormat, RgbImage, imageops};
 use openpnp::camera::CameraFrame;
 
-use super::super::{AMBER, BACKGROUND, MUTED};
 use super::Update;
+use crate::theme::{AMBER, BACKGROUND, MUTED};
 
 // Keep full-resolution pixels for export even when the GPU texture must be smaller.
 pub(super) struct Snapshot {

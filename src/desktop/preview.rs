@@ -1,7 +1,8 @@
 use eframe::egui::{self, Color32, Pos2, Rect, Stroke, Vec2, pos2, vec2};
 use openpnp::{geometry::Side, job::JobPlan};
 
-use crate::{AMBER, BACKGROUND, MUTED, TEAL, placement_color};
+use crate::placement_color;
+use crate::theme::{AMBER, BACKGROUND, MUTED, TEAL};
 
 pub struct Preview {
     zoom: f32,

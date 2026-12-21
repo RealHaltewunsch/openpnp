@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use super::{AMBER, MUTED, TEAL, TEXT};
+use crate::theme::{AMBER, MUTED, TEAL, TEXT};
 use anyhow::Result;
 use eframe::egui;
 use openpnp::{

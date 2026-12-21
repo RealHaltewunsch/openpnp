@@ -3,56 +3,57 @@
 use super::*;
 
 impl Desktop {
-    pub(super) fn show_machine_setup_panel(&mut self, ctx: &egui::Context) {
+    pub(super) fn show_machine_setup_panel(
+        &mut self,
+        ui: &mut egui::Ui,
+        commands: &mut CommandQueue,
+    ) {
         let mut select_config = false;
-        egui::CentralPanel::default().show(ctx, |ui| {
-        ui.heading("Machine Setup");
-        ui.add_space(8.0);
-        #[cfg(feature = "controller")]
         {
-            if let Some(directory) = self.config_directory.clone() {
-                ui.label(format!("Configuration: {}", directory.display()));
-                if ui.button("Open machine setup…").clicked() {
-                    self.setup_jog = Some(setup::SetupJog::new(
-                        directory,
-                        self.serial_port.trim().to_owned(),
-                    ));
-                }
-                ui.small(
-                    "Safe-Z jog, visual homing, fiducial measurement and passive tip change are available in the setup window.",
-                );
-            } else {
-                ui.label("No configuration folder selected.");
-                if ui.button("Select configuration folder…").clicked() {
-                    select_config = true;
+            ui.heading("Machine Setup");
+            ui.add_space(8.0);
+            #[cfg(feature = "controller")]
+            {
+                if let Some(directory) = self.config_directory.clone() {
+                    ui.label(format!("Configuration: {}", directory.display()));
+                    if ui.button("Open machine setup…").clicked() {
+                        commands.push(AppCommand::OpenMachineSetup);
+                    }
+                    ui.small(
+                        "Safe-Z jog, visual homing, fiducial measurement and passive tip change are available in the setup window.",
+                    );
+                } else {
+                    ui.label("No configuration folder selected.");
+                    if ui.button("Select configuration folder…").clicked() {
+                        select_config = true;
+                    }
                 }
             }
-        }
-        #[cfg(not(feature = "controller"))]
-        {
+            #[cfg(not(feature = "controller"))]
+            {
+                ui.label(
+                    "Machine setup actions are not available in this build because the controller feature is disabled.",
+                );
+            }
+            ui.add_space(12.0);
+            let Some(configuration) = self.configuration.as_ref() else {
+                show_no_configuration(ui, self.config_directory.as_deref(), &mut select_config);
+                return;
+            };
+            let machine = ConfigMachine::from_configuration(configuration);
+            egui::ScrollArea::both().show(ui, |ui| {
+                show_configured_machine(ui, &machine, configuration);
+            });
+            ui.add_space(12.0);
             ui.label(
-                "Machine setup actions are not available in this build because the controller feature is disabled.",
+                RichText::new(
+                    "Component wizards and editing are not ported to Rust yet. This view is read-only.",
+                )
+                .color(MUTED),
             );
         }
-        ui.add_space(12.0);
-        let Some(configuration) = self.configuration.as_ref() else {
-            show_no_configuration(ui, self.config_directory.as_deref(), &mut select_config);
-            return;
-        };
-        let machine = ConfigMachine::from_configuration(configuration);
-        egui::ScrollArea::both().show(ui, |ui| {
-            show_configured_machine(ui, &machine, configuration);
-        });
-        ui.add_space(12.0);
-        ui.label(
-            RichText::new(
-                "Component wizards and editing are not ported to Rust yet. This view is read-only.",
-            )
-            .color(MUTED),
-        );
-    });
         if select_config {
-            self.select_config(ctx);
+            commands.push(AppCommand::SelectConfiguration);
         }
     }
 }
