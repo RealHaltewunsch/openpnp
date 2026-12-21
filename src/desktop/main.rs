@@ -100,19 +100,39 @@ impl Desktop {
         self.ui.dock.open(panel);
     }
 
+    fn open_camera_panel(&mut self, ctx: &egui::Context) {
+        self.session.camera.open();
+        if let Some(path) = self
+            .session
+            .configuration
+            .as_ref()
+            .map(|configuration| configuration.machine_xml_path())
+        {
+            self.session.camera.load_default_profiles(ctx, path);
+        }
+        self.focus_panel(MainPanel::Camera);
+    }
+
     fn start_live_run(&mut self, ctx: &egui::Context) {
         #[cfg(feature = "controller")]
         {
             if self.config_directory.is_none() {
                 self.select_config(ctx);
             }
-            if let (Some((source, plan)), Some(config)) = (&self.job, &self.config_directory) {
-                self.live_run = Some(live_run::LiveRun::new(
-                    source.clone(),
-                    config.clone(),
-                    plan.clone(),
-                    self.serial_port.trim().to_owned(),
+            let prepared = self
+                .session
+                .job
+                .as_ref()
+                .zip(self.session.config_directory.as_ref())
+                .map(|((source, plan), config)| (source.clone(), config.clone(), plan.clone()));
+            if let Some((source, config, plan)) = prepared {
+                self.session.live_run = Some(live_run::LiveRun::new(
+                    source,
+                    config,
+                    plan,
+                    self.session.serial_port.trim().to_owned(),
                 ));
+                self.focus_panel(MainPanel::LiveRun);
             }
         }
         #[cfg(not(feature = "controller"))]
@@ -126,6 +146,7 @@ impl Desktop {
                 directory,
                 self.serial_port.trim().to_owned(),
             ));
+            self.focus_panel(MainPanel::Setup);
         }
     }
 
@@ -271,6 +292,7 @@ impl Desktop {
         match result {
             Ok(report) => {
                 self.simulation = Some(report);
+                self.focus_panel(MainPanel::Simulation);
                 self.error = None;
             }
             Err(error) => {
@@ -339,36 +361,6 @@ impl Desktop {
         match navigation {
             Navigation::Open(path) => self.open(path),
             Navigation::Close => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
-        }
-    }
-
-    fn show_simulation(&mut self, ctx: &egui::Context) {
-        let Some(report) = &mut self.simulation else {
-            return;
-        };
-        let mut open = true;
-        let mut export = false;
-        let mut error = None;
-        egui::Window::new("Offline simulation")
-            .open(&mut open)
-            .default_size([540.0, 360.0])
-            .show(ctx, |ui| {
-                export = ui.add_enabled(report.can_export(), egui::Button::new("Export simulated job…"))
-                    .on_disabled_hover_text("Pause after at least one completed placement.")
-                    .on_hover_text("Save staged edits and simulated placements in a new job. Feeder and nozzle state are excluded.")
-                    .clicked();
-                if let Err(cause) = report.show(ui) {
-                    error = Some(format!("Offline simulation\n{cause:#}"));
-                }
-            });
-        if let Some(error) = error {
-            self.error = Some(error);
-        }
-        if export {
-            self.select_simulation_output();
-        }
-        if !open {
-            self.simulation = None;
         }
     }
 }
@@ -447,34 +439,39 @@ fn placement_color(row: &PlacementTarget) -> Color32 {
 impl eframe::App for Desktop {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         #[cfg(feature = "controller")]
-        if let Some(jog) = &mut self.setup_jog {
-            let open = jog.show(ctx);
-            if jog.running() && ctx.input(|input| input.viewport().close_requested()) {
-                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        {
+            if let Some(jog) = &mut self.session.setup_jog {
+                jog.poll();
             }
-            if open {
-                return;
+            if let Some(run) = &mut self.session.live_run {
+                run.poll();
             }
-            self.setup_jog = None;
         }
+        self.session.camera.tick(ctx);
+        let close_requested = ctx.input(|input| input.viewport().close_requested());
         #[cfg(feature = "controller")]
-        if let Some(run) = &mut self.live_run {
-            let open = run.show(ctx);
-            if run.running() {
-                if ctx.input(|input| input.viewport().close_requested()) {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                    run.cancel();
-                }
-                return;
-            }
-            if !open {
-                self.live_run = None;
-            } else {
-                return;
+        let background_running = self
+            .session
+            .setup_jog
+            .as_ref()
+            .is_some_and(|jog| jog.running())
+            || self
+                .session
+                .live_run
+                .as_ref()
+                .is_some_and(|run| run.running());
+        #[cfg(not(feature = "controller"))]
+        let background_running = false;
+        if background_running && close_requested {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            #[cfg(feature = "controller")]
+            if let Some(run) = &self.session.live_run {
+                run.cancel();
             }
         }
-        if (!self.edits.is_empty() || self.camera.unexported())
-            && ctx.input(|input| input.viewport().close_requested())
+        if !background_running
+            && (!self.edits.is_empty() || self.camera.unexported())
+            && close_requested
         {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.ui.pending_navigation = Some(Navigation::Close);
@@ -503,10 +500,6 @@ impl eframe::App for Desktop {
 
         self.show_shell(ctx, &mut commands);
         self.confirm_navigation(ctx);
-        self.show_simulation(ctx);
-        self.session
-            .camera
-            .show(ctx, self.session.job.as_ref().map(|(_, job)| job));
         for command in commands.drain() {
             command.apply(self, ctx);
         }

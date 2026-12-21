@@ -512,94 +512,88 @@ impl CameraWindow {
         }
     }
 
-    pub(super) fn show(&mut self, ctx: &egui::Context, job: Option<&JobPlan>) {
+    pub(super) fn tick(&mut self, ctx: &egui::Context) {
         self.poll(ctx);
         if !self.visible {
+            self.repeat_at = None;
             return;
         }
-        let mut open = true;
-        let result = egui::Window::new("Camera preview")
-            .open(&mut open)
-            .default_size([680.0, 580.0])
-            .min_size([440.0, 340.0])
-            .show(ctx, |ui| {
-                ui.add_enabled_ui(self.pending.is_none() && self.repeat_at.is_none(), |ui| {
-                    self.inputs(ui)
-                });
-                let scale = self.scale(ui);
-                self.actions(ui);
-                if let Some(source) = self.preview.as_ref().and_then(|p| p.source.as_ref()) {
-                    ui.add(egui::Label::new(source).truncate())
-                        .on_hover_text(source);
-                }
-                let down = self.selected().is_some_and(|p| p.looking_down);
-                let mut marking = false;
-                if self.repeat_at.is_none() {
-                    if let Some(job) = job {
-                        ui.add_enabled_ui(self.pending.is_none(), |ui| {
-                            ui.checkbox(&mut self.measurements.active, "Measure job fiducials");
-                            if self.measurements.active {
-                                let detection = self.measurements.controls(
-                                    ui,
-                                    job,
-                                    self.preview.as_mut(),
-                                    scale,
-                                    down,
-                                );
-                                if let Some(detection) = detection {
-                                    self.start(
-                                        ui.ctx(),
-                                        "Finding circular fiducial…",
-                                        move || detection.detect().map(Update::Fiducial),
-                                    );
-                                }
-                                marking = down
-                                    && scale.is_some()
-                                    && self.pending.is_none()
-                                    && !job.fiducials.is_empty();
-                            }
-                        });
-                    }
-                    if !self.measurements.active {
-                        self.vision(ui, scale);
-                    }
-                }
-                if let Some(error) = &self.error {
-                    egui::ScrollArea::vertical()
-                        .max_height(75.0)
-                        .show(ui, |ui| {
-                            ui.colored_label(AMBER, error);
-                        });
-                } else if let Some(path) = &self.saved {
-                    ui.add(
-                        egui::Label::new(
-                            egui::RichText::new(format!("Saved {}", path.display())).color(TEAL),
-                        )
-                        .truncate(),
-                    );
-                }
-                let label = self
-                    .pending
-                    .as_ref()
-                    .map(|p| p.label)
-                    .unwrap_or("Open an image or find a camera and click Capture");
-                if self.preview.is_some() && self.pending.is_some() {
-                    ui.colored_label(MUTED, label);
-                }
-                frame::show(ui, self.preview.as_mut(), marking, scale, label);
-            });
-        self.visible = open;
-        if !open
-            || ctx.input(|i| i.viewport().minimized == Some(true))
-            || result.is_none_or(|window| window.inner.is_none())
-        {
+        if ctx.input(|i| i.viewport().minimized == Some(true)) {
             self.repeat_at = None;
         } else {
             self.repeat(ctx);
         }
-        if !open {
-            self.close_preview();
+    }
+
+    pub(super) fn show_panel(&mut self, ui: &mut egui::Ui, job: Option<&JobPlan>) {
+        self.visible = true;
+        ui.add_enabled_ui(self.pending.is_none() && self.repeat_at.is_none(), |ui| {
+            self.inputs(ui)
+        });
+        let scale = self.scale(ui);
+        self.actions(ui);
+        if let Some(source) = self.preview.as_ref().and_then(|p| p.source.as_ref()) {
+            ui.add(egui::Label::new(source).truncate())
+                .on_hover_text(source);
         }
+        let down = self.selected().is_some_and(|p| p.looking_down);
+        let mut marking = false;
+        if self.repeat_at.is_none() {
+            if let Some(job) = job {
+                ui.add_enabled_ui(self.pending.is_none(), |ui| {
+                    ui.checkbox(&mut self.measurements.active, "Measure job fiducials");
+                    if self.measurements.active {
+                        let detection =
+                            self.measurements
+                                .controls(ui, job, self.preview.as_mut(), scale, down);
+                        if let Some(detection) = detection {
+                            self.start(ui.ctx(), "Finding circular fiducial…", move || {
+                                detection.detect().map(Update::Fiducial)
+                            });
+                        }
+                        marking = down
+                            && scale.is_some()
+                            && self.pending.is_none()
+                            && !job.fiducials.is_empty();
+                    }
+                });
+            }
+            if !self.measurements.active {
+                self.vision(ui, scale);
+            }
+        }
+        if let Some(error) = &self.error {
+            egui::ScrollArea::vertical()
+                .max_height(75.0)
+                .show(ui, |ui| {
+                    ui.colored_label(AMBER, error);
+                });
+        } else if let Some(path) = &self.saved {
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(format!("Saved {}", path.display())).color(TEAL),
+                )
+                .truncate(),
+            );
+        }
+        let label = self
+            .pending
+            .as_ref()
+            .map(|p| p.label)
+            .unwrap_or("Open an image or find a camera and click Capture");
+        if self.preview.is_some() && self.pending.is_some() {
+            ui.colored_label(MUTED, label);
+        }
+        frame::show(ui, self.preview.as_mut(), marking, scale, label);
+    }
+
+    pub(super) fn close(&mut self) {
+        self.visible = false;
+        self.close_preview();
+    }
+
+    pub(super) fn is_open(&self) -> bool {
+        self.visible
     }
 
     fn close_preview(&mut self) {
@@ -692,7 +686,7 @@ mod tests {
         sender
             .send(Ok(preview(RgbImage::new(1, 1), 10, None)))
             .unwrap();
-        let _ = ctx.run(Default::default(), |ctx| window.show(ctx, None));
+        let _ = ctx.run(Default::default(), |ctx| window.tick(ctx));
         assert!(window.pending.is_none());
         assert!(window.repeat_at.unwrap() >= now + Duration::from_secs(5));
         let mut input = egui::RawInput::default();
@@ -701,7 +695,7 @@ mod tests {
             .get_mut(&egui::ViewportId::ROOT)
             .unwrap()
             .minimized = Some(true);
-        let _ = ctx.run(input, |ctx| window.show(ctx, None));
+        let _ = ctx.run(input, |ctx| window.tick(ctx));
         assert!(window.repeat_at.is_none());
     }
 
@@ -752,7 +746,7 @@ mod tests {
                 }],
             }))
         });
-        let _ = ctx.run(Default::default(), |ctx| window.show(ctx, None));
+        let _ = ctx.run(Default::default(), |ctx| window.tick(ctx));
         assert!(window.pending.is_some());
         go.send(()).unwrap();
         let finish = |window: &mut CameraWindow| {
@@ -760,7 +754,7 @@ mod tests {
             while window.pending.is_some() {
                 assert!(start.elapsed() < Duration::from_secs(3));
                 thread::sleep(Duration::from_millis(5));
-                let _ = ctx.run(Default::default(), |ctx| window.show(ctx, None));
+                let _ = ctx.run(Default::default(), |ctx| window.tick(ctx));
             }
         };
         finish(&mut window);
@@ -776,5 +770,32 @@ mod tests {
         assert!(window.error.as_deref().unwrap().contains("Failed input"));
         assert!(window.repeat_at.is_none());
         assert!(window.preview.is_some());
+    }
+
+    #[test]
+    fn dock_panel_renders_a_preview_and_marks_the_camera_open() {
+        let ctx = egui::Context::default();
+        let Update::Frame(frame, image, source) = preview(RgbImage::new(20, 10), 100, None) else {
+            panic!("expected a frame preview");
+        };
+        let texture = ctx.load_texture("test", image, egui::TextureOptions::LINEAR);
+        let mut window = CameraWindow {
+            preview: Some(Snapshot {
+                frame: Arc::new(frame),
+                texture,
+                analysis: None,
+                mark: fiducials::MarkInput::default(),
+                source,
+            }),
+            ..Default::default()
+        };
+        assert!(!window.is_open());
+        let _ = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| window.show_panel(ui, None));
+        });
+        assert!(window.is_open());
+        window.close();
+        assert!(!window.is_open());
+        assert!(window.preview.is_none());
     }
 }

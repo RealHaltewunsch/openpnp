@@ -484,6 +484,10 @@ fn exposes_mainframe_sections_in_order() {
             "Machine Setup",
             "Issues and Solutions",
             "Log",
+            "Simulation",
+            "Live Run",
+            "Setup",
+            "Camera",
         ]
     );
     assert_eq!(MainPanel::default(), MainPanel::Job);

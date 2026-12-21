@@ -215,10 +215,30 @@ und dem vorhandenen eframe/egui 0.31.1 abgestimmt werden.
   `--all-features --all-targets -- -D warnings`, `cargo +1.85.0 fmt --all
   --check` und `git diff --check` bestanden. Es wurden keine Java-Dateien
   entfernt; verbleibend: 585. Die neue Oberfläche wurde nicht visuell geprüft.
-- **Nächster Schritt:** Simulations-, Live-, Setup- und Kamera-Fenster in das
-  Dock-Layout einbinden, danach die Panel-Formulare und Tabellen (Parts,
-  Packages, Vision, Feeders, Machine Setup, Boards/Panels) ausbauen und die
-  Oberfläche visuell prüfen.
+- **Stand 21. Dezember 2026 (Phase 3 umgesetzt):**
+  `MainPanel` enthält zusätzlich `Simulation`, `LiveRun`, `Setup` und `Camera`
+  (14 Tabs); das Standardlayout zeigt sie rechts (Camera, Setup) und unten
+  (Simulation, Live Run). Die bisherigen Fenster „Offline simulation“,
+  „Run job on machine“, „Machine setup“ und „Camera preview“ zeichnen als
+  Dock-Tabs statt als eigene Fenster. `CameraWindow::tick` und
+  `show_panel`, `LiveRun::poll` und `show_panel` sowie `SetupJog::poll` und
+  `show_panel` trennen Hintergrundabfrage und Darstellung; Tab-Schließen
+  räumt Kamera-, Simulations-, Live- und Setup-Zustand auf, Job, Live-Lauf
+  und Setup sind während laufender Aufgaben nicht schließbar. Die
+  Werkzeugleiste öffnet den passenden Tab für Simulation, Live-Lauf,
+  Maschineneinrichtung und Kamera; eine Statusleiste unten zeigt laufende
+  Live- und Setup-Aufgaben mit Fortschritt, Abbrechen/Stopp und
+  „Show“-Schaltflächen. Der Simulations-Export läuft über
+  `AppCommand::ExportSimulation`, der Abbruch über `CancelLiveRun`. Geprüft
+  mit Rust 1.85.0 auf `x86_64-pc-windows-gnu`: `cargo +1.85.0 test --locked
+  --all-features` bestand mit 677 Tests (0 Fehler), davon 38 Desktop-Tests
+  (36 bestehende und 2 neue für Dock-Befehl und Kamera-Panel); Clippy
+  `--all-features --all-targets -- -D warnings`, `cargo +1.85.0 fmt --all
+  --check` und `git diff --check` bestanden. Es wurden keine Java-Dateien
+  entfernt; verbleibend: 585. Die Oberfläche wurde nicht visuell geprüft.
+- **Nächster Schritt:** Panel-Formulare und Tabellen (Parts, Packages,
+  Vision, Feeders, Machine Setup, Boards/Panels) ausbauen, Kamera- und
+  Vision-Zoom/Pan mit Overlays einbinden und die Oberfläche visuell prüfen.
 
 ### Allgemeine Kompatibilitäts- und Abnahmearbeiten
 

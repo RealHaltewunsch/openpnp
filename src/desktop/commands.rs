@@ -17,6 +17,8 @@ pub(super) enum AppCommand {
     OpenCamera,
     SelectConfiguration,
     OpenMachineSetup,
+    ExportSimulation,
+    CancelLiveRun,
     DismissError,
     ShowPanel(MainPanel),
     ResetLayout,
@@ -39,20 +41,25 @@ impl AppCommand {
                 app.recover_live_job();
             }
             Self::RunOnMachine => app.start_live_run(ctx),
-            Self::OpenCamera => {
-                app.camera.open();
-                if let Some(path) = app
-                    .configuration
-                    .as_ref()
-                    .map(|configuration| configuration.machine_xml_path())
-                {
-                    app.camera.load_default_profiles(ctx, path);
-                }
-            }
+            Self::OpenCamera => app.open_camera_panel(ctx),
             Self::SelectConfiguration => app.select_config(ctx),
             Self::OpenMachineSetup => app.open_machine_setup(),
+            Self::ExportSimulation => app.select_simulation_output(),
+            Self::CancelLiveRun =>
+            {
+                #[cfg(feature = "controller")]
+                if let Some(run) = &app.live_run {
+                    run.cancel();
+                }
+            }
             Self::DismissError => app.error = None,
-            Self::ShowPanel(panel) => app.focus_panel(panel),
+            Self::ShowPanel(panel) => {
+                if panel == MainPanel::Camera {
+                    app.open_camera_panel(ctx);
+                } else {
+                    app.focus_panel(panel);
+                }
+            }
             Self::ResetLayout => app.ui.dock.reset(),
         }
     }
@@ -120,5 +127,16 @@ mod tests {
         for panel in MainPanel::ALL {
             assert!(app.ui.dock.contains(panel));
         }
+    }
+
+    #[test]
+    fn view_menu_commands_open_operational_panels() {
+        let mut app = Desktop::default();
+        let ctx = egui::Context::default();
+        AppCommand::ShowPanel(MainPanel::Simulation).apply(&mut app, &ctx);
+        assert!(app.ui.dock.contains(MainPanel::Simulation));
+        AppCommand::ShowPanel(MainPanel::Camera).apply(&mut app, &ctx);
+        assert!(app.ui.dock.contains(MainPanel::Camera));
+        assert!(app.camera.is_open());
     }
 }

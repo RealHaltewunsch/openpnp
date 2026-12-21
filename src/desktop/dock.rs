@@ -16,10 +16,14 @@ pub(super) enum MainPanel {
     MachineSetup,
     IssuesAndSolutions,
     Log,
+    Simulation,
+    LiveRun,
+    Setup,
+    Camera,
 }
 
 impl MainPanel {
-    pub(super) const ALL: [Self; 10] = [
+    pub(super) const ALL: [Self; 14] = [
         Self::Job,
         Self::Panels,
         Self::Boards,
@@ -30,6 +34,10 @@ impl MainPanel {
         Self::MachineSetup,
         Self::IssuesAndSolutions,
         Self::Log,
+        Self::Simulation,
+        Self::LiveRun,
+        Self::Setup,
+        Self::Camera,
     ];
 
     pub(super) fn label(self) -> &'static str {
@@ -44,6 +52,10 @@ impl MainPanel {
             Self::MachineSetup => "Machine Setup",
             Self::IssuesAndSolutions => "Issues and Solutions",
             Self::Log => "Log",
+            Self::Simulation => "Simulation",
+            Self::LiveRun => "Live Run",
+            Self::Setup => "Setup",
+            Self::Camera => "Camera",
         }
     }
 }
@@ -77,13 +89,20 @@ impl DockLayout {
                     MainPanel::Boards,
                     MainPanel::Panels,
                     MainPanel::Vision,
+                    MainPanel::Camera,
                     MainPanel::MachineSetup,
+                    MainPanel::Setup,
                 ],
             );
             let [_job, _bottom] = tree.split_below(
                 job,
                 0.72,
-                vec![MainPanel::IssuesAndSolutions, MainPanel::Log],
+                vec![
+                    MainPanel::IssuesAndSolutions,
+                    MainPanel::Log,
+                    MainPanel::Simulation,
+                    MainPanel::LiveRun,
+                ],
             );
         }
         let mut layout = Self { state };
@@ -114,7 +133,6 @@ impl DockLayout {
         *self = Self::new();
     }
 
-    #[cfg(test)]
     pub(super) fn contains(&self, panel: MainPanel) -> bool {
         self.state.main_surface().find_tab(&panel).is_some()
     }
@@ -156,6 +174,10 @@ mod tests {
                 "Machine Setup",
                 "Issues and Solutions",
                 "Log",
+                "Simulation",
+                "Live Run",
+                "Setup",
+                "Camera",
             ]
         );
     }

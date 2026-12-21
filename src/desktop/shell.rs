@@ -59,7 +59,18 @@ impl egui_dock::TabViewer for DesktopTabViewer<'_> {
     }
 
     fn closeable(&mut self, tab: &mut Self::Tab) -> bool {
-        *tab != MainPanel::Job
+        match *tab {
+            MainPanel::Job => false,
+            #[cfg(feature = "controller")]
+            MainPanel::LiveRun => !self.app.live_run.as_ref().is_some_and(|run| run.running()),
+            #[cfg(feature = "controller")]
+            MainPanel::Setup => !self
+                .app
+                .setup_jog
+                .as_ref()
+                .is_some_and(|setup| setup.running()),
+            _ => true,
+        }
     }
 }
 
@@ -67,6 +78,7 @@ impl Desktop {
     pub(super) fn show_shell(&mut self, ctx: &egui::Context, commands: &mut CommandQueue) {
         self.show_toolbar(ctx, commands);
         self.show_error(ctx, commands);
+        self.show_status(ctx, commands);
         self.show_dock(ctx, commands);
     }
 
@@ -86,6 +98,37 @@ impl Desktop {
             });
         }
         self.ui.dock.restore_state(dock_state);
+        self.sync_dock_panels();
+    }
+
+    fn sync_dock_panels(&mut self) {
+        if !self.ui.dock.contains(MainPanel::Simulation) {
+            self.session.simulation = None;
+        }
+        #[cfg(feature = "controller")]
+        {
+            if !self.ui.dock.contains(MainPanel::LiveRun)
+                && !self
+                    .session
+                    .live_run
+                    .as_ref()
+                    .is_some_and(|run| run.running())
+            {
+                self.session.live_run = None;
+            }
+            if !self.ui.dock.contains(MainPanel::Setup)
+                && !self
+                    .session
+                    .setup_jog
+                    .as_ref()
+                    .is_some_and(|setup| setup.running())
+            {
+                self.session.setup_jog = None;
+            }
+        }
+        if !self.ui.dock.contains(MainPanel::Camera) && self.session.camera.is_open() {
+            self.session.camera.close();
+        }
     }
 
     pub(super) fn show_panel_tab(
@@ -105,7 +148,135 @@ impl Desktop {
             MainPanel::MachineSetup => self.show_machine_setup_panel(ui, commands),
             MainPanel::IssuesAndSolutions => self.show_issues_panel(ui, commands),
             MainPanel::Log => self.show_log_panel(ui, commands),
+            MainPanel::Simulation => self.show_simulation_panel(ui, commands),
+            MainPanel::LiveRun => self.show_live_run_panel(ui),
+            MainPanel::Setup => self.show_setup_panel(ui),
+            MainPanel::Camera => self.show_camera_panel(ui),
         }
+    }
+
+    fn show_simulation_panel(&mut self, ui: &mut egui::Ui, commands: &mut CommandQueue) {
+        let outcome = {
+            let Some(report) = &mut self.session.simulation else {
+                ui.label(
+                    RichText::new("No offline simulation yet. Open Job → Simulate… to start one.")
+                        .color(MUTED),
+                );
+                return;
+            };
+            if ui
+                .add_enabled(
+                    report.can_export(),
+                    egui::Button::new("Export simulated job…"),
+                )
+                .on_disabled_hover_text("Pause after at least one completed placement.")
+                .on_hover_text(
+                    "Save staged edits and simulated placements in a new job. Feeder and nozzle state are excluded.",
+                )
+                .clicked()
+            {
+                commands.push(AppCommand::ExportSimulation);
+            }
+            report.show(ui)
+        };
+        if let Err(cause) = outcome {
+            self.session.error = Some(format!("Offline simulation\n{cause:#}"));
+        }
+    }
+
+    fn show_live_run_panel(&mut self, ui: &mut egui::Ui) {
+        #[cfg(feature = "controller")]
+        {
+            if let Some(run) = &mut self.session.live_run {
+                run.show_panel(ui);
+                return;
+            }
+        }
+        ui.label(
+            RichText::new("No live run is prepared. Open Job → Run on machine… to prepare one.")
+                .color(MUTED),
+        );
+    }
+
+    fn show_setup_panel(&mut self, ui: &mut egui::Ui) {
+        #[cfg(feature = "controller")]
+        {
+            if let Some(setup) = &mut self.session.setup_jog {
+                setup.show_panel(ui);
+                return;
+            }
+        }
+        ui.label(
+            RichText::new("Open Machine → Machine setup… to open the setup controls.").color(MUTED),
+        );
+    }
+
+    fn show_camera_panel(&mut self, ui: &mut egui::Ui) {
+        let job = self.session.job.as_ref().map(|(_, job)| job);
+        self.session.camera.show_panel(ui, job);
+    }
+
+    fn show_status(&self, ctx: &egui::Context, commands: &mut CommandQueue) {
+        let live: Option<((usize, usize), bool)> = {
+            #[cfg(feature = "controller")]
+            {
+                self.session
+                    .live_run
+                    .as_ref()
+                    .filter(|run| run.running())
+                    .map(|run| (run.progress(), run.preflight_running()))
+            }
+            #[cfg(not(feature = "controller"))]
+            {
+                None
+            }
+        };
+        #[cfg(feature = "controller")]
+        let setup_running = self
+            .session
+            .setup_jog
+            .as_ref()
+            .is_some_and(|setup| setup.running());
+        #[cfg(not(feature = "controller"))]
+        let setup_running = false;
+        if live.is_none() && !setup_running {
+            return;
+        }
+        egui::TopBottomPanel::bottom("background_tasks")
+            .frame(egui::Frame::default().fill(SURFACE).inner_margin(8))
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    if let Some(((confirmed, total), preflight)) = live {
+                        ui.spinner();
+                        let text = if preflight {
+                            "Live job: checking the job before connecting".to_owned()
+                        } else {
+                            format!("Live job: {confirmed} of {total} placements confirmed")
+                        };
+                        ui.label(text);
+                        if ui
+                            .button(if preflight {
+                                "Cancel check"
+                            } else {
+                                "Stop job"
+                            })
+                            .clicked()
+                        {
+                            commands.push(AppCommand::CancelLiveRun);
+                        }
+                        if ui.button("Show Live Run").clicked() {
+                            commands.push(AppCommand::ShowPanel(MainPanel::LiveRun));
+                        }
+                    }
+                    if setup_running {
+                        ui.spinner();
+                        ui.label("Machine setup: running a controller action");
+                        if ui.button("Show Setup").clicked() {
+                            commands.push(AppCommand::ShowPanel(MainPanel::Setup));
+                        }
+                    }
+                });
+            });
     }
 
     fn show_toolbar(&mut self, ctx: &egui::Context, commands: &mut CommandQueue) {

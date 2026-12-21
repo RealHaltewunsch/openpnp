@@ -104,7 +104,7 @@ impl SetupJog {
         self.pending.is_some()
     }
 
-    pub(super) fn show(&mut self, ctx: &egui::Context) -> bool {
+    pub(super) fn poll(&mut self) {
         if let Some(pending) = &self.pending {
             let response = match pending.try_recv() {
                 Ok(response) => Some(response),
@@ -122,12 +122,13 @@ impl SetupJog {
                 self.tip_change.verified = false;
             }
         }
-        let mut open = true;
-        let mut window = egui::Window::new("Machine setup").collapsible(false);
-        if !self.running() {
-            window = window.open(&mut open);
-        }
-        window.show(ctx, |ui| {
+    }
+
+    pub(super) fn show_panel(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
             ui.small(self.configuration.display().to_string());
             if !self.serial_port.is_empty() {
                 ui.label(format!("Serial port override: {}", self.serial_port));
@@ -161,7 +162,7 @@ impl SetupJog {
                     .add_enabled(self.prepared, egui::Button::new("Move X/Y"))
                     .clicked()
                 {
-                    self.start(ctx, SetupAction::Jog);
+                    self.start(&ctx, SetupAction::Jog);
                 }
                 if ui
                     .add_enabled(
@@ -170,7 +171,7 @@ impl SetupJog {
                     )
                     .clicked()
                 {
-                    self.start(ctx, SetupAction::NormalizeRotation);
+                    self.start(&ctx, SetupAction::NormalizeRotation);
                 }
                 ui.collapsing("Visual homing", |ui| {
                     egui::Grid::new("visual_homing_settings").show(ui, |ui| {
@@ -217,10 +218,10 @@ impl SetupJog {
                         )
                         .clicked()
                     {
-                        self.start(ctx, SetupAction::VisualHome);
+                        self.start(&ctx, SetupAction::VisualHome);
                     }
                 });
-                ui.collapsing("Nozzle tip change", |ui| self.show_tip_change(ctx, ui));
+                ui.collapsing("Nozzle tip change", |ui| self.show_tip_change(ui));
             });
             if self.running() {
                 ui.spinner();
@@ -247,11 +248,11 @@ impl SetupJog {
                     }
                 }
             }
-        });
-        open
+            });
     }
 
-    fn show_tip_change(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
+    fn show_tip_change(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
         if let Some(Ok(SetupReport::TipChangeReady {
             receipt,
             confirmation,
@@ -277,7 +278,7 @@ impl SetupJog {
                 )
                 .clicked()
             {
-                self.start(ctx, SetupAction::FinalizeTipChange(receipt.clone()));
+                self.start(&ctx, SetupAction::FinalizeTipChange(receipt.clone()));
             }
             return;
         }
@@ -330,7 +331,7 @@ impl SetupJog {
                     feed_mm_per_min: change.feed,
                     receipt,
                 };
-                self.start(ctx, action);
+                self.start(&ctx, action);
             }
         }
 
@@ -339,7 +340,7 @@ impl SetupJog {
                 .set_directory(&self.configuration)
                 .pick_file()
             {
-                self.start(ctx, SetupAction::InspectTipChange(receipt));
+                self.start(&ctx, SetupAction::InspectTipChange(receipt));
             }
         }
     }

@@ -112,7 +112,7 @@ impl LiveRun {
         }
     }
 
-    pub(super) fn show(&mut self, ctx: &egui::Context) -> bool {
+    pub(super) fn poll(&mut self) {
         if let Some(pending) = &self.pending {
             let result = match pending.result.try_recv() {
                 Ok(result) => Some(result),
@@ -143,174 +143,189 @@ impl LiveRun {
                 self.camera_scan = None;
             }
         }
-        let mut open = true;
-        let mut window = egui::Window::new("Run job on machine").collapsible(false);
-        if !self.running() {
-            window = window.open(&mut open);
-        }
-        window.show(ctx, |ui| {
-            ui.label(self.source.display().to_string());
-            ui.small(self.config.display().to_string());
-            if !self.serial_port.is_empty() {
-                ui.label(format!("Serial port override: {}", self.serial_port));
-            }
-            if self
-                .pending
-                .as_ref()
-                .is_some_and(|pending| !pending.preflight)
-                || self.result.is_some()
-            {
-                let total = self.plan.pending().count();
-                let confirmed = self.confirmed.load(Ordering::Relaxed);
-                ui.add(
-                    egui::ProgressBar::new(confirmed as f32 / total.max(1) as f32)
-                        .text(format!("{confirmed} of {total} placements confirmed")),
-                );
-            }
-            if let Some(result) = &self.result {
-                match result {
-                    Ok(_) => {
-                        if let Some(output) = &self.output {
-                            ui.label(output.display().to_string());
-                        }
-                    }
-                    Err(error) => {
-                        ui.colored_label(super::AMBER, format!("{error:#}"));
-                    }
+    }
+
+    pub(super) fn progress(&self) -> (usize, usize) {
+        (
+            self.confirmed.load(Ordering::Relaxed),
+            self.plan.pending().count(),
+        )
+    }
+
+    pub(super) fn preflight_running(&self) -> bool {
+        self.pending
+            .as_ref()
+            .is_some_and(|pending| pending.preflight)
+    }
+
+    pub(super) fn show_panel(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.label(self.source.display().to_string());
+                ui.small(self.config.display().to_string());
+                if !self.serial_port.is_empty() {
+                    ui.label(format!("Serial port override: {}", self.serial_port));
                 }
-            } else if let Some(pending) = &self.pending {
-                ui.spinner();
-                let requested = pending.cancelled.load(Ordering::Relaxed);
-                if ui
-                    .add_enabled(
-                        !requested,
-                        egui::Button::new(if requested {
-                            "Stopping…"
-                        } else if pending.preflight {
-                            "Cancel check"
-                        } else {
-                            "Stop job"
-                        }),
-                    )
-                    .clicked()
-                {
-                    self.cancel();
-                }
-            } else {
-                if ui
-                    .add_enabled(
-                        !self.plan.fiducials.is_empty(),
-                        egui::Checkbox::new(
-                            &mut self.registration.enabled,
-                            "Measure fiducials before placing",
-                        ),
-                    )
-                    .changed()
-                {
-                    self.prepared = false;
-                }
-                ui.horizontal(|ui| {
-                    ui.label("Feed rate (mm/min)");
-                    ui.add(egui::DragValue::new(&mut self.feed).range(1.0..=100_000.0));
-                });
-                ui.add_enabled_ui(!self.registration.enabled, |ui| {
-                    ui.horizontal(|ui| {
-                        if ui.button("Use fiducial measurements…").clicked() {
-                            self.measurements = rfd::FileDialog::new()
-                                .add_filter("CSV", &["csv"])
-                                .pick_file();
-                        }
-                        if self.measurements.is_some() && ui.button("Clear").clicked() {
-                            self.measurements = None;
-                        }
-                    })
-                });
-                if let Some(path) = self
-                    .measurements
+                if self
+                    .pending
                     .as_ref()
-                    .filter(|_| !self.registration.enabled)
+                    .is_some_and(|pending| !pending.preflight)
+                    || self.result.is_some()
                 {
-                    ui.small(path.display().to_string());
+                    let total = self.plan.pending().count();
+                    let confirmed = self.confirmed.load(Ordering::Relaxed);
+                    ui.add(
+                        egui::ProgressBar::new(confirmed as f32 / total.max(1) as f32)
+                            .text(format!("{confirmed} of {total} placements confirmed")),
+                    );
                 }
-                if ui
-                    .add_enabled(
-                        self.camera_scan.is_none(),
-                        egui::Button::new("Find cameras"),
-                    )
-                    .clicked()
-                {
-                    self.scan_cameras(ctx);
-                }
-                if self.camera_scan.is_some() {
-                    ui.spinner();
-                } else if let Some(result) = &self.cameras {
+                if let Some(result) = &self.result {
                     match result {
+                        Ok(_) => {
+                            if let Some(output) = &self.output {
+                                ui.label(output.display().to_string());
+                            }
+                        }
                         Err(error) => {
                             ui.colored_label(super::AMBER, format!("{error:#}"));
                         }
-                        Ok(list) if list.devices.is_empty() => {
-                            ui.label("No cameras found");
-                        }
-                        _ => {}
                     }
-                }
-                if self.registration.enabled {
-                    self.registration_controls(ui);
-                }
-                let cameras = self
-                    .cameras
-                    .as_ref()
-                    .and_then(|result| result.as_ref().ok());
-                for (label, device) in [
-                    ("Strip camera device", &mut self.strip_camera_device),
-                    ("Bottom camera device", &mut self.bottom_camera_device),
-                ] {
-                    ui.horizontal(|ui| {
-                        ui.label(label);
-                        if camera_device_input(ui, label, device, cameras) {
-                            self.prepared = false;
-                        }
-                    });
-                }
-                if !self.bottom_camera_device.trim().is_empty() {
-                    ui.horizontal(|ui| {
-                        ui.label("Vision service port");
-                        ui.add(egui::DragValue::new(&mut self.vision_port).range(1..=u16::MAX));
-                    });
-                }
-                if ui
-                    .add_enabled(
-                        self.registration.ready(),
-                        egui::Button::new("Check job before connecting"),
-                    )
-                    .clicked()
-                {
-                    self.start(ctx, None);
-                }
-                ui.checkbox(
-                    &mut self.prepared,
-                    if self.registration.enabled {
-                        "Controller homed, nozzles at Safe Z, board and feeders prepared"
-                    } else {
-                        "Controller homed, board registered, nozzle and feeder prepared"
-                    },
-                );
-                if ui
-                    .add_enabled(
-                        self.prepared && self.registration.ready(),
-                        egui::Button::new("Choose output and run…"),
-                    )
-                    .clicked()
-                {
-                    if let Some(output) =
-                        super::copy_dialog(&self.source, "Save confirmed placements", "confirmed")
+                } else if let Some(pending) = &self.pending {
+                    ui.spinner();
+                    let requested = pending.cancelled.load(Ordering::Relaxed);
+                    if ui
+                        .add_enabled(
+                            !requested,
+                            egui::Button::new(if requested {
+                                "Stopping…"
+                            } else if pending.preflight {
+                                "Cancel check"
+                            } else {
+                                "Stop job"
+                            }),
+                        )
+                        .clicked()
                     {
-                        self.start(ctx, Some(output));
+                        self.cancel();
+                    }
+                } else {
+                    if ui
+                        .add_enabled(
+                            !self.plan.fiducials.is_empty(),
+                            egui::Checkbox::new(
+                                &mut self.registration.enabled,
+                                "Measure fiducials before placing",
+                            ),
+                        )
+                        .changed()
+                    {
+                        self.prepared = false;
+                    }
+                    ui.horizontal(|ui| {
+                        ui.label("Feed rate (mm/min)");
+                        ui.add(egui::DragValue::new(&mut self.feed).range(1.0..=100_000.0));
+                    });
+                    ui.add_enabled_ui(!self.registration.enabled, |ui| {
+                        ui.horizontal(|ui| {
+                            if ui.button("Use fiducial measurements…").clicked() {
+                                self.measurements = rfd::FileDialog::new()
+                                    .add_filter("CSV", &["csv"])
+                                    .pick_file();
+                            }
+                            if self.measurements.is_some() && ui.button("Clear").clicked() {
+                                self.measurements = None;
+                            }
+                        })
+                    });
+                    if let Some(path) = self
+                        .measurements
+                        .as_ref()
+                        .filter(|_| !self.registration.enabled)
+                    {
+                        ui.small(path.display().to_string());
+                    }
+                    if ui
+                        .add_enabled(
+                            self.camera_scan.is_none(),
+                            egui::Button::new("Find cameras"),
+                        )
+                        .clicked()
+                    {
+                        self.scan_cameras(&ctx);
+                    }
+                    if self.camera_scan.is_some() {
+                        ui.spinner();
+                    } else if let Some(result) = &self.cameras {
+                        match result {
+                            Err(error) => {
+                                ui.colored_label(super::AMBER, format!("{error:#}"));
+                            }
+                            Ok(list) if list.devices.is_empty() => {
+                                ui.label("No cameras found");
+                            }
+                            _ => {}
+                        }
+                    }
+                    if self.registration.enabled {
+                        self.registration_controls(ui);
+                    }
+                    let cameras = self
+                        .cameras
+                        .as_ref()
+                        .and_then(|result| result.as_ref().ok());
+                    for (label, device) in [
+                        ("Strip camera device", &mut self.strip_camera_device),
+                        ("Bottom camera device", &mut self.bottom_camera_device),
+                    ] {
+                        ui.horizontal(|ui| {
+                            ui.label(label);
+                            if camera_device_input(ui, label, device, cameras) {
+                                self.prepared = false;
+                            }
+                        });
+                    }
+                    if !self.bottom_camera_device.trim().is_empty() {
+                        ui.horizontal(|ui| {
+                            ui.label("Vision service port");
+                            ui.add(egui::DragValue::new(&mut self.vision_port).range(1..=u16::MAX));
+                        });
+                    }
+                    if ui
+                        .add_enabled(
+                            self.registration.ready(),
+                            egui::Button::new("Check job before connecting"),
+                        )
+                        .clicked()
+                    {
+                        self.start(&ctx, None);
+                    }
+                    ui.checkbox(
+                        &mut self.prepared,
+                        if self.registration.enabled {
+                            "Controller homed, nozzles at Safe Z, board and feeders prepared"
+                        } else {
+                            "Controller homed, board registered, nozzle and feeder prepared"
+                        },
+                    );
+                    if ui
+                        .add_enabled(
+                            self.prepared && self.registration.ready(),
+                            egui::Button::new("Choose output and run…"),
+                        )
+                        .clicked()
+                    {
+                        if let Some(output) = super::copy_dialog(
+                            &self.source,
+                            "Save confirmed placements",
+                            "confirmed",
+                        ) {
+                            self.start(&ctx, Some(output));
+                        }
                     }
                 }
-            }
-        });
-        open
+            });
     }
 
     fn scan_cameras(&mut self, ctx: &egui::Context) {
