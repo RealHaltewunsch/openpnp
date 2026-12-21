@@ -6,7 +6,7 @@ Ziel ist ein vollständiger Windows-x64-Port von OpenPnP in Rust mit
 MSI-Auslieferung und **0 Java-Dateien im Branch**. Bestehende
 Maschinenkonfigurationen, Jobs, Bauteil- und Paketdaten müssen weiter
 funktionieren. Der Ausgangscommit hatte 795 Java-Dateien. Der aktuelle Stand
-hat 587 nach 208 Löschungen ungenutzter oder ersetzter Klassen.
+hat 585 nach 210 Löschungen ungenutzter oder ersetzter Klassen.
 
 **Fokus:** Es geht um den allgemeinen OpenPnP-Port, nicht um Blade10, eine
 einzelne Leiterplatte oder eine bestimmte Maschine. Zuerst wird die Struktur
@@ -84,11 +84,11 @@ unter Windows ausführen. macOS und Linux liegen außerhalb dieses Port-Auftrags
 
 ### Java-Abbau nach Funktionsbereichen (Stand 21. Dezember 2026)
 
-`git ls-files '*.java' | wc -l` ergibt **587** Java-Dateien (540 unter
+`git ls-files '*.java' | wc -l` ergibt **585** Java-Dateien (538 unter
 `src/main/java`, 40 unter `src/test/java`, 6 Skript-Beispiele unter
 `src/test/resources/config/ScriptingTest`, 1
 `vision-service/scripts/nozzle/NozzleReplay.java`). Insgesamt wurden
-208 Java-Dateien entfernt; zuletzt 4 ersetzte Feeder- und Wizard-Klassen (siehe
+210 Java-Dateien entfernt; zuletzt 2 ersetzte Pipeline-Stufen-Klassen (siehe
 Arbeitspakete unten). Die übrigen Klassen ohne direkte
 Erwähnung sind überwiegend JUnit-Testklassen sowie Pipeline- oder
 JAXB-Klassen, die per Reflection, Paket-Scan, JAXB oder XML-Klassenname geladen
@@ -1365,6 +1365,59 @@ Ausgangsstand wurden 208 Java-Dateien entfernt.
   und die Live-Vorabprüfung anbinden; die Live-Ausgabe an realer Hardware und
   in der Desktop-Oberfläche prüfen.
 
+**Arbeitspaket 21. Dezember 2026 (Vision-Pipeline-Stufen für Vision-Feeder portiert und zwei Java-Klassen entfernt, Commit `96920fdb`):**
+Java-Dateien entfernt: **2**; verbleibend: **585** (`git ls-files '*.java'`:
+538 unter `src/main/java`, 40 unter `src/test/java`, 6 unter
+`src/test/resources`, 1 unter `vision-service/scripts/nozzle`). Seit dem
+Ausgangsstand wurden 210 Java-Dateien entfernt.
+- `src/vision/pipeline.rs`, `src/vision/pipeline_exec.rs` und das neue
+  `src/vision/template_stages.rs`: Die fehlenden reinen Rust-Stufen der
+  Loose-Part-/Heap-Feeder-Pipelines sind ausführbar: `ImageCapture`,
+  `ImageRecall`, `Add`, `ImageRead`, `ImageWriteDebug`,
+  `ReadPartTemplateImage`, `ComposeResult`, `MaskModel`, `ClosestModel`,
+  `CreateModelTemplateImage`, `WritePartTemplateImage`, `MatchTemplate`,
+  `MatchPartTemplate`, `MatchPartsTemplate`, `FilterRects`, `AffineWarp`,
+  `AffineUnwarp` und `ReadModelProperty` (18 Stufen, davon `ImageRead` und
+  `ImageWriteDebug` von `RequiresOpenCv` auf `Ported` umgestellt).
+  `PipelineContext` und `execute_pipeline_with_context` liefern
+  Konfigurationsordner, Part-/Package-ID, Debug-Ordner und Pixelmaßstab für
+  Datei- und Template-Stufen; die Pipeline führt Bilder früherer Stufen mit
+  und liefert neue Ergebnisvarianten für Zahlen, Punkte, Template-Treffer und
+  Affin-Transformationen. Legacy-XML mit Bindestrich-Eigenschaftsnamen und
+  numerisch gespeicherten Stufennamen-Referenzen bleibt lesbar und ausführbar;
+  normale String-Eigenschaften bleiben strikt typgeprüft. Alle 12 gespeicherten
+  Loose-Part-, AdvancedLoosePart- und Heap-Default-, Trainings- und
+  DropBox-Pipelines validieren als vollständig ausführbar.
+- Entfernte Java-Klassen (2 Dateien): `AffineUnwarp.java` und
+  `ReadModelProperty.java`. In `CvPipelineEditor.java` wurden die beiden
+  Importe und Klassenregistrierungen entfernt; `git grep` findet keine
+  verbleibenden Java-, XML- oder Properties-Referenzen mehr.
+- Prüfung: neue Tests `tests/pipeline_feeder_stages.rs` (6 Tests),
+  `tests/template_stages.rs` (7 Tests) und `tests/vision_feeder_pipelines.rs`
+  (4 Tests, u. a. synthetischer Loose-Part-Lauf, Template-Datei-E/A und
+  Part-Template-Matching); `tests/pipeline_stages.rs` wartet `ImageRead` als
+  portiert. `cargo test --locked --all-features` bestand mit 665 Tests
+  (0 Fehler, zuvor 648); Clippy mit `--all-features --all-targets -- -D warnings`,
+  `cargo fmt --all --check` und `git diff --check` bestanden. Die Java-Tests
+  mit Maven 3.9.9 und JDK 21 bestanden offline (`mvn -o test`: Tests run: 125,
+  Failures: 0, Errors: 0, Skipped: 3, BUILD SUCCESS). Der MSVC-Linker fehlt
+  weiterhin, daher nur GNU-Build; die Desktop-Oberfläche wurde nicht visuell
+  geprüft und reale Hardware nicht getestet. Commit `96920fdb` und Push auf
+  `codex/rust-port`.
+- Bekannte Grenzen: `SimpleOcr` und `DetectCircularSymmetry` bleiben für die
+  übrigen Blinds-, Strip- und FeederVisionHelper-Pipelines unportiert. Das
+  reine Rust-Template-Matching ist eine naive Schleife und bei großen Vorlagen
+  langsamer als OpenCV. Die Live-Klassen der Vision-Feeder (LoosePart,
+  AdvancedLoosePart, Heap, PushPull, Blinds und weitere) sind noch nicht
+  entfernt; `ImageCapture` nutzt im Rust-Executor das gelieferte Bild statt
+  einer Live-Kamera, und Live-Kamera-/Pick-Planung für diese Feeder fehlt.
+- Nächster offener Schritt: `SimpleOcr` und `DetectCircularSymmetry` sowie die
+  restlichen Stufen der Strip-, Blinds- und FeederVisionHelper-Pipelines
+  portieren, danach die Live-Vision-Feeder samt Kamera- und Pick-Planung
+  anbinden und die ersetzten Java-Klassen entfernen; anschließend die übrigen
+  Referenz-Feeder, Maschinen-, GUI-, Test- und Skript-Java-Klassen weiter
+  abbauen.
+
 ### Bisheriger Funktionsstand
 
 | Bereich | Gewicht | Ausgangsstand | Aktuell | Geprüfter Stand und nächste Abnahme |
@@ -1373,7 +1426,7 @@ Ausgangsstand wurden 208 Java-Dateien entfernt.
 | CLI und Dateikompatibilität | 10 | 5 | 8 | Lesen, Import und Simulation waren vorhanden. Rust nutzt bestehende Konfigurationsordner, bearbeitet Jobs und führt sie aus. Weitere reale Maschinenkonfigurationen und gespeicherte Jobvarianten prüfen. |
 | Maschinensteuerung | 15 | 3 | 8 | Aus einer Positionsabfrage wurde eine persistente Steuerung mit Bewegungsbestätigung, Sensoren und Safe-Z-XY-Jog. Früherer Controller-Test bestätigte Homing und XY. Erweiterte Fehlerfälle, Rückmeldungen und weitere Treiberkonfigurationen prüfen. |
 | Jobausführung | 20 | 3 | 10 | Aus Vorschau und Simulation wurde ein Live-Pick-and-Place-Ablauf mit Vakuumprüfungen, Feedern, Rotationsmodi und Wiederherstellung bestätigter Platzierungen. Photon-Feeder sind mit Slot-Erkennung und Bus-Feed im Loopback-Test angebunden, Drag- und Lever-Feeder mit Aktuatorbewegungen, Peel-off und 2-mm-Takt; passive Düsenwechsel sind im Live-Lauf mit Windows-Loopback-Tests geprüft. Hardwareabnahme, weitere Feeder und ein produktiver Maschinenlauf fehlen. |
-| Kamera und Vision | 15 | 4 | 7 | Auf die Einzelbildaufnahme, Kalibrierungsdaten und Inferenz folgten Live-Korrekturen für Sprossenlöcher und Bottom-Vision sowie erweiterte Kamerakalibrierung im Live-Pfad. Reale Abnahme, Beleuchtungssteuerung, Kalibrierabläufe und lose Teile bleiben offen. |
+| Kamera und Vision | 15 | 4 | 7 | Auf die Einzelbildaufnahme, Kalibrierungsdaten und Inferenz folgten Live-Korrekturen für Sprossenlöcher und Bottom-Vision, erweiterte Kamerakalibrierung im Live-Pfad und die ausführbaren Pipeline-Stufen für Loose-Part- und Heap-Feeder (Template-Matching, Affine-Stufen, Modell-Stufen). Reale Abnahme, Beleuchtungssteuerung, Kalibrierabläufe, `SimpleOcr`/`DetectCircularSymmetry` und Live-Vision-Feeder bleiben offen. |
 | Maschineneinrichtung | 10 | 1 | 5 | Rust kann roh homen, die Referenzmarke auf Safe Z anfahren, optisch messen und das XY-System korrigieren. Die kombinierte Sequenz ist mit Testdoppeln geprüft. Abnahme an der Maschine und die vollständige Einrichtung fehlen. |
 | Installer, CI und Release | 15 | 0 | 9 | Windows x64 GNU wurde installiert, gestartet, aktualisiert und deinstalliert. Die reguläre MSVC-Auslieferung und ein signierter Release stehen aus. |
 | **Gesamt** | **100** | **20** | **54** | **+34 Prozentpunkte seit dem Ausgangsstand** |
