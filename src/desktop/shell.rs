@@ -14,7 +14,7 @@ use openpnp::{
     },
     spi::{
         AxisType, Looking,
-        concrete::{ConfigActuator, ConfigCamera, ConfigFeeder, ConfigHead, ConfigMachine},
+        concrete::{ConfigFeeder, ConfigMachine},
     },
     vision::pipeline::{self, StageExecutionSupport},
 };

@@ -150,6 +150,34 @@ impl SessionState {
     }
 }
 
+/// Persistent filters and row selections for the configuration panels.
+#[derive(Default)]
+pub(super) struct PanelState {
+    search: BTreeMap<&'static str, String>,
+    selected: BTreeMap<&'static str, String>,
+    pub(super) machine_section: usize,
+}
+
+impl PanelState {
+    pub(super) fn search_mut(&mut self, key: &'static str) -> &mut String {
+        self.search.entry(key).or_default()
+    }
+
+    pub(super) fn selected(&self, key: &'static str) -> Option<&str> {
+        self.selected.get(key).map(String::as_str)
+    }
+
+    pub(super) fn select(&mut self, key: &'static str, value: impl Into<String>) {
+        self.selected.insert(key, value.into());
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.search.clear();
+        self.selected.clear();
+        self.machine_section = 0;
+    }
+}
+
 #[derive(Default)]
 pub(super) struct UiState {
     pub(super) dock: DockLayout,
@@ -159,6 +187,7 @@ pub(super) struct UiState {
     pub(super) selection: Option<usize>,
     pub(super) preview: Preview,
     pub(super) pending_navigation: Option<Navigation>,
+    pub(super) panels: PanelState,
 }
 
 #[cfg(test)]

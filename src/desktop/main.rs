@@ -252,6 +252,7 @@ impl Desktop {
                     self.config_directory = Some(directory);
                     self.configuration = Some(configuration);
                     self.error = None;
+                    self.ui.panels.clear();
                 }
                 Err(error) => self.error = Some(format!("{}\n{error:#}", directory.display())),
             }

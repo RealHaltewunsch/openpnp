@@ -280,10 +280,45 @@ und dem vorhandenen eframe/egui 0.31.1 abgestimmt werden.
   Desktop-Tests; Clippy `--all-features --all-targets -- -D warnings`,
   `cargo +1.85.0 fmt --all --check` und `git diff --check` bestanden. Es
   wurden keine Java-Dateien entfernt; verbleibend: 585.
-- **Nächster Schritt:** Panel-Formulare und Tabellen (Parts, Packages,
-  Vision, Feeders, Machine Setup, Boards/Panels) ausbauen, lange Zellen
-  lesbar kürzen oder umbrechen und Kamera-/Vision-Zoom/Pan mit Overlays
-  einbinden.
+- **Stand 21. Dezember 2026 (Phase 4 umgesetzt):**
+  Gemeinsame Tabellen- und Formularbausteine in
+  `src/desktop/shell/widgets.rs` (virtualisierte `egui_extras`-Tabellen mit
+  größenänderbaren Spalten, gekürzten Zellen mit Tooltip, Zeilenauswahl,
+  Suchfeld, umgebrochenen Detailformularen mit Zeilenumbruch für lange IDs
+  und Pfade, Validierungshinweisen und eigenem ID-Bereich pro Tabelle) sowie
+  `PanelState` in `state.rs` (persistente Filter/Auswahl je Panel und
+  Machine-Abschnitt; Reset beim Konfigurationswechsel). Parts, Packages,
+  Feeders, Vision, Machine Setup sowie Boards/Panels sind auf
+  Master-Detail-Tabellen mit Suchfilter, Detailformularen und
+  Validierungswarnungen umgebaut (fehlende Teile/Pakete, unbekannte Höhen,
+  fehlende kompatible Tipps, Pipeline-Validierung, fehlende
+  Treiber/Achsen/Düsen/Tips, ungültige Platzierungen); Machine Setup hat
+  einen umgebrochenen Abschnittswähler für Konfiguration und
+  Referenzeinträge. Lange Zellen werden in Tabellen gekürzt und per Tooltip
+  sowie im Detailformular vollständig lesbar; breite Raster wurden entfernt.
+  Bearbeitung ist weiterhin nicht angeschlossen und in den Panels klar als
+  Portierungsstand markiert (für Boards/Panels existieren Rust-XML-Helfer,
+  aber keine Dialoge/Wizards; Parts/Packages/Vision/Machine haben noch keine
+  Schreib-Backends). Visuell mit isolierten Kopien der
+  `%USERPROFILE%\.openpnp2`-Konfiguration, des Beispieljobs `EAT001` und
+  einer Kopie von `pnp-test`-Board/-Panel in temporärer Konfiguration unter
+  Windows x64 GNU per Screenshot geprüft (Parts, Packages, Feeders, Vision,
+  Boards, Panels, Machine Setup, Zeilenauswahl, Validierung); dabei
+  Tabellenhöhe bei wenigen Zeilen, Umbruch langer IDs/Pfade und
+  Widget-ID-Kollisionen mehrerer Tabellen in Machine Setup behoben. Originale
+  und Kopien blieben unverändert, keine Job-, Journal- oder Lock-Dateien,
+  temporäre Dateien entfernt. Geprüft mit Rust 1.85.0: `cargo +1.85.0 test
+  --locked --all-features` bestand mit 692 Tests (0 Fehler), davon 53
+  Desktop-Tests (40 bestehende und 13 neue für Tabellen-/Detail-Helfer und
+  Panels); Clippy `--all-features --all-targets -- -D warnings`,
+  `cargo +1.85.0 fmt --all --check`, `git diff --check` und der GNU-Build
+  bestanden. Es wurden keine Java-Dateien entfernt; verbleibend: 585.
+- **Nächster Schritt:** Phase 5: Kamera- und Vision-Zoom/Pan mit Overlays,
+  Pipeline-Vorschau und Live-Bildanzeige im Dock-Layout sowie lange Kamera-,
+  Job- und Einrichtungsaufgaben über Hintergrund-Threads mit Fortschritt und
+  Abbruch; offene Phase-4-Punkte: Bearbeitungsdialoge/Wizards für
+  Boards/Panels an die vorhandenen XML-Helfer anbinden und Schreib-Backends
+  für Parts/Packages/Vision/Machine prüfen, soweit benötigt.
 
 ### Allgemeine Kompatibilitäts- und Abnahmearbeiten
 
