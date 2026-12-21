@@ -62,6 +62,18 @@ pub struct StringActuation {
     pub commands: Vec<String>,
 }
 
+/// Live Photon feeder bus feed. Unlike the pre-rendered output actuations, the
+/// Photon state machine exchanges request/response packets while feeding.
+#[derive(Clone, Debug, Serialize)]
+pub struct PhotonActuation {
+    pub driver_id: String,
+    pub actuator_id: String,
+    pub feeder_id: String,
+    pub hardware_id: String,
+    pub part_pitch: i32,
+    pub move_while_feeding: bool,
+}
+
 #[derive(Debug, Serialize)]
 pub struct RoutePoint {
     /// Nozzle pose in the rotation frame active at this point in the route.

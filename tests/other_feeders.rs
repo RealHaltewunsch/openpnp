@@ -199,7 +199,7 @@ fn parses_photon_feeder_and_applies_offset_to_slot_location() {
     assert!(!photon.move_while_feeding);
     assert_eq!(photon.offset.unwrap().x_mm, 5.0);
     assert_eq!(photon.feed_options, FeedOptions::SkipNext);
-    assert!(!photon.supports_feed_options());
+    assert!(photon.supports_feed_options());
     // Rotating the offset by the slot rotation matches offsetWithRotationFrom.
     let pose = photon
         .pick_location_from_slot(Pose {

@@ -39,7 +39,6 @@ import org.openpnp.machine.neoden4.Neoden4Feeder;
 import org.openpnp.machine.neoden4.Neoden4Signaler;
 import org.openpnp.machine.neoden4.Neoden4SwitcherCamera;
 import org.openpnp.machine.pandaplacer.BambooFeederAutoVision;
-import org.openpnp.machine.photon.PhotonFeeder;
 import org.openpnp.machine.reference.ReferenceCameraBatchOperation;
 import org.openpnp.machine.reference.actuator.ThermistorToLinearSensorActuator;
 import org.openpnp.machine.reference.axis.ReferenceCamClockwiseAxis;
@@ -438,7 +437,6 @@ public class ReferenceMachine extends AbstractMachine {
         l.add(ReferenceHeapFeeder.class);
         l.add(BlindsFeeder.class);
         l.add(Neoden4Feeder.class);
-        l.add(PhotonFeeder.class);
         l.add(BambooFeederAutoVision.class);
         l.addAll(registeredFeederClasses);
         return l;

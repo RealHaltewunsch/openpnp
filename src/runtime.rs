@@ -17,6 +17,8 @@ mod live_tray;
 #[cfg(feature = "controller")]
 mod live_vacuum;
 #[cfg(feature = "controller")]
+mod photon;
+#[cfg(feature = "controller")]
 mod setup;
 #[cfg(feature = "controller")]
 pub mod strip_vision;
@@ -56,6 +58,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     configuration::Configuration,
     gcode::GcodeConfiguration,
+    geometry::Pose,
     job::{JobPlan, PlacementStateChange},
     machine::MachineConfiguration,
     model::{ErrorHandling, ReferencePnpJobProcessor},
@@ -185,6 +188,15 @@ impl<'a> StepPreview<'a> {
         .into_iter()
         .flatten()
     }
+
+    /// Photon feeds exchange bus packets at execution time instead of
+    /// pre-rendered output commands, so live planning reads them separately.
+    pub(crate) fn photon_feed(&self) -> Option<&crate::routes::PhotonActuation> {
+        match self.feeder {
+            Some(auto_feed::Action::Photon { action, .. }) => Some(action),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -247,7 +259,14 @@ impl JobRun {
         feed_mm_per_min: f64,
         options: PreviewOptions,
     ) -> Result<Self> {
-        Self::preview_with_sensing(job, directory.as_ref(), feed_mm_per_min, options, false)
+        Self::preview_with_sensing(
+            job,
+            directory.as_ref(),
+            feed_mm_per_min,
+            options,
+            false,
+            &HashMap::new(),
+        )
     }
 
     #[cfg(feature = "controller")]
@@ -256,8 +275,16 @@ impl JobRun {
         directory: &Path,
         feed_mm_per_min: f64,
         options: PreviewOptions,
+        photon_pick_poses: &HashMap<String, Pose>,
     ) -> Result<Self> {
-        Self::preview_with_sensing(job, directory, feed_mm_per_min, options, true)
+        Self::preview_with_sensing(
+            job,
+            directory,
+            feed_mm_per_min,
+            options,
+            true,
+            photon_pick_poses,
+        )
     }
 
     fn preview_with_sensing(
@@ -266,6 +293,7 @@ impl JobRun {
         feed_mm_per_min: f64,
         options: PreviewOptions,
         live: bool,
+        photon_pick_poses: &HashMap<String, Pose>,
     ) -> Result<Self> {
         ensure!(
             feed_mm_per_min.is_finite() && feed_mm_per_min > 0.0,
@@ -275,11 +303,25 @@ impl JobRun {
         let configured_machine = ConfigMachine::from_configuration(&configuration);
         let machine = configuration.machine_configuration();
         let job_processor = machine.job_processor().cloned().unwrap_or_default();
-        let plan = if live {
+        let mut plan = if live {
             simulate_ordered(job, machine)?
         } else {
             simulate(job, machine)?
         };
+        if !photon_pick_poses.is_empty() {
+            for operation in &mut plan.operations {
+                if let Operation::Pick {
+                    feeder_id,
+                    nominal_pose,
+                    ..
+                } = operation
+                {
+                    if let Some(pose) = photon_pick_poses.get(*feeder_id) {
+                        *nominal_pose = Some(*pose);
+                    }
+                }
+            }
+        }
         let path = configuration.machine_xml_path();
         let kinematics = Kinematics::load(&path)?;
         let gcode = GcodeConfiguration::load(&path)?;
@@ -300,8 +342,11 @@ impl JobRun {
                 &gcode,
                 &kinematics,
                 &routes,
-                feed_mm_per_min,
-                live,
+                auto_feed::PlanOptions {
+                    feed_mm_per_min,
+                    live,
+                    photon_pick_poses,
+                },
             )?
         } else {
             HashMap::new()
@@ -390,7 +435,10 @@ impl JobRun {
         let route = self.route(index);
         let feeder = self.feeders.get(&index);
         let moved = |action: Option<&auto_feed::Action>| match action {
-            Some(auto_feed::Action::Feed { approach_index, .. }) => *approach_index,
+            Some(
+                auto_feed::Action::Feed { approach_index, .. }
+                | auto_feed::Action::Photon { approach_index, .. },
+            ) => *approach_index,
             _ => None,
         };
         let approach = if let Some(i) = moved(feeder) {

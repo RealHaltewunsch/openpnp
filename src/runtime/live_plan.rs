@@ -17,6 +17,7 @@ use crate::{
     },
     feeder::parse_live_feeder,
     gcode::{DriverMove, GcodeConfiguration},
+    geometry::Pose,
     job::JobPlan,
     machine::MachineConfiguration,
     model::{
@@ -24,7 +25,9 @@ use crate::{
         ReferenceAxis, ReferenceNozzle,
     },
     motion::{AxisCoordinate, AxisType, Kinematics},
-    routes::{BooleanActuation, FeederActuation, NumericActuation, StringActuation},
+    routes::{
+        BooleanActuation, FeederActuation, NumericActuation, PhotonActuation, StringActuation,
+    },
     simulation::OwnedOperation,
     xml,
 };
@@ -42,6 +45,7 @@ pub enum LiveAction {
     },
     ActuateNumeric(NumericActuation),
     ActuateString(StringActuation),
+    PhotonFeed(PhotonActuation),
     CheckVacuumBeforePlace {
         nozzle_id: String,
     },
@@ -135,6 +139,24 @@ impl LivePlan {
         feed_mm_per_min: f64,
         camera_available: bool,
     ) -> Result<Self> {
+        Self::prepare_with_camera_and_photon(
+            job,
+            directory,
+            driver_id,
+            feed_mm_per_min,
+            camera_available,
+            &HashMap::new(),
+        )
+    }
+
+    pub(super) fn prepare_with_camera_and_photon(
+        job: &JobPlan,
+        directory: &Path,
+        driver_id: &str,
+        feed_mm_per_min: f64,
+        camera_available: bool,
+        photon_pick_poses: &HashMap<String, Pose>,
+    ) -> Result<Self> {
         ensure!(!job.simulated, "cannot execute a job saved from simulation");
         let path = directory.join("machine.xml");
         let run = JobRun::preview_for_live(
@@ -145,6 +167,7 @@ impl LivePlan {
                 vacuum: true,
                 auto_feed: true,
             },
+            photon_pick_poses,
         )?;
         let machine_config = MachineConfiguration::load(directory)?;
         let machine_class = machine_config.structure().class_name.clone();
@@ -264,13 +287,16 @@ impl LivePlan {
 
         // Raw XML is still needed only to locate the active feeder entries
         // passed to the feeder model's live validation.
-        let (pockets, vision_feeders) = if active_feeders.is_empty() {
-            (HashMap::new(), Vec::new())
+        let (pockets, vision_feeders, has_photon, unresolved_photon) = if active_feeders.is_empty()
+        {
+            (HashMap::new(), Vec::new(), false, false)
         } else {
             xml::read(&path, "openpnp-machine", |root| {
                 let machine = xml::child(root, "machine").context("missing machine")?;
                 let mut pockets = HashMap::new();
                 let mut vision_feeders = Vec::new();
+                let mut has_photon = false;
+                let mut unresolved_photon = false;
                 for feeder_id in &active_feeders {
                     let feeder = unique(machine, "feeders", "id", feeder_id)?;
                     let live = parse_live_feeder(feeder, feeder_id, camera_available)?;
@@ -280,10 +306,20 @@ impl LivePlan {
                     if live.requires_vision {
                         vision_feeders.push((*feeder_id).to_owned());
                     }
+                    if live.photon {
+                        has_photon = true;
+                        if !photon_pick_poses.contains_key(*feeder_id) {
+                            unresolved_photon = true;
+                        }
+                    }
                 }
-                Ok((pockets, vision_feeders))
+                Ok((pockets, vision_feeders, has_photon, unresolved_photon))
             })?
         };
+        if has_photon {
+            let query = crate::controller::ActuatorValueQuery::load_photon_data(&path, driver_id)?;
+            query.validate_live(driver_id)?;
+        }
         let mut initial_tips = HashMap::new();
         for nozzle in &nozzles {
             initial_tips.insert(
@@ -413,7 +449,9 @@ impl LivePlan {
             tip_changes,
         };
         // Prove all saved geometry, templates and operation projections without a transport.
-        if !plan.is_empty() {
+        // Photon pick poses are unresolved until slot discovery connects to the
+        // controller; live.rs rebuilds and compiles the plan after discovery.
+        if !plan.is_empty() && !unresolved_photon {
             let mut axes = BTreeMap::new();
             for point in plan.run.routes.iter().map(|route| &route.contact) {
                 for axis in &point.axes {
@@ -898,6 +936,15 @@ impl LivePlan {
                 // one-shot SkipNext after it confirms the corresponding pick.
                 PreviewEvent::SkipFeed => {}
             }
+        }
+        // Photon feeds exchange bus packets at execution time after any
+        // move-while-feeding approach move above.
+        if let Some(action) = step.photon_feed() {
+            ensure!(
+                action.driver_id == self.driver_id,
+                "live Photon feed uses another controller"
+            );
+            actions.push(LiveAction::PhotonFeed(action.clone()));
         }
         Ok(actions)
     }

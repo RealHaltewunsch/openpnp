@@ -6,16 +6,16 @@ use super::actuator::{
 };
 use crate::{
     feeder::{
-        AUTO_FEEDER, AutoFeeder, DRAG_FEEDER, FeedOptions, LEVER_FEEDER, PUSH_PULL_FEEDER,
-        PushPullFeeder, RAPID_FEEDER, RapidFeeder, SLOT_AUTO_FEEDER, SLOT_SCHULTZ_FEEDER,
-        SchultzFeeder, preview_drag_feed_for_node, preview_lever_feed_for_node, slot_assignment,
-        slot_pick_pose,
+        AUTO_FEEDER, AutoFeeder, DRAG_FEEDER, FeedOptions, LEVER_FEEDER, PHOTON_FEEDER,
+        PUSH_PULL_FEEDER, PhotonFeeder, PushPullFeeder, RAPID_FEEDER, RapidFeeder,
+        SLOT_AUTO_FEEDER, SLOT_SCHULTZ_FEEDER, SchultzFeeder, preview_drag_feed_for_node,
+        preview_lever_feed_for_node, slot_assignment, slot_pick_pose,
     },
     gcode::GcodeConfiguration,
     geometry::Pose,
     model::{ReferenceActuator, ReferenceHead, ReferenceNozzle, VacuumPumpControl},
     motion::Kinematics,
-    routes::{FeederActuation, NumericActuation, RoutePreview},
+    routes::{FeederActuation, NumericActuation, PhotonActuation, RoutePreview},
     simulation::{Operation, Simulation},
     xml::{self, Element},
 };
@@ -26,6 +26,10 @@ pub(super) const SCHULTZ_FEEDER: &str = "org.openpnp.machine.reference.feeder.Sc
 pub(super) enum Action {
     Feed {
         command: FeederActuation,
+        approach_index: Option<usize>,
+    },
+    Photon {
+        action: PhotonActuation,
         approach_index: Option<usize>,
     },
     Skip,
@@ -342,15 +346,25 @@ fn checked_approach(
     Ok(index)
 }
 
+pub(super) struct PlanOptions<'a> {
+    pub feed_mm_per_min: f64,
+    pub live: bool,
+    pub photon_pick_poses: &'a HashMap<String, Pose>,
+}
+
 pub(super) fn plan(
     directory: &Path,
     simulation: &Simulation<'_>,
     gcode: &GcodeConfiguration,
     kinematics: &Kinematics,
     routes: &[RoutePreview],
-    feed_mm_per_min: f64,
-    allow_no_auto_feeders: bool,
+    options: PlanOptions<'_>,
 ) -> Result<HashMap<usize, Action>> {
+    let PlanOptions {
+        feed_mm_per_min,
+        live: allow_no_auto_feeders,
+        photon_pick_poses,
+    } = options;
     ensure!(
         feed_mm_per_min.is_finite() && feed_mm_per_min > 0.0,
         "feed rate must be finite and positive"
@@ -364,12 +378,82 @@ pub(super) fn plan(
         let mut feeders = HashMap::new();
         let mut actuator_counts: HashMap<&str, u64> = HashMap::new();
         let mut previewed_push_pull = 0usize;
+        let mut photon_modes: HashMap<&str, FeedOptions> = HashMap::new();
         for (index, operation) in simulation.operations.iter().enumerate() {
             let Operation::Feed { feeder_id, .. } = operation else {
                 continue;
             };
             let node = unique(machine, "feeders", "id", feeder_id)?;
             let feeder_class = node.attribute("class");
+            if feeder_class == Some(PHOTON_FEEDER) {
+                if !allow_no_auto_feeders {
+                    // Offline previews keep their existing Photon pick-only
+                    // representation; live jobs execute the bus feed below.
+                    continue;
+                }
+                let saved = PhotonFeeder::parse(node, feeder_id)
+                    .with_context(|| format!("photon feeder {feeder_id}"))?;
+                ensure_matching_pick(simulation, index, feeder_id)?;
+                let mode = photon_modes.entry(*feeder_id).or_insert(saved.feed_options);
+                let action = match *mode {
+                    FeedOptions::Normal => {
+                        let hardware_id = saved
+                            .hardware_id
+                            .clone()
+                            .filter(|id| !id.trim().is_empty())
+                            .with_context(|| {
+                                format!("Photon feeder {feeder_id} requires a hardware ID")
+                            })?;
+                        ensure!(
+                            saved.offset.is_some(),
+                            "Photon feeder {feeder_id} has no configured offset"
+                        );
+                        let nozzle_id = match simulation.operations.get(index + 1) {
+                            Some(Operation::Pick { nozzle_id, .. }) => *nozzle_id,
+                            _ => anyhow::bail!("auto-feeder {feeder_id} missing matching pick"),
+                        };
+                        let approach_index = if saved.move_while_feeding {
+                            match photon_pick_poses.get(*feeder_id).copied() {
+                                Some(location) => Some(
+                                    checked_approach(
+                                        routes,
+                                        index + 1,
+                                        nozzle_id,
+                                        location,
+                                        head,
+                                        kinematics,
+                                    )
+                                    .with_context(|| format!("photon feeder {feeder_id}"))?,
+                                ),
+                                // The slot address and pick pose are resolved
+                                // after the live controller connects.
+                                None => None,
+                            }
+                        } else {
+                            None
+                        };
+                        let (actuator_id, driver_id) = photon_actuator(machine)?;
+                        Action::Photon {
+                            action: PhotonActuation {
+                                driver_id,
+                                actuator_id,
+                                feeder_id: (*feeder_id).to_owned(),
+                                hardware_id,
+                                part_pitch: saved.part_pitch,
+                                move_while_feeding: saved.move_while_feeding,
+                            },
+                            approach_index,
+                        }
+                    }
+                    FeedOptions::SkipNext => {
+                        *mode = FeedOptions::Normal;
+                        Action::Skip
+                    }
+                    FeedOptions::Disable => Action::Skip,
+                };
+                actions.insert(index, action);
+                continue;
+            }
             if feeder_class == Some(PUSH_PULL_FEEDER) {
                 if allow_no_auto_feeders {
                     anyhow::bail!(
@@ -533,6 +617,56 @@ pub(super) fn plan(
         );
         Ok(actions)
     })
+}
+
+/// Resolve the data actuator and controller driver used by Photon feeds.
+/// Java creates `PhotonFeederData` with `M485 {Value}` on the first G-code
+/// driver when no saved actuator exists; live execution validates the query
+/// against the same actuator name.
+fn photon_actuator(machine: Element<'_, '_>) -> Result<(String, String)> {
+    let mut drivers = xml::elements(machine, "drivers").filter(|driver| {
+        matches!(
+            driver
+                .attribute("class")
+                .and_then(|class| class.rsplit('.').next()),
+            Some("GcodeDriver" | "GcodeAsyncDriver")
+        )
+    });
+    let driver = drivers
+        .next()
+        .context("Photon feeder requires a G-code driver")?;
+    let driver_id = xml::required(driver, "id")?.trim().to_owned();
+    ensure!(
+        drivers.next().is_none(),
+        "Photon feeder requires one G-code driver"
+    );
+    let name = crate::photon::feeder::ACTUATOR_DATA_NAME;
+    let mut actuators = Vec::new();
+    for actuator in xml::elements(machine, "actuators") {
+        if actuator.attribute("name") == Some(name) {
+            actuators.push(actuator);
+        }
+    }
+    for head in xml::elements(machine, "heads") {
+        for actuator in xml::elements(head, "actuators") {
+            if actuator.attribute("name") == Some(name) {
+                actuators.push(actuator);
+            }
+        }
+    }
+    ensure!(actuators.len() <= 1, "duplicate actuator named {name:?}");
+    if let Some(actuator) = actuators.pop() {
+        let actuator_id = xml::required(actuator, "id")?.trim().to_owned();
+        if let Some(actuator_driver) = actuator.attribute("driver-id") {
+            ensure!(
+                actuator_driver == driver_id,
+                "Photon data actuator {actuator_id} belongs to driver {actuator_driver}, not {driver_id}"
+            );
+        }
+        Ok((actuator_id, driver_id))
+    } else {
+        Ok((name.to_owned(), driver_id))
+    }
 }
 
 fn ensure_matching_pick(simulation: &Simulation<'_>, index: usize, feeder_id: &str) -> Result<()> {

@@ -201,6 +201,225 @@ impl ActuatorQuery {
     }
 }
 
+/// A preflighted actuator read that sends a `Value` argument and parses a
+/// named `Value` capture, for example RS485/Photon bus packets.
+pub struct ActuatorValueQuery {
+    driver_id: String,
+    actuator_id: String,
+    name: String,
+    index: i32,
+    wait_for_motion: bool,
+    gcode: Option<GcodeConfiguration>,
+    pattern: Regex,
+}
+
+impl ActuatorValueQuery {
+    /// Load a saved ReferenceActuator by ID whose read command accepts `Value`.
+    pub fn load(machine_xml: &Path, actuator_id: &str) -> Result<Self> {
+        let (driver_id, name, index, wait_for_motion) = xml::read(
+            machine_xml,
+            "openpnp-machine",
+            |root| {
+                let machine = xml::child(root, "machine").context("missing <machine> element")?;
+                let mut candidates = ReferenceMachine::saved_actuators(machine)?
+                    .into_iter()
+                    .filter(|actuator| actuator.id == actuator_id);
+                let actuator = candidates
+                    .next()
+                    .with_context(|| format!("unknown actuator {actuator_id:?}"))?;
+                ensure!(
+                    candidates.next().is_none(),
+                    "duplicate actuator {actuator_id:?}"
+                );
+                ensure!(
+                    actuator.class_name.as_deref()
+                        == Some("org.openpnp.machine.reference.ReferenceActuator"),
+                    "unsupported actuator class for {actuator_id:?}"
+                );
+                let driver_id = actuator
+                    .driver_id
+                    .context("<actuator> requires driver-id")?;
+                let wait_for_motion = actuator.coordinated_before_read;
+                if wait_for_motion {
+                    let axes = ReferenceMachine::saved_axes(machine)?;
+                    ensure!(
+                        axes.iter()
+                            .filter_map(|axis| axis.driver_id.as_deref())
+                            .all(|id| id == driver_id),
+                        "actuator {actuator_id:?} requires motion coordination across multiple drivers"
+                    );
+                }
+                let name = actuator.name.unwrap_or_else(|| actuator_id.to_owned());
+                Ok((driver_id, name, actuator.index, wait_for_motion))
+            },
+        )?;
+        let gcode = GcodeConfiguration::load(machine_xml)?;
+        let (_, pattern) = gcode
+            .actuator_read_with_value(&driver_id, actuator_id, &name, index, "00")
+            .with_context(|| format!("actuator {actuator_id:?} on driver {driver_id:?}"))?;
+        Ok(Self {
+            driver_id,
+            actuator_id: actuator_id.to_owned(),
+            name,
+            index,
+            wait_for_motion,
+            gcode: Some(gcode),
+            pattern,
+        })
+    }
+
+    /// Resolve Java's `PhotonFeederData` actuator. If the machine has a saved
+    /// actuator with that name, use its configured read command. Otherwise
+    /// synthesize Java's default `M485 {Value}` / `rs485-reply: (?<Value>.*)`
+    /// read on the live driver without rewriting the configuration.
+    pub fn load_photon_data(machine_xml: &Path, driver_id: &str) -> Result<Self> {
+        let name = crate::photon::feeder::ACTUATOR_DATA_NAME;
+        let actuator = xml::read(machine_xml, "openpnp-machine", |root| {
+            let machine = xml::child(root, "machine").context("missing <machine> element")?;
+            let mut matching = ReferenceMachine::saved_actuators(machine)?
+                .into_iter()
+                .filter(|actuator| actuator.name.as_deref() == Some(name));
+            let found = matching.next();
+            ensure!(
+                matching.next().is_none(),
+                "duplicate actuator named {name:?}"
+            );
+            Ok(found)
+        })?;
+        match actuator {
+            Some(actuator) => {
+                ensure!(
+                    actuator.class_name.as_deref()
+                        == Some("org.openpnp.machine.reference.ReferenceActuator"),
+                    "unsupported Photon data actuator class for {:?}",
+                    actuator.id
+                );
+                let driver = actuator.driver_id.as_deref().unwrap_or(driver_id);
+                ensure!(
+                    driver == driver_id,
+                    "Photon data actuator {} belongs to driver {driver}, not {driver_id}",
+                    actuator.id
+                );
+                let name = actuator.name.unwrap_or_else(|| actuator.id.clone());
+                let gcode = GcodeConfiguration::load(machine_xml)?;
+                let (_, pattern) = gcode
+                    .actuator_read_with_value(driver, &actuator.id, &name, actuator.index, "00")
+                    .with_context(|| {
+                        format!(
+                            "Photon data actuator {:?} on driver {driver:?}",
+                            actuator.id
+                        )
+                    })?;
+                Ok(Self {
+                    driver_id: driver.to_owned(),
+                    actuator_id: actuator.id,
+                    name,
+                    index: actuator.index,
+                    wait_for_motion: actuator.coordinated_before_read,
+                    gcode: Some(gcode),
+                    pattern,
+                })
+            }
+            None => {
+                let pattern = Regex::new(r"\A(?:rs485-reply: (?<Value>.*))\z")
+                    .context("invalid default Photon actuator read regex")?;
+                Ok(Self {
+                    driver_id: driver_id.to_owned(),
+                    actuator_id: name.to_owned(),
+                    name: name.to_owned(),
+                    index: 0,
+                    wait_for_motion: false,
+                    gcode: None,
+                    pattern,
+                })
+            }
+        }
+    }
+
+    pub fn actuator_id(&self) -> &str {
+        &self.actuator_id
+    }
+
+    pub fn validate_live(&self, driver_id: &str) -> Result<()> {
+        ensure!(
+            self.driver_id == driver_id,
+            "actuator {} belongs to driver {}, not {driver_id}",
+            self.actuator_id,
+            self.driver_id
+        );
+        if self.gcode.is_some() {
+            for line in self.commands_for("00")? {
+                validate_live_string_command(&line).with_context(|| {
+                    format!(
+                        "unsupported live actuator read {line:?} for actuator {}",
+                        self.actuator_id
+                    )
+                })?;
+            }
+        } else {
+            validate_live_string_command("M485 00")
+                .context("unsupported live Photon actuator read")?;
+        }
+        Ok(())
+    }
+
+    fn commands_for(&self, value: &str) -> Result<Vec<String>> {
+        match &self.gcode {
+            Some(gcode) => Ok(gcode
+                .actuator_read_with_value(
+                    &self.driver_id,
+                    &self.actuator_id,
+                    &self.name,
+                    self.index,
+                    value,
+                )?
+                .0),
+            None => {
+                ensure!(
+                    !value.is_empty()
+                        && value.len() <= 128
+                        && value
+                            .bytes()
+                            .all(|byte| byte.is_ascii_hexdigit() || byte == b' '),
+                    "invalid Photon actuator read value"
+                );
+                Ok(vec![format!("M485 {value}")])
+            }
+        }
+    }
+
+    fn read(
+        &self,
+        session: &mut CommandSession<DeadlineTransport>,
+        value: &str,
+    ) -> Result<ActuatorReport> {
+        let commands = self.commands_for(value)?;
+        for line in &commands {
+            validate_live_string_command(line).with_context(|| {
+                format!(
+                    "unsupported live actuator read {line:?} for actuator {}",
+                    self.actuator_id
+                )
+            })?;
+        }
+        let response = exchange(session, &commands)?;
+        let controller_line = matching_response(session, response, &self.pattern)?
+            .context("controller returned no matching actuator response")?;
+        let value = self
+            .pattern
+            .captures(&controller_line)
+            .and_then(|capture| capture.name("Value"))
+            .context("actuator response did not contain a Value")?
+            .as_str()
+            .to_owned();
+        Ok(ActuatorReport {
+            actuator_id: self.actuator_id.clone(),
+            value,
+            controller_line,
+        })
+    }
+}
+
 #[derive(Debug, Serialize)]
 pub struct ActuatorReport {
     pub actuator_id: String,
@@ -973,6 +1192,33 @@ impl ConnectedController {
             }
             self.session.transport_mut().started = Instant::now();
             actuator.read(&mut self.session)
+        })();
+        self.finish_live(result)
+    }
+
+    /// Send a preflighted actuator read with a `Value` argument and return
+    /// the captured `Value` response string.
+    pub fn read_actuator_value(
+        &mut self,
+        actuator: &ActuatorValueQuery,
+        value: &str,
+    ) -> Result<ActuatorReport> {
+        let result = (|| {
+            ensure!(
+                self.driver_id == actuator.driver_id,
+                "actuator {} belongs to driver {}, this connection is for {}",
+                actuator.actuator_id,
+                actuator.driver_id,
+                self.driver_id
+            );
+            if self.live_started {
+                actuator.validate_live(&self.driver_id)?;
+            }
+            if actuator.wait_for_motion {
+                self.wait_for_motion_completion()?;
+            }
+            self.session.transport_mut().started = Instant::now();
+            actuator.read(&mut self.session, value)
         })();
         self.finish_live(result)
     }

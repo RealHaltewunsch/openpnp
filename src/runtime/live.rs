@@ -19,6 +19,7 @@ use super::{
     live_strip_camera::LiveStripCamera,
     live_tray::TrayCursors,
     live_vacuum::LiveVacuum,
+    photon::LivePhoton,
     strip_vision::StripVision,
 };
 use crate::{
@@ -357,6 +358,30 @@ fn run_live_job(
     check_job_dependencies(&snapshot.dependencies)?;
     let mut controller = query.connect(options.serial_port)?;
     let mut initial = controller.begin_live()?;
+    // Photon feeders discover their slot addresses at runtime, so resolve
+    // them before any motion and rebuild the plan with the real pick poses.
+    let active_photon = plan
+        .run()
+        .operations()
+        .iter()
+        .filter_map(|operation| match operation {
+            OwnedOperation::Feed { feeder_id, .. } => Some(feeder_id.clone()),
+            _ => None,
+        })
+        .collect::<std::collections::HashSet<_>>();
+    let mut photon = LivePhoton::load(&machine, options.driver_id, &active_photon)?;
+    let mut photon_pick_poses = HashMap::new();
+    if photon.has_feeders() {
+        photon_pick_poses = photon.prepare(&mut controller)?;
+        plan = LivePlan::prepare_with_camera_and_photon(
+            job,
+            options.configuration,
+            options.driver_id,
+            options.feed_mm_per_min,
+            options.strip_camera_device.is_some(),
+            &photon_pick_poses,
+        )?;
+    }
     validate_live_outputs(&plan, &initial, options.driver_id)?;
     if let Some((registration_options, marks, prepared)) = prepared_registration {
         let (measurements, after) = super::setup::capture_fiducials_on_controller(
@@ -368,15 +393,16 @@ fn run_live_job(
             initial,
             &cancelled,
         )?;
-        let aligned = crate::alignment::Alignment::fit(job, &measurements)
+        let aligned_job = crate::alignment::Alignment::fit(job, &measurements)
             .context("validating pre-run board registration")?
             .apply(job.clone())?;
-        plan = LivePlan::prepare_with_camera(
-            &aligned,
+        plan = LivePlan::prepare_with_camera_and_photon(
+            &aligned_job,
             options.configuration,
             options.driver_id,
             options.feed_mm_per_min,
             options.strip_camera_device.is_some(),
+            &photon_pick_poses,
         )?;
         initial = after;
         validate_live_outputs(&plan, &initial, options.driver_id)?;
@@ -462,6 +488,7 @@ fn run_live_job(
                                 &mut controller,
                                 &vacuum,
                                 &current_tips,
+                                &mut photon,
                                 action,
                                 position_confirmation,
                             )?;
@@ -493,6 +520,7 @@ fn run_live_job(
                         &mut controller,
                         &vacuum,
                         &current_tips,
+                        &mut photon,
                         action,
                         position_confirmation,
                     )?;
@@ -520,6 +548,7 @@ fn run_live_job(
                         &mut controller,
                         &vacuum,
                         &current_tips,
+                        &mut photon,
                         action,
                         position_confirmation,
                     )?;
@@ -568,6 +597,7 @@ fn run_live_job(
                         &mut controller,
                         &vacuum,
                         &current_tips,
+                        &mut photon,
                         action,
                         position_confirmation,
                     )?;
@@ -585,11 +615,13 @@ fn run_live_job(
                     })?;
                 }
                 if let Some(feeder_id) = &skipped_pick {
-                    trays.confirm_skipped_auto_pick(feeder_id).map_err(|error| {
-                        interrupting(format!(
-                            "live auto-feeder skip state update failed after controller actions: {error:#}"
-                        ))
-                    })?;
+                    if !photon.handles(feeder_id) {
+                        trays.confirm_skipped_auto_pick(feeder_id).map_err(|error| {
+                            interrupting(format!(
+                                "live auto-feeder skip state update failed after controller actions: {error:#}"
+                            ))
+                        })?;
+                    }
                 }
                 match operation {
                     OwnedOperation::UnloadTip { nozzle_id, .. } => {
@@ -718,6 +750,7 @@ fn dispatch(
     controller: &mut ConnectedController,
     vacuum: &HashMap<(String, String), LiveVacuum>,
     current_tips: &HashMap<String, String>,
+    photon: &mut LivePhoton,
     action: &LiveAction,
     position_confirmation: Option<PositionConfirmation>,
 ) -> Result<()> {
@@ -766,6 +799,7 @@ fn dispatch(
         }
         LiveAction::ActuateNumeric(action) => controller.execute_numeric(action),
         LiveAction::ActuateString(action) => controller.execute_string(action),
+        LiveAction::PhotonFeed(action) => photon.feed(action, controller),
         LiveAction::CheckVacuumBeforePlace { nozzle_id } => {
             mounted_vacuum(vacuum, current_tips, nozzle_id)?.check_part_on_before_place(controller)
         }

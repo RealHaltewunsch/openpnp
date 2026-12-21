@@ -489,6 +489,41 @@ impl GcodeConfiguration {
         name: &str,
         index: i32,
     ) -> Result<(Vec<String>, Regex)> {
+        self.actuator_read_inner(driver_id, actuator_id, name, index, None, false)
+    }
+
+    /// Render an `ACTUATOR_READ_COMMAND` that receives a `Value` argument, as
+    /// Java's `actuatorRead(Actuator, Object)` does for RS485/bus devices.
+    #[cfg(feature = "controller")]
+    pub(crate) fn actuator_read_with_value(
+        &self,
+        driver_id: &str,
+        actuator_id: &str,
+        name: &str,
+        index: i32,
+        value: &str,
+    ) -> Result<(Vec<String>, Regex)> {
+        ensure!(
+            !value.is_empty()
+                && value
+                    .bytes()
+                    .all(|byte| byte.is_ascii_graphic() || matches!(byte, b' ' | b'\t'))
+                && !value.contains([';', '{', '}', '¿']),
+            "invalid actuator read Value argument"
+        );
+        self.actuator_read_inner(driver_id, actuator_id, name, index, Some(value), true)
+    }
+
+    #[cfg(feature = "controller")]
+    fn actuator_read_inner(
+        &self,
+        driver_id: &str,
+        actuator_id: &str,
+        name: &str,
+        index: i32,
+        value: Option<&str>,
+        require_value: bool,
+    ) -> Result<(Vec<String>, Regex)> {
         let driver = self
             .drivers
             .get(driver_id)
@@ -507,18 +542,22 @@ impl GcodeConfiguration {
             pattern.capture_names().any(|name| name == Some("Value")),
             "ACTUATOR_READ_REGEX needs a named Value capture"
         );
-        let variables = HashMap::from([
+        let mut variables = HashMap::from([
             ("Id".into(), Value::Text(actuator_id)),
             ("Name".into(), Value::Text(name)),
             ("Index".into(), Value::Number(f64::from(index))),
         ]);
+        if let Some(value) = value {
+            variables.insert("Value".into(), Value::Text(value));
+        }
+        let mut used = HashSet::new();
         let mut lines = Vec::new();
         for line in command.lines.iter().flat_map(|text| text.lines()) {
             let line = line.split(';').next().unwrap_or_default().trim();
             if line.is_empty() {
                 continue;
             }
-            let rendered = expand(line, &variables, &mut HashSet::new())?;
+            let rendered = expand(line, &variables, &mut used)?;
             let rendered = rendered.trim();
             ensure!(
                 !rendered.is_empty() && !rendered.contains(['\n', '\r', '\0', '{', '}', ';']),
@@ -527,6 +566,10 @@ impl GcodeConfiguration {
             lines.push(rendered.to_owned());
         }
         ensure!(!lines.is_empty(), "empty ACTUATOR_READ_COMMAND");
+        ensure!(
+            !require_value || used.contains("Value"),
+            "ACTUATOR_READ_COMMAND for actuator {actuator_id} needs a Value variable"
+        );
         Ok((lines, pattern))
     }
 }

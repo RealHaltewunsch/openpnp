@@ -34,6 +34,7 @@ pub(crate) const LEVER_FEEDER: &str = "org.openpnp.machine.reference.feeder.Refe
 pub(crate) const PUSH_PULL_FEEDER: &str =
     "org.openpnp.machine.reference.feeder.ReferencePushPullFeeder";
 pub(crate) const RAPID_FEEDER: &str = "org.openpnp.machine.rapidplacer.RapidFeeder";
+pub(crate) const PHOTON_FEEDER: &str = "org.openpnp.machine.photon.PhotonFeeder";
 
 /// Check that a feeder location has explicit X, Y and Z attributes.
 ///
@@ -53,6 +54,7 @@ pub(crate) fn require_location_axes(node: Element<'_, '_>, message: &str) -> Res
 pub(crate) struct LiveFeeder {
     pub pockets: Option<(u64, u64)>,
     pub requires_vision: bool,
+    pub photon: bool,
 }
 
 /// Validate and parse one active feeder from `machine.xml` for a live job.
@@ -67,13 +69,41 @@ pub(crate) fn parse_live_feeder(
     camera_available: bool,
 ) -> Result<LiveFeeder> {
     let class = node.attribute("class");
+    let is_photon = class == Some(PHOTON_FEEDER);
     let mode = node.attribute("feed-options").unwrap_or("Normal");
     ensure!(
         mode == "Normal"
             || (matches!(mode, "Disable" | "SkipNext")
-                && matches!(class, Some(AUTO_FEEDER | SLOT_AUTO_FEEDER | TRAY_FEEDER))),
+                && (matches!(class, Some(AUTO_FEEDER | SLOT_AUTO_FEEDER | TRAY_FEEDER))
+                    || is_photon)),
         "feeder {id} needs unsupported mutable feed state"
     );
+    if is_photon {
+        let saved = PhotonFeeder::parse(node, id)?;
+        ensure!(
+            saved
+                .hardware_id
+                .as_deref()
+                .is_some_and(|hardware| !hardware.trim().is_empty()),
+            "Photon feeder {id} requires a hardware ID"
+        );
+        ensure!(
+            saved.offset.is_some(),
+            "Photon feeder {id} has no configured offset"
+        );
+        let root = node.document().root_element();
+        let machine = xml::child(root, "machine").context("missing <machine> element")?;
+        let slots = crate::photon::slots::PhotonFeederSlots::from_machine(machine)?;
+        ensure!(
+            slots.slots().any(|slot| slot.location.is_some()),
+            "Photon feeder {id} requires a configured PhotonFeeder.FeederSlots slot location"
+        );
+        return Ok(LiveFeeder {
+            pockets: None,
+            requires_vision: false,
+            photon: true,
+        });
+    }
     let location = xml::child(node, "location")
         .with_context(|| format!("feeder {id} has no fixed pick location"))?;
     for axis in ["x", "y", "z"] {
@@ -97,6 +127,7 @@ pub(crate) fn parse_live_feeder(
     Ok(LiveFeeder {
         pockets,
         requires_vision,
+        photon: false,
     })
 }
 
@@ -1713,7 +1744,7 @@ impl PhotonFeeder {
     }
 
     pub fn supports_feed_options(&self) -> bool {
-        false
+        true
     }
 
     /// Java `getPickLocation`: apply the saved feeder offset to the runtime slot
@@ -2798,9 +2829,12 @@ impl Feeder {
                 }
                 // The Photon slot table is runtime state; use the saved
                 // location, or the saved slot offset as an offline fallback.
+                let pick_pose = photon.location.or(photon.offset).with_context(|| {
+                    format!("Photon feeder {} has no configured offset", self.id)
+                })?;
                 return Ok(Some(FeedSlot {
                     pocket: None,
-                    pick_pose: photon.location.or(photon.offset),
+                    pick_pose: Some(pick_pose),
                 }));
             }
             Geometry::PushPull(push_pull) => {

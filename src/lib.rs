@@ -19,6 +19,7 @@ pub mod machine;
 pub mod model;
 pub mod motion;
 pub mod nozzle;
+pub mod photon;
 pub mod routes;
 pub mod runtime;
 pub mod simulation;
