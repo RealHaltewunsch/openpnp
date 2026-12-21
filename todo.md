@@ -195,7 +195,7 @@ und dem vorhandenen eframe/egui 0.31.1 abgestimmt werden.
   `src/vision/pipeline_exec.rs` wurden ohne Verhaltensänderung behoben. Es
   wurden keine Java-Dateien entfernt; verbleibend: 585. Die Desktop-Oberfläche
   wurde nicht visuell geprüft.
-- **Stand 21. Dezember 2026 (Phase 2 umgesetzt):**
+- **Stand 21. Dezember 2026 (Phase 2 umgesetzt, Commit `878fb2d3` und Push auf `codex/rust-port`):**
   `src/desktop/state.rs` trennt `SessionState` (Konfiguration, Job, bearbeitete
   Platzierungen, Simulation, Kamera, Live-Lauf/Einrichtung) von `UiState`
   (Dock-Layout, Suche, Filter, Auswahl, Vorschau, ausstehende Navigation).
