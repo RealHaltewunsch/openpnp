@@ -11,8 +11,9 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    RunState,
+    DeferredRetrySnapshot, RunState,
     bottom_alignment::correct_bottom_place,
+    interrupting,
     live_bottom_camera::{LiveBottomCamera, max_pick_tolerance_for_tip},
     live_plan::{LiveAction, LivePlan, PositionConfirmation},
     live_strip_camera::LiveStripCamera,
@@ -556,22 +557,41 @@ fn run_live_job(
                     )?;
                 }
                 if let Some((feeder_id, _, pocket)) = tray_pick {
-                    if corrected_pick.is_some() {
-                        trays.confirm_observed_pick(&feeder_id, pocket)?;
+                    let confirmed = if corrected_pick.is_some() {
+                        trays.confirm_observed_pick(&feeder_id, pocket)
                     } else {
-                        trays.confirm_pick(&feeder_id, pocket)?;
-                    }
+                        trays.confirm_pick(&feeder_id, pocket)
+                    };
+                    confirmed.map_err(|error| {
+                        interrupting(format!(
+                            "live tray state update failed after controller actions: {error:#}"
+                        ))
+                    })?;
                 }
                 if let Some(feeder_id) = &skipped_pick {
-                    trays.confirm_skipped_auto_pick(feeder_id)?;
+                    trays.confirm_skipped_auto_pick(feeder_id).map_err(|error| {
+                        interrupting(format!(
+                            "live auto-feeder skip state update failed after controller actions: {error:#}"
+                        ))
+                    })?;
                 }
                 match operation {
                     OwnedOperation::UnloadTip { nozzle_id, .. } => {
-                        trays.confirm_tip_change(nozzle_id, None)?;
+                        trays.confirm_tip_change(nozzle_id, None).map_err(|error| {
+                            interrupting(format!(
+                                "live nozzle tip state update failed after controller actions: {error:#}"
+                            ))
+                        })?;
                         current_tips.remove(nozzle_id);
                     }
                     OwnedOperation::LoadTip { nozzle_id, tip_id } => {
-                        trays.confirm_tip_change(nozzle_id, Some(tip_id))?;
+                        trays
+                            .confirm_tip_change(nozzle_id, Some(tip_id))
+                            .map_err(|error| {
+                                interrupting(format!(
+                                    "live nozzle tip state update failed after controller actions: {error:#}"
+                                ))
+                            })?;
                         current_tips.insert(nozzle_id.clone(), tip_id.clone());
                     }
                     _ => {}
@@ -587,29 +607,51 @@ fn run_live_job(
                     }),
                     _ => None,
                 };
-                journal.write(&Record::Confirmed { index, placement })
+                journal
+                    .write(&Record::Confirmed { index, placement })
+                    .map_err(|error| {
+                        interrupting(format!(
+                            "live journal confirmation failed after controller actions: {error:#}"
+                        ))
+                    })
             })
         })();
         if let Err(error) = result {
-            let _ = journal.write(&Record::Failed {
+            plan.run_mut().require_reconciliation();
+            let deferred = plan.run().deferred_retry_snapshot();
+            let failed = Record::Failed {
                 index,
                 message: format!("{error:#}"),
-            });
-            let deferred_retry = plan.run().deferred_retry_pending();
-            return Err(error).with_context(|| {
-                if deferred_retry {
+                deferred: deferred.clone(),
+                reconciliation_required: true,
+            };
+            if let Err(journal_error) = journal.write(&failed) {
+                return Err(error).with_context(|| {
                     format!(
-                        "live job stopped with a deferred placement retry pending; live execution does not replay failed controller actions, reconcile the machine before clearing {} (journal {})",
-                        reservation.path.display(),
-                        journal_path.display()
+                        "live job stopped and could not record the failure in {}: {journal_error:#}; reconcile the machine before clearing {}",
+                        journal_path.display(),
+                        reservation.path.display()
                     )
-                } else {
-                    format!(
-                        "live job stopped; reconcile the machine before clearing {} (journal {})",
-                        reservation.path.display(),
-                        journal_path.display()
-                    )
-                }
+                });
+            }
+            return Err(error).with_context(|| match &deferred {
+                Some(deferred) => format!(
+                    "live job stopped with a deferred placement retry pending for placement {}:{} on feeder {} (attempt {}/{}, recent feeder faults {:?}, feeder disabled {}); live execution does not replay failed controller actions, reconcile the machine before clearing {} (journal {})",
+                    deferred.board_id,
+                    deferred.placement_id,
+                    deferred.feeder_id,
+                    deferred.placement_processing_count,
+                    deferred.max_placement_retries,
+                    deferred.feeder_faults,
+                    deferred.feeder_disabled,
+                    reservation.path.display(),
+                    journal_path.display()
+                ),
+                None => format!(
+                    "live job stopped; live execution does not replay failed controller actions, reconcile the machine before clearing {} (journal {})",
+                    reservation.path.display(),
+                    journal_path.display()
+                ),
             });
         }
         let count = plan.run().placement_changes().len();
@@ -787,6 +829,10 @@ enum Record {
     Failed {
         index: usize,
         message: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        deferred: Option<DeferredRetrySnapshot>,
+        #[serde(default)]
+        reconciliation_required: bool,
     },
     Finished,
 }

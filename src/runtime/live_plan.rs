@@ -21,12 +21,12 @@ use crate::{
     machine::MachineConfiguration,
     model::{
         AxisKind, AxisType as ModelAxisType, BacklashCompensationMethod, Length, LengthUnit,
-        ReferenceAxis, ReferenceDriver, ReferenceHead, ReferenceNozzle,
+        ReferenceAxis, ReferenceNozzle,
     },
     motion::{AxisCoordinate, AxisType, Kinematics},
     routes::{BooleanActuation, FeederActuation, NumericActuation},
     simulation::OwnedOperation,
-    xml::{self, Element},
+    xml,
 };
 
 #[derive(Debug)]
@@ -162,127 +162,137 @@ impl LivePlan {
             })
             .collect::<HashSet<_>>();
 
-        let (
-            nozzle_ids,
-            shared_z,
-            pockets,
-            driver_feed_limit,
-            backlash,
-            vision_feeders,
-            position_confirmation,
-            initial_tips,
-        ) = xml::read(&path, "openpnp-machine", |root| {
-            let machine = xml::child(root, "machine").context("missing machine")?;
-            ensure!(
-                machine_class.as_deref() == Some("org.openpnp.machine.reference.ReferenceMachine"),
-                "live jobs require org.openpnp.machine.reference.ReferenceMachine"
-            );
-            let axes = xml::elements(machine, "axes")
-                .map(ReferenceAxis::parse)
-                .collect::<Result<Vec<_>>>()?;
-            let head_element = single(machine, "heads")?;
-            let head = ReferenceHead::parse_with_fallback_id(head_element, Some("head-0"))?;
-            ensure!(
-                head.class_name.as_deref() == Some("org.openpnp.machine.reference.ReferenceHead"),
-                "live jobs require org.openpnp.machine.reference.ReferenceHead"
-            );
-            let nozzles = xml::elements(head_element, "nozzles")
-                .map(|node| ReferenceNozzle::parse_for_head(node, Some(head.id.clone())))
-                .collect::<Result<Vec<_>>>()?;
-            let driver_element = single(machine, "drivers")?;
-            let driver = ReferenceDriver::parse(driver_element, None)
-                .with_context(|| format!("driver {driver_id}"))?;
-            ensure!(
-                driver.id == driver_id,
-                "live job driver does not match the configured driver"
-            );
-            let position_confirmation = match driver.class_name.as_deref() {
-                Some("org.openpnp.machine.reference.driver.GcodeDriver") => None,
-                Some("org.openpnp.machine.reference.driver.GcodeAsyncDriver") => {
-                    ensure!(
-                        driver.reported_location_confirmation,
-                        "live GcodeAsyncDriver requires reported-location-confirmation"
-                    );
-                    let z = axes
-                        .iter()
-                        .find(|axis| {
-                            axis.driver_id.as_deref() == Some(driver_id)
-                                && axis.axis_type == Some(ModelAxisType::Z)
-                        })
-                        .context("missing live controller Z axis")?;
-                    let bound = |enabled: bool, value: Length| -> Result<Option<f64>> {
-                        if enabled {
-                            Ok(Some(length_mm(value)?))
-                        } else {
-                            Ok(None)
-                        }
-                    };
-                    Some(PositionConfirmation {
-                        z_safe_low: bound(z.safe_zone_low_enabled, z.safe_zone_low)?,
-                        z_safe_high: bound(z.safe_zone_high_enabled, z.safe_zone_high)?,
-                    })
-                }
-                class => bail!("unsupported live controller driver {class:?}"),
-            };
-            ensure!(
-                driver.units == LengthUnit::Millimeters,
-                "live job driver must use millimeters"
-            );
-            ensure!(
-                !(driver.supporting_pre_move && driver.using_letter_variables),
-                "driver {driver_id} configuration error: cannot enable both using-letter-variables and supporting-pre-move"
-            );
-            let (nozzle_ids, shared_z) = checked_nozzles(&nozzles, &axes, driver_id)?;
-            // Keep the legacy G-code behavior: an omitted max-feed-rate is unlimited.
-            let configured_driver_feed = if driver.max_feed_rate_specified {
-                driver.max_feed_rate
-            } else {
-                0.0
-            };
-            ensure!(
-                configured_driver_feed >= 0.0,
-                "negative driver max-feed-rate"
-            );
-            let driver_feed_limit = if configured_driver_feed == 0.0 {
-                f64::INFINITY
-            } else {
-                configured_driver_feed
-            };
-            let backlash = read_backlash(&axes, driver_id)?;
-
-            let mut pockets = HashMap::new();
-            let mut vision_feeders = Vec::new();
-            for feeder_id in &active_feeders {
-                let feeder = unique(machine, "feeders", "id", feeder_id)?;
-                let live = parse_live_feeder(feeder, feeder_id, camera_available)?;
-                if let Some(range) = live.pockets {
-                    pockets.insert((*feeder_id).to_owned(), range);
-                }
-                if live.requires_vision {
-                    vision_feeders.push((*feeder_id).to_owned());
-                }
-            }
-            let mut initial_tips = HashMap::new();
-            for nozzle in &nozzles {
-                initial_tips.insert(
-                    nozzle.id.clone(),
-                    nozzle
-                        .current_nozzle_tip_id
-                        .clone()
-                        .filter(|tip| !tip.is_empty()),
+        ensure!(
+            machine_class.as_deref() == Some("org.openpnp.machine.reference.ReferenceMachine"),
+            "live jobs require org.openpnp.machine.reference.ReferenceMachine"
+        );
+        let mut heads = machine_config.reference_heads().values();
+        let head = heads.next().context("live jobs require one heads entry")?;
+        ensure!(heads.next().is_none(), "live jobs require one heads entry");
+        ensure!(
+            head.class_name.as_deref() == Some("org.openpnp.machine.reference.ReferenceHead"),
+            "live jobs require org.openpnp.machine.reference.ReferenceHead"
+        );
+        let axes = machine_config
+            .structure()
+            .axes
+            .iter()
+            .map(|info| {
+                let id = info.id.as_deref().context("live job axis requires id")?;
+                machine_config
+                    .reference_axis(id)
+                    .cloned()
+                    .with_context(|| format!("missing axes entry with id {id:?}"))
+            })
+            .collect::<Result<Vec<ReferenceAxis>>>()?;
+        let nozzles = machine_config
+            .nozzles()
+            .iter()
+            .map(|nozzle| {
+                machine_config
+                    .reference_nozzle(&nozzle.id)
+                    .cloned()
+                    .with_context(|| format!("missing nozzle {}", nozzle.id))
+            })
+            .collect::<Result<Vec<ReferenceNozzle>>>()?;
+        let mut drivers = machine_config.reference_drivers().values();
+        let driver = drivers
+            .next()
+            .context("live jobs require one drivers entry")?;
+        ensure!(
+            drivers.next().is_none(),
+            "live jobs require one drivers entry"
+        );
+        ensure!(
+            driver.id == driver_id,
+            "live job driver does not match the configured driver"
+        );
+        let position_confirmation = match driver.class_name.as_deref() {
+            Some("org.openpnp.machine.reference.driver.GcodeDriver") => None,
+            Some("org.openpnp.machine.reference.driver.GcodeAsyncDriver") => {
+                ensure!(
+                    driver.reported_location_confirmation,
+                    "live GcodeAsyncDriver requires reported-location-confirmation"
                 );
+                let z = axes
+                    .iter()
+                    .find(|axis| {
+                        axis.driver_id.as_deref() == Some(driver_id)
+                            && axis.axis_type == Some(ModelAxisType::Z)
+                    })
+                    .context("missing live controller Z axis")?;
+                let bound = |enabled: bool, value: Length| -> Result<Option<f64>> {
+                    if enabled {
+                        Ok(Some(length_mm(value)?))
+                    } else {
+                        Ok(None)
+                    }
+                };
+                Some(PositionConfirmation {
+                    z_safe_low: bound(z.safe_zone_low_enabled, z.safe_zone_low)?,
+                    z_safe_high: bound(z.safe_zone_high_enabled, z.safe_zone_high)?,
+                })
             }
-            Ok((
-                nozzle_ids,
-                shared_z,
-                pockets,
-                driver_feed_limit,
-                backlash,
-                vision_feeders,
-                position_confirmation,
-                initial_tips,
-            ))
-        })?;
+            class => bail!("unsupported live controller driver {class:?}"),
+        };
+        ensure!(
+            driver.units == LengthUnit::Millimeters,
+            "live job driver must use millimeters"
+        );
+        ensure!(
+            !(driver.supporting_pre_move && driver.using_letter_variables),
+            "driver {driver_id} configuration error: cannot enable both using-letter-variables and supporting-pre-move"
+        );
+        let (nozzle_ids, shared_z) = checked_nozzles(&nozzles, &axes, driver_id)?;
+        // Keep the legacy G-code behavior: an omitted max-feed-rate is unlimited.
+        let configured_driver_feed = if driver.max_feed_rate_specified {
+            driver.max_feed_rate
+        } else {
+            0.0
+        };
+        ensure!(
+            configured_driver_feed >= 0.0,
+            "negative driver max-feed-rate"
+        );
+        let driver_feed_limit = if configured_driver_feed == 0.0 {
+            f64::INFINITY
+        } else {
+            configured_driver_feed
+        };
+        let backlash = read_backlash(&axes, driver_id)?;
+
+        // Raw XML is still needed only to locate the active feeder entries
+        // passed to the feeder model's live validation.
+        let (pockets, vision_feeders) = if active_feeders.is_empty() {
+            (HashMap::new(), Vec::new())
+        } else {
+            xml::read(&path, "openpnp-machine", |root| {
+                let machine = xml::child(root, "machine").context("missing machine")?;
+                let mut pockets = HashMap::new();
+                let mut vision_feeders = Vec::new();
+                for feeder_id in &active_feeders {
+                    let feeder = unique(machine, "feeders", "id", feeder_id)?;
+                    let live = parse_live_feeder(feeder, feeder_id, camera_available)?;
+                    if let Some(range) = live.pockets {
+                        pockets.insert((*feeder_id).to_owned(), range);
+                    }
+                    if live.requires_vision {
+                        vision_feeders.push((*feeder_id).to_owned());
+                    }
+                }
+                Ok((pockets, vision_feeders))
+            })?
+        };
+        let mut initial_tips = HashMap::new();
+        for nozzle in &nozzles {
+            initial_tips.insert(
+                nozzle.id.clone(),
+                nozzle
+                    .current_nozzle_tip_id
+                    .clone()
+                    .filter(|tip| !tip.is_empty()),
+            );
+        }
         let tip_change_job = run.operations().iter().any(|operation| {
             matches!(
                 operation,
@@ -1669,18 +1679,6 @@ fn z_index(axes: &[AxisCoordinate]) -> Result<usize> {
         .context("missing Z axis")
 }
 
-fn single<'a, 'input>(owner: Element<'a, 'input>, group: &str) -> Result<Element<'a, 'input>> {
-    let mut entries = xml::elements(owner, group);
-    let entry = entries
-        .next()
-        .with_context(|| format!("live jobs require one {group} entry"))?;
-    ensure!(
-        entries.next().is_none(),
-        "live jobs require one {group} entry"
-    );
-    Ok(entry)
-}
-
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -2473,5 +2471,47 @@ mod tests {
             .err()
             .unwrap();
         assert!(format!("{error:#}").contains("camera alignment"));
+    }
+
+    #[test]
+    fn rejects_multiple_heads_loaded_by_the_machine_model() {
+        let machine = MACHINE.replace(
+            "</heads>",
+            r#"<head class="org.openpnp.machine.reference.ReferenceHead" id="H2"/></heads>"#,
+        );
+        let (config, job) = fixture(&machine);
+        let error = LivePlan::prepare(&job, config.path(), "D", 120.0)
+            .err()
+            .unwrap();
+        assert!(
+            format!("{error:#}").contains("live jobs require one heads entry"),
+            "{error:#}"
+        );
+    }
+
+    #[test]
+    fn validates_the_configured_driver_and_head_class_from_models() {
+        let (config, job) = fixture(MACHINE);
+        let error = LivePlan::prepare(&job, config.path(), "D2", 120.0)
+            .err()
+            .unwrap();
+        assert!(
+            format!("{error:#}").contains("live job driver does not match the configured driver"),
+            "{error:#}"
+        );
+
+        let machine = MACHINE.replace(
+            "org.openpnp.machine.reference.ReferenceHead",
+            "org.openpnp.machine.reference.UnsupportedHead",
+        );
+        let (config, job) = fixture(&machine);
+        let error = LivePlan::prepare(&job, config.path(), "D", 120.0)
+            .err()
+            .unwrap();
+        assert!(
+            format!("{error:#}")
+                .contains("live jobs require org.openpnp.machine.reference.ReferenceHead"),
+            "{error:#}"
+        );
     }
 }

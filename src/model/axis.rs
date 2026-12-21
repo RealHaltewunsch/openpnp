@@ -143,6 +143,29 @@ impl BacklashCompensationMethod {
     }
 }
 
+/// Presence and syntax of one saved `<axis>` length child.
+///
+/// The parsed value already applies defaults and unit conversion. Strict
+/// setup checks still need to know whether the saved XML supplied the child
+/// and its explicit `value`/`units` attributes without falling back to raw
+/// XML field reads.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LengthSyntax {
+    pub present: bool,
+    pub has_value: bool,
+    pub has_units: bool,
+}
+
+impl LengthSyntax {
+    /// Validate the same explicit attributes that `xml::required` enforces.
+    pub fn require_explicit(self, name: &str) -> Result<()> {
+        ensure!(self.present, "missing axis {name}");
+        ensure!(self.has_value, "<{name}> requires value");
+        ensure!(self.has_units, "<{name}> requires units");
+        Ok(())
+    }
+}
+
 /// Saved `<axis>` entry from `machine.xml`.
 ///
 /// Fields shared by controller, virtual, transformed and cam axes live in one
@@ -160,6 +183,13 @@ pub struct ReferenceAxis {
     pub home_coordinate: Length,
     /// True when the saved XML contained a `<home-coordinate>` child.
     pub home_coordinate_defined: bool,
+    /// Saved syntax of explicit length children used by strict checks.
+    pub home_coordinate_syntax: LengthSyntax,
+    pub acceptable_tolerance_syntax: LengthSyntax,
+    pub soft_limit_low_syntax: LengthSyntax,
+    pub soft_limit_high_syntax: LengthSyntax,
+    pub safe_zone_low_syntax: LengthSyntax,
+    pub safe_zone_high_syntax: LengthSyntax,
 
     // ReferenceControllerAxis fields.
     pub version: f64,
@@ -236,10 +266,11 @@ impl ReferenceAxis {
         };
         let driver_id = optional_attr(entry, &["driver-id", "driverId"]);
         let letter = optional_attr(entry, &["letter"]);
-        let home_coordinate_defined =
-            child_node(entry, &["home-coordinate", "homeCoordinate"]).is_some();
-        let home_coordinate = child_length_any(entry, &["home-coordinate", "homeCoordinate"])?
-            .unwrap_or_else(|| Length::new(0.0, LengthUnit::Millimeters));
+        let (home_coordinate, home_coordinate_syntax) =
+            child_length_with_syntax(entry, &["home-coordinate", "homeCoordinate"])?;
+        let home_coordinate_defined = home_coordinate_syntax.present;
+        let home_coordinate =
+            home_coordinate.unwrap_or_else(|| Length::new(0.0, LengthUnit::Millimeters));
 
         let version = number_attr_any(entry, &["version"], 0.0)?;
         ensure!(version >= 0.0, "axis version must not be negative");
@@ -250,9 +281,10 @@ impl ReferenceAxis {
             Some(value) => BacklashCompensationMethod::parse(value)?,
             None => BacklashCompensationMethod::default(),
         };
+        let (acceptable_tolerance, acceptable_tolerance_syntax) =
+            child_length_with_syntax(entry, &["acceptable-tolerance", "acceptableTolerance"])?;
         let acceptable_tolerance =
-            child_length_any(entry, &["acceptable-tolerance", "acceptableTolerance"])?
-                .unwrap_or_else(|| Length::new(0.025, LengthUnit::Millimeters));
+            acceptable_tolerance.unwrap_or_else(|| Length::new(0.025, LengthUnit::Millimeters));
         let backlash_offset = child_length_any(entry, &["backlash-offset", "backlashOffset"])?
             .unwrap_or_else(|| Length::new(0.0, LengthUnit::Millimeters));
         let sneak_up_offset = child_length_any(entry, &["sneak-up-offset", "sneakUpOffset"])?
@@ -282,29 +314,37 @@ impl ReferenceAxis {
                 Some(command) => Some(command),
                 None => optional_attr(entry, &["pre-move-command", "preMoveCommand"]),
             };
-        let mut soft_limit_low = child_length_any(entry, &["soft-limit-low", "softLimitLow"])?
-            .unwrap_or_else(|| Length::new(0.0, LengthUnit::Millimeters));
+        let (soft_limit_low, soft_limit_low_syntax) =
+            child_length_with_syntax(entry, &["soft-limit-low", "softLimitLow"])?;
+        let mut soft_limit_low =
+            soft_limit_low.unwrap_or_else(|| Length::new(0.0, LengthUnit::Millimeters));
         let mut soft_limit_low_enabled = bool_attr_any(
             entry,
             &["soft-limit-low-enabled", "softLimitLowEnabled"],
             false,
         )?;
-        let mut soft_limit_high = child_length_any(entry, &["soft-limit-high", "softLimitHigh"])?
-            .unwrap_or_else(|| Length::new(0.0, LengthUnit::Millimeters));
+        let (soft_limit_high, soft_limit_high_syntax) =
+            child_length_with_syntax(entry, &["soft-limit-high", "softLimitHigh"])?;
+        let mut soft_limit_high =
+            soft_limit_high.unwrap_or_else(|| Length::new(0.0, LengthUnit::Millimeters));
         let mut soft_limit_high_enabled = bool_attr_any(
             entry,
             &["soft-limit-high-enabled", "softLimitHighEnabled"],
             false,
         )?;
-        let safe_zone_low = child_length_any(entry, &["safe-zone-low", "safeZoneLow"])?
-            .unwrap_or_else(|| Length::new(0.0, LengthUnit::Millimeters));
+        let (safe_zone_low, safe_zone_low_syntax) =
+            child_length_with_syntax(entry, &["safe-zone-low", "safeZoneLow"])?;
+        let safe_zone_low =
+            safe_zone_low.unwrap_or_else(|| Length::new(0.0, LengthUnit::Millimeters));
         let safe_zone_low_enabled = bool_attr_any(
             entry,
             &["safe-zone-low-enabled", "safeZoneLowEnabled"],
             false,
         )?;
-        let safe_zone_high = child_length_any(entry, &["safe-zone-high", "safeZoneHigh"])?
-            .unwrap_or_else(|| Length::new(0.0, LengthUnit::Millimeters));
+        let (safe_zone_high, safe_zone_high_syntax) =
+            child_length_with_syntax(entry, &["safe-zone-high", "safeZoneHigh"])?;
+        let safe_zone_high =
+            safe_zone_high.unwrap_or_else(|| Length::new(0.0, LengthUnit::Millimeters));
         let safe_zone_high_enabled = bool_attr_any(
             entry,
             &["safe-zone-high-enabled", "safeZoneHighEnabled"],
@@ -420,6 +460,12 @@ impl ReferenceAxis {
             letter,
             home_coordinate,
             home_coordinate_defined,
+            home_coordinate_syntax,
+            acceptable_tolerance_syntax,
+            soft_limit_low_syntax,
+            soft_limit_high_syntax,
+            safe_zone_low_syntax,
+            safe_zone_high_syntax,
             version,
             saved_version,
             saved_soft_limit_low_enabled,
@@ -626,12 +672,27 @@ fn child_node<'a, 'input>(
 }
 
 fn child_length_any(parent: Element<'_, '_>, names: &[&str]) -> Result<Option<Length>> {
+    Ok(child_length_with_syntax(parent, names)?.0)
+}
+
+fn child_length_with_syntax(
+    parent: Element<'_, '_>,
+    names: &[&str],
+) -> Result<(Option<Length>, LengthSyntax)> {
     let Some(node) = child_node(parent, names) else {
-        return Ok(None);
+        return Ok((None, LengthSyntax::default()));
     };
-    parse_length_node(node)
-        .map(Some)
-        .with_context(|| format!("invalid {}", names[0]))
+    let syntax = LengthSyntax {
+        present: true,
+        has_value: node
+            .attribute("value")
+            .is_some_and(|value| !value.trim().is_empty()),
+        has_units: node
+            .attribute("units")
+            .is_some_and(|value| !value.trim().is_empty()),
+    };
+    let value = parse_length_node(node).with_context(|| format!("invalid {}", names[0]))?;
+    Ok((Some(value), syntax))
 }
 
 fn child_number_any(parent: Element<'_, '_>, names: &[&str], fallback: f64) -> Result<f64> {
@@ -682,4 +743,54 @@ fn parse_length_node(node: Element<'_, '_>) -> Result<Length> {
     };
     ensure!(value.is_finite(), "non-finite length value");
     Ok(Length::new(value, units))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn records_explicit_length_syntax_for_strict_checks() {
+        let axis = ReferenceAxis::from_xml(
+            r#"<axis id="x">
+                <home-coordinate units="Millimeters" value="1"/>
+                <acceptable-tolerance value="0.05" units="Millimeters"/>
+                <soft-limit-low value="-5" units="Millimeters"/>
+                <safe-zone-low units="Millimeters"/>
+            </axis>"#,
+        )
+        .unwrap();
+        assert!(axis.home_coordinate_syntax.present);
+        assert!(axis.home_coordinate_syntax.has_value);
+        assert!(axis.home_coordinate_syntax.has_units);
+        assert!(axis.acceptable_tolerance_syntax.has_value);
+        assert!(axis.soft_limit_low_syntax.present);
+        assert!(!axis.soft_limit_high_syntax.present);
+        assert!(axis.safe_zone_low_syntax.present);
+        assert!(!axis.safe_zone_low_syntax.has_value);
+        assert!(axis.safe_zone_low_syntax.has_units);
+
+        let error = axis
+            .safe_zone_low_syntax
+            .require_explicit("safe-zone-low")
+            .unwrap_err();
+        assert!(error.to_string().contains("<safe-zone-low> requires value"));
+        let error = axis
+            .soft_limit_high_syntax
+            .require_explicit("soft-limit-high")
+            .unwrap_err();
+        assert!(error.to_string().contains("missing axis soft-limit-high"));
+    }
+
+    #[test]
+    fn recognizes_legacy_camel_case_length_syntax() {
+        let axis = ReferenceAxis::from_xml(
+            r#"<axis id="x"><homeCoordinate value="2" units="Millimeters"/></axis>"#,
+        )
+        .unwrap();
+        assert!(axis.home_coordinate_syntax.present);
+        assert!(axis.home_coordinate_syntax.has_value);
+        assert!(axis.home_coordinate_syntax.has_units);
+        assert_eq!(axis.home_coordinate.value(), 2.0);
+    }
 }

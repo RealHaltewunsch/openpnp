@@ -145,6 +145,40 @@ fn run(home: bool, initial_z: f64, after: Option<(f64, f64)>) -> (Output, bool) 
 }
 
 #[test]
+fn setup_home_checks_explicit_axis_length_syntax_from_the_axis_model() {
+    use openpnp::controller::ControllerQuery;
+
+    let check = |machine: &str, expected: &str| {
+        let config = tempfile::tempdir().unwrap();
+        let path = config.path().join("machine.xml");
+        fs::write(&path, machine.replace("@PORT@", "12345")).unwrap();
+        let query = ControllerQuery::load(&path, "D").unwrap();
+        let error = query.validate_home_for_setup().unwrap_err();
+        assert!(
+            format!("{error:#}").contains(expected),
+            "expected {expected:?}, got {error:#}"
+        );
+    };
+
+    let home = r#"<home-coordinate units="Millimeters" value="1"/>"#;
+    check(
+        &MACHINE.replace(home, r#"<home-coordinate units="Millimeters"/>"#),
+        "<home-coordinate> requires value",
+    );
+    check(
+        &MACHINE.replace(home, r#"<home-coordinate value="1"/>"#),
+        "<home-coordinate> requires units",
+    );
+    check(&MACHINE.replace(home, ""), "missing axis home-coordinate");
+
+    let soft_limit = r#"<soft-limit-low units="Millimeters" value="-100"/>"#;
+    check(
+        &MACHINE.replacen(soft_limit, "", 1),
+        "missing axis soft-limit-low",
+    );
+}
+
+#[test]
 fn jogs_only_xy_when_both_nozzles_share_safe_controller_z() {
     let (result, reserved) = run(false, 1.5, Some((1.5, 12.0)));
     assert!(

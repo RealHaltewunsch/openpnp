@@ -3,8 +3,8 @@ use std::io::Cursor;
 use openpnp::{
     geometry::Side,
     import::{
-        BottomX, PartIds, altium_csv, diptrace_csv, eagle_board, kicad_csv, kicad_pos, proteus_pkp,
-        reference_csv, write_board,
+        BottomX, PartIds, altium_csv, diptrace_csv, eagle_board, eagle_mountsmd_ulp, kicad_csv,
+        kicad_pos, proteus_pkp, reference_csv, write_board,
     },
 };
 
@@ -369,4 +369,94 @@ fn eagle_board_handles_missing_packages_and_reports_malformed_input() {
     .unwrap_err();
     assert!(format!("{error:#}").contains("Eagle element R9"));
     assert!(format!("{error:#}").contains("invalid x"));
+}
+
+#[test]
+fn imports_the_repository_eagle_mountsmd_ulp_samples() {
+    let demo_top = eagle_mountsmd_ulp(
+        Cursor::new(include_str!("../samples/Demo Board/Demo Board v2.mnt")),
+        Side::Top,
+    )
+    .unwrap();
+    let demo_bottom = eagle_mountsmd_ulp(
+        Cursor::new(include_str!("../samples/Demo Board/Demo Board v2.mnb")),
+        Side::Bottom,
+    )
+    .unwrap();
+    assert_eq!(demo_top.len(), 90);
+    assert_eq!(demo_bottom.len(), 92);
+    assert_eq!(demo_top[0].reference, "TOP_RULER_ORGIN");
+    assert_eq!(demo_top[0].footprint, "RULER");
+    assert_eq!(demo_top[0].side, Side::Top);
+    assert_eq!(demo_top[1].reference, "C1");
+    assert_eq!(demo_top[1].footprint, "ELECTRO-SMD-E-7.8MM");
+    assert_eq!(demo_top[1].pose.x_mm, 48.11);
+    assert_eq!(demo_top[1].pose.y_mm, 33.02);
+    assert_eq!(demo_top[1].pose.rotation_deg, 90.0);
+    assert_eq!(demo_bottom[1].reference, "FID-5");
+    assert_eq!(demo_bottom[1].side, Side::Bottom);
+    assert!(!demo_bottom[1].fiducial);
+
+    let eat_top = eagle_mountsmd_ulp(
+        Cursor::new(include_str!("../samples/EAT001/EAT001.mnt")),
+        Side::Top,
+    )
+    .unwrap();
+    let eat_bottom = eagle_mountsmd_ulp(
+        Cursor::new(include_str!("../samples/EAT001/EAT001.mnb")),
+        Side::Bottom,
+    )
+    .unwrap();
+    assert_eq!(eat_top.len(), 16);
+    assert_eq!(eat_bottom.len(), 15);
+    // White-space fields keep Java's first-value/second-package split.
+    assert_eq!(eat_top[0].reference, "C5");
+    assert_eq!(eat_top[0].footprint, "16V");
+    assert_eq!(eat_top[0].value, "0.1");
+
+    let whole = eagle_mountsmd_ulp(
+        Cursor::new(include_str!("../samples/test/mountsmd_whole_numbers.mnt")),
+        Side::Top,
+    )
+    .unwrap();
+    assert_eq!(whole.len(), 4);
+    assert_eq!(whole[1].reference, "E$2");
+    assert_eq!(whole[1].pose.x_mm, 33.02);
+    assert_eq!(whole[1].pose.y_mm, 17.0);
+    assert_eq!(whole[1].pose.rotation_deg, 90.0);
+    assert_eq!(whole[1].footprint, "R1206");
+    assert_eq!(whole[1].value, "");
+}
+
+#[test]
+fn eagle_mountsmd_ulp_package_fallback_and_errors() {
+    let input = "C1 1.5 2 90 0.1uF C0805\n\
+                 R2 3 4 0 R0402\n\
+                 R3 5 6 180 10k\n\
+                 C5 23.70 23.50 180 0.1 16V 0805\n";
+    let rows = eagle_mountsmd_ulp(Cursor::new(input), Side::Top).unwrap();
+    assert_eq!(rows.len(), 4);
+    assert_eq!(rows[0].footprint, "C0805");
+    assert_eq!(rows[0].value, "0.1uF");
+    // A missing package becomes the package, and the value is dropped.
+    assert_eq!(rows[1].footprint, "R0402");
+    assert_eq!(rows[1].value, "");
+    assert_eq!(rows[2].footprint, "10k");
+    assert_eq!(rows[2].value, "");
+    // Extra value words after the package are ignored like Java's fields[4..5].
+    assert_eq!(rows[3].footprint, "16V");
+    assert_eq!(rows[3].value, "0.1");
+
+    let error = eagle_mountsmd_ulp(Cursor::new("C1 1 2\n"), Side::Top).unwrap_err();
+    assert!(format!("{error:#}").contains("Eagle mountsmd line 1 needs at least"));
+    let error = eagle_mountsmd_ulp(Cursor::new("C1 1 2 0 value C0805\nR1 1 bad 0\n"), Side::Top)
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("Eagle mountsmd line 2 has invalid Y"),
+        "unexpected error: {error:#}"
+    );
+    let error = eagle_mountsmd_ulp(Cursor::new("C1 NaN 2 0 value C0805\n"), Side::Top).unwrap_err();
+    assert!(format!("{error:#}").contains("non-finite X"));
+    let rows = eagle_mountsmd_ulp(Cursor::new("\nC1 1 2 0 value C0805\n"), Side::Bottom).unwrap();
+    assert_eq!(rows[0].side, Side::Bottom);
 }

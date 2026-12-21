@@ -21,9 +21,8 @@ use crate::{
     gcode::{CommandSession, DriverMove, GcodeConfiguration, LineEnding, ResponsePatterns},
     model::{
         AxisKind as ModelAxisKind, AxisType as ModelAxisType, DriverCommand, DriverCommandType,
-        DriverCommunications, DriverLineEnding, Length, LengthUnit, ReferenceActuator,
-        ReferenceAxis, ReferenceDriver, ReferenceHead, SerialDataBits, SerialFlowControl,
-        SerialParity, SerialStopBits,
+        DriverCommunications, DriverLineEnding, Length, LengthSyntax, LengthUnit, ReferenceDriver,
+        ReferenceMachine, SerialDataBits, SerialFlowControl, SerialParity, SerialStopBits,
     },
     motion::{AxisCoordinate, AxisType, AxisUnit},
     routes::{BooleanActuation, NumericActuation},
@@ -96,20 +95,7 @@ impl ActuatorQuery {
             "openpnp-machine",
             |root| {
                 let machine = xml::child(root, "machine").context("missing <machine> element")?;
-                let mut models = Vec::new();
-                for actuator in xml::elements(machine, "actuators") {
-                    models.push(ReferenceActuator::parse_with_head(actuator, None)?);
-                }
-                for head in xml::elements(machine, "heads") {
-                    let head_model = ReferenceHead::parse_with_fallback_id(head, Some("head-0"))?;
-                    for actuator in xml::elements(head, "actuators") {
-                        models.push(ReferenceActuator::parse_with_head(
-                            actuator,
-                            Some(head_model.id.clone()),
-                        )?);
-                    }
-                }
-                let mut candidates = models
+                let mut candidates = ReferenceMachine::saved_actuators(machine)?
                     .into_iter()
                     .filter(|actuator| actuator.id == actuator_id);
                 let actuator = candidates
@@ -129,9 +115,7 @@ impl ActuatorQuery {
                     .context("<actuator> requires driver-id")?;
                 let wait_for_motion = actuator.coordinated_before_read;
                 if wait_for_motion {
-                    let axes = xml::elements(machine, "axes")
-                        .map(ReferenceAxis::parse)
-                        .collect::<Result<Vec<_>>>()?;
+                    let axes = ReferenceMachine::saved_axes(machine)?;
                     ensure!(
                         axes.iter()
                             .filter_map(|axis| axis.driver_id.as_deref())
@@ -515,9 +499,7 @@ impl ControllerQuery {
 
             let letters = driver.using_letter_variables;
             let mut axes = Vec::new();
-            for axis in xml::elements(machine, "axes") {
-                let id = axis.attribute("id").unwrap_or("?");
-                let model = ReferenceAxis::parse(axis).with_context(|| format!("axis {id}"))?;
+            for model in ReferenceMachine::saved_axes(machine)? {
                 if model.driver_id.as_deref() != Some(driver_id) {
                     continue;
                 }
@@ -1089,20 +1071,14 @@ impl SetupHome {
             .context("invalid configured homing timeout")?;
         ensure!(timeout > 0, "configured homing timeout must be positive");
 
-        let parsed_axes = xml::elements(machine, "axes")
-            .map(|axis| {
-                let id = axis.attribute("id").unwrap_or("?");
-                let model = ReferenceAxis::parse(axis).with_context(|| format!("axis {id}"))?;
-                Ok((axis, model))
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let parsed_axes = ReferenceMachine::saved_axes(machine)?;
         let mut axes = Vec::new();
         for letter in ['X', 'Y', 'Z'] {
-            let mut matching = parsed_axes.iter().filter(|(_, model)| {
+            let mut matching = parsed_axes.iter().filter(|model| {
                 model.driver_id.as_deref() == Some(driver_id)
                     && model.letter.as_deref().and_then(single_letter) == Some(letter)
             });
-            let (axis, model) = matching
+            let model = matching
                 .next()
                 .with_context(|| format!("missing raw {letter} axis for setup home"))?;
             ensure!(
@@ -1122,9 +1098,12 @@ impl SetupHome {
                     && model.axis_type == Some(expected_type),
                 "setup home requires a raw Cartesian {letter} axis"
             );
-            let coordinate =
-                explicit_model_length(*axis, "home-coordinate", model.home_coordinate)?;
-            let tolerance = if xml::child(*axis, "acceptable-tolerance").is_some() {
+            let coordinate = explicit_model_length(
+                "home-coordinate",
+                model.home_coordinate_syntax,
+                model.home_coordinate,
+            )?;
+            let tolerance = if model.acceptable_tolerance_syntax.present {
                 length_mm(model.acceptable_tolerance)?
             } else {
                 0.01
@@ -1133,9 +1112,13 @@ impl SetupHome {
                 tolerance > 0.0,
                 "invalid {letter} home coordinate tolerance"
             );
-            let bound = |enabled: bool, value: Length, name: &str| -> Result<Option<f64>> {
+            let bound = |enabled: bool,
+                         value: Length,
+                         syntax: LengthSyntax,
+                         name: &str|
+             -> Result<Option<f64>> {
                 if enabled {
-                    explicit_model_length(*axis, name, value).map(Some)
+                    explicit_model_length(name, syntax, value).map(Some)
                 } else {
                     Ok(None)
                 }
@@ -1143,11 +1126,13 @@ impl SetupHome {
             let soft_min = bound(
                 model.soft_limit_low_enabled,
                 model.soft_limit_low,
+                model.soft_limit_low_syntax,
                 "soft-limit-low",
             )?;
             let soft_max = bound(
                 model.soft_limit_high_enabled,
                 model.soft_limit_high,
+                model.soft_limit_high_syntax,
                 "soft-limit-high",
             )?;
             let (mut min, mut max) = (soft_min, soft_max);
@@ -1155,12 +1140,14 @@ impl SetupHome {
                 let safe_min = bound(
                     model.safe_zone_low_enabled,
                     model.safe_zone_low,
+                    model.safe_zone_low_syntax,
                     "safe-zone-low",
                 )?
                 .context("setup home needs the configured lower raw Z safe-zone bound")?;
                 let safe_max = bound(
                     model.safe_zone_high_enabled,
                     model.safe_zone_high,
+                    model.safe_zone_high_syntax,
                     "safe-zone-high",
                 )?
                 .context("setup home needs the configured upper raw Z safe-zone bound")?;
@@ -1253,10 +1240,8 @@ fn optional_home_acceleration(line: &str) -> bool {
     precision.parse::<u8>().is_ok_and(|places| places <= 12)
 }
 
-fn explicit_model_length(axis: Element<'_, '_>, name: &str, value: Length) -> Result<f64> {
-    let node = xml::child(axis, name).with_context(|| format!("missing axis {name}"))?;
-    xml::required(node, "value")?;
-    xml::required(node, "units")?;
+fn explicit_model_length(name: &str, syntax: LengthSyntax, value: Length) -> Result<f64> {
+    syntax.require_explicit(name)?;
     length_mm(value)
 }
 

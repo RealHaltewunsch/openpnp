@@ -18,6 +18,7 @@ mod head;
 mod job;
 mod job_processor;
 mod location;
+mod machine;
 mod nozzle;
 mod nozzle_tip;
 mod package;
@@ -35,7 +36,7 @@ pub use actuator::{
     MachineStateActuation, ReferenceActuator,
 };
 pub use area::{Area, AreaUnit};
-pub use axis::{AxisKind, AxisType, BacklashCompensationMethod, ReferenceAxis};
+pub use axis::{AxisKind, AxisType, BacklashCompensationMethod, LengthSyntax, ReferenceAxis};
 pub use board::Board;
 pub use camera::{
     CameraAdvancedCalibration, CameraBackgroundScenario, CameraCaptureProperty,
@@ -53,6 +54,7 @@ pub(crate) use job::ID_SEPARATOR;
 pub use job::{Job, JobErrorHandling, LegacyJobLocation};
 pub use job_processor::{JobOrderHint, JobPlanner, JobPlannerStrategy, ReferencePnpJobProcessor};
 pub use location::Location;
+pub use machine::ReferenceMachine;
 pub use nozzle::{NozzleRotationMode, ReferenceNozzle};
 pub use nozzle_tip::{
     BackgroundCalibrationMethod, CalibrationPipeline, CalibrationPipelineStage, NozzleTip,

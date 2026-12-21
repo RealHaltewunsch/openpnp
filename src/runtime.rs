@@ -51,7 +51,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail, ensure};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::{
     configuration::Configuration,
@@ -113,6 +113,27 @@ fn is_interrupting(error: &anyhow::Error) -> bool {
         let message = cause.to_string().to_ascii_lowercase();
         message.contains("cancelled") || message.contains("canceled")
     })
+}
+
+/// Structured state of a pending deferred retry for live reporting.
+///
+/// The snapshot is only available while [`JobRun::deferred_retry_pending`] is
+/// true. It mirrors the existing accessors so callers can persist one complete
+/// record without separately querying the feeder and placement counters.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeferredRetrySnapshot {
+    /// Zero-based index of the operation that failed and remains pending.
+    pub operation_index: usize,
+    pub feeder_id: String,
+    pub board_id: String,
+    pub placement_id: String,
+    pub placement_processing_count: i32,
+    pub max_placement_retries: i32,
+    pub feeder_fault_limit: i32,
+    pub feeder_fault_window_size: i32,
+    /// Recent feeder outcomes, newest first (`true` is a fault).
+    pub feeder_faults: Vec<bool>,
+    pub feeder_disabled: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -190,6 +211,7 @@ pub struct JobRun {
     disabled_feeders: HashSet<String>,
     pause_pending: bool,
     retry_pending: bool,
+    reconciliation_required: bool,
 }
 
 impl JobRun {
@@ -335,6 +357,7 @@ impl JobRun {
             disabled_feeders: HashSet::new(),
             pause_pending: false,
             retry_pending: false,
+            reconciliation_required: false,
         }
     }
 
@@ -408,6 +431,10 @@ impl JobRun {
             "cannot start a {:?} job",
             self.state
         );
+        ensure!(
+            !self.reconciliation_required,
+            "job requires machine reconciliation before restarting"
+        );
         self.state = RunState::Running;
         self.pause_pending = false;
         self.retry_pending = false;
@@ -460,6 +487,49 @@ impl JobRun {
         self.retry_pending
     }
 
+    /// Complete pending deferred-retry state for reporting and journaling.
+    pub fn deferred_retry_snapshot(&self) -> Option<DeferredRetrySnapshot> {
+        if !self.retry_pending {
+            return None;
+        }
+        let index = self.next;
+        let context = self.step_contexts.get(index)?;
+        let feeder_id = context.feeder_id.clone()?;
+        let (board_id, placement_id) = context.placement.clone()?;
+        Some(DeferredRetrySnapshot {
+            operation_index: index,
+            placement_processing_count: self.placement_processing_count(&board_id, &placement_id),
+            max_placement_retries: self.job_processor.max_placement_retries,
+            feeder_fault_limit: self.job_processor.feeder_fault_limit,
+            feeder_fault_window_size: self.job_processor.feeder_fault_window_size,
+            feeder_faults: self.feeder_faults(&feeder_id).unwrap_or_default(),
+            feeder_disabled: self.feeder_disabled(&feeder_id),
+            feeder_id,
+            board_id,
+            placement_id,
+        })
+    }
+
+    /// Mark that a failed operation may have changed physical state.
+    ///
+    /// Live execution uses this latch after any failure once an operation has
+    /// been started. While set, [`Self::start`] and [`Self::step_with_preview`]
+    /// refuse to continue until an operator calls
+    /// [`Self::acknowledge_reconciliation`].
+    pub fn require_reconciliation(&mut self) {
+        self.reconciliation_required = true;
+    }
+
+    /// True until a caller explicitly acknowledges machine reconciliation.
+    pub fn reconciliation_required(&self) -> bool {
+        self.reconciliation_required
+    }
+
+    /// Clear the reconciliation latch after the machine has been checked.
+    pub fn acknowledge_reconciliation(&mut self) {
+        self.reconciliation_required = false;
+    }
+
     /// True when a feeder reached `feeder-fault-limit` faults in the window.
     pub fn feeder_disabled(&self, feeder_id: &str) -> bool {
         self.disabled_feeders.contains(feeder_id)
@@ -501,6 +571,10 @@ impl JobRun {
         execute: impl FnOnce(StepPreview<'_>) -> Result<()>,
     ) -> Result<()> {
         ensure!(self.state == RunState::Running, "job is not running");
+        ensure!(
+            !self.reconciliation_required,
+            "operation requires machine reconciliation before retry"
+        );
         let index = self.next;
         ensure!(index < self.steps.len(), "missing operation");
         if self.pause_pending && self.step_has_motion(index) {
@@ -613,10 +687,10 @@ impl JobRun {
         let Some(feeder_id) = feeder_id else {
             return false;
         };
-        self.record_feeder_outcome(&feeder_id, true);
         let Some(placement) = placement else {
             return false;
         };
+        self.record_feeder_outcome(&feeder_id, true);
         let count = self
             .placement_processing_count
             .entry(placement)

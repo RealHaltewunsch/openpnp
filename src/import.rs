@@ -831,6 +831,71 @@ pub fn eagle_board(
     Ok(placements)
 }
 
+/// Read an Eagle `mountsmd.ulp` placement list (`.mnt` top or `.mnb` bottom).
+///
+/// Each non-empty line is `Name X Y Angle [Value] [Package]`, matching Java's
+/// whitespace splitting. When the package column is missing or empty, the
+/// value becomes the package and no value is kept, as in
+/// `EagleMountsmdUlpImporter.parseFile`.
+pub fn eagle_mountsmd_ulp(mut reader: impl BufRead, side: Side) -> Result<Vec<ImportedPlacement>> {
+    let mut placements = Vec::new();
+    let mut input = String::new();
+    let mut line_number = 0usize;
+    loop {
+        input.clear();
+        let read = reader
+            .read_line(&mut input)
+            .context("reading Eagle mountsmd ULP list")?;
+        if read == 0 {
+            break;
+        }
+        line_number += 1;
+        let line = input.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let fields = line.split_whitespace().collect::<Vec<_>>();
+        ensure!(
+            fields.len() >= 4,
+            "Eagle mountsmd line {line_number} needs at least Name, X, Y and Angle"
+        );
+        let reference = fields[0];
+        let coordinate = |raw: &str, name: &str| -> Result<f64> {
+            let value = raw.parse::<f64>().with_context(|| {
+                format!("Eagle mountsmd line {line_number} has invalid {name} {raw:?}")
+            })?;
+            ensure!(
+                value.is_finite(),
+                "Eagle mountsmd line {line_number} has non-finite {name} {raw:?}"
+            );
+            Ok(value)
+        };
+        let x = coordinate(fields[1], "X")?;
+        let y = coordinate(fields[2], "Y")?;
+        let rotation = coordinate(fields[3], "Angle")?;
+        let value = fields.get(4).map_or("", |value| value.trim());
+        let package = fields.get(5).map_or("", |package| package.trim());
+        let (footprint, value) = if package.is_empty() {
+            (value, "")
+        } else {
+            (package, value)
+        };
+        placements.push(
+            ImportedPlacement::new(
+                reference.to_owned(),
+                footprint.to_owned(),
+                value.to_owned(),
+                side,
+                x,
+                y,
+                rotation,
+            )
+            .with_context(|| format!("Eagle mountsmd line {line_number}"))?,
+        );
+    }
+    Ok(placements)
+}
+
 /// Write a board accepted by OpenPnP's Java and Rust readers.
 pub fn write_board(
     mut writer: impl Write,

@@ -149,3 +149,20 @@ fn drag_feeder_preview_reads_actuator_axes_and_driver_from_models() {
         vec![("X", 10.0), ("Y", 20.0)]
     );
 }
+
+#[test]
+fn feeder_preview_uses_saved_machine_speed_and_axis_soft_limit_presence() {
+    let invalid_speed = DRAG_MACHINE.replace(r#"speed="1.0""#, r#"speed="0""#);
+    let (_directory, path) = machine_path(&invalid_speed);
+    let error = preview_drag_feeder(&path, "F1", 600.0, 1).unwrap_err();
+    assert!(format!("{error:#}").contains("machine speed must be finite and positive"));
+
+    let missing_limit =
+        DRAG_MACHINE.replace(r#"<soft-limit-low value="0" units="Millimeters"/>"#, "");
+    let (_directory, path) = machine_path(&missing_limit);
+    let error = preview_drag_feeder(&path, "F1", 600.0, 1).unwrap_err();
+    assert!(
+        format!("{error:#}")
+            .contains("axis AX enables soft-limit-low-enabled without soft-limit-low")
+    );
+}

@@ -405,3 +405,115 @@ fn pause_steps_through_logical_feed_before_next_motion() {
     // The saved flag is exposed unchanged on the run.
     assert!(!run.job_processor().stepping_to_next_motion);
 }
+
+#[test]
+fn deferred_retry_snapshot_tracks_structured_pending_state() {
+    let (directory, job) = fixture(
+        Some(r#"max-placement-retries="3" feeder-fault-limit="2" feeder-fault-window-size="4""#),
+        "Defer",
+        [None, None],
+    );
+    let config = MachineConfiguration::load(directory.path()).unwrap();
+    let mut run = JobRun::new(&job, &config).unwrap();
+    assert!(run.deferred_retry_snapshot().is_none());
+    advance_to_first_place(&mut run);
+
+    run.step(|_| Err(anyhow::anyhow!("first failure")))
+        .unwrap_err();
+    let snapshot = run.deferred_retry_snapshot().expect("pending snapshot");
+    assert_eq!(snapshot.operation_index, 2);
+    assert_eq!(snapshot.feeder_id, "FA");
+    assert_eq!(snapshot.board_id, "B");
+    assert_eq!(snapshot.placement_id, "P0");
+    assert_eq!(snapshot.placement_processing_count, 1);
+    assert_eq!(snapshot.max_placement_retries, 3);
+    assert_eq!(snapshot.feeder_fault_limit, 2);
+    assert_eq!(snapshot.feeder_fault_window_size, 4);
+    assert_eq!(snapshot.feeder_faults, vec![true]);
+    assert!(!snapshot.feeder_disabled);
+
+    run.step(|_| Err(anyhow::anyhow!("second failure")))
+        .unwrap_err();
+    let snapshot = run.deferred_retry_snapshot().expect("pending snapshot");
+    assert_eq!(snapshot.placement_processing_count, 2);
+    assert_eq!(snapshot.feeder_faults, vec![true, true]);
+    assert!(snapshot.feeder_disabled);
+    assert!(run.deferred_retry_pending());
+    assert_eq!(run.state(), RunState::Running);
+
+    let error = run
+        .step(|_| panic!("disabled feeder must not run"))
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("disabled after reaching the feeder fault limit"));
+    assert!(run.deferred_retry_snapshot().is_none());
+}
+
+#[test]
+fn reconciliation_latch_blocks_retry_and_restart_until_acknowledged() {
+    let (directory, job) = fixture(Some(r#"max-placement-retries="3""#), "Defer", [None, None]);
+    let config = MachineConfiguration::load(directory.path()).unwrap();
+    let mut run = JobRun::new(&job, &config).unwrap();
+    advance_to_first_place(&mut run);
+    run.step(|_| Err(anyhow::anyhow!("place failed")))
+        .unwrap_err();
+    assert!(run.deferred_retry_pending());
+
+    run.require_reconciliation();
+    assert!(run.reconciliation_required());
+    let error = run
+        .step(|_| panic!("reconciliation latch must block retry"))
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("requires machine reconciliation"));
+    assert!(run.deferred_retry_pending());
+    assert!(run.deferred_retry_snapshot().is_some());
+
+    run.pause().unwrap();
+    let error = run.start().unwrap_err();
+    assert!(format!("{error:#}").contains("requires machine reconciliation"));
+    assert_eq!(run.state(), RunState::Paused);
+
+    run.acknowledge_reconciliation();
+    assert!(!run.reconciliation_required());
+    run.start().unwrap();
+    run.step(|_| Ok(())).unwrap();
+    assert_eq!(run.placement_processing_count("B", "P0"), 1);
+    assert_eq!(run.placement_changes().len(), 1);
+    assert!(!run.deferred_retry_pending());
+    assert!(run.deferred_retry_snapshot().is_none());
+}
+
+#[test]
+fn interrupting_context_and_cancellation_never_record_deferred_state() {
+    let (directory, job) = fixture(Some(r#"max-placement-retries="3""#), "Defer", [None, None]);
+    let config = MachineConfiguration::load(directory.path()).unwrap();
+    let mut run = JobRun::new(&job, &config).unwrap();
+    advance_to_first_place(&mut run);
+    let error = run
+        .step(|_| {
+            Err(openpnp::runtime::interrupting(
+                "live tray state update failed after controller actions: xml changed",
+            )
+            .context("operation failed"))
+        })
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("tray state update failed"));
+    assert_eq!(run.state(), RunState::Failed);
+    assert!(!run.deferred_retry_pending());
+    assert!(run.deferred_retry_snapshot().is_none());
+    assert_eq!(run.feeder_faults("FA"), None);
+    assert_eq!(run.placement_processing_count("B", "P0"), 0);
+
+    let (directory, job) = fixture(Some(r#"max-placement-retries="3""#), "Defer", [None, None]);
+    let config = MachineConfiguration::load(directory.path()).unwrap();
+    let mut run = JobRun::new(&job, &config).unwrap();
+    advance_to_first_place(&mut run);
+    let error = run
+        .step(|_| Err(anyhow::anyhow!("job canceled by operator").context("dispatch failed")))
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("canceled by operator"));
+    assert_eq!(run.state(), RunState::Failed);
+    assert!(!run.deferred_retry_pending());
+    assert!(run.deferred_retry_snapshot().is_none());
+    assert_eq!(run.feeder_faults("FA"), None);
+    assert_eq!(run.placement_processing_count("B", "P0"), 0);
+}

@@ -194,6 +194,9 @@ enum Command {
         /// Import only bottom-side Eagle elements.
         #[arg(long, conflicts_with = "top_only")]
         bottom_only: bool,
+        /// Bottom-side .mnb file for Eagle mountsmd ULP imports.
+        #[arg(long)]
+        bottom_input: Option<PathBuf>,
         /// Use the component value as the part ID.
         #[arg(long)]
         value_only: bool,
@@ -626,6 +629,7 @@ enum ImportFormat {
     ProteusPkp,
     ReferenceCsv,
     EagleBoard,
+    EagleMountsmdUlp,
 }
 
 #[derive(Args)]
@@ -973,6 +977,7 @@ fn main() -> Result<()> {
             library_prefix,
             top_only,
             bottom_only,
+            bottom_input,
             value_only,
         } => {
             ensure!(
@@ -995,6 +1000,24 @@ fn main() -> Result<()> {
             ensure!(
                 !(top_only || bottom_only) || format == ImportFormat::EagleBoard,
                 "--top-only and --bottom-only apply to Eagle board imports"
+            );
+            ensure!(
+                bottom_input.is_none() || format == ImportFormat::EagleMountsmdUlp,
+                "--bottom-input applies to Eagle mountsmd ULP imports"
+            );
+            let input_side = if format == ImportFormat::EagleMountsmdUlp
+                && input
+                    .extension()
+                    .and_then(|extension| extension.to_str())
+                    .is_some_and(|extension| extension.eq_ignore_ascii_case("mnb"))
+            {
+                Side::Bottom
+            } else {
+                Side::Top
+            };
+            ensure!(
+                bottom_input.is_none() || input_side == Side::Top,
+                "Eagle mountsmd --bottom-input needs a top .mnt input file"
             );
             let reader = BufReader::new(
                 File::open(&input).with_context(|| format!("opening {}", input.display()))?,
@@ -1020,6 +1043,20 @@ fn main() -> Result<()> {
                         None
                     };
                     import::eagle_board(reader, library_prefix, side)
+                }
+                ImportFormat::EagleMountsmdUlp => {
+                    let mut placements = import::eagle_mountsmd_ulp(reader, input_side)?;
+                    if let Some(bottom) = &bottom_input {
+                        let reader = BufReader::new(
+                            File::open(bottom)
+                                .with_context(|| format!("opening {}", bottom.display()))?,
+                        );
+                        placements.extend(
+                            import::eagle_mountsmd_ulp(reader, Side::Bottom)
+                                .with_context(|| format!("importing {}", bottom.display()))?,
+                        );
+                    }
+                    Ok(placements)
                 }
             }
             .with_context(|| format!("importing {}", input.display()))?;

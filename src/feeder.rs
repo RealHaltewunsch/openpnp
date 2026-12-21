@@ -10,7 +10,7 @@ use crate::{
     geometry::Pose,
     model::{
         AxisKind, AxisType, CvPipeline, DriverCommandType, Length, LengthUnit, ReferenceActuator,
-        ReferenceAxis, ReferenceDriver, ReferenceHead, ReferenceNozzle, VacuumPumpControl,
+        ReferenceDriver, ReferenceHead, ReferenceMachine, ReferenceNozzle, VacuumPumpControl,
     },
     routes::{BooleanActuation, FeederActuation, NumericActuation},
     xml::{self, Element},
@@ -98,51 +98,145 @@ pub(crate) fn parse_live_feeder(
     })
 }
 
+/// Saved slot class, which also selects the Java property that stores its
+/// bank assignment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SlotKind {
+    Auto,
+    Schultz,
+}
+
+impl SlotKind {
+    fn from_class(class: Option<&str>) -> Option<Self> {
+        match class {
+            Some(SLOT_AUTO_FEEDER) => Some(Self::Auto),
+            Some(SLOT_SCHULTZ_FEEDER) => Some(Self::Schultz),
+            _ => None,
+        }
+    }
+
+    fn from_node(node: Element<'_, '_>) -> Result<Self> {
+        Self::from_class(node.attribute("class")).context("expected a slot feeder")
+    }
+
+    fn optional_from_node(node: Element<'_, '_>) -> Option<Self> {
+        Self::from_class(node.attribute("class"))
+    }
+
+    fn property(self) -> &'static str {
+        match self {
+            Self::Auto => "ReferenceAutoFeederSlot.banks",
+            Self::Schultz => "SchultzFeederSlot.banks",
+        }
+    }
+}
+
+/// One saved bank entry with the assigned feeder elements needed for offsets.
+struct SavedSlotBank<'a, 'input> {
+    id: Option<String>,
+    feeders: Vec<SavedSlotFeeder<'a, 'input>>,
+}
+
+struct SavedSlotFeeder<'a, 'input> {
+    id: Option<String>,
+    element: Element<'a, 'input>,
+}
+
+/// Typed view of the Java bean property that stores slot banks.
+struct SavedSlotBanks<'a, 'input> {
+    banks: Vec<SavedSlotBank<'a, 'input>>,
+}
+
+impl<'a, 'input> SavedSlotBanks<'a, 'input> {
+    fn load(machine: Element<'a, 'input>, property: &'static str) -> Result<Self> {
+        let entries = xml::elements(machine, "properties")
+            .filter(|entry| {
+                xml::child(*entry, "string").and_then(|key| key.text()) == Some(property)
+            })
+            .collect::<Vec<_>>();
+        ensure!(
+            entries.len() == 1,
+            "expected one {property}, found {}",
+            entries.len()
+        );
+        let entry = entries[0];
+        let object = xml::child(entry, "object").context("missing feeder bank data")?;
+        let banks = xml::elements(object, "banks")
+            .map(|bank| {
+                let feeders = xml::elements(bank, "feeders")
+                    .map(|feeder| SavedSlotFeeder {
+                        id: feeder.attribute("id").map(str::to_owned),
+                        element: feeder,
+                    })
+                    .collect();
+                SavedSlotBank {
+                    id: bank.attribute("id").map(str::to_owned),
+                    feeders,
+                }
+            })
+            .collect();
+        Ok(Self { banks })
+    }
+
+    fn assigned_feeder(&self, bank_id: &str, feeder_id: &str) -> Result<Element<'a, 'input>> {
+        let banks = self
+            .banks
+            .iter()
+            .filter(|bank| bank.id.as_deref() == Some(bank_id))
+            .collect::<Vec<_>>();
+        ensure!(
+            banks.len() == 1,
+            "expected one {bank_id}, found {}",
+            banks.len()
+        );
+        let feeders = banks[0]
+            .feeders
+            .iter()
+            .filter(|feeder| feeder.id.as_deref() == Some(feeder_id))
+            .collect::<Vec<_>>();
+        ensure!(
+            feeders.len() == 1,
+            "expected one {feeder_id}, found {}",
+            feeders.len()
+        );
+        Ok(feeders[0].element)
+    }
+}
+
+/// Validate and return the saved mode of an auto-feeder used by skip
+/// confirmation.
+pub(crate) fn auto_feeder_feed_options(
+    node: Element<'_, '_>,
+    feeder_id: &str,
+) -> Result<FeedOptions> {
+    ensure!(
+        matches!(
+            node.attribute("class"),
+            Some(AUTO_FEEDER | SLOT_AUTO_FEEDER)
+        ),
+        "skip confirmation requires a reference auto-feeder"
+    );
+    ensure!(
+        node.attribute("feed-options").is_some(),
+        "missing auto-feeder mode"
+    );
+    Ok(AutoFeeder::parse(node, feeder_id)?.feed_options)
+}
+
 pub(crate) fn slot_assignment<'a, 'input>(
     machine: Element<'a, 'input>,
     slot: Element<'a, 'input>,
 ) -> Result<Option<Element<'a, 'input>>> {
-    let property = match slot.attribute("class") {
-        Some(SLOT_AUTO_FEEDER) => "ReferenceAutoFeederSlot.banks",
-        Some(SLOT_SCHULTZ_FEEDER) => "SchultzFeederSlot.banks",
-        _ => bail!("expected a slot feeder"),
-    };
+    let kind = SlotKind::from_node(slot)?;
     let Some(feeder_id) = slot.attribute("feeder-id").filter(|id| !id.is_empty()) else {
         return Ok(None);
     };
     let bank_id = xml::required(slot, "bank-id")?;
-    let unique = |mut matches: Vec<Element<'a, 'input>>, what: &str| -> Result<_> {
-        ensure!(
-            matches.len() == 1,
-            "expected one {what}, found {}",
-            matches.len()
-        );
-        Ok(matches.pop().unwrap())
-    };
-    let entry = unique(
-        xml::elements(machine, "properties")
-            .filter(|entry| {
-                xml::child(*entry, "string").and_then(|key| key.text()) == Some(property)
-            })
-            .collect(),
-        property,
-    )?;
-    let object = xml::child(entry, "object").context("missing feeder bank data")?;
-    let bank = unique(
-        xml::elements(object, "banks")
-            .filter(|bank| bank.attribute("id") == Some(bank_id))
-            .collect(),
-        bank_id,
-    )?;
-    let feeder = unique(
-        xml::elements(bank, "feeders")
-            .filter(|feeder| feeder.attribute("id") == Some(feeder_id))
-            .collect(),
-        feeder_id,
-    )?;
+    let banks = SavedSlotBanks::load(machine, kind.property())?;
+    let feeder = banks.assigned_feeder(bank_id, feeder_id)?;
     ensure!(
         !xml::elements(machine, "feeders").any(|other| other != slot
-            && other.attribute("class") == slot.attribute("class")
+            && SlotKind::optional_from_node(other) == Some(kind)
             && other.attribute("bank-id") == Some(bank_id)
             && other.attribute("feeder-id") == Some(feeder_id)),
         "feeder {feeder_id} in bank {bank_id} is assigned to multiple slots"
@@ -2292,6 +2386,14 @@ struct Lever {
     vision_template_image_name: Option<String>,
 }
 
+/// Legacy rotated-tray fields that Java migrates on load.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct LegacyTrayRotation {
+    pub tray_rotation_deg: f64,
+    pub component_rotation_deg: f64,
+    pub legacy_order: bool,
+}
+
 #[derive(Debug)]
 struct Tray {
     origin: Pose,
@@ -2302,6 +2404,7 @@ struct Tray {
     column_major: bool,
     rotated: bool,
     capacity: u64,
+    legacy_rotation_migration: Option<LegacyTrayRotation>,
 }
 
 #[derive(Clone, Debug)]
@@ -2413,24 +2516,39 @@ impl Feeder {
     pub fn parse_slot(slot: Element<'_, '_>, id: &str, feeder: Element<'_, '_>) -> Result<Self> {
         let mut definition = Self::parse(slot, id)?;
         let pose = slot_pick_pose(slot, feeder)?;
-        if slot.attribute("class") == Some(SLOT_AUTO_FEEDER) {
-            let mut auto = AutoFeeder::parse(slot, id)?;
-            auto.location = Some(pose);
-            definition.initial.mode = auto.feed_options;
-            definition.geometry = Geometry::Auto(auto);
-        } else if slot.attribute("class") == Some(SLOT_SCHULTZ_FEEDER) {
-            let mut schultz = SchultzFeeder::parse(slot, id)?;
-            schultz.location = Some(pose);
-            definition.initial.mode = schultz.feed_options;
-            definition.geometry = Geometry::Schultz(Box::new(schultz));
-        } else {
-            definition.geometry = Geometry::Fixed(Some(pose));
+        match SlotKind::optional_from_node(slot) {
+            Some(SlotKind::Auto) => {
+                let mut auto = AutoFeeder::parse(slot, id)?;
+                auto.location = Some(pose);
+                definition.initial.mode = auto.feed_options;
+                definition.geometry = Geometry::Auto(auto);
+            }
+            Some(SlotKind::Schultz) => {
+                let mut schultz = SchultzFeeder::parse(slot, id)?;
+                schultz.location = Some(pose);
+                definition.initial.mode = schultz.feed_options;
+                definition.geometry = Geometry::Schultz(Box::new(schultz));
+            }
+            None => definition.geometry = Geometry::Fixed(Some(pose)),
         }
         Ok(definition)
     }
 
     pub fn cursor(&self) -> Cursor {
         self.initial
+    }
+
+    /// True for `ReferenceRotatedTrayFeeder` entries.
+    pub(crate) fn is_rotated_tray(&self) -> bool {
+        matches!(&self.geometry, Geometry::Tray(tray) if tray.rotated)
+    }
+
+    /// Legacy rotated-tray migration data captured while parsing the model.
+    pub(crate) fn legacy_tray_rotation(&self) -> Option<LegacyTrayRotation> {
+        match &self.geometry {
+            Geometry::Tray(tray) => tray.legacy_rotation_migration,
+            _ => None,
+        }
     }
 
     pub(crate) fn strip(&self) -> Option<&Strip> {
@@ -2852,6 +2970,7 @@ impl Tray {
         let offsets = xml::location(node, "offsets")?;
         let mut column_major = !rotated && columns >= rows;
         let mut component_rotation = 0.0;
+        let mut legacy_rotation_migration = None;
         if rotated {
             let mut legacy_order = xml::bool_attr(node, "legacy-picking-in-progress", false)?;
             component_rotation = xml::number_attr(node, "component-rotation-in-tray", 0.0)?;
@@ -2863,6 +2982,11 @@ impl Tray {
                     *feed_count += 1;
                     legacy_order = true;
                 }
+                legacy_rotation_migration = Some(LegacyTrayRotation {
+                    tray_rotation_deg: legacy_rotation,
+                    component_rotation_deg: component_rotation,
+                    legacy_order,
+                });
             }
             column_major = legacy_order && columns >= rows;
         }
@@ -2877,6 +3001,7 @@ impl Tray {
             capacity,
             column_major,
             rotated,
+            legacy_rotation_migration,
         })
     }
 
@@ -3558,23 +3683,6 @@ fn unique_feeder_node<'a, 'input>(
     Ok(node)
 }
 
-fn all_actuator_models(machine: Element<'_, '_>) -> Result<Vec<ReferenceActuator>> {
-    let mut models = Vec::new();
-    for actuator in xml::elements(machine, "actuators") {
-        models.push(ReferenceActuator::parse_with_head(actuator, None)?);
-    }
-    for head in xml::elements(machine, "heads") {
-        let head_model = ReferenceHead::parse_with_fallback_id(head, Some("head-0"))?;
-        for actuator in xml::elements(head, "actuators") {
-            models.push(ReferenceActuator::parse_with_head(
-                actuator,
-                Some(head_model.id.clone()),
-            )?);
-        }
-    }
-    Ok(models)
-}
-
 fn check_actuator_conflicts(head: Element<'_, '_>, name: &str) -> Result<()> {
     let head_model = ReferenceHead::parse_with_fallback_id(head, Some("head-0"))?;
     ensure!(
@@ -3641,7 +3749,7 @@ fn resolve_auto_actuator(
         .name
         .as_deref()
         .context("<actuator> requires name")?;
-    let occurrences = all_actuator_models(machine)?
+    let occurrences = ReferenceMachine::saved_actuators(machine)?
         .iter()
         .filter(|candidate| candidate.id == id)
         .count();
@@ -4102,12 +4210,7 @@ pub(crate) fn preview_lever_feed_for_node(
 }
 
 fn machine_speed(machine: Element<'_, '_>) -> Result<f64> {
-    let speed = xml::number_attr(machine, "speed", 1.0)?;
-    ensure!(
-        speed.is_finite() && speed > 0.0,
-        "machine speed must be finite and positive"
-    );
-    Ok(speed)
+    Ok(ReferenceMachine::parse(machine)?.speed)
 }
 
 fn resolve_actuator(
@@ -4144,7 +4247,7 @@ fn resolve_actuator(
     );
     let id = actuator.id.clone();
     let actuator_name = actuator.name.clone().context("<actuator> requires name")?;
-    let occurrences = all_actuator_models(machine)?
+    let occurrences = ReferenceMachine::saved_actuators(machine)?
         .iter()
         .filter(|candidate| candidate.id == id)
         .count();
@@ -4214,10 +4317,7 @@ fn resolve_actuator(
             "{feeder_kind} feeder {feeder_id} {role} {name:?} uses unsupported value type {value_type:?}"
         ),
     };
-    let mut machine_axes = Vec::new();
-    for axis_node in xml::elements(machine, "axes") {
-        machine_axes.push((axis_node, ReferenceAxis::parse(axis_node)?));
-    }
+    let machine_axes = ReferenceMachine::saved_axes(machine)?;
     let mut axes: [Option<ActuatorAxis>; 4] = [None, None, None, None];
     for (index, channel) in ["X", "Y", "Z", "Rotation"].into_iter().enumerate() {
         let axis_id = match channel {
@@ -4230,8 +4330,8 @@ fn resolve_actuator(
         let Some(axis_id) = axis_id else {
             continue;
         };
-        let mut matching = machine_axes.iter().filter(|(_, axis)| axis.id == axis_id);
-        let (axis_node, axis) = matching.next().with_context(|| {
+        let mut matching = machine_axes.iter().filter(|axis| axis.id == axis_id);
+        let axis = matching.next().with_context(|| {
             format!("{feeder_kind} feeder {feeder_id} unknown {channel} axis {axis_id:?}")
         })?;
         ensure!(
@@ -4262,29 +4362,32 @@ fn resolve_actuator(
         let (low, high) = if channel == "Rotation" {
             (None, None)
         } else {
-            let bound =
-                |enabled: bool, flag: &str, child: &str, value: Length| -> Result<Option<f64>> {
-                    if enabled {
-                        ensure!(
-                            xml::child(*axis_node, child).is_some(),
-                            "axis {axis_id} enables {flag} without {child}"
-                        );
-                        Ok(Some(model_length_mm(value)?))
-                    } else {
-                        Ok(None)
-                    }
-                };
+            let bound = |enabled: bool,
+                         flag: &str,
+                         child: &str,
+                         present: bool,
+                         value: Length|
+             -> Result<Option<f64>> {
+                if enabled {
+                    ensure!(present, "axis {axis_id} enables {flag} without {child}");
+                    Ok(Some(model_length_mm(value)?))
+                } else {
+                    Ok(None)
+                }
+            };
             (
                 bound(
                     axis.soft_limit_low_enabled,
                     "soft-limit-low-enabled",
                     "soft-limit-low",
+                    axis.soft_limit_low_syntax.present,
                     axis.soft_limit_low,
                 )?,
                 bound(
                     axis.soft_limit_high_enabled,
                     "soft-limit-high-enabled",
                     "soft-limit-high",
+                    axis.soft_limit_high_syntax.present,
                     axis.soft_limit_high,
                 )?,
             )
@@ -4701,6 +4804,63 @@ mod tests {
                 z_mm: -3.0,
                 rotation_deg: 105.0,
             }
+        );
+    }
+
+    #[test]
+    fn slot_bank_model_reports_missing_and_ambiguous_entries() {
+        let slot_assignment_error = |source: &str| {
+            let doc = Document::parse(source).unwrap();
+            let machine = doc.root_element();
+            let slot = xml::elements(machine, "feeders").next().unwrap();
+            format!("{:#}", slot_assignment(machine, slot).unwrap_err())
+        };
+
+        let duplicate_property = r#"<machine>
+            <properties>
+                <entry><string>ReferenceAutoFeederSlot.banks</string><object><banks/></object></entry>
+                <entry><string>ReferenceAutoFeederSlot.banks</string><object><banks/></object></entry>
+            </properties>
+            <feeders><feeder class="org.openpnp.machine.reference.feeder.ReferenceSlotAutoFeeder"
+                id="S" bank-id="B" feeder-id="F"/></feeders>
+        </machine>"#;
+        assert!(
+            slot_assignment_error(duplicate_property)
+                .contains("expected one ReferenceAutoFeederSlot.banks, found 2")
+        );
+
+        let missing_bank = r#"<machine>
+            <properties><entry><string>ReferenceAutoFeederSlot.banks</string>
+                <object><banks/></object>
+            </entry></properties>
+            <feeders><feeder class="org.openpnp.machine.reference.feeder.ReferenceSlotAutoFeeder"
+                id="S" bank-id="B" feeder-id="F"/></feeders>
+        </machine>"#;
+        assert!(slot_assignment_error(missing_bank).contains("expected one B, found 0"));
+
+        let duplicate_feeder = r#"<machine>
+            <properties><entry><string>ReferenceAutoFeederSlot.banks</string><object><banks>
+                <bank id="B"><feeders>
+                    <feeder id="F"/><feeder id="F"/>
+                </feeders></bank>
+            </banks></object></entry></properties>
+            <feeders><feeder class="org.openpnp.machine.reference.feeder.ReferenceSlotAutoFeeder"
+                id="S" bank-id="B" feeder-id="F"/></feeders>
+        </machine>"#;
+        assert!(slot_assignment_error(duplicate_feeder).contains("expected one F, found 2"));
+
+        let duplicate_slot = r#"<machine>
+            <properties><entry><string>ReferenceAutoFeederSlot.banks</string><object><banks>
+                <bank id="B"><feeders><feeder id="F"/></feeders></bank>
+            </banks></object></entry></properties>
+            <feeders>
+                <feeder class="org.openpnp.machine.reference.feeder.ReferenceSlotAutoFeeder" id="S1" bank-id="B" feeder-id="F"/>
+                <feeder class="org.openpnp.machine.reference.feeder.ReferenceSlotAutoFeeder" id="S2" bank-id="B" feeder-id="F"/>
+            </feeders>
+        </machine>"#;
+        assert!(
+            slot_assignment_error(duplicate_slot)
+                .contains("feeder F in bank B is assigned to multiple slots")
         );
     }
 

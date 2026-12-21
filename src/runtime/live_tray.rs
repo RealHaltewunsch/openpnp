@@ -11,7 +11,7 @@ use anyhow::{Context, Result, ensure};
 use roxmltree::Document;
 
 use crate::{
-    feeder::{AUTO_FEEDER, Feeder, SLOT_AUTO_FEEDER},
+    feeder::{FeedOptions, Feeder, auto_feeder_feed_options},
     model::ReferenceNozzle,
     xml::{self, Element},
 };
@@ -70,25 +70,20 @@ impl TrayCursors {
         let machine =
             xml::child(doc.root_element(), "machine").context("missing machine definition")?;
         let feeder = super::actuator::unique(machine, "feeders", "id", feeder_id)?;
-        ensure!(
-            matches!(
-                feeder.attribute("class"),
-                Some(AUTO_FEEDER | SLOT_AUTO_FEEDER)
-            ),
-            "skip confirmation requires a reference auto-feeder"
-        );
-        let option = feeder
-            .attribute_node("feed-options")
-            .context("missing auto-feeder mode")?;
-        if option.value() == "Disable" {
+        let option = auto_feeder_feed_options(feeder, feeder_id)?;
+        if option == FeedOptions::Disable {
             return Ok(());
         }
         ensure!(
-            option.value() == "SkipNext",
+            option == FeedOptions::SkipNext,
             "expected a pending SkipNext for feeder {feeder_id}"
         );
+        let mut edits = Vec::new();
+        edit_attributes(feeder, [("feed-options", "Normal".to_owned())], &mut edits)?;
         let mut updated = self.source.clone();
-        updated.replace_range(option.range_value(), "Normal");
+        for (range, value) in edits.into_iter().rev() {
+            updated.replace_range(range, &value);
+        }
         self.persist_xml(updated)
     }
 
@@ -179,31 +174,31 @@ fn update_cursor(source: &str, feeder_id: &str, pocket: u64, observed: bool) -> 
     );
     let mut edits = Vec::new();
     let mut attributes = vec![("feed-count", pocket.to_string())];
-    if feeder
-        .attribute("class")
-        .and_then(|class| class.rsplit('.').next())
-        == Some("ReferenceRotatedTrayFeeder")
-    {
-        if let Some(legacy) = feeder.attribute_node("tray-rotation") {
+    if parsed.is_rotated_tray() {
+        if let Some(migration) = parsed.legacy_tray_rotation() {
             // Apply the same migration Java performs on load. The modeled cursor
             // already includes the old off-by-one correction when applicable.
-            let rotation = xml::number_attr(feeder, "tray-rotation", 0.0)?;
+            ensure!(
+                migration.component_rotation_deg.is_finite(),
+                "invalid component rotation"
+            );
             let location = xml::child(feeder, "location").context("missing tray location")?;
-            let component_rotation = xml::location(feeder, "location")?.rotation_deg - rotation;
-            ensure!(component_rotation.is_finite(), "invalid component rotation");
-            let saved = feeder
-                .attribute("feed-count")
-                .unwrap_or("0")
-                .trim()
-                .parse::<u64>()?;
-            let legacy_order = (1..capacity).contains(&saved)
-                || xml::bool_attr(feeder, "legacy-picking-in-progress", false)?;
-            attributes.push(("component-rotation-in-tray", component_rotation.to_string()));
-            if legacy_order {
+            attributes.push((
+                "component-rotation-in-tray",
+                migration.component_rotation_deg.to_string(),
+            ));
+            if migration.legacy_order {
                 attributes.push(("legacy-picking-in-progress", true.to_string()));
             }
+            let legacy = feeder
+                .attribute_node("tray-rotation")
+                .context("missing legacy tray rotation")?;
             edits.push((legacy.range(), String::new()));
-            edit_attributes(location, [("rotation", rotation.to_string())], &mut edits)?;
+            edit_attributes(
+                location,
+                [("rotation", migration.tray_rotation_deg.to_string())],
+                &mut edits,
+            )?;
         }
     }
     edit_attributes(feeder, attributes, &mut edits)?;
