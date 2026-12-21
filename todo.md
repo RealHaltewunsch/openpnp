@@ -1014,6 +1014,62 @@ Java-Dateien entfernt: **88**; verbleibend: **682** (`git ls-files '*.java'`:
   Maschinenabstimmung absichern und weitere vollständig ersetzte
   Java-Klassen entfernen.
 
+**Arbeitspaket 21. Dezember 2026 (Live-XML-Modelle, verzögerte Live-Fehler mit Maschinenabstimmung und Eagle-mountsmd-ULP-Importer, Commit `4749a4b`):**
+Java-Dateien entfernt: **92**; verbleibend: **678** (`git ls-files '*.java'`:
+611 unter `src/main/java`, 60 unter `src/test/java`, 6 unter
+`src/test/resources`, 1 unter `vision-service/scripts/nozzle`). In diesem
+Paket wurden 4 Dateien entfernt.
+- `src/model/machine.rs`, `src/model/axis.rs`, `src/controller.rs`,
+  `src/runtime/live_tray.rs`, `src/feeder.rs`, `src/runtime/live_plan.rs`:
+  `ReferenceMachine` liefert Maschinen-Speed, gespeicherte Achsen und
+  Aktuatoren; `LengthSyntax` hält Anwesenheit, Wert und Einheit der
+  Achsenlängen fest, sodass Hub- und Soft-Limit-Prüfungen aus dem Achsenmodell
+  kommen. Feeder-Slot-Banken und `auto_feeder_feed_options` sind typisiert,
+  und `live_plan.rs` liest Maschine, Kopf, Achsen, Treiber, Düsen, Tips und
+  Backlash aus `MachineConfiguration`. Roh-XML bleibt in `controller.rs` und
+  `live_tray.rs` nur für verlustfreie Quellbereichsbearbeitung und
+  Validierung, in `live_plan.rs` nur zum Auffinden der Feeder-Knoten für
+  `feeder::parse_live_feeder` sowie in den Feeder-Komponentenparsern.
+  Tests in `src/model/machine.rs`, `src/model/axis.rs`, `tests/controller_setup.rs`
+  und `tests/live_xml_models.rs` decken Modellwerte und Fehlerfälle ab.
+- `src/runtime.rs`, `src/runtime/live.rs`, `tests/job_processor_retries.rs`,
+  `tests/live_deferred_retry.rs`: `DeferredRetrySnapshot` beschreibt einen
+  ausstehenden Defer-Retry vollständig (Operation, Feeder, Platzierung,
+  Zähler, Fault-Fenster und Deaktivierung); `Record::Failed` trägt optionale
+  Defer- und Reconciliation-Felder und bleibt mit alten Journals lesbar.
+  `require_reconciliation`, `reconciliation_required` und
+  `acknowledge_reconciliation` sperren Retry und Neustart, bis die Maschine
+  abgeglichen wurde. Fehler bei Tray-, Skip-, Tip- und Journalbestätigung nach
+  Controller-Aktionen gelten als abbrechend und lösen keinen Defer-Fault aus.
+  Ein Windows-Loopback-Test prüft, dass Live-Fehler keine Controller-Aktionen
+  wiederholen, die Reservierung erhalten bleibt, der Journalzustand stimmt und
+  eine zuvor bestätigte Platzierung wiederhergestellt werden kann.
+- `src/import.rs`, `src/main.rs`, `tests/import.rs`: Der Eagle-`mountsmd.ulp`-
+  Importer ist in Rust portiert (`eagle-mountsmd-ulp`), inklusive
+  `--bottom-input`, Seitenableitung aus `.mnb` und Java-kompatibler
+  Feldaufteilung (Wert wird bei fehlender Package-Spalte zum Footprint und
+  verworfen, zusätzliche Wörter werden ignoriert). Die Tests decken die
+  Beispieldateien (90/92, 16/15 und 4 Platzierungen), Fehlerzeilen und
+  Seitenzuordnung ab; der Importtest umfasst nun 16 Tests.
+- Entfernte Java-Klassen (4 Dateien, keine verbleibenden Java-Referenzen laut
+  `git grep`): `gui/importer/EagleMountsmdUlpImporter.java`,
+  `src/test/java/EagleMountsmdUlpImporterTest.java`,
+  `gui/importer/KicadPosImporter.java` und
+  `gui/importer/KicadPosImporterDialog.java`. Übersetzungsschlüssel und
+  Ressourcen bleiben unverändert.
+- Prüfung: `cargo test --locked --all-features` bestand mit 439 Tests in 60
+  Zielen (0 Fehler); Clippy mit `--all-features --all-targets -- -D warnings`,
+  `cargo fmt --all --check` und `git diff --check` bestanden. Die vollständigen
+  Java-Tests mit Maven 3.9.9 und JDK 21 bestanden offline (`mvn -o test`:
+  Tests run: 291, Failures: 0, Errors: 0, Skipped: 3, BUILD SUCCESS in 7:27
+  min). Der MSVC-Linker fehlt weiterhin, daher nur GNU-Build; die
+  Desktop-Oberfläche wurde nicht visuell geprüft. Commit `4749a4b` und Push auf
+  `codex/rust-port`.
+- Nächster offener Schritt: weitere vollständig ersetzte Java-Klassen portieren
+  und entfernen; die verbleibende Roh-XML-Nutzung für Quellbereichsbearbeitung,
+  Validierung und Feeder-Suche weiter abbauen sowie Live-Fehlerpfade an realer
+  Hardware und in der Desktop-Oberfläche prüfen.
+
 ### Bisheriger Funktionsstand
 
 | Bereich | Gewicht | Ausgangsstand | Aktuell | Geprüfter Stand und nächste Abnahme |
