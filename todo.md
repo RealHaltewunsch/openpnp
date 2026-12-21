@@ -6,7 +6,7 @@ Ziel ist ein vollständiger Windows-x64-Port von OpenPnP in Rust mit
 MSI-Auslieferung und **0 Java-Dateien im Branch**. Bestehende
 Maschinenkonfigurationen, Jobs, Bauteil- und Paketdaten müssen weiter
 funktionieren. Der Ausgangscommit hatte 795 Java-Dateien. Der aktuelle Stand
-hat 644 nach 151 Löschungen ungenutzter oder ersetzter Klassen.
+hat 591 nach 204 Löschungen ungenutzter oder ersetzter Klassen.
 
 **Fokus:** Es geht um den allgemeinen OpenPnP-Port, nicht um Blade10, eine
 einzelne Leiterplatte oder eine bestimmte Maschine. Zuerst wird die Struktur
@@ -1249,6 +1249,67 @@ Ausgangsstand wurden 151 Java-Dateien entfernt.
   anschließend die übrigen Feeder-, Maschinen-, GUI-, Test- und
   Skript-Java-Klassen abbauen.
 
+**Arbeitspaket 21. Dezember 2026 (Photon-Feeder-Subsystem portiert und 53 Java-Dateien entfernt, Commit `b537b0ee`):**
+Java-Dateien entfernt: **53**; verbleibend: **591** (`git ls-files '*.java'`:
+544 unter `src/main/java`, 40 unter `src/test/java`, 6 unter
+`src/test/resources`, 1 unter `vision-service/scripts/nozzle`). Seit dem
+Ausgangsstand wurden 204 Java-Dateien entfernt.
+- `src/photon/protocol.rs`, `tests/photon_protocol.rs`, `tests/support/photon.rs`:
+  das vollständige Photon-Protokoll ist portiert (Paketbildung und CRC8-Prüfung,
+  Fehlercodes, Bus mit Sende-/Empfangsverwaltung, Aktuator-Schnittstelle sowie
+  die zehn Kommando-/Antwortpaare GetFeederAddress, GetFeederId, GetVersion,
+  IdentifyFeeder, InitializeFeeder, MoveFeedBackward, MoveFeedForward,
+  MoveFeedStatus, ProgramFeederFloorAddress und UninitializedFeedersRespond).
+  107 Protokolltests bestehen.
+- `src/photon/feeder.rs`, `src/photon/slots.rs`, `tests/photon_feeder.rs`:
+  `PhotonProperties` (FeederCommunicationMaxRetry, MaxFeederAddress und
+  FeederSlots-Eigenschaft), Slot-Tabelle mit XML-Laden, Anzeigename/Name,
+  Enabled-Prüfung, Standort- und Offset-Prüfung, Pick-Pose aus Slot-Standort
+  und gedrehtem Offset, Issues, Take-Back, Feed-Optionen, Hardware-ID- und
+  Slot-Adress-Suche, Adresserkennung, Initialisierung, Job-Vorbereitung,
+  Feed-/Ein-Millimeter-Ablauf und Feeder-Suche sind portiert. 41 Feedertests
+  bestehen.
+- Live-Anbindung: `src/runtime/photon.rs`, `ActuatorValueQuery` in
+  `src/controller.rs` (Standardbefehl `M485 {Value}` und Regex
+  `rs485-reply: (?<Value>.*)`, PhotonFeederData-Aktuator), `PhotonActuation` in
+  `src/routes.rs`, `LiveAction::PhotonFeed`, `auto_feed::Action::Photon`,
+  Weitergabe der Photon-Pick-Posen durch `JobRun`/`LivePlan` sowie Neuplanung
+  nach Slot-Erkennung und Registrierung. `LivePhoton` lädt die aktiven
+  Photon-Feeder, ermittelt vor jeder Bewegung Slot-Adresse und Initialisierung
+  und führt den Feed über den Daten-Aktuator aus; bei `moveWhileFeeding` fährt
+  die Düse zuvor auf Safe Z an die Pick-Position. `tests/live_photon.rs` prüft
+  mit Loopback-Firmware Erkennung, Feed-Payload, Annäherung vor dem Feed,
+  Kontakt Z-3, Vakuumreihenfolge, Platzierung und die Vorabprüfung ungültiger
+  Konfigurationen (3 Tests).
+- Entfernte Java-Klassen (33 unter `src/main/java`, 20 unter
+  `src/test/java`): `PhotonFeeder`, `PhotonFeederSlots`, `PhotonProperties`,
+  vier Exception-Klassen, sieben Protokollkernklassen, zehn Kommandos, zwei
+  Sheets, sieben GUI-/Wizard-Klassen sowie alle 20 Photon-Test- und
+  Hilfsklassen. In `ReferenceMachine.java` wurden Import und Registrierung von
+  `PhotonFeeder.class` entfernt; `git grep` findet keine verbleibenden
+  Java-Referenzen auf das Paket.
+- Prüfung: `cargo test --locked --all-features` bestand mit 636 Tests
+  (0 Fehler); Clippy mit `--all-features --all-targets -- -D warnings`,
+  `cargo fmt --all --check` und `git diff --check` bestanden. Die Java-Tests
+  mit Maven 3.9.9 und JDK 21 bestanden offline (`mvn -o test`: Tests run: 125,
+  Failures: 0, Errors: 0, Skipped: 3, BUILD SUCCESS). Der MSVC-Linker fehlt
+  weiterhin, daher nur GNU-Build; die Desktop-Oberfläche wurde nicht visuell
+  geprüft und reale Photon-Hardware nicht getestet. Commit `b537b0ee` und Push
+  auf `codex/rust-port`.
+- Bekannte Grenzen: Die Photon-Konfigurationswizards, Sheets und die
+  Feeder-Suchoberfläche wurden nicht in die Rust-Desktop-Oberfläche portiert;
+  `findAllFeeders` ist nur als Rust-API vorhanden, und ein Take-Back-Pfad für
+  Photon-Feeder ist im Live-Lauf nicht angebunden. Die Pick-Pose wird vor dem
+  Job aus der Slot-Tabelle aufgelöst.
+- Nächster offener Schritt: die übrigen Referenz-Feeder (`ReferenceAutoFeeder`,
+  `ReferenceTubeFeeder`, `ReferenceStripFeeder`, `ReferenceDragFeeder`,
+  `ReferenceLeverFeeder`, `ReferencePushPullFeeder`,
+  `ReferenceLoosePartFeeder`, `AdvancedLoosePartFeeder`, `ReferenceHeapFeeder`,
+  `BlindsFeeder`, `Neoden4Feeder`, `BambooFeederAutoVision`) samt zugehörigen
+  Wizards sowie die restlichen Maschinen-, GUI-, Test- und
+  Skript-Java-Klassen portieren und entfernen; die Live-String- und
+  Photon-Ausgabe an realer Hardware und in der Desktop-Oberfläche prüfen.
+
 ### Bisheriger Funktionsstand
 
 | Bereich | Gewicht | Ausgangsstand | Aktuell | Geprüfter Stand und nächste Abnahme |
@@ -1256,7 +1317,7 @@ Ausgangsstand wurden 151 Java-Dateien entfernt.
 | Desktop | 15 | 4 | 7 | Offline-Planung und Kamera waren vorhanden. Live-Job und Safe-Z-Einrichtung sind angebunden. Ein vollständiger Bedienablauf mit Einrichtung, Kalibrierung und maschineller Fehlerbehebung fehlt noch. |
 | CLI und Dateikompatibilität | 10 | 5 | 8 | Lesen, Import und Simulation waren vorhanden. Rust nutzt bestehende Konfigurationsordner, bearbeitet Jobs und führt sie aus. Weitere reale Maschinenkonfigurationen und gespeicherte Jobvarianten prüfen. |
 | Maschinensteuerung | 15 | 3 | 8 | Aus einer Positionsabfrage wurde eine persistente Steuerung mit Bewegungsbestätigung, Sensoren und Safe-Z-XY-Jog. Früherer Controller-Test bestätigte Homing und XY. Erweiterte Fehlerfälle, Rückmeldungen und weitere Treiberkonfigurationen prüfen. |
-| Jobausführung | 20 | 3 | 10 | Aus Vorschau und Simulation wurde ein Live-Pick-and-Place-Ablauf mit Vakuumprüfungen, Feedern, Rotationsmodi und Wiederherstellung bestätigter Platzierungen. Passive Düsenwechsel sind im Live-Lauf angebunden und mit Windows-Loopback-Tests geprüft. Hardwareabnahme, weitere Feeder und ein produktiver Maschinenlauf fehlen. |
+| Jobausführung | 20 | 3 | 10 | Aus Vorschau und Simulation wurde ein Live-Pick-and-Place-Ablauf mit Vakuumprüfungen, Feedern, Rotationsmodi und Wiederherstellung bestätigter Platzierungen. Photon-Feeder sind mit Slot-Erkennung und Bus-Feed im Loopback-Test angebunden, passive Düsenwechsel im Live-Lauf mit Windows-Loopback-Tests geprüft. Hardwareabnahme, weitere Feeder und ein produktiver Maschinenlauf fehlen. |
 | Kamera und Vision | 15 | 4 | 7 | Auf die Einzelbildaufnahme, Kalibrierungsdaten und Inferenz folgten Live-Korrekturen für Sprossenlöcher und Bottom-Vision sowie erweiterte Kamerakalibrierung im Live-Pfad. Reale Abnahme, Beleuchtungssteuerung, Kalibrierabläufe und lose Teile bleiben offen. |
 | Maschineneinrichtung | 10 | 1 | 5 | Rust kann roh homen, die Referenzmarke auf Safe Z anfahren, optisch messen und das XY-System korrigieren. Die kombinierte Sequenz ist mit Testdoppeln geprüft. Abnahme an der Maschine und die vollständige Einrichtung fehlen. |
 | Installer, CI und Release | 15 | 0 | 9 | Windows x64 GNU wurde installiert, gestartet, aktualisiert und deinstalliert. Die reguläre MSVC-Auslieferung und ein signierter Release stehen aus. |
