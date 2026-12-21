@@ -313,7 +313,7 @@ und dem vorhandenen eframe/egui 0.31.1 abgestimmt werden.
   Panels); Clippy `--all-features --all-targets -- -D warnings`,
   `cargo +1.85.0 fmt --all --check`, `git diff --check` und der GNU-Build
   bestanden. Es wurden keine Java-Dateien entfernt; verbleibend: 585.
-- **Stand 21. Dezember 2026 (Verlustfreie Konfigurationsbearbeitung, Paket 1: Boards/Panels und Parts/Packages):**
+- **Stand 21. Dezember 2026 (Verlustfreie Konfigurationsbearbeitung, Paket 1: Boards/Panels und Parts/Packages, Commit `836cd7ef` und Push auf `codex/rust-port`):**
   In `src/configuration/edit.rs` wurden verlustfreie XML- und Dateihelfer für
   `parts.xml` und `packages.xml` ergänzt (`PartValues`, `PackageValues`,
   `add/update/remove_part`, `add/update/remove_package` mit `_xml`-Varianten,
