@@ -522,6 +522,22 @@ fn auto_feed_preview_emits_lever_actuator_move_and_actuation_commands() {
     assert_eq!(commands.last().map(String::as_str), Some("MOCK ADV false"));
 }
 
+#[test]
+fn missing_lever_peel_off_actuator_is_ignored_like_java() {
+    let machine = machine_attrs(
+        r#"enabled="true" part-id="P" actuator-name="Advance" peel-off-actuator-name="Missing""#,
+        "",
+        "",
+    );
+    let preview = preview(&machine, 1);
+    assert!(!preview.skipped);
+    assert_eq!(preview.steps.len(), 5);
+    assert!(preview.steps.iter().all(|step| match step {
+        DragFeedStep::Actuate { actuator_id, .. } => actuator_id == "ADV",
+        _ => true,
+    }));
+}
+
 #[cfg(feature = "controller")]
 const LIVE_MACHINE: &str = r#"<openpnp-machine>
 <machine class="org.openpnp.machine.reference.ReferenceMachine">
@@ -587,8 +603,7 @@ const LIVE_LEVER_FEEDER: &str = r#"<feeder class="org.openpnp.machine.reference.
   </feeder>"#;
 
 #[cfg(feature = "controller")]
-#[test]
-fn live_preflight_rejects_lever_feeder_before_connecting() {
+fn live_preflight(feeder: &str) -> std::process::Output {
     use openpnp::{
         geometry::{Pose, Side},
         job::{JobMount, MountKind, create_job},
@@ -598,7 +613,7 @@ fn live_preflight_rejects_lever_feeder_before_connecting() {
     let dir = tempfile::tempdir().unwrap();
     fs::write(
         dir.path().join("machine.xml"),
-        LIVE_MACHINE.replace("@FEEDER@", LIVE_LEVER_FEEDER),
+        LIVE_MACHINE.replace("@FEEDER@", feeder),
     )
     .unwrap();
     fs::write(
@@ -640,7 +655,7 @@ fn live_preflight_rejects_lever_feeder_before_connecting() {
         }],
     )
     .unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_openpnp"))
+    Command::new(env!("CARGO_BIN_EXE_openpnp"))
         .arg("run")
         .arg(&job)
         .arg("--config")
@@ -653,11 +668,53 @@ fn live_preflight_rejects_lever_feeder_before_connecting() {
             "--preflight-only",
         ])
         .output()
-        .unwrap();
+        .unwrap()
+}
+
+#[cfg(feature = "controller")]
+#[test]
+fn live_preflight_accepts_vision_disabled_lever_feeder() {
+    let output = live_preflight(LIVE_LEVER_FEEDER);
+    assert!(
+        output.status.success(),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("Live preflight passed"),
+        "unexpected stdout: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+}
+
+#[cfg(feature = "controller")]
+#[test]
+fn live_preflight_rejects_vision_enabled_lever_feeder() {
+    let feeder = LIVE_LEVER_FEEDER.replace(
+        r#"<vision enabled="false"/>"#,
+        r#"<vision enabled="true"/>"#,
+    );
+    let output = live_preflight(&feeder);
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("lever feeder F vision is unsupported"),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[cfg(feature = "controller")]
+#[test]
+fn live_preflight_rejects_lever_feeder_with_mutable_feed_options() {
+    let feeder = LIVE_LEVER_FEEDER.replace(
+        r#"actuator-name="Advance""#,
+        r#"actuator-name="Advance" feed-options="SkipNext""#,
+    );
+    let output = live_preflight(&feeder);
     assert!(!output.status.success());
     assert!(
         String::from_utf8_lossy(&output.stderr)
-            .contains("live ReferenceLeverFeeder F feed is unsupported"),
+            .contains("feeder F needs unsupported mutable feed state"),
         "unexpected stderr: {}",
         String::from_utf8_lossy(&output.stderr)
     );

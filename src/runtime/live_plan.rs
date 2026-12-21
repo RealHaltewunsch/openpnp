@@ -15,7 +15,7 @@ use crate::{
     controller::{
         PositionReport, rendered_live_axis_values, validate_live_move_axes, validate_live_sneak_up,
     },
-    feeder::parse_live_feeder,
+    feeder::{DragFeedPreview, DragFeedStep, parse_live_feeder},
     gcode::{DriverMove, GcodeConfiguration},
     geometry::Pose,
     job::JobPlan,
@@ -946,7 +946,191 @@ impl LivePlan {
             );
             actions.push(LiveAction::PhotonFeed(action.clone()));
         }
+        if let Some(preview) = step.feed_steps() {
+            ensure!(
+                matches!(step.operation, OwnedOperation::Feed { .. }),
+                "live feeder steps require a feed operation"
+            );
+            let clearance_z = self.safe_z_for_nozzle(nozzle, current)?;
+            self.move_to_clearance(nozzle, current, clearance_z, false, &mut actions)
+                .with_context(|| {
+                    format!("lifting nozzle before feeder {} feed", preview.feeder_id)
+                })?;
+            self.compile_feeder_steps(preview, current, &mut actions)?;
+            let clearance_z = self.safe_z_for_nozzle(nozzle, current)?;
+            self.move_to_clearance(nozzle, current, clearance_z, false, &mut actions)
+                .with_context(|| {
+                    format!("lifting nozzle after feeder {} feed", preview.feeder_id)
+                })?;
+        }
         Ok(actions)
+    }
+
+    fn safe_z_for_nozzle(&self, nozzle: &str, current: &[AxisCoordinate]) -> Result<f64> {
+        if let Some((low, high)) = self.shared_z {
+            return Ok(current[z_index(current)?].coordinate.clamp(low, high));
+        }
+        let start = self.kinematics.nozzle_pose_from_raw(nozzle, current)?;
+        let clearance = self.kinematics.raw_from_nozzle(
+            nozzle,
+            crate::geometry::Pose {
+                z_mm: self.kinematics.traverse_z(nozzle, 0.0)?,
+                ..start
+            },
+        )?;
+        Ok(clearance[z_index(&clearance)?].coordinate)
+    }
+
+    /// Turn one preflighted drag/lever feed sequence into checked live moves
+    /// and outputs. Actuator moves run on the actuator's bound controller axes,
+    /// so the tracked raw axis position is updated before the following pick
+    /// route is planned.
+    fn compile_feeder_steps(
+        &self,
+        preview: &DragFeedPreview,
+        current: &mut [AxisCoordinate],
+        actions: &mut Vec<LiveAction>,
+    ) -> Result<()> {
+        let feeder = &preview.feeder_id;
+        for (index, entry) in preview.steps.iter().enumerate() {
+            match entry {
+                DragFeedStep::Move {
+                    target,
+                    actuator_id,
+                    driver_id,
+                    feed_mm_per_min,
+                    axes,
+                    commands,
+                } => {
+                    ensure!(
+                        driver_id == &self.driver_id,
+                        "feeder {feeder} step {} ({target}) uses another controller",
+                        index + 1
+                    );
+                    ensure!(
+                        feed_mm_per_min.is_finite() && *feed_mm_per_min > 0.0,
+                        "feeder {feeder} step {} ({target}) needs a positive feed rate",
+                        index + 1
+                    );
+                    ensure!(
+                        !axes.is_empty(),
+                        "feeder {feeder} step {} ({target}) has no axes",
+                        index + 1
+                    );
+                    ensure!(
+                        !commands.is_empty(),
+                        "feeder {feeder} step {} ({target}) has no command",
+                        index + 1
+                    );
+                    let mut requested = Vec::with_capacity(axes.len());
+                    let mut seen = HashSet::new();
+                    for axis in axes {
+                        ensure!(
+                            seen.insert(axis.id.as_str()),
+                            "feeder {feeder} step {} ({target}) repeats axis {}",
+                            index + 1,
+                            axis.id
+                        );
+                        let checked = self
+                            .kinematics
+                            .checked_raw_coordinate(&axis.id, axis.coordinate)
+                            .with_context(|| {
+                                format!(
+                                    "feeder {feeder} actuator {actuator_id} step {} ({target}) axis {}",
+                                    index + 1,
+                                    axis.id
+                                )
+                            })?;
+                        ensure!(
+                            checked.driver_id.as_deref() == Some(self.driver_id.as_str()),
+                            "feeder {feeder} actuator {actuator_id} axis {} uses another controller",
+                            checked.id
+                        );
+                        ensure!(
+                            checked.letter.as_deref() == Some(axis.letter.as_str()),
+                            "feeder {feeder} actuator {actuator_id} axis {} letter changed",
+                            checked.id
+                        );
+                        let unit = match checked.axis_type {
+                            AxisType::Rotation => "degrees",
+                            _ => "mm",
+                        };
+                        ensure!(
+                            axis.unit == unit,
+                            "feeder {feeder} actuator {actuator_id} axis {} unit changed",
+                            checked.id
+                        );
+                        ensure!(
+                            current.iter().any(|existing| existing.id == checked.id),
+                            "feeder {feeder} actuator axis {} is not mapped by the live nozzles",
+                            checked.id
+                        );
+                        ensure!(
+                            !self.backlash.contains_key(&checked.id),
+                            "feeder {feeder} feed is unsupported with directional backlash compensation on axis {}",
+                            checked.id
+                        );
+                        requested.push(checked);
+                    }
+                    let movement = DriverMove {
+                        driver_id: self.driver_id.clone(),
+                        commands: commands.clone(),
+                        pre_move_commands: Vec::new(),
+                    };
+                    validate_live_move_axes(&movement, &requested).with_context(|| {
+                        format!(
+                            "feeder {feeder} actuator {actuator_id} step {} ({target})",
+                            index + 1
+                        )
+                    })?;
+                    for target in &requested {
+                        let existing = current
+                            .iter_mut()
+                            .find(|axis| axis.id == target.id)
+                            .context("feeder move changed axis mappings")?;
+                        existing.coordinate = target.coordinate;
+                    }
+                    actions.push(LiveAction::Move {
+                        movement,
+                        axes: requested,
+                    });
+                }
+                DragFeedStep::Actuate {
+                    role,
+                    actuator_id,
+                    driver_id,
+                    on,
+                    value,
+                    commands,
+                } => {
+                    ensure!(
+                        driver_id == &self.driver_id,
+                        "feeder {feeder} {role} actuator uses another controller"
+                    );
+                    ensure!(
+                        !commands.is_empty(),
+                        "feeder {feeder} {role} actuator has no command"
+                    );
+                    if let Some(value) = value {
+                        actions.push(LiveAction::ActuateNumeric(NumericActuation {
+                            driver_id: driver_id.clone(),
+                            actuator_id: actuator_id.clone(),
+                            value: *value,
+                            commands: commands.clone(),
+                        }));
+                    } else {
+                        actions.push(LiveAction::Actuate(BooleanActuation {
+                            driver_id: driver_id.clone(),
+                            actuator_id: actuator_id.clone(),
+                            on: *on,
+                            commands: commands.clone(),
+                            dwell_ms: 0,
+                        }));
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn pick_needs_rotation_report(&self, index: usize) -> bool {

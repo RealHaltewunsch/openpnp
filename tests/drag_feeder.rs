@@ -543,3 +543,186 @@ fn auto_feed_preview_emits_drag_actuator_move_and_actuation_commands() {
     }));
     assert_eq!(commands.last().map(String::as_str), Some("MOCK ADV false"));
 }
+
+#[cfg(feature = "controller")]
+const LIVE_MACHINE: &str = r#"<openpnp-machine>
+<machine class="org.openpnp.machine.reference.ReferenceMachine">
+  <axes>
+    <axis class="org.openpnp.machine.reference.axis.ReferenceControllerAxis" id="x" type="X" driver-id="D" letter="X"/>
+    <axis class="org.openpnp.machine.reference.axis.ReferenceControllerAxis" id="y" type="Y" driver-id="D" letter="Y"/>
+    <axis class="org.openpnp.machine.reference.axis.ReferenceControllerAxis" id="z" type="Z" driver-id="D" letter="Z" safe-zone-low-enabled="true" safe-zone-high-enabled="true" soft-limit-low-enabled="true" soft-limit-high-enabled="true">
+      <safe-zone-low units="Millimeters" value="0"/>
+      <safe-zone-high units="Millimeters" value="0"/>
+      <soft-limit-low units="Millimeters" value="-10"/>
+      <soft-limit-high units="Millimeters" value="2"/>
+    </axis>
+    <axis class="org.openpnp.machine.reference.axis.ReferenceControllerAxis" id="c" type="Rotation" driver-id="D" letter="C"/>
+  </axes>
+  <heads><head class="org.openpnp.machine.reference.ReferenceHead" id="H">
+    <nozzles><nozzle class="org.openpnp.machine.reference.ReferenceNozzle" id="N" rotation-mode="PlacementAngle" axis-X-id="x" axis-Y-id="y" axis-Z-id="z" axis-rotation-id="c" current-nozzle-tip-id="T">
+      <compatible-nozzle-tip-ids><string>T</string></compatible-nozzle-tip-ids>
+      <vacuum-actuator-name>Valve</vacuum-actuator-name>
+      <vacuum-sense-actuator-name>Sensor</vacuum-sense-actuator-name>
+    </nozzle></nozzles>
+    <actuators>
+      <actuator class="org.openpnp.machine.reference.ReferenceActuator" id="V" name="Valve" driver-id="D" value-type="Boolean"/>
+      <actuator class="org.openpnp.machine.reference.ReferenceActuator" id="S" name="Sensor" driver-id="D"/>
+      <actuator class="org.openpnp.machine.reference.ReferenceActuator" id="ADV" name="Advance" driver-id="D" value-type="Boolean" index="1" axis-X-id="x" axis-Y-id="y" axis-Z-id="z">
+        <head-offsets units="Millimeters" x="0" y="0" z="0" rotation="0"/>
+      </actuator>
+    </actuators>
+  </head></heads>
+  <drivers><driver class="org.openpnp.machine.reference.driver.GcodeDriver" id="D" communications="tcp" timeout-milliseconds="2000" units="Millimeters">
+    <tcp ip-address="127.0.0.1" port="1"/>
+    <command type="CONNECT_COMMAND"><text>G21</text><text>G90</text></command>
+    <command type="COMMAND_CONFIRM_REGEX"><text>ok</text></command>
+    <command type="COMMAND_ERROR_REGEX"><text>error:.*</text></command>
+    <command type="GET_POSITION_COMMAND"><text>M114</text></command>
+    <command type="POSITION_REPORT_REGEX"><text>X:(?&lt;X&gt;\d+) Y:(?&lt;Y&gt;\d+) Z:(?&lt;Z&gt;-?\d+(?:\.\d+)?) C:(?&lt;C&gt;-?\d+(?:\.\d+)?)</text></command>
+    <command type="MOVE_TO_COMPLETE_COMMAND"><text>M400</text></command>
+    <command type="MOVE_TO_COMMAND"><text>G1 {X:X%.4f} {Y:Y%.4f} {Z:Z%.4f} {C:C%.4f} {FeedRate:F%.2f}</text></command>
+    <command type="ACTUATE_BOOLEAN_COMMAND" head-mountable-id="V"><text>{True:M42 P1 S1}{False:M42 P1 S0}</text></command>
+    <command type="ACTUATE_BOOLEAN_COMMAND" head-mountable-id="*"><text>MOCK {Id} {BooleanValue}</text></command>
+    <command type="ACTUATOR_READ_COMMAND" head-mountable-id="S"><text>M105</text></command>
+    <command type="ACTUATOR_READ_REGEX" head-mountable-id="S"><text>vacuum: (?&lt;Value&gt;\d+)</text></command>
+  </driver></drivers>
+  <feeders>@FEEDER@</feeders>
+  <nozzle-tips><nozzle-tip class="org.openpnp.machine.reference.ReferenceNozzleTip" id="T">
+    <method-part-on>Absolute</method-part-on>
+    <method-part-off>Absolute</method-part-off>
+    <vacuum-level-part-on-low>45</vacuum-level-part-on-low>
+    <vacuum-level-part-on-high>60</vacuum-level-part-on-high>
+    <vacuum-level-part-off-low>5</vacuum-level-part-off-low>
+    <vacuum-level-part-off-high>30</vacuum-level-part-off-high>
+  </nozzle-tip></nozzle-tips>
+</machine>
+</openpnp-machine>"#;
+
+#[cfg(feature = "controller")]
+const LIVE_DRAG_FEEDER: &str = r#"<feeder class="org.openpnp.machine.reference.feeder.ReferenceDragFeeder" id="F" enabled="true" part-id="P" actuator-name="Advance">
+    <location units="Millimeters" x="30" y="35" z="-3" rotation="0"/>
+    <feed-start-location units="Millimeters" x="10" y="20" z="-3"/>
+    <feed-end-location units="Millimeters" x="14" y="20" z="-3"/>
+    <part-pitch value="4.0" units="Millimeters"/>
+    <feed-speed>1.0</feed-speed>
+    <backoff-distance value="0.0" units="Millimeters"/>
+    <vision enabled="false"/>
+  </feeder>"#;
+
+#[cfg(feature = "controller")]
+fn live_preflight(feeder: &str) -> std::process::Output {
+    use openpnp::{
+        geometry::{Pose, Side},
+        job::{JobMount, MountKind, create_job},
+    };
+    use std::process::Command;
+
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("machine.xml"),
+        LIVE_MACHINE.replace("@FEEDER@", feeder),
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("parts.xml"),
+        r#"<openpnp-parts><part id="P" package-id="PK" height="1" height-units="Millimeters"/></openpnp-parts>"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("packages.xml"),
+        r#"<openpnp-packages><package id="PK"><compatible-nozzle-tip-ids><string>T</string></compatible-nozzle-tip-ids></package></openpnp-packages>"#,
+    )
+    .unwrap();
+    let board = dir.path().join("live.board.xml");
+    fs::write(
+        &board,
+        r#"<openpnp-board name="live test">
+    <dimensions units="Millimeters" x="25" y="20"/>
+    <placements>
+      <placement id="P1" side="Top" part-id="P" type="Place"><location units="Millimeters" x="10" y="10" rotation="90"/></placement>
+      <placement id="P2" side="Top" part-id="P" type="Place"><location units="Millimeters" x="20" y="10" rotation="90"/></placement>
+    </placements>
+</openpnp-board>"#,
+    )
+    .unwrap();
+    let job = dir.path().join("live.job.xml");
+    create_job(
+        &job,
+        &[JobMount {
+            id: "B".into(),
+            source: board,
+            kind: MountKind::Board,
+            side: Side::Top,
+            nominal_pose: Pose {
+                z_mm: -5.0,
+                ..Pose::default()
+            },
+            enabled: true,
+            check_fiducials: false,
+        }],
+    )
+    .unwrap();
+    Command::new(env!("CARGO_BIN_EXE_openpnp"))
+        .arg("run")
+        .arg(&job)
+        .arg("--config")
+        .arg(dir.path())
+        .args([
+            "--driver",
+            "D",
+            "--gcode-feed-mm-per-min",
+            "120",
+            "--preflight-only",
+        ])
+        .output()
+        .unwrap()
+}
+
+#[cfg(feature = "controller")]
+#[test]
+fn live_preflight_accepts_vision_disabled_drag_feeder() {
+    let output = live_preflight(LIVE_DRAG_FEEDER);
+    assert!(
+        output.status.success(),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("Live preflight passed"),
+        "unexpected stdout: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+}
+
+#[cfg(feature = "controller")]
+#[test]
+fn live_preflight_rejects_vision_enabled_drag_feeder() {
+    let feeder = LIVE_DRAG_FEEDER.replace(
+        r#"<vision enabled="false"/>"#,
+        r#"<vision enabled="true"/>"#,
+    );
+    let output = live_preflight(&feeder);
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("drag feeder F vision is unsupported"),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[cfg(feature = "controller")]
+#[test]
+fn live_preflight_rejects_drag_feeder_with_mutable_feed_options() {
+    let feeder = LIVE_DRAG_FEEDER.replace(
+        r#"actuator-name="Advance""#,
+        r#"actuator-name="Advance" feed-options="SkipNext""#,
+    );
+    let output = live_preflight(&feeder);
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("feeder F needs unsupported mutable feed state"),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}

@@ -28,6 +28,11 @@ pub(super) enum Action {
         command: FeederActuation,
         approach_index: Option<usize>,
     },
+    /// Live drag/lever feeder motion and actuator steps. Offline previews keep
+    /// the combined numeric `Feed` representation instead.
+    FeedSteps {
+        preview: crate::feeder::DragFeedPreview,
+    },
     Photon {
         action: PhotonActuation,
         approach_index: Option<usize>,
@@ -469,16 +474,6 @@ pub(super) fn plan(
             if matches!(feeder_class, Some(DRAG_FEEDER | LEVER_FEEDER)) {
                 let lever = feeder_class == Some(LEVER_FEEDER);
                 let kind = if lever { "lever" } else { "drag" };
-                let class_name = if lever {
-                    "ReferenceLeverFeeder"
-                } else {
-                    "ReferenceDragFeeder"
-                };
-                if allow_no_auto_feeders {
-                    anyhow::bail!(
-                        "live {class_name} {feeder_id} feed is unsupported; use the offline preview"
-                    );
-                }
                 ensure_matching_pick(simulation, index, feeder_id)?;
                 let feed_number = actuator_counts.entry(feeder_id).or_insert(0);
                 *feed_number += 1;
@@ -504,7 +499,10 @@ pub(super) fn plan(
                     )
                 }
                 .with_context(|| format!("{kind} feeder {feeder_id}"))?;
-                let action = if preview.skipped {
+                let skipped = preview.skipped;
+                let action = if allow_no_auto_feeders {
+                    Action::FeedSteps { preview }
+                } else if skipped {
                     Action::Skip
                 } else {
                     let mut driver_id: Option<String> = None;

@@ -118,10 +118,23 @@ pub(crate) fn parse_live_feeder(
                 | Some(ROTATED_TRAY_FEEDER)
                 | Some(STRIP_FEEDER)
                 | Some(RAPID_FEEDER)
+                | Some(DRAG_FEEDER)
+                | Some(LEVER_FEEDER)
         ),
         "feeder {id} requires unsupported live feeder behavior"
     );
     let definition = Feeder::parse(node, id)?;
+    match &definition.geometry {
+        Geometry::Drag(drag) => ensure!(
+            !drag.vision_enabled,
+            "drag feeder {id} vision is unsupported in live jobs"
+        ),
+        Geometry::Lever(lever) => ensure!(
+            !lever.vision_enabled,
+            "lever feeder {id} vision is unsupported in live jobs"
+        ),
+        _ => {}
+    }
     let pockets = definition.live_pockets_with_vision(camera_available)?;
     let requires_vision = definition.requires_live_vision();
     Ok(LiveFeeder {
@@ -4069,7 +4082,7 @@ pub(crate) fn preview_drag_feed_for_node(
     let drag = Drag::parse(node, feeder_id)?;
     ensure!(
         !drag.vision_enabled,
-        "drag feeder {feeder_id} vision is unsupported in offline feed preview (template {:?})",
+        "drag feeder {feeder_id} vision is unsupported (template {:?})",
         drag.vision_template_image_name
     );
     let actuator = resolve_actuator(
@@ -4254,7 +4267,7 @@ pub(crate) fn preview_lever_feed_for_node(
     let lever = Lever::parse(node, feeder_id)?;
     ensure!(
         !lever.vision_enabled,
-        "lever feeder {feeder_id} vision is unsupported in offline feed preview (template {:?})",
+        "lever feeder {feeder_id} vision is unsupported (template {:?})",
         lever.vision_template_image_name
     );
     let actuator = resolve_actuator(
@@ -4266,21 +4279,23 @@ pub(crate) fn preview_lever_feed_for_node(
         &lever.actuator_name,
         "actuator",
     )?;
-    let peel_off = lever
-        .peel_off_actuator_name
-        .as_deref()
-        .map(|name| {
-            resolve_actuator(
-                "lever",
-                feeder_id,
-                machine,
-                head,
-                gcode,
-                name,
-                "peel-off actuator",
-            )
-        })
-        .transpose()?;
+    let peel_off = match lever.peel_off_actuator_name.as_deref() {
+        None => None,
+        Some(name) => match resolve_actuator(
+            "lever",
+            feeder_id,
+            machine,
+            head,
+            gcode,
+            name,
+            "peel-off actuator",
+        ) {
+            Ok(actuator) => Some(actuator),
+            // Java's ReferenceLeverFeeder ignores a missing peel-off actuator.
+            Err(error) if error.to_string().contains("missing head peel-off actuator") => None,
+            Err(error) => return Err(error),
+        },
+    };
     let skipped = lever.part_pitch_mm == 2.0 && feed_number % 2 == 0;
     if skipped {
         return Ok(DragFeedPreview {
@@ -5302,10 +5317,62 @@ mod tests {
         );
         let no_z = r#"<feeder class="org.openpnp.machine.reference.feeder.ReferenceTubeFeeder" id="F"><location units="Millimeters" x="30" y="35"/></feeder>"#;
         assert!(format!("{:#}", live(no_z).unwrap_err()).contains("<location> requires z"));
-        let unsupported = r#"<feeder class="org.openpnp.machine.reference.feeder.ReferenceDragFeeder" id="F"><location units="Millimeters" x="30" y="35" z="-3"/></feeder>"#;
+        let unsupported = r#"<feeder class="org.openpnp.machine.reference.feeder.ReferencePushPullFeeder" id="F"><location units="Millimeters" x="30" y="35" z="-3"/></feeder>"#;
         assert!(
             format!("{:#}", live(unsupported).unwrap_err())
                 .contains("feeder F requires unsupported live feeder behavior")
+        );
+
+        let drag = r#"<feeder class="org.openpnp.machine.reference.feeder.ReferenceDragFeeder" id="F" actuator-name="Advance">
+            <location units="Millimeters" x="30" y="35" z="-3"/>
+            <feed-start-location units="Millimeters" x="10" y="20" z="-10"/>
+            <feed-end-location units="Millimeters" x="14" y="20" z="-10"/>
+            <vision enabled="false"/>
+        </feeder>"#;
+        let result = live(drag).unwrap();
+        assert_eq!(result.pockets, None);
+        assert!(!result.requires_vision);
+        let drag_vision = drag.replace(
+            r#"<vision enabled="false"/>"#,
+            r#"<vision enabled="true"/>"#,
+        );
+        assert!(
+            format!("{:#}", live(&drag_vision).unwrap_err())
+                .contains("drag feeder F vision is unsupported in live jobs")
+        );
+        let drag_options = drag.replace(
+            r#"actuator-name="Advance""#,
+            r#"actuator-name="Advance" feed-options="SkipNext""#,
+        );
+        assert!(
+            format!("{:#}", live(&drag_options).unwrap_err())
+                .contains("feeder F needs unsupported mutable feed state")
+        );
+
+        let lever = r#"<feeder class="org.openpnp.machine.reference.feeder.ReferenceLeverFeeder" id="F" actuator-name="Advance">
+            <location units="Millimeters" x="30" y="35" z="-3"/>
+            <feed-start-location units="Millimeters" x="10" y="20" z="-10"/>
+            <feed-end-location units="Millimeters" x="14" y="20" z="-10"/>
+            <vision enabled="false"/>
+        </feeder>"#;
+        let result = live(lever).unwrap();
+        assert_eq!(result.pockets, None);
+        assert!(!result.requires_vision);
+        let lever_vision = lever.replace(
+            r#"<vision enabled="false"/>"#,
+            r#"<vision enabled="true"/>"#,
+        );
+        assert!(
+            format!("{:#}", live(&lever_vision).unwrap_err())
+                .contains("lever feeder F vision is unsupported in live jobs")
+        );
+        let lever_options = lever.replace(
+            r#"actuator-name="Advance""#,
+            r#"actuator-name="Advance" feed-options="Disable""#,
+        );
+        assert!(
+            format!("{:#}", live(&lever_options).unwrap_err())
+                .contains("feeder F needs unsupported mutable feed state")
         );
     }
 

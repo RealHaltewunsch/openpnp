@@ -197,6 +197,15 @@ impl<'a> StepPreview<'a> {
             _ => None,
         }
     }
+
+    /// Live drag/lever feeders expose validated move and actuation steps to
+    /// the live planner. Offline previews keep the combined numeric action.
+    pub(crate) fn feed_steps(&self) -> Option<&crate::feeder::DragFeedPreview> {
+        match self.feeder {
+            Some(auto_feed::Action::FeedSteps { preview }) => Some(preview),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -707,7 +716,12 @@ impl JobRun {
                 | OwnedOperation::UnloadTip { .. },
             ) => true,
             Some(OwnedOperation::Feed { .. }) => self.step_preview(index).is_some_and(|step| {
-                step.events().any(|event| {
+                step.feed_steps().is_some_and(|preview| {
+                    preview
+                        .steps
+                        .iter()
+                        .any(|step| matches!(step, crate::feeder::DragFeedStep::Move { .. }))
+                }) || step.events().any(|event| {
                     matches!(
                         event,
                         PreviewEvent::Approach(_)
