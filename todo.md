@@ -1070,6 +1070,65 @@ Paket wurden 4 Dateien entfernt.
   Validierung und Feeder-Suche weiter abbauen sowie Live-Fehlerpfade an realer
   Hardware und in der Desktop-Oberfläche prüfen.
 
+**Arbeitspaket 21. Dezember 2026 (Gerber-Lötpasten- und KiCad-Footprint-Import, Tray-Feeder-Modell und Pipeline-Aufräumen, Commit `22f7438`):**
+Java-Dateien entfernt: **102**; verbleibend: **668** (`git ls-files '*.java'`:
+601 unter `src/main/java`, 60 unter `src/test/java`, 6 unter
+`src/test/resources`, 1 unter `vision-service/scripts/nozzle`). In diesem
+Paket wurden 10 Dateien entfernt.
+- `src/gerber.rs`, `src/model/board.rs`, `src/model/mod.rs`, `src/main.rs`,
+  `tests/import.rs`: Der RS-274X-Parser für Lötpasten-Pads ist aus
+  `Rs274xParser` portiert (FS/MO/AD, Rechteck-, Kreis-, Obround- und
+  Polygon-Aperturen, Zoll und Millimeter, D03-Flashes mit
+  `D%02d-%03d`-Namen, Regionen wie in Java ignoriert, Java-Koordinatenrundung
+  mit `decimalLength - 1`). `BoardPad`, `BoardPadType` und `BoardPadShape`
+  lesen und schreiben `<solder-paste-pads>` mit den Java-Klassennamen
+  `Pad$RoundRectangle`, `Pad$Circle` und `Pad$Ellipse`; `Board` lädt diese
+  Pads mit. Der CLI-Befehl `import --format gerber-solder-paste` unterstützt
+  `--bottom-input`; eine `.GBP`-Eingabe wird automatisch der Unterseite
+  zugeordnet. Die beiden neuen Importtests prüfen die CLI mit den
+  Demo-Board-Dateien `.GTP` und `.GBP`.
+- `src/kicad_mod.rs`, `src/main.rs`, `tests/import.rs`: Der
+  `.kicad_mod`-Importer ist aus `KicadModImporter` portiert (nur SMD-Pads auf
+  `F.Cu` oder `*.Cu`, Formen `rect`/`circle`/`oval`/`roundrect`, Y-Vorzeichen
+  wie in Java gedreht, Rotation und Roundness, unbekannte Formen werden
+  übersprungen, fehlerhafte Zahlen ergeben Fehler). Der Befehl
+  `import-footprint --format kicad-mod` gibt einen `<footprint>`-XML-Ausschnitt
+  für `packages.xml` aus; ein CLI-Test prüft den Ausschnitt.
+- `src/feeder.rs`, `src/runtime/live_tray.rs`, `src/vision/pipeline.rs`:
+  Standard- und Rotated-Tray-Feeder bilden das Java-Verhalten vollständig ab
+  (Feed-Count 0 wählt das erste Fach, Überlauf wird auf die Kapazität
+  begrenzt, X-/Y-Hauptachse, Offsets, Rotation und Legacy-Migration). Der
+  Live-Pfad erlaubt `SkipNext` und `Disable` auch beim Standard-Tray,
+  setzt `SkipNext` nach der Bestätigung auf `Normal` zurück und hält bei
+  `Disable` das Fach. Die veralteten Deskriptoren für die programmatischen
+  Stufen `SetModel` und `SetResult` wurden entfernt.
+- Entfernte Java-Klassen (10 Dateien, keine verbleibenden Java-Referenzen laut
+  `git grep`): `gui/importer/KicadModImporter.java`,
+  `gui/importer/SolderPasteGerberImporter.java`,
+  `gui/importer/SolderPasteGerberImporterDlg.java`,
+  `gui/importer/rs274x/Rs274xParser.java`,
+  `machine/reference/feeder/ReferenceTrayFeeder.java`,
+  `ReferenceRotatedTrayFeeder.java`,
+  `wizards/ReferenceTrayFeederConfigurationWizard.java`,
+  `ReferenceRotatedTrayFeederConfigurationWizard.java` und
+  `vision/pipeline/stages/SetModel.java`, `SetResult.java`. In
+  `BoardPlacementsPanel`, `PackageVisionWizard`, `Footprint` und
+  `ReferenceMachine` wurden die verbliebenen Aufrufe und Registrierungen
+  entfernt; Übersetzungsschlüssel und Ressourcen bleiben unverändert.
+- Prüfung: `cargo test --locked --all-features` bestand mit 462 Tests in 60
+  Zielen (0 Fehler); Clippy mit `--all-features --all-targets -- -D warnings`,
+  `cargo fmt --all --check` und `git diff --check` bestanden. Die vollständigen
+  Java-Tests mit Maven 3.9.9 und JDK 21 bestanden offline (`mvn -o test`:
+  Tests run: 291, Failures: 0, Errors: 0, Skipped: 3, BUILD SUCCESS in 7:26
+  min). Der
+  MSVC-Linker fehlt weiterhin, daher nur GNU-Build; die Desktop-Oberfläche
+  wurde nicht visuell geprüft und reale Hardware nicht getestet. Commit
+  `22f7438` und Push auf `codex/rust-port`.
+- Nächster offener Schritt: weitere vollständig ersetzte Java-Klassen portieren
+  und entfernen; die verbleibende Roh-XML-Nutzung für Quellbereichsbearbeitung,
+  Validierung und Feeder-Suche weiter abbauen sowie Live-Fehlerpfade an realer
+  Hardware und in der Desktop-Oberfläche prüfen.
+
 ### Bisheriger Funktionsstand
 
 | Bereich | Gewicht | Ausgangsstand | Aktuell | Geprüfter Stand und nächste Abnahme |
