@@ -365,7 +365,7 @@ fn summarizes_unsupported_execution_and_reports_ported_catalog_stages() {
     ] {
         assert!(ported.contains(&expected), "{expected} should be ported");
     }
-    for unported in ["ImageRead", "DetectEdgesCanny", "ScriptRun"] {
+    for unported in ["DetectEdgesCanny", "ScriptRun"] {
         assert!(
             !ported.contains(&unported),
             "{unported} should still be unported"

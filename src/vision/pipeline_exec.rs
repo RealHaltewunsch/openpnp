@@ -5,20 +5,30 @@
 //! or machine access are rejected with an explicit error instead of succeeding
 //! silently. Disabled stages are skipped.
 
-use std::collections::{HashMap, VecDeque};
+use std::{
+    collections::{HashMap, VecDeque},
+    path::{Path, PathBuf},
+};
 
 use anyhow::{Context, Result, bail, ensure};
 use image::{Rgb, RgbImage};
 
 use crate::model::{CvPipeline, CvStage, PipelineColor, PipelineValue};
 use crate::vision::pipeline::{StageExecutionSupport, apply_stage_defaults, stage_descriptor};
+use crate::vision::template_stages::{self, AffineTransform2D, TemplateMatch};
 
 /// Fully qualified Java classes with a native Rust executor.
 pub const EXECUTABLE_STAGE_CLASSES: &[&str] = &[
+    "org.openpnp.vision.pipeline.stages.Add",
+    "org.openpnp.vision.pipeline.stages.AffineUnwarp",
+    "org.openpnp.vision.pipeline.stages.AffineWarp",
     "org.openpnp.vision.pipeline.stages.BlurGaussian",
     "org.openpnp.vision.pipeline.stages.BlurMedian",
+    "org.openpnp.vision.pipeline.stages.ClosestModel",
+    "org.openpnp.vision.pipeline.stages.ComposeResult",
     "org.openpnp.vision.pipeline.stages.ConvertColor",
     "org.openpnp.vision.pipeline.stages.ConvertModelToPoints",
+    "org.openpnp.vision.pipeline.stages.CreateModelTemplateImage",
     "org.openpnp.vision.pipeline.stages.DetectCirclesHough",
     "org.openpnp.vision.pipeline.stages.DetectEdgesLaplacian",
     "org.openpnp.vision.pipeline.stages.DetectEdgesRobertsCross",
@@ -29,23 +39,35 @@ pub const EXECUTABLE_STAGE_CLASSES: &[&str] = &[
     "org.openpnp.vision.pipeline.stages.DrawImageCenter",
     "org.openpnp.vision.pipeline.stages.DrawRotatedRects",
     "org.openpnp.vision.pipeline.stages.FilterContours",
+    "org.openpnp.vision.pipeline.stages.FilterRects",
     "org.openpnp.vision.pipeline.stages.FindContours",
     "org.openpnp.vision.pipeline.stages.HistogramEqualize",
+    "org.openpnp.vision.pipeline.stages.ImageCapture",
+    "org.openpnp.vision.pipeline.stages.ImageRead",
+    "org.openpnp.vision.pipeline.stages.ImageRecall",
     "org.openpnp.vision.pipeline.stages.ImageWrite",
+    "org.openpnp.vision.pipeline.stages.ImageWriteDebug",
     "org.openpnp.vision.pipeline.stages.MaskCircle",
     "org.openpnp.vision.pipeline.stages.MaskHsv",
+    "org.openpnp.vision.pipeline.stages.MaskModel",
     "org.openpnp.vision.pipeline.stages.MaskPolygon",
     "org.openpnp.vision.pipeline.stages.MaskRectangle",
+    "org.openpnp.vision.pipeline.stages.MatchPartTemplate",
+    "org.openpnp.vision.pipeline.stages.MatchPartsTemplate",
+    "org.openpnp.vision.pipeline.stages.MatchTemplate",
     "org.openpnp.vision.pipeline.stages.MinAreaRectContours",
     "org.openpnp.vision.pipeline.stages.MinEnclosingCircle",
     "org.openpnp.vision.pipeline.stages.Normalize",
     "org.openpnp.vision.pipeline.stages.OrientRotatedRects",
+    "org.openpnp.vision.pipeline.stages.ReadModelProperty",
+    "org.openpnp.vision.pipeline.stages.ReadPartTemplateImage",
     "org.openpnp.vision.pipeline.stages.Rotate",
     "org.openpnp.vision.pipeline.stages.SelectSingleRect",
     "org.openpnp.vision.pipeline.stages.SetColor",
     "org.openpnp.vision.pipeline.stages.SizeCheck",
     "org.openpnp.vision.pipeline.stages.Threshold",
     "org.openpnp.vision.pipeline.stages.ThresholdAdaptive",
+    "org.openpnp.vision.pipeline.stages.WritePartTemplateImage",
 ];
 
 /// A point in image pixel coordinates.
@@ -164,6 +186,10 @@ pub enum PipelineStageResult {
     Points(Vec<ImagePoint>),
     RotatedRects(Vec<DetectedRotatedRect>),
     RotatedRect(DetectedRotatedRect),
+    Number(f64),
+    Point(ImagePoint),
+    TemplateMatches(Vec<TemplateMatch>),
+    AffineTransform(AffineTransform2D),
 }
 
 impl PipelineStageResult {
@@ -208,6 +234,44 @@ impl PipelineStageResult {
             _ => None,
         }
     }
+
+    pub fn number(&self) -> Option<f64> {
+        match self {
+            Self::Number(number) => Some(*number),
+            _ => None,
+        }
+    }
+
+    pub fn point(&self) -> Option<&ImagePoint> {
+        match self {
+            Self::Point(point) => Some(point),
+            _ => None,
+        }
+    }
+
+    pub fn template_matches(&self) -> Option<&[TemplateMatch]> {
+        match self {
+            Self::TemplateMatches(matches) => Some(matches),
+            _ => None,
+        }
+    }
+
+    pub fn affine_transform(&self) -> Option<&AffineTransform2D> {
+        match self {
+            Self::AffineTransform(transform) => Some(transform),
+            _ => None,
+        }
+    }
+}
+
+/// Optional offline context for stages that resolve files or camera geometry.
+#[derive(Clone, Debug, Default)]
+pub struct PipelineContext {
+    pub configuration_directory: Option<PathBuf>,
+    pub part_id: Option<String>,
+    pub package_id: Option<String>,
+    pub debug_directory: Option<PathBuf>,
+    pub units_per_pixel_mm: Option<[f64; 2]>,
 }
 
 /// Output of one pipeline run.
@@ -250,14 +314,27 @@ pub fn is_stage_executable(class_name: &str) -> bool {
 /// Disabled stages are skipped. Every enabled stage must be supported by this
 /// module; use [`is_stage_executable`] to check a pipeline before running it.
 pub fn execute_pipeline(pipeline: &CvPipeline, image: RgbImage) -> Result<PipelineExecutionOutput> {
+    execute_pipeline_with_context(pipeline, image, &PipelineContext::default())
+}
+
+/// Run a saved pipeline with optional file and camera context.
+pub fn execute_pipeline_with_context(
+    pipeline: &CvPipeline,
+    image: RgbImage,
+    context: &PipelineContext,
+) -> Result<PipelineExecutionOutput> {
     pipeline.validate().context("invalid vision pipeline")?;
     ensure!(
         image.width() > 0 && image.height() > 0,
         "pipeline input image is empty"
     );
+    let captured_image = image.clone();
     let mut state = ExecutionState {
         image,
         format: ImageFormat::Color,
+        captured_image,
+        context: context.clone(),
+        stage_images: HashMap::new(),
         completed_stages: Vec::new(),
         skipped_stages: Vec::new(),
         results: HashMap::new(),
@@ -285,6 +362,9 @@ pub fn execute_pipeline(pipeline: &CvPipeline, image: RgbImage) -> Result<Pipeli
         }
         execute_stage(&stage, &mut state)
             .with_context(|| format!("stage {} ({})", stage.name, short_name(&stage.class_name)))?;
+        state
+            .stage_images
+            .insert(stage.name.clone(), (state.image.clone(), state.format));
         if let Some(result) = state.results.get(&stage.name) {
             state.working_model = Some(result.clone());
         }
@@ -302,6 +382,9 @@ pub fn execute_pipeline(pipeline: &CvPipeline, image: RgbImage) -> Result<Pipeli
 struct ExecutionState {
     image: RgbImage,
     format: ImageFormat,
+    captured_image: RgbImage,
+    context: PipelineContext,
+    stage_images: HashMap<String, (RgbImage, ImageFormat)>,
     completed_stages: Vec<String>,
     skipped_stages: Vec<String>,
     results: HashMap<String, PipelineStageResult>,
@@ -334,6 +417,24 @@ fn execute_stage(stage: &CvStage, state: &mut ExecutionState) -> Result<()> {
         "DrawContours" => draw_contours(stage, state),
         "DrawCircles" => draw_circles(stage, state),
         "ImageWrite" => image_write(stage, state),
+        "ImageCapture" => image_capture(stage, state),
+        "ImageRecall" => image_recall(stage, state),
+        "Add" => add_images(stage, state),
+        "ImageRead" => image_read(stage, state),
+        "ImageWriteDebug" => image_write_debug(stage, state),
+        "ReadPartTemplateImage" => read_part_template_image(stage, state),
+        "ComposeResult" => compose_result(stage, state),
+        "MaskModel" => mask_model(stage, state),
+        "ClosestModel" => closest_model(stage, state),
+        "CreateModelTemplateImage" => create_model_template_image(stage, state),
+        "WritePartTemplateImage" => write_part_template_image(stage, state),
+        "MatchTemplate" => match_template_stage(stage, state),
+        "MatchPartTemplate" => match_part_template_stage(stage, state),
+        "MatchPartsTemplate" => match_parts_template_stage(stage, state),
+        "FilterRects" => filter_rects(stage, state),
+        "AffineWarp" => affine_warp(stage, state),
+        "AffineUnwarp" => affine_unwarp(stage, state),
+        "ReadModelProperty" => read_model_property(stage, state),
         "MinEnclosingCircle" => min_enclosing_circle(stage, state),
         "MinAreaRectContours" => min_area_rect_contours(stage, state),
         "ConvertModelToPoints" => convert_model_to_points(stage, state),
@@ -824,6 +925,16 @@ fn string_property_any(stage: &CvStage, names: &[&str]) -> Result<Option<String>
     match property_any_value(stage, names) {
         None => Ok(None),
         Some(PipelineValue::String(value)) => Ok(Some(value.clone())),
+        Some(_) => bail!("property {:?} must be a string", names[0]),
+    }
+}
+
+fn stage_name_property_any(stage: &CvStage, names: &[&str]) -> Result<Option<String>> {
+    match property_any_value(stage, names) {
+        None => Ok(None),
+        Some(PipelineValue::String(value)) => Ok(Some(value.clone())),
+        Some(PipelineValue::Integer(value)) => Ok(Some(value.to_string())),
+        Some(PipelineValue::Number(value)) if value.is_finite() => Ok(Some(value.to_string())),
         Some(_) => bail!("property {:?} must be a string", names[0]),
     }
 }
@@ -1583,7 +1694,7 @@ fn polygon_area(points: &[ImagePoint]) -> f64 {
 
 fn filter_contours(stage: &CvStage, state: &mut ExecutionState) -> Result<()> {
     let Some(stage_name) =
-        string_property_any(stage, &["contoursStageName", "contours-stage-name"])?
+        stage_name_property_any(stage, &["contoursStageName", "contours-stage-name"])?
     else {
         return Ok(());
     };
@@ -1617,7 +1728,7 @@ fn filter_contours(stage: &CvStage, state: &mut ExecutionState) -> Result<()> {
 }
 
 fn draw_contours(stage: &CvStage, state: &mut ExecutionState) -> Result<()> {
-    let stage_name = string_property_any(stage, &["contoursStageName", "contours-stage-name"])?
+    let stage_name = stage_name_property_any(stage, &["contoursStageName", "contours-stage-name"])?
         .context("requires property \"contoursStageName\"")?;
     ensure!(!stage_name.trim().is_empty(), "requires contoursStageName");
     let contours = contours_from_stage(stage, state, &stage_name)?;
@@ -1660,7 +1771,8 @@ fn draw_contours(stage: &CvStage, state: &mut ExecutionState) -> Result<()> {
 }
 
 fn draw_circles(stage: &CvStage, state: &mut ExecutionState) -> Result<()> {
-    let Some(stage_name) = string_property_any(stage, &["circlesStageName", "circles-stage-name"])?
+    let Some(stage_name) =
+        stage_name_property_any(stage, &["circlesStageName", "circles-stage-name"])?
     else {
         return Ok(());
     };
@@ -1751,7 +1863,7 @@ fn min_enclosing_circle(stage: &CvStage, state: &mut ExecutionState) -> Result<(
 
 fn min_area_rect_contours(stage: &CvStage, state: &mut ExecutionState) -> Result<()> {
     let Some(stage_name) =
-        string_property_any(stage, &["contoursStageName", "contours-stage-name"])?
+        stage_name_property_any(stage, &["contoursStageName", "contours-stage-name"])?
     else {
         return Ok(());
     };
@@ -1771,7 +1883,7 @@ fn min_area_rect_contours(stage: &CvStage, state: &mut ExecutionState) -> Result
 
 fn convert_model_to_points(stage: &CvStage, state: &mut ExecutionState) -> Result<()> {
     let Some(model_stage_name) =
-        string_property_any(stage, &["modelStageName", "model-stage-name"])?
+        stage_name_property_any(stage, &["modelStageName", "model-stage-name"])?
     else {
         return Ok(());
     };
@@ -1816,8 +1928,8 @@ fn convert_model_to_points(stage: &CvStage, state: &mut ExecutionState) -> Resul
 }
 
 fn dilate_model(stage: &CvStage, state: &mut ExecutionState) -> Result<()> {
-    let model_stage_name =
-        string_property_any(stage, &["modelStageName", "model-stage-name"])?.unwrap_or_default();
+    let model_stage_name = stage_name_property_any(stage, &["modelStageName", "model-stage-name"])?
+        .unwrap_or_default();
     ensure!(
         !model_stage_name.trim().is_empty(),
         "Stage name for model must be specified."
@@ -1861,7 +1973,7 @@ fn dilate_model(stage: &CvStage, state: &mut ExecutionState) -> Result<()> {
 }
 
 fn select_single_rect(stage: &CvStage, state: &mut ExecutionState) -> Result<()> {
-    let Some(stage_name) = string_property_any(
+    let Some(stage_name) = stage_name_property_any(
         stage,
         &["rotatedRectsStageName", "rotated-rects-stage-name"],
     )?
@@ -1925,7 +2037,7 @@ fn size_check(stage: &CvStage, state: &mut ExecutionState) -> Result<()> {
 }
 
 fn orient_rotated_rects(stage: &CvStage, state: &mut ExecutionState) -> Result<()> {
-    let Some(stage_name) = string_property_any(
+    let Some(stage_name) = stage_name_property_any(
         stage,
         &["rotatedRectsStageName", "rotated-rects-stage-name"],
     )?
@@ -1994,7 +2106,7 @@ fn orient_rotated_rects(stage: &CvStage, state: &mut ExecutionState) -> Result<(
 }
 
 fn draw_rotated_rects(stage: &CvStage, state: &mut ExecutionState) -> Result<()> {
-    let stage_name = string_property_any(
+    let stage_name = stage_name_property_any(
         stage,
         &["rotatedRectsStageName", "rotated-rects-stage-name"],
     )?
@@ -2816,10 +2928,1010 @@ fn complementary_color([r, g, b]: [u8; 3]) -> [u8; 3] {
     hsl_to_rgb((hue + 180.0).rem_euclid(360.0), saturation, lightness)
 }
 
+fn image_capture(stage: &CvStage, state: &mut ExecutionState) -> Result<()> {
+    let count = int_property_any(stage, &["count"])?.unwrap_or(1);
+    ensure!(
+        count >= 1,
+        "ImageCapture count must be at least 1, got {count}"
+    );
+    ensure!(
+        count == 1,
+        "ImageCapture count {count} requires multiple captured frames; only one supplied frame is available"
+    );
+    state.image = state.captured_image.clone();
+    state.format = ImageFormat::Color;
+    Ok(())
+}
+
+fn require_stage_image(
+    stage: &CvStage,
+    state: &ExecutionState,
+    name: &str,
+) -> Result<(RgbImage, ImageFormat)> {
+    state.stage_images.get(name).cloned().with_context(|| {
+        format!(
+            "stage {}: earlier stage {name:?} returned no image",
+            stage.name
+        )
+    })
+}
+
+fn require_stage_result(
+    stage: &CvStage,
+    state: &ExecutionState,
+    name: &str,
+) -> Result<PipelineStageResult> {
+    state.results.get(name).cloned().with_context(|| {
+        format!(
+            "stage {}: earlier stage {name:?} returned no result",
+            stage.name
+        )
+    })
+}
+
+fn image_recall(stage: &CvStage, state: &mut ExecutionState) -> Result<()> {
+    let Some(stage_name) = stage_name_property_any(stage, &["imageStageName", "image-stage-name"])?
+    else {
+        return Ok(());
+    };
+    if stage_name.trim().is_empty() {
+        return Ok(());
+    }
+    let (image, format) = require_stage_image(stage, state, stage_name.trim())?;
+    state.image = image;
+    state.format = format;
+    Ok(())
+}
+
+fn add_images(stage: &CvStage, state: &mut ExecutionState) -> Result<()> {
+    let first = stage_name_property_any(stage, &["firstStageName", "first-stage-name"])?
+        .unwrap_or_default();
+    let second = stage_name_property_any(stage, &["secondStageName", "second-stage-name"])?
+        .unwrap_or_default();
+    if first.trim().is_empty() || second.trim().is_empty() {
+        return Ok(());
+    }
+    let first_scalar = number_property_any(stage, &["firstScalar", "first-scalar"])?.unwrap_or(1.0);
+    let second_scalar =
+        number_property_any(stage, &["secondScalar", "second-scalar"])?.unwrap_or(1.0);
+    ensure!(first_scalar.is_finite(), "firstScalar must be finite");
+    ensure!(first_scalar >= 0.0, "firstScalar < 0!");
+    ensure!(second_scalar.is_finite(), "secondScalar must be finite");
+    let (first_image, first_format) = require_stage_image(stage, state, first.trim())?;
+    let (second_image, second_format) = require_stage_image(stage, state, second.trim())?;
+    ensure!(
+        first_image.dimensions() == second_image.dimensions(),
+        "Add requires both images to have the same size"
+    );
+    let second_scale = second_scalar.abs();
+    let add = second_scalar > 0.0;
+    let (width, height) = first_image.dimensions();
+    let output = RgbImage::from_fn(width, height, |x, y| {
+        let first_pixel = first_image.get_pixel(x, y).0;
+        let second_pixel = second_image.get_pixel(x, y).0;
+        Rgb(std::array::from_fn(|channel| {
+            let first_value = (f64::from(first_pixel[channel]) * first_scalar).round();
+            let second_value = (f64::from(second_pixel[channel]) * second_scale).round();
+            let value = if add {
+                first_value + second_value
+            } else {
+                first_value - second_value
+            };
+            value.round().clamp(0.0, 255.0) as u8
+        }))
+    });
+    state.image = output;
+    state.format = if first_format == ImageFormat::Gray && second_format == ImageFormat::Gray {
+        ImageFormat::Gray
+    } else {
+        ImageFormat::Color
+    };
+    Ok(())
+}
+
+fn image_read(stage: &CvStage, state: &mut ExecutionState) -> Result<()> {
+    let file = string_property_any(stage, &["file"])?.unwrap_or_default();
+    let handle_as_captured =
+        bool_property_any(stage, &["handleAsCaptured", "handle-as-captured"])?.unwrap_or(false);
+    ensure!(
+        !handle_as_captured,
+        "ImageRead handleAsCaptured requires camera emulation, which is not supported"
+    );
+    let file = file.trim();
+    if file.is_empty() || !Path::new(file).exists() {
+        return Ok(());
+    }
+    let opened = image::open(file).with_context(|| format!("reading image {file:?}"))?;
+    let explicit_gray =
+        string_property_any(stage, &["colorSpace", "color-space"])?.as_deref() == Some("Gray");
+    let gray = explicit_gray
+        || matches!(
+            opened.color(),
+            image::ColorType::L8
+                | image::ColorType::L16
+                | image::ColorType::La8
+                | image::ColorType::La16
+        );
+    let rgb = opened.to_rgb8();
+    if rgb.width() == 0 || rgb.height() == 0 {
+        return Ok(());
+    }
+    state.image = rgb;
+    state.format = if gray {
+        ImageFormat::Gray
+    } else {
+        ImageFormat::Color
+    };
+    Ok(())
+}
+
+fn image_write_debug(stage: &CvStage, state: &mut ExecutionState) -> Result<()> {
+    let prefix = string_property_any(stage, &["prefix"])?.unwrap_or_else(|| "debug".to_owned());
+    let suffix = string_property_any(stage, &["suffix"])?.unwrap_or_else(|| ".png".to_owned());
+    let Some(directory) = state.context.debug_directory.clone() else {
+        return Ok(());
+    };
+    std::fs::create_dir_all(&directory)
+        .with_context(|| format!("creating debug directory {}", directory.display()))?;
+    let filename = format!("{prefix}{}{suffix}", state.completed_stages.len());
+    let path = directory.join(filename);
+    let (width, height) = state.image.dimensions();
+    image::save_buffer(
+        &path,
+        state.image.as_raw(),
+        width,
+        height,
+        image::ColorType::Rgb8,
+    )
+    .with_context(|| format!("writing debug image to {}", path.display()))?;
+    Ok(())
+}
+
+fn template_extension(stage: &CvStage) -> Result<String> {
+    let extension =
+        string_property_any(stage, &["extension"])?.unwrap_or_else(|| ".png".to_owned());
+    if extension.trim().is_empty() {
+        Ok(".png".to_owned())
+    } else {
+        Ok(extension.trim().to_owned())
+    }
+}
+
+fn template_prefix(stage: &CvStage) -> Result<String> {
+    Ok(string_property_any(stage, &["prefix"])?.unwrap_or_default())
+}
+
+fn resolve_template_read_path(stage: &CvStage, state: &ExecutionState) -> Result<Option<PathBuf>> {
+    let extension = template_extension(stage)?;
+    let template_file =
+        string_property_any(stage, &["templateFile", "template-file"])?.unwrap_or_default();
+    let template_file = template_file.trim();
+    if !template_file.is_empty() && template_file.ends_with(&extension) {
+        return Ok(Some(PathBuf::from(template_file)));
+    }
+    let directory = if template_file.is_empty() {
+        state
+            .context
+            .configuration_directory
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("templates")
+    } else {
+        PathBuf::from(template_file)
+    };
+    let prefix = template_prefix(stage)?;
+    if let Some(part_id) = state
+        .context
+        .part_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    {
+        let candidate = directory.join(format!("{prefix}{part_id}{extension}"));
+        if candidate.exists() {
+            return Ok(Some(candidate));
+        }
+    }
+    if let Some(package_id) = state
+        .context
+        .package_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    {
+        let candidate = directory.join(format!("{prefix}{package_id}{extension}"));
+        if candidate.exists() {
+            return Ok(Some(candidate));
+        }
+    }
+    Ok(None)
+}
+
+fn resolve_template_write_path(stage: &CvStage, state: &ExecutionState) -> Result<PathBuf> {
+    let extension = template_extension(stage)?;
+    let template_file =
+        string_property_any(stage, &["templateFile", "template-file"])?.unwrap_or_default();
+    let template_file = template_file.trim();
+    let prefix = template_prefix(stage)?;
+    if !template_file.is_empty() && template_file.ends_with(&extension) {
+        let path = PathBuf::from(template_file);
+        if let Some(parent) = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("creating template directory {}", parent.display()))?;
+        }
+        return Ok(path);
+    }
+    let directory = if template_file.is_empty() {
+        state
+            .context
+            .configuration_directory
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("templates")
+            .join("new")
+    } else {
+        PathBuf::from(template_file)
+    };
+    let as_package = bool_property_any(stage, &["asPackage", "as-package"])?.unwrap_or(false);
+    let id = if as_package {
+        state.context.package_id.as_deref()
+    } else {
+        state.context.part_id.as_deref()
+    }
+    .map(str::trim)
+    .filter(|id| !id.is_empty())
+    .context("No feeder, part, or useable templateFile found. Cannot figure out part name.")?;
+    std::fs::create_dir_all(&directory)
+        .with_context(|| format!("creating template directory {}", directory.display()))?;
+    Ok(directory.join(format!("{prefix}{id}{extension}")))
+}
+
+fn read_part_template_image(stage: &CvStage, state: &mut ExecutionState) -> Result<()> {
+    let Some(path) = resolve_template_read_path(stage, state)? else {
+        return Ok(());
+    };
+    if !path.exists() {
+        return Ok(());
+    }
+    let opened =
+        image::open(&path).with_context(|| format!("reading template image {}", path.display()))?;
+    let explicit_gray =
+        string_property_any(stage, &["colorSpace", "color-space"])?.as_deref() == Some("Gray");
+    let gray = explicit_gray
+        || matches!(
+            opened.color(),
+            image::ColorType::L8
+                | image::ColorType::L16
+                | image::ColorType::La8
+                | image::ColorType::La16
+        );
+    let rgb = opened.to_rgb8();
+    let (width, height) = rgb.dimensions();
+    if width == 0 || height == 0 {
+        return Ok(());
+    }
+    let model = DetectedRotatedRect {
+        x: f64::from(width) / 2.0,
+        y: f64::from(height) / 2.0,
+        width: f64::from(width),
+        height: f64::from(height),
+        angle: 0.0,
+    };
+    state.image = rgb;
+    state.format = if gray {
+        ImageFormat::Gray
+    } else {
+        ImageFormat::Color
+    };
+    state
+        .results
+        .insert(stage.name.clone(), PipelineStageResult::RotatedRect(model));
+    Ok(())
+}
+
+fn write_part_template_image(stage: &CvStage, state: &mut ExecutionState) -> Result<()> {
+    let path = resolve_template_write_path(stage, state)?;
+    let (width, height) = state.image.dimensions();
+    image::save_buffer(
+        &path,
+        state.image.as_raw(),
+        width,
+        height,
+        image::ColorType::Rgb8,
+    )
+    .with_context(|| format!("writing template image to {}", path.display()))?;
+    Ok(())
+}
+
+fn compose_result(stage: &CvStage, state: &mut ExecutionState) -> Result<()> {
+    let image_name = stage_name_property_any(stage, &["imageStageName", "image-stage-name"])?
+        .unwrap_or_default();
+    if !image_name.trim().is_empty() {
+        let (image, format) = require_stage_image(stage, state, image_name.trim())?;
+        state.image = image;
+        state.format = format;
+    }
+    let model_name = stage_name_property_any(stage, &["modelStageName", "model-stage-name"])?
+        .unwrap_or_default();
+    if !model_name.trim().is_empty() {
+        let model = require_stage_result(stage, state, model_name.trim())?;
+        state.results.insert(stage.name.clone(), model);
+    }
+    Ok(())
+}
+
+fn mask_model(stage: &CvStage, state: &mut ExecutionState) -> Result<()> {
+    let model_name = stage_name_property_any(stage, &["modelStageName", "model-stage-name"])?
+        .unwrap_or_default();
+    ensure!(
+        !model_name.trim().is_empty(),
+        "Stage name for model must be specified."
+    );
+    let is_mask = bool_property_any(stage, &["isMask", "is-mask"])?.unwrap_or(false);
+    let color = if stage.property_value("color").is_some() {
+        color_property(stage, "color")?.unwrap_or(PipelineColor {
+            r: 0,
+            g: 0,
+            b: 0,
+            a: 255,
+        })
+    } else {
+        PipelineColor {
+            r: 0,
+            g: 0,
+            b: 0,
+            a: 255,
+        }
+    };
+    let model = require_stage_result(stage, state, model_name.trim())?;
+    let (width, height) = state.image.dimensions();
+    let mut mask_image = RgbImage::from_pixel(width, height, Rgb([0, 0, 0]));
+    let white = [255, 255, 255];
+    match &model {
+        PipelineStageResult::RotatedRect(rect) => {
+            fill_polygon(&mut mask_image, &rect.corners(), white);
+        }
+        PipelineStageResult::RotatedRects(rects) => {
+            for rect in rects {
+                fill_polygon(&mut mask_image, &rect.corners(), white);
+            }
+        }
+        PipelineStageResult::Circles(circles) => {
+            for circle in circles {
+                let radius = (circle.diameter / 2.0).trunc().max(0.0) as i64;
+                fill_circle(
+                    &mut mask_image,
+                    circle.x.round() as i64,
+                    circle.y.round() as i64,
+                    radius,
+                    white,
+                );
+            }
+        }
+        PipelineStageResult::Contours(contours) => {
+            for contour in contours {
+                fill_polygon(&mut mask_image, &contour.points, white);
+            }
+        }
+        _ => {}
+    }
+    let source = state.image.clone();
+    let mut output = RgbImage::from_pixel(width, height, Rgb([color.r, color.g, color.b]));
+    for (x, y, mask_pixel) in mask_image.enumerate_pixels() {
+        let inside = mask_pixel.0[0] != 0;
+        let keep = if is_mask { !inside } else { inside };
+        if keep {
+            *output.get_pixel_mut(x, y) = *source.get_pixel(x, y);
+        }
+    }
+    state.image = output;
+    state.results.insert(stage.name.clone(), model);
+    Ok(())
+}
+
+fn closest_model(stage: &CvStage, state: &mut ExecutionState) -> Result<()> {
+    let model_name = stage_name_property_any(stage, &["modelStageName", "model-stage-name"])?
+        .unwrap_or_default();
+    if model_name.trim().is_empty() {
+        return Ok(());
+    }
+    let filter_name = stage_name_property_any(stage, &["filterStageName", "filter-stage-name"])?
+        .unwrap_or_default();
+    let tolerance = number_property_any(stage, &["tolerance"])?.unwrap_or(0.2);
+    let scale = number_property_any(stage, &["scale"])?.unwrap_or(1.0);
+    ensure!(
+        tolerance.is_finite() && scale.is_finite(),
+        "ClosestModel tolerance and scale must be finite"
+    );
+    let filter_rect = if filter_name.trim().is_empty() {
+        None
+    } else {
+        match require_stage_result(stage, state, filter_name.trim())? {
+            PipelineStageResult::RotatedRect(rect) => Some(rect),
+            PipelineStageResult::RotatedRects(rects) => rects.first().copied(),
+            _ => None,
+        }
+    };
+    let candidates = match require_stage_result(stage, state, model_name.trim())? {
+        PipelineStageResult::RotatedRect(rect) => vec![rect],
+        PipelineStageResult::RotatedRects(rects) => rects,
+        _ => return Ok(()),
+    };
+    let bounds = filter_rect.map(|rect| {
+        let height = rect.width.max(rect.height);
+        let width = rect.width.min(rect.height);
+        (
+            width * (1.0 - tolerance / 2.0) * scale,
+            width * (1.0 + tolerance / 2.0) * scale,
+            height * (1.0 - tolerance / 2.0) * scale,
+            height * (1.0 + tolerance / 2.0) * scale,
+        )
+    });
+    let center_x = f64::from(state.image.width()) / 2.0;
+    let center_y = f64::from(state.image.height()) / 2.0;
+    let mut distance = 10e8;
+    let mut closest = None;
+    for rect in candidates {
+        let height = rect.width.max(rect.height);
+        let width = rect.width.min(rect.height);
+        if let Some((width_min, width_max, height_min, height_max)) = bounds {
+            if height > height_max || height < height_min || width > width_max || width < width_min
+            {
+                continue;
+            }
+        }
+        let dc = (center_x - rect.x).hypot(center_y - rect.y);
+        if dc < distance {
+            distance = dc;
+            closest = Some(rect);
+        }
+    }
+    if let Some(closest) = closest {
+        state.results.insert(
+            stage.name.clone(),
+            PipelineStageResult::RotatedRects(vec![closest]),
+        );
+    }
+    Ok(())
+}
+
+fn create_model_template_image(stage: &CvStage, state: &mut ExecutionState) -> Result<()> {
+    let model_name = stage_name_property_any(stage, &["modelStageName", "model-stage-name"])?
+        .unwrap_or_default();
+    if model_name.trim().is_empty() {
+        return Ok(());
+    }
+    let rect = match require_stage_result(stage, state, model_name.trim())? {
+        PipelineStageResult::RotatedRect(rect) => rect,
+        PipelineStageResult::RotatedRects(rects) => match rects.first() {
+            Some(rect) => *rect,
+            None => return Ok(()),
+        },
+        _ => return Ok(()),
+    };
+    let degrees = number_property_any(stage, &["degrees"])?.unwrap_or(0.0);
+    let (image, rect) = template_stages::create_model_template_image(&state.image, rect, degrees)?;
+    state.image = image;
+    state
+        .results
+        .insert(stage.name.clone(), PipelineStageResult::RotatedRect(rect));
+    Ok(())
+}
+
+fn match_template_stage(stage: &CvStage, state: &mut ExecutionState) -> Result<()> {
+    let Some(template_name) =
+        stage_name_property_any(stage, &["templateStageName", "template-stage-name"])?
+    else {
+        return Ok(());
+    };
+    if template_name.trim().is_empty() {
+        return Ok(());
+    }
+    let (template_image, _) = require_stage_image(stage, state, template_name.trim())?;
+    let threshold = number_property_any(stage, &["threshold"])?.unwrap_or(0.7);
+    let corr = number_property_any(stage, &["corr"])?.unwrap_or(0.85);
+    let normalize = bool_property_any(stage, &["normalize"])?.unwrap_or(true);
+    let max_distance = int_property_any(stage, &["maxDistance", "max-distance"])?.unwrap_or(10000);
+    let scores = template_stages::match_template_scores(&state.image, &template_image)?;
+    let range_min = threshold.max(corr * scores.max_val);
+    let maxima = scores.local_maxima(range_min, scores.max_val);
+    let center_x = f64::from(state.image.width()) / 2.0;
+    let center_y = f64::from(state.image.height()) / 2.0;
+    let mut matches = Vec::new();
+    for (x, y) in maxima {
+        let distance = (f64::from(x) - center_x).hypot(f64::from(y) - center_y);
+        if distance < max_distance as f64 {
+            let raw = scores.score(x, y).unwrap_or(0.0);
+            let score = if normalize {
+                if scores.max_val != 0.0 {
+                    raw / scores.max_val
+                } else {
+                    raw
+                }
+            } else {
+                raw
+            };
+            matches.push(TemplateMatch {
+                x,
+                y,
+                width: template_image.width(),
+                height: template_image.height(),
+                score,
+            });
+        }
+    }
+    matches.sort_by(|a, b| {
+        b.score
+            .partial_cmp(&a.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    state.results.insert(
+        stage.name.clone(),
+        PipelineStageResult::TemplateMatches(matches),
+    );
+    Ok(())
+}
+
+fn match_part_template_stage(stage: &CvStage, state: &mut ExecutionState) -> Result<()> {
+    let template_name =
+        stage_name_property_any(stage, &["templateStageName", "template-stage-name"])?
+            .unwrap_or_default();
+    let model_name = stage_name_property_any(stage, &["modelStageName", "model-stage-name"])?
+        .unwrap_or_default();
+    if template_name.trim().is_empty() || model_name.trim().is_empty() {
+        return Ok(());
+    }
+    let (template_image, _) = require_stage_image(stage, state, template_name.trim())?;
+    let template_rect = state
+        .results
+        .get(template_name.trim())
+        .and_then(|result| match result {
+            PipelineStageResult::RotatedRect(rect) => Some(*rect),
+            _ => None,
+        });
+    let candidate = match require_stage_result(stage, state, model_name.trim())? {
+        PipelineStageResult::RotatedRect(rect) => rect,
+        PipelineStageResult::RotatedRects(rects) => match rects.first() {
+            Some(rect) => *rect,
+            None => return Ok(()),
+        },
+        _ => return Ok(()),
+    };
+    let threshold = number_property_any(stage, &["threshold"])?.unwrap_or(0.4);
+    let matches = template_stages::match_part_template(
+        &state.image,
+        &template_image,
+        template_rect,
+        &[candidate],
+        threshold,
+    )?;
+    if matches.is_empty() {
+        return Ok(());
+    }
+    state.results.insert(
+        stage.name.clone(),
+        PipelineStageResult::RotatedRects(matches),
+    );
+    Ok(())
+}
+
+fn match_parts_template_stage(stage: &CvStage, state: &mut ExecutionState) -> Result<()> {
+    let template_name =
+        stage_name_property_any(stage, &["templateStageName", "template-stage-name"])?
+            .unwrap_or_default();
+    let model_name = stage_name_property_any(stage, &["modelStageName", "model-stage-name"])?
+        .unwrap_or_default();
+    if template_name.trim().is_empty() || model_name.trim().is_empty() {
+        return Ok(());
+    }
+    let (template_image, _) = require_stage_image(stage, state, template_name.trim())?;
+    let template_rect = state
+        .results
+        .get(template_name.trim())
+        .and_then(|result| match result {
+            PipelineStageResult::RotatedRect(rect) => Some(*rect),
+            _ => None,
+        });
+    let candidates = match require_stage_result(stage, state, model_name.trim())? {
+        PipelineStageResult::RotatedRect(rect) => vec![rect],
+        PipelineStageResult::RotatedRects(rects) => rects,
+        _ => return Ok(()),
+    };
+    let threshold = number_property_any(stage, &["threshold"])?.unwrap_or(0.85);
+    let matches = template_stages::match_parts_template(
+        &state.image,
+        &template_image,
+        template_rect,
+        &candidates,
+        threshold,
+    )?;
+    state.results.insert(
+        stage.name.clone(),
+        PipelineStageResult::RotatedRects(matches),
+    );
+    Ok(())
+}
+
+fn filter_rects(stage: &CvStage, state: &mut ExecutionState) -> Result<()> {
+    let Some(stage_name) = stage_name_property_any(
+        stage,
+        &["rotatedRectsStageName", "rotated-rects-stage-name"],
+    )?
+    else {
+        return Ok(());
+    };
+    if stage_name.trim().is_empty() {
+        return Ok(());
+    }
+    let model = require_stage_result(stage, state, stage_name.trim())?;
+    let single = matches!(model, PipelineStageResult::RotatedRect(_));
+    let rects = match model {
+        PipelineStageResult::RotatedRect(rect) => vec![rect],
+        PipelineStageResult::RotatedRects(rects) => rects,
+        _ => bail!(
+            "stage {}: earlier stage {:?} does not contain rotated rects",
+            stage.name,
+            stage_name.trim()
+        ),
+    };
+    let width_max = number_property_any(stage, &["widthMax", "width-max"])?
+        .unwrap_or(50.0)
+        .abs();
+    let width_min = number_property_any(stage, &["widthMin", "width-min"])?
+        .unwrap_or(25.0)
+        .abs();
+    let length_max = number_property_any(stage, &["lengthMax", "length-max"])?
+        .unwrap_or(50.0)
+        .abs();
+    let length_min = number_property_any(stage, &["lengthMin", "length-min"])?
+        .unwrap_or(25.0)
+        .abs();
+    let aspect_max = number_property_any(stage, &["aspectRatioMax", "aspect-ratio-max"])?
+        .unwrap_or(0.0)
+        .abs();
+    let aspect_min = number_property_any(stage, &["aspectRatioMin", "aspect-ratio-min"])?
+        .unwrap_or(0.0)
+        .abs();
+    let _ = bool_property_any(stage, &["enableLogging", "enable-logging"])?;
+    let mut wmax = width_max.max(width_min);
+    let mut wmin = width_max.min(width_min);
+    let mut lmax = length_max.max(length_min);
+    let mut lmin = length_max.min(length_min);
+    let armax = aspect_max.max(aspect_min);
+    let armin = aspect_max.min(aspect_min);
+    ensure!(
+        !(armin == 0.0 && (wmax == 0.0 || lmax == 0.0)),
+        "If width or length limits are 0, then both aspectRatioMax and aspectRatioMin must be non zero."
+    );
+    let size_type;
+    if armax != 0.0 && wmax == 0.0 && lmax == 0.0 {
+        size_type = 2;
+    } else if lmax == 0.0 {
+        lmax = wmax / armin;
+        lmin = wmin / armax;
+        size_type = 1;
+    } else if wmax == 0.0 {
+        wmax = lmax * armax;
+        wmin = lmin * armin;
+        size_type = 1;
+    } else {
+        size_type = 3;
+    }
+    let mut results = Vec::new();
+    for rect in rects {
+        let rw = rect.width.max(rect.height);
+        let rl = rect.width.min(rect.height);
+        let rar = rw / rl;
+        if rar.is_nan() || rar.is_infinite() {
+            continue;
+        }
+        let (rect_wmax, rect_wmin, rect_lmax, rect_lmin) = if size_type == 2 {
+            (rl * armax, rl * armin, rl, rl)
+        } else {
+            (wmax, wmin, lmax, lmin)
+        };
+        let width_ok = rw >= rect_wmin && rw <= rect_wmax;
+        let length_ok = rl >= rect_lmin && rl <= rect_lmax;
+        let aspect_ok = rar >= armin && rar <= armax;
+        if width_ok && length_ok && (size_type == 3 || aspect_ok) {
+            results.push(rect);
+        }
+    }
+    if results.is_empty() {
+        return Ok(());
+    }
+    let output = if single {
+        PipelineStageResult::RotatedRect(results[0])
+    } else {
+        PipelineStageResult::RotatedRects(results)
+    };
+    state.results.insert(stage.name.clone(), output);
+    Ok(())
+}
+
+fn affine_warp(stage: &CvStage, state: &mut ExecutionState) -> Result<()> {
+    let unit = string_property_any(stage, &["lengthUnit", "length-unit"])?
+        .unwrap_or_else(|| "Millimeters".to_owned());
+    let factor_mm = match unit.as_str() {
+        "Millimeters" => 1.0,
+        "Inches" => 25.4,
+        "Microns" => 0.001,
+        "Centimeters" => 10.0,
+        "Mils" => 0.0254,
+        other => bail!(
+            "unknown lengthUnit {other:?}; expected Millimeters, Inches, Microns, Centimeters or Mils"
+        ),
+    };
+    let upp = state
+        .context
+        .units_per_pixel_mm
+        .context("AffineWarp requires units_per_pixel_mm context")?;
+    ensure!(
+        upp[0].is_finite() && upp[1].is_finite() && upp[0] > 0.0 && upp[1] > 0.0,
+        "AffineWarp requires positive units_per_pixel_mm"
+    );
+    let x0 = number_property_any(stage, &["x0", "x-0"])?.unwrap_or(0.0) * factor_mm;
+    let y0 = number_property_any(stage, &["y0", "y-0"])?.unwrap_or(0.0) * factor_mm;
+    let x1 = number_property_any(stage, &["x1", "x-1"])?.unwrap_or(0.0) * factor_mm;
+    let y1 = number_property_any(stage, &["y1", "y-1"])?.unwrap_or(0.0) * factor_mm;
+    let x2 = number_property_any(stage, &["x2", "x-2"])?.unwrap_or(0.0) * factor_mm;
+    let y2 = number_property_any(stage, &["y2", "y-2"])?.unwrap_or(0.0) * factor_mm;
+    let scale = number_property_any(stage, &["scale"])?.unwrap_or(1.0);
+    ensure!(
+        scale.is_finite() && scale > 0.0,
+        "AffineWarp scale must be positive"
+    );
+    let rectify = bool_property_any(stage, &["rectify"])?.unwrap_or(true);
+    let w = (x1 - x0).hypot(y1 - y0);
+    let mut h = (x2 - x0).hypot(y2 - y0);
+    if w == 0.0 || h == 0.0 {
+        return Ok(());
+    }
+    let (mut x2_effective, mut y2_effective) = (x2, y2);
+    if rectify {
+        let ux = (x1 - x0) / w;
+        let uy = (y1 - y0) / w;
+        let nx = -uy;
+        let ny = ux;
+        let hx = x2 - x0;
+        let hy = y2 - y0;
+        h = hx * nx + hy * ny;
+        x2_effective = x0 + h * nx;
+        y2_effective = y0 + h * ny;
+    }
+    let (width, height) = state.image.dimensions();
+    let center_x = f64::from(width) / 2.0;
+    let center_y = f64::from(height) / 2.0;
+    let to_px = |x: f64, y: f64| -> (f64, f64) { (x / upp[0] + center_x, -y / upp[1] + center_y) };
+    let p0 = to_px(x0, y0);
+    let p1 = to_px(x1, y1);
+    let p2 = to_px(x2_effective, y2_effective);
+    let w_px = scale * w / upp[0];
+    let h_px = scale * h.abs() / upp[1];
+    ensure!(
+        w_px.is_finite() && h_px.is_finite(),
+        "AffineWarp produced non-finite dimensions"
+    );
+    let diagonal = (f64::from(width).powi(2) + f64::from(height).powi(2)).sqrt();
+    ensure!(
+        !(w_px > diagonal + 2.0 || h_px > diagonal + 2.0),
+        "affineWarp must not generate an image that is larger than the original"
+    );
+    let (warped, transform) =
+        template_stages::affine_warp_image(&state.image, p0, p1, p2, w_px, h_px)?;
+    state.image = warped;
+    state.results.insert(
+        stage.name.clone(),
+        PipelineStageResult::AffineTransform(transform),
+    );
+    Ok(())
+}
+
+fn affine_unwarp(stage: &CvStage, state: &mut ExecutionState) -> Result<()> {
+    let warp_name =
+        stage_name_property_any(stage, &["warpStageName", "warp-stage-name"])?.unwrap_or_default();
+    if warp_name.trim().is_empty() {
+        return Ok(());
+    }
+    let results_name = stage_name_property_any(stage, &["resultsStageName", "results-stage-name"])?
+        .unwrap_or_default();
+    let model = if results_name.trim().is_empty() {
+        state
+            .working_model
+            .clone()
+            .context("AffineUnwarp requires a working model")?
+    } else {
+        require_stage_result(stage, state, results_name.trim())?
+    };
+    let transform = match require_stage_result(stage, state, warp_name.trim())? {
+        PipelineStageResult::AffineTransform(transform) => transform,
+        _ => bail!(
+            "stage {}: earlier stage {:?} is not an AffineWarp transform",
+            stage.name,
+            warp_name.trim()
+        ),
+    };
+    let output = match model {
+        PipelineStageResult::RotatedRect(rect) => PipelineStageResult::RotatedRect(
+            template_stages::unwarp_rotated_rect(&transform, rect)?,
+        ),
+        PipelineStageResult::RotatedRects(rects) => {
+            let mut output = Vec::with_capacity(rects.len());
+            for rect in rects {
+                output.push(template_stages::unwarp_rotated_rect(&transform, rect)?);
+            }
+            PipelineStageResult::RotatedRects(output)
+        }
+        PipelineStageResult::Circles(circles) => {
+            let mut output = Vec::with_capacity(circles.len());
+            for circle in circles {
+                output.push(template_stages::unwarp_circle(&transform, circle)?);
+            }
+            PipelineStageResult::Circles(output)
+        }
+        PipelineStageResult::Points(points) => {
+            let inverse = transform.inverse()?;
+            PipelineStageResult::Points(
+                points
+                    .into_iter()
+                    .map(|point| {
+                        let (x, y) = inverse.apply(point.x, point.y);
+                        ImagePoint { x, y }
+                    })
+                    .collect(),
+            )
+        }
+        PipelineStageResult::Lines(lines) => {
+            let inverse = transform.inverse()?;
+            PipelineStageResult::Lines(
+                lines
+                    .into_iter()
+                    .map(|line| {
+                        let (x1, y1) = inverse.apply(line.x1, line.y1);
+                        let (x2, y2) = inverse.apply(line.x2, line.y2);
+                        DetectedLine { x1, y1, x2, y2 }
+                    })
+                    .collect(),
+            )
+        }
+        PipelineStageResult::Contours(contours) => {
+            let inverse = transform.inverse()?;
+            PipelineStageResult::Contours(
+                contours
+                    .into_iter()
+                    .map(|contour| {
+                        let points: Vec<ImagePoint> = contour
+                            .points
+                            .into_iter()
+                            .map(|point| {
+                                let (x, y) = inverse.apply(point.x, point.y);
+                                ImagePoint { x, y }
+                            })
+                            .collect();
+                        let area = polygon_area(&points);
+                        DetectedContour {
+                            points,
+                            area,
+                            is_hole: contour.is_hole,
+                        }
+                    })
+                    .collect(),
+            )
+        }
+        PipelineStageResult::TemplateMatches(matches) => {
+            let inverse = transform.inverse()?;
+            let mut output = Vec::with_capacity(matches.len());
+            for m in matches {
+                let (mut x0, mut y0) = inverse.apply(f64::from(m.x), f64::from(m.y));
+                let (mut x1, mut y1) = inverse.apply(
+                    f64::from(m.x) + f64::from(m.width),
+                    f64::from(m.y) + f64::from(m.height),
+                );
+                if x0 < x1 {
+                    std::mem::swap(&mut x0, &mut x1);
+                }
+                if y0 < y1 {
+                    std::mem::swap(&mut y0, &mut y1);
+                }
+                output.push(TemplateMatch {
+                    x: x0.max(0.0).round() as u32,
+                    y: y0.max(0.0).round() as u32,
+                    width: (x1 - x0).max(0.0).round() as u32,
+                    height: (y1 - y0).max(0.0).round() as u32,
+                    score: m.score,
+                });
+            }
+            PipelineStageResult::TemplateMatches(output)
+        }
+        _ => bail!("Unsupported model type."),
+    };
+    state.results.insert(stage.name.clone(), output);
+    Ok(())
+}
+
+fn rotated_rect_property(
+    rect: &DetectedRotatedRect,
+    property: &str,
+) -> Result<PipelineStageResult> {
+    match property {
+        "x" => Ok(PipelineStageResult::Number(rect.x)),
+        "y" => Ok(PipelineStageResult::Number(rect.y)),
+        "width" => Ok(PipelineStageResult::Number(rect.width)),
+        "height" => Ok(PipelineStageResult::Number(rect.height)),
+        "angle" => Ok(PipelineStageResult::Number(rect.angle)),
+        "center" => Ok(PipelineStageResult::Point(ImagePoint {
+            x: rect.x,
+            y: rect.y,
+        })),
+        _ => bail!("Unknown RotatedRect property {property:?}"),
+    }
+}
+
+fn circle_property(circle: &DetectedCircle, property: &str) -> Result<PipelineStageResult> {
+    match property {
+        "x" => Ok(PipelineStageResult::Number(circle.x)),
+        "y" => Ok(PipelineStageResult::Number(circle.y)),
+        "diameter" => Ok(PipelineStageResult::Number(circle.diameter)),
+        "center" => Ok(PipelineStageResult::Point(ImagePoint {
+            x: circle.x,
+            y: circle.y,
+        })),
+        _ => bail!("Unknown Circle property {property:?}"),
+    }
+}
+
+fn template_match_property(matched: &TemplateMatch, property: &str) -> Result<PipelineStageResult> {
+    match property {
+        "x" => Ok(PipelineStageResult::Number(f64::from(matched.x))),
+        "y" => Ok(PipelineStageResult::Number(f64::from(matched.y))),
+        "width" => Ok(PipelineStageResult::Number(f64::from(matched.width))),
+        "height" => Ok(PipelineStageResult::Number(f64::from(matched.height))),
+        "score" => Ok(PipelineStageResult::Number(matched.score)),
+        _ => bail!("Unknown TemplateMatch property {property:?}"),
+    }
+}
+
+fn read_model_property(stage: &CvStage, state: &mut ExecutionState) -> Result<()> {
+    let model_name = stage_name_property_any(stage, &["modelStageName", "model-stage-name"])?
+        .unwrap_or_default();
+    ensure!(!model_name.trim().is_empty(), "modelStageName is required.");
+    let property_name =
+        string_property_any(stage, &["propertyName", "property-name"])?.unwrap_or_default();
+    ensure!(
+        !property_name.trim().is_empty(),
+        "propertyName is required."
+    );
+    let model = require_stage_result(stage, state, model_name.trim())?;
+    let property = property_name.trim();
+    let output = match &model {
+        PipelineStageResult::RotatedRect(rect) => rotated_rect_property(rect, property)?,
+        PipelineStageResult::RotatedRects(rects) => match rects.as_slice() {
+            [rect] => rotated_rect_property(rect, property)?,
+            _ => bail!("Unsupported model property {property:?} for RotatedRects"),
+        },
+        PipelineStageResult::Circles(circles) => match circles.as_slice() {
+            [circle] => circle_property(circle, property)?,
+            _ => bail!("Unsupported model property {property:?} for Circles"),
+        },
+        PipelineStageResult::TemplateMatches(matches) => match matches.as_slice() {
+            [matched] => template_match_property(matched, property)?,
+            _ => bail!("Unsupported model property {property:?} for TemplateMatches"),
+        },
+        _ => bail!("Unsupported model type."),
+    };
+    state.results.insert(stage.name.clone(), output);
+    Ok(())
+}
+
 fn string_property(stage: &CvStage, name: &str) -> Result<Option<String>> {
     match stage.property_value(name) {
         None => Ok(None),
         Some(PipelineValue::String(value)) => Ok(Some(value.clone())),
+        Some(PipelineValue::Integer(value)) => Ok(Some(value.to_string())),
+        Some(PipelineValue::Number(value)) if value.is_finite() => Ok(Some(value.to_string())),
         Some(_) => bail!("property {name:?} must be a string"),
     }
 }

@@ -48,6 +48,7 @@ const CHANNELS_TO_EQUALIZE: &[&str] = &[
     "SecondAndThird",
     "All",
 ];
+const LENGTH_UNITS: &[&str] = &["Millimeters", "Inches", "Microns", "Centimeters", "Mils"];
 
 /// How far the Rust port is from executing a stage.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -136,6 +137,12 @@ impl StageDescriptor {
         self.properties
             .iter()
             .find(|property| property.name == name)
+            .or_else(|| {
+                let canonical = canonical_property_name(name);
+                self.properties
+                    .iter()
+                    .find(|property| canonical_property_name(property.name) == canonical)
+            })
     }
 
     pub fn is_executable(&self) -> bool {
@@ -227,7 +234,7 @@ pub fn apply_stage_defaults(stage: &mut CvStage) -> Result<bool> {
         let Some(default) = &property.default else {
             continue;
         };
-        if stage.property(property.name).is_none() {
+        if stage_property(stage, property.name).is_none() {
             stage.set_property(property.name, default.clone())?;
             changed = true;
         }
@@ -320,9 +327,29 @@ fn short_stage_name(class_name: &str) -> &str {
     class_name.rsplit('.').next().unwrap_or(class_name)
 }
 
+fn canonical_property_name(name: &str) -> String {
+    name.chars()
+        .filter(|character| !matches!(character, '-' | '_'))
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+fn stage_property<'a>(
+    stage: &'a CvStage,
+    name: &str,
+) -> Option<&'a crate::model::PipelineProperty> {
+    stage.property(name).or_else(|| {
+        let canonical = canonical_property_name(name);
+        stage
+            .properties
+            .iter()
+            .find(|property| canonical_property_name(&property.name) == canonical)
+    })
+}
+
 fn validate_stage_properties(stage: &CvStage, descriptor: &StageDescriptor) -> Result<()> {
     for expected in &descriptor.properties {
-        let Some(actual) = stage.property(expected.name) else {
+        let Some(actual) = stage_property(stage, expected.name) else {
             if expected.required {
                 bail!(
                     "stage {} ({}) requires property {:?}",
@@ -335,15 +362,18 @@ fn validate_stage_properties(stage: &CvStage, descriptor: &StageDescriptor) -> R
         };
         validate_property_type(stage, descriptor, expected, &actual.value)?;
         if expected.required {
-            if let PipelineValue::String(value) = &actual.value {
-                if value.trim().is_empty() {
-                    bail!(
-                        "stage {} ({}) requires non-empty property {:?}",
-                        stage.name,
-                        descriptor.short_name(),
-                        expected.name
-                    );
-                }
+            let empty = match &actual.value {
+                PipelineValue::String(value) => value.trim().is_empty(),
+                PipelineValue::Integer(_) | PipelineValue::Number(_) => false,
+                _ => false,
+            };
+            if empty {
+                bail!(
+                    "stage {} ({}) requires non-empty property {:?}",
+                    stage.name,
+                    descriptor.short_name(),
+                    expected.name
+                );
             }
         }
         validate_property_value(stage, descriptor, expected, &actual.value)?;
@@ -358,7 +388,14 @@ fn validate_stage_references(
     earlier: &HashSet<&str>,
 ) -> Result<()> {
     for reference in &descriptor.references {
-        let Some(target) = stage.string_property(reference.property) else {
+        let target_text =
+            stage_property(stage, reference.property).and_then(|property| match &property.value {
+                PipelineValue::String(value) => Some(value.clone()),
+                PipelineValue::Integer(value) => Some(value.to_string()),
+                PipelineValue::Number(value) if value.is_finite() => Some(value.to_string()),
+                _ => None,
+            });
+        let Some(target_text) = target_text else {
             if reference.required {
                 bail!(
                     "stage {} ({}) requires reference {:?} to an earlier {} stage",
@@ -370,7 +407,7 @@ fn validate_stage_references(
             }
             continue;
         };
-        let target = target.trim();
+        let target = target_text.trim();
         if target.is_empty() {
             if reference.required {
                 bail!(
@@ -401,7 +438,16 @@ fn validate_property_type(
     value: &PipelineValue,
 ) -> Result<()> {
     let valid = match &expected.value_type {
-        StagePropertyType::String => matches!(value, PipelineValue::String(_)),
+        // The XML model guesses scalar types, so numeric-looking stage-name
+        // references (for example "7") arrive as numbers.
+        StagePropertyType::String => {
+            matches!(value, PipelineValue::String(_))
+                || (matches!(value, PipelineValue::Integer(_) | PipelineValue::Number(_))
+                    && descriptor.references.iter().any(|reference| {
+                        canonical_property_name(reference.property)
+                            == canonical_property_name(expected.name)
+                    }))
+        }
         StagePropertyType::Integer => {
             matches!(value, PipelineValue::Integer(_))
                 || matches!(value, PipelineValue::Number(number) if number.is_finite() && number.fract() == 0.0)
@@ -1392,7 +1438,7 @@ fn build_catalog() -> Vec<StageDescriptor> {
             "org.openpnp.vision.pipeline.stages.ImageRead",
             Some("Image Processing"),
             "Replaces the working image with an image loaded from a path.",
-            StageExecutionSupport::RequiresOpenCv,
+            StageExecutionSupport::Ported,
             vec![
                 string_prop("file", "Absolute path of the image file to read.", Some("")),
                 enum_prop(
@@ -1425,7 +1471,7 @@ fn build_catalog() -> Vec<StageDescriptor> {
             "org.openpnp.vision.pipeline.stages.ImageWriteDebug",
             None,
             "Saves the working image in the debug directory with a prefix and suffix.",
-            StageExecutionSupport::RequiresOpenCv,
+            StageExecutionSupport::Ported,
             vec![
                 string_prop("prefix", "Debug filename prefix.", Some("debug")),
                 string_prop("suffix", "Debug filename extension.", Some(".png")),
@@ -1486,6 +1532,353 @@ fn build_catalog() -> Vec<StageDescriptor> {
             StageExecutionSupport::Ported,
             vec![color_prop("color", "Color for all pixels.", None)],
             vec![],
+        ),
+        stage(
+            "org.openpnp.vision.pipeline.stages.ImageCapture",
+            None,
+            "Captures an image from the pipeline camera; the Rust executor uses the supplied input frame.",
+            StageExecutionSupport::Ported,
+            vec![
+                bool_prop("defaultLight", "Use the default camera lighting.", true),
+                optional_bool_prop(
+                    "settleFirst",
+                    "Wait for the camera to settle before capturing.",
+                ),
+                string_prop("settleOption", "Camera settle option.", None),
+                int_prop("count", "Number of camera images to average.", 1),
+            ],
+            vec![],
+        ),
+        stage(
+            "org.openpnp.vision.pipeline.stages.ImageRecall",
+            None,
+            "Restores the image result from an earlier stage.",
+            StageExecutionSupport::Ported,
+            vec![string_prop(
+                "imageStageName",
+                "Earlier stage whose image is recalled.",
+                None,
+            )],
+            vec![reference("imageStageName", "image", false)],
+        ),
+        stage(
+            "org.openpnp.vision.pipeline.stages.Add",
+            None,
+            "Adds two images together, scaling either or subtracting the second.",
+            StageExecutionSupport::Ported,
+            vec![
+                string_prop("firstStageName", "First image stage.", None),
+                string_prop("secondStageName", "Second image stage.", None),
+                number_prop("firstScalar", "Scale factor for the first image.", 1.0),
+                number_prop(
+                    "secondScalar",
+                    "Signed scale factor for the second image.",
+                    1.0,
+                ),
+            ],
+            vec![
+                reference("firstStageName", "image", false),
+                reference("secondStageName", "image", false),
+            ],
+        ),
+        stage(
+            "org.openpnp.vision.pipeline.stages.ReadPartTemplateImage",
+            Some("Image Processing"),
+            "Reads a part or package template image from disk.",
+            StageExecutionSupport::Ported,
+            vec![
+                string_prop(
+                    "templateFile",
+                    "Template file or template directory.",
+                    Some(""),
+                ),
+                string_prop("extension", "Template image extension.", Some(".png")),
+                string_prop("prefix", "Template filename prefix.", Some("")),
+                bool_prop("log", "Enable template logging.", false),
+                enum_prop(
+                    "colorSpace",
+                    "Color space of the template image.",
+                    "Bgr",
+                    COLOR_SPACES,
+                ),
+            ],
+            vec![],
+        ),
+        stage(
+            "org.openpnp.vision.pipeline.stages.ComposeResult",
+            Some("Image Processing"),
+            "Combines an earlier stage image and model into this stage result.",
+            StageExecutionSupport::Ported,
+            vec![
+                string_prop(
+                    "imageStageName",
+                    "Earlier stage image; empty uses the working image.",
+                    None,
+                ),
+                string_prop("modelStageName", "Earlier stage model to compose.", None),
+            ],
+            vec![
+                reference("imageStageName", "image", false),
+                reference("modelStageName", "model", false),
+            ],
+        ),
+        stage(
+            "org.openpnp.vision.pipeline.stages.MaskModel",
+            Some("Image Processing"),
+            "Masks an image with model shapes from an earlier stage.",
+            StageExecutionSupport::Ported,
+            vec![
+                color_prop("color", "Color of mask.", Some(black_color())),
+                string_prop(
+                    "modelStageName",
+                    "Earlier stage containing the model.",
+                    None,
+                ),
+                bool_prop(
+                    "isMask",
+                    "Invert which side of the model mask is kept.",
+                    false,
+                ),
+            ],
+            vec![reference("modelStageName", "model", false)],
+        ),
+        stage(
+            "org.openpnp.vision.pipeline.stages.ClosestModel",
+            Some("Image Processing"),
+            "Filters rotated rectangles by size and selects the closest to the image center.",
+            StageExecutionSupport::Ported,
+            vec![
+                bool_prop("log", "Enable logging of model filtering.", false),
+                required(string_prop(
+                    "filterStageName",
+                    "Earlier stage containing the template-sized filter rectangle.",
+                    None,
+                )),
+                required(string_prop(
+                    "modelStageName",
+                    "Earlier stage containing candidate rotated rectangles.",
+                    None,
+                )),
+                number_prop("tolerance", "Relative size tolerance.", 0.2),
+                number_prop("scale", "Scale applied to the filter rectangle.", 1.0),
+            ],
+            vec![
+                reference("filterStageName", "rotated rect", true),
+                reference("modelStageName", "model", true),
+            ],
+        ),
+        stage(
+            "org.openpnp.vision.pipeline.stages.CreateModelTemplateImage",
+            Some("Image Processing"),
+            "Creates a cropped template image in portrait orientation from a model rectangle.",
+            StageExecutionSupport::Ported,
+            vec![
+                string_prop(
+                    "modelStageName",
+                    "Earlier stage containing the model rectangle.",
+                    None,
+                ),
+                number_prop("degrees", "Output orientation in degrees.", 0.0),
+            ],
+            vec![reference("modelStageName", "model", false)],
+        ),
+        stage(
+            "org.openpnp.vision.pipeline.stages.WritePartTemplateImage",
+            Some("Image Processing"),
+            "Writes the working image as a part or package template.",
+            StageExecutionSupport::Ported,
+            vec![
+                string_prop(
+                    "templateFile",
+                    "Template file or template directory.",
+                    Some(""),
+                ),
+                string_prop("extension", "Template image extension.", Some(".png")),
+                string_prop("prefix", "Template filename prefix.", Some("")),
+                bool_prop(
+                    "asPackage",
+                    "Write the template under the package ID instead of the part ID.",
+                    false,
+                ),
+            ],
+            vec![],
+        ),
+        stage(
+            "org.openpnp.vision.pipeline.stages.MatchTemplate",
+            Some("Image Processing"),
+            "Searches the working image for a template and returns local maxima.",
+            StageExecutionSupport::Ported,
+            vec![
+                required(string_prop(
+                    "templateStageName",
+                    "Earlier stage containing the template image.",
+                    None,
+                )),
+                number_prop("threshold", "Minimum match score.", 0.7),
+                number_prop(
+                    "corr",
+                    "Minimum normalized correlation relative to the best match.",
+                    0.85,
+                ),
+                bool_prop("normalize", "Normalize scores to the maximum match.", true),
+                int_prop(
+                    "maxDistance",
+                    "Maximum search radius from the image center in pixels.",
+                    10000,
+                ),
+                string_prop(
+                    "propertyName",
+                    "Property name for pipeline overrides.",
+                    Some(""),
+                ),
+            ],
+            vec![reference("templateStageName", "image", true)],
+        ),
+        stage(
+            "org.openpnp.vision.pipeline.stages.MatchPartTemplate",
+            Some("Image Processing"),
+            "Matches a part template against a candidate model and returns its true orientation.",
+            StageExecutionSupport::Ported,
+            vec![
+                bool_prop("log", "Enable logging of template matches.", false),
+                required(string_prop(
+                    "templateStageName",
+                    "Earlier stage containing the template image.",
+                    None,
+                )),
+                required(string_prop(
+                    "modelStageName",
+                    "Earlier stage containing the candidate rotated rectangle.",
+                    None,
+                )),
+                number_prop("threshold", "Minimum match score.", 0.4),
+            ],
+            vec![
+                reference("templateStageName", "image", true),
+                reference("modelStageName", "rotated rect", true),
+            ],
+        ),
+        stage(
+            "org.openpnp.vision.pipeline.stages.MatchPartsTemplate",
+            Some("Image Processing"),
+            "Matches a template against each candidate model rectangle.",
+            StageExecutionSupport::Ported,
+            vec![
+                bool_prop("log", "Enable logging of template matches.", false),
+                required(string_prop(
+                    "templateStageName",
+                    "Earlier stage containing the template image.",
+                    None,
+                )),
+                required(string_prop(
+                    "modelStageName",
+                    "Earlier stage containing candidate rotated rectangles.",
+                    None,
+                )),
+                number_prop("threshold", "Minimum match score.", 0.85),
+            ],
+            vec![
+                reference("templateStageName", "image", true),
+                reference("modelStageName", "rotated rect", true),
+            ],
+        ),
+        stage(
+            "org.openpnp.vision.pipeline.stages.FilterRects",
+            Some("Image Processing"),
+            "Filters rotated rectangles based on width, length and aspect ratio limits.",
+            StageExecutionSupport::Ported,
+            vec![
+                number_prop("widthMax", "Maximum width of filtered rects.", 50.0),
+                number_prop("widthMin", "Minimum width of filtered rects.", 25.0),
+                number_prop("lengthMax", "Maximum length of filtered rects.", 50.0),
+                number_prop("lengthMin", "Minimum length of filtered rects.", 25.0),
+                number_prop(
+                    "aspectRatioMax",
+                    "Maximum aspect ratio for selecting rects.",
+                    0.0,
+                ),
+                number_prop(
+                    "aspectRatioMin",
+                    "Minimum aspect ratio for selecting rects.",
+                    0.0,
+                ),
+                bool_prop("enableLogging", "Enable logging of rect data.", false),
+                required(string_prop(
+                    "rotatedRectsStageName",
+                    "Earlier stage that outputs rotated rects.",
+                    None,
+                )),
+            ],
+            vec![reference("rotatedRectsStageName", "rotated rect", true)],
+        ),
+        stage(
+            "org.openpnp.vision.pipeline.stages.AffineWarp",
+            None,
+            "Extracts a rotated or sheared rectangular region from the working image.",
+            StageExecutionSupport::Ported,
+            vec![
+                enum_prop(
+                    "lengthUnit",
+                    "Length unit used for the rectangle coordinates.",
+                    "Millimeters",
+                    LENGTH_UNITS,
+                ),
+                number_prop("x0", "Upper-left X offset from camera center.", 0.0),
+                number_prop("y0", "Upper-left Y offset from camera center.", 0.0),
+                number_prop("x1", "Upper-right X offset from camera center.", 0.0),
+                number_prop("y1", "Upper-right Y offset from camera center.", 0.0),
+                number_prop("x2", "Lower-left X offset from camera center.", 0.0),
+                number_prop("y2", "Lower-left Y offset from camera center.", 0.0),
+                number_prop("scale", "Scale of the extracted image.", 1.0),
+                bool_prop(
+                    "rectify",
+                    "Rectify the transformation to a rectangle.",
+                    true,
+                ),
+                string_prop(
+                    "regionOfInterestProperty",
+                    "Pipeline property name carrying a runtime region of interest override.",
+                    Some("regionOfInterest"),
+                ),
+            ],
+            vec![],
+        ),
+        stage(
+            "org.openpnp.vision.pipeline.stages.AffineUnwarp",
+            None,
+            "Applies the inverse affine transformation to result model coordinates.",
+            StageExecutionSupport::Ported,
+            vec![
+                string_prop("warpStageName", "Earlier AffineWarp stage.", None),
+                string_prop(
+                    "resultsStageName",
+                    "Earlier stage whose model is unwarped; empty uses the working model.",
+                    None,
+                ),
+            ],
+            vec![
+                reference("warpStageName", "affine transform", false),
+                reference("resultsStageName", "model", false),
+            ],
+        ),
+        stage(
+            "org.openpnp.vision.pipeline.stages.ReadModelProperty",
+            None,
+            "Reads a property from an earlier stage model and stores it as this stage model.",
+            StageExecutionSupport::Ported,
+            vec![
+                required(string_prop(
+                    "modelStageName",
+                    "Earlier stage containing the source model.",
+                    None,
+                )),
+                required(string_prop(
+                    "propertyName",
+                    "Property to read from the source model.",
+                    None,
+                )),
+            ],
+            vec![reference("modelStageName", "model", true)],
         ),
         stage(
             "org.openpnp.vision.pipeline.stages.ScriptRun",

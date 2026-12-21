@@ -15,7 +15,6 @@ import org.openpnp.vision.pipeline.CvPipeline;
 import org.openpnp.vision.pipeline.CvStage;
 import org.openpnp.vision.pipeline.stages.ActuatorWrite;
 import org.openpnp.vision.pipeline.stages.Add;
-import org.openpnp.vision.pipeline.stages.AffineUnwarp;
 import org.openpnp.vision.pipeline.stages.AffineWarp;
 import org.openpnp.vision.pipeline.stages.BlurGaussian;
 import org.openpnp.vision.pipeline.stages.ClosestModel;
@@ -56,7 +55,6 @@ import org.openpnp.vision.pipeline.stages.MinAreaRectContours;
 import org.openpnp.vision.pipeline.stages.OrientRotatedRects;
 import org.openpnp.vision.pipeline.stages.ParameterBool;
 import org.openpnp.vision.pipeline.stages.ParameterNumeric;
-import org.openpnp.vision.pipeline.stages.ReadModelProperty;
 import org.openpnp.vision.pipeline.stages.ReadPartTemplateImage;
 import org.openpnp.vision.pipeline.stages.ScriptRun;
 import org.openpnp.vision.pipeline.stages.SimpleBlobDetector;
@@ -121,14 +119,12 @@ public class CvPipelineEditor extends JPanel {
         registerStageClass(MinAreaRectContours.class);
         registerStageClass(FitEllipseContours.class);
         registerStageClass(OrientRotatedRects.class);
-        registerStageClass(ReadModelProperty.class);
         registerStageClass(ReadPartTemplateImage.class);
         registerStageClass(ScriptRun.class);
         registerStageClass(SimpleBlobDetector.class);
         registerStageClass(WritePartTemplateImage.class);
         registerStageClass(ActuatorWrite.class);
         registerStageClass(AffineWarp.class);
-        registerStageClass(AffineUnwarp.class);
         registerStageClass(SimpleOcr.class);
         
     }

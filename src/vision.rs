@@ -2,6 +2,7 @@
 
 pub mod pipeline;
 pub mod pipeline_exec;
+pub mod template_stages;
 
 use std::{io::Read, time::Duration};
 
