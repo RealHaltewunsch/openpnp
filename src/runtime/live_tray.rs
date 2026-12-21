@@ -168,12 +168,24 @@ fn update_cursor(source: &str, feeder_id: &str, pocket: u64, observed: bool) -> 
         parsed.live_pockets()?
     };
     let (previous, capacity) = pockets.context("feeder does not have a supported live cursor")?;
+    let option = parsed.feed_options();
+    // A standard tray with SkipNext or Disable keeps the current pocket after
+    // the first feed, matching Java ReferenceTrayFeeder.feed().
+    let hold_pocket = option != FeedOptions::Normal && previous > 0;
+    let expected = if hold_pocket {
+        previous
+    } else {
+        previous.checked_add(1).context("feed count overflow")?
+    };
     ensure!(
-        previous.checked_add(1) == Some(pocket) && pocket <= capacity,
+        pocket == expected && pocket <= capacity,
         "expected the next pocket after {previous} within capacity {capacity}, got {pocket}"
     );
     let mut edits = Vec::new();
     let mut attributes = vec![("feed-count", pocket.to_string())];
+    if option == FeedOptions::SkipNext {
+        attributes.push(("feed-options", FeedOptions::Normal.as_str().to_owned()));
+    }
     if parsed.is_rotated_tray() {
         if let Some(migration) = parsed.legacy_tray_rotation() {
             // Apply the same migration Java performs on load. The modeled cursor
@@ -285,6 +297,56 @@ mod tests {
                     "component-rotation-in-tray=\"45\" feed-count=\"2\""
                 )
         );
+    }
+
+    #[test]
+    fn standard_tray_persists_skip_next_and_disable_feed_options() {
+        let skip = STANDARD.replace(
+            "feed-count = '1'",
+            r#"feed-count = '0' feed-options="SkipNext""#,
+        );
+        let updated = update_cursor(&machine(&skip), "T", 1, false).unwrap();
+        let doc = Document::parse(&updated).unwrap();
+        let feeder = doc
+            .descendants()
+            .find(|node| node.has_tag_name("feeder"))
+            .unwrap();
+        assert_eq!(feeder.attribute("feed-count"), Some("1"));
+        assert_eq!(feeder.attribute("feed-options"), Some("Normal"));
+        let next = update_cursor(&updated, "T", 2, false).unwrap();
+        let doc = Document::parse(&next).unwrap();
+        let feeder = doc
+            .descendants()
+            .find(|node| node.has_tag_name("feeder"))
+            .unwrap();
+        assert_eq!(feeder.attribute("feed-count"), Some("2"));
+
+        let skip_later = STANDARD.replace(
+            "feed-count = '1'",
+            r#"feed-count = '1' feed-options="SkipNext""#,
+        );
+        let held = update_cursor(&machine(&skip_later), "T", 1, false).unwrap();
+        let doc = Document::parse(&held).unwrap();
+        let feeder = doc
+            .descendants()
+            .find(|node| node.has_tag_name("feeder"))
+            .unwrap();
+        assert_eq!(feeder.attribute("feed-count"), Some("1"));
+        assert_eq!(feeder.attribute("feed-options"), Some("Normal"));
+
+        let disable = STANDARD.replace(
+            "feed-count = '1'",
+            r#"feed-count = '1' feed-options="Disable""#,
+        );
+        let held = update_cursor(&machine(&disable), "T", 1, false).unwrap();
+        let doc = Document::parse(&held).unwrap();
+        let feeder = doc
+            .descendants()
+            .find(|node| node.has_tag_name("feeder"))
+            .unwrap();
+        assert_eq!(feeder.attribute("feed-count"), Some("1"));
+        assert_eq!(feeder.attribute("feed-options"), Some("Disable"));
+        assert!(update_cursor(&held, "T", 2, false).is_err());
     }
 
     #[test]

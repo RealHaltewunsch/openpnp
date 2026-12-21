@@ -28,7 +28,6 @@ import java.awt.geom.Ellipse2D;
 import java.util.ArrayList;
 import java.util.List;
 
-import org.openpnp.gui.importer.KicadModImporter;
 import org.python.antlr.base.boolop;
 import org.simpleframework.xml.Attribute;
 import org.simpleframework.xml.ElementList;
@@ -71,8 +70,7 @@ public class Footprint extends AbstractModelObject{
     public enum Generator {
         Dual,
         Quad,
-        Bga,
-        Kicad;
+        Bga;
     }
 
     public Shape getShape() {
@@ -529,14 +527,6 @@ public class Footprint extends AbstractModelObject{
                 if (bodyWidth == 0 && bodyHeight == 0) {
                     setBodyWidth(outerDimension+padPitch);
                     setBodyHeight(outerDimension+padPitch);
-                }
-                break;
-            }
-            case Kicad:
-            {
-                KicadModImporter importer = new KicadModImporter();
-                for (Pad pad : importer.getPads()) {
-                    addPad(pad);
                 }
                 break;
             }

@@ -194,12 +194,18 @@ enum Command {
         /// Import only bottom-side Eagle elements.
         #[arg(long, conflicts_with = "top_only")]
         bottom_only: bool,
-        /// Bottom-side .mnb file for Eagle mountsmd ULP imports.
+        /// Bottom-side .mnb or .GBP file for Eagle mountsmd ULP or Gerber solder paste imports.
         #[arg(long)]
         bottom_input: Option<PathBuf>,
         /// Use the component value as the part ID.
         #[arg(long)]
         value_only: bool,
+    },
+    /// Import a footprint and write an OpenPnP footprint XML fragment to stdout.
+    ImportFootprint {
+        input: PathBuf,
+        #[arg(long, value_enum, default_value_t = FootprintFormat::KicadMod)]
+        format: FootprintFormat,
     },
     /// Inspect or run a task on the local OpenPnP vision service.
     Vision {
@@ -630,6 +636,12 @@ enum ImportFormat {
     ReferenceCsv,
     EagleBoard,
     EagleMountsmdUlp,
+    GerberSolderPaste,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum FootprintFormat {
+    KicadMod,
 }
 
 #[derive(Args)]
@@ -1002,14 +1014,23 @@ fn main() -> Result<()> {
                 "--top-only and --bottom-only apply to Eagle board imports"
             );
             ensure!(
-                bottom_input.is_none() || format == ImportFormat::EagleMountsmdUlp,
-                "--bottom-input applies to Eagle mountsmd ULP imports"
+                bottom_input.is_none()
+                    || matches!(
+                        format,
+                        ImportFormat::EagleMountsmdUlp | ImportFormat::GerberSolderPaste
+                    ),
+                "--bottom-input applies to Eagle mountsmd ULP and Gerber solder paste imports"
             );
             let input_side = if format == ImportFormat::EagleMountsmdUlp
                 && input
                     .extension()
                     .and_then(|extension| extension.to_str())
                     .is_some_and(|extension| extension.eq_ignore_ascii_case("mnb"))
+                || format == ImportFormat::GerberSolderPaste
+                    && input
+                        .extension()
+                        .and_then(|extension| extension.to_str())
+                        .is_some_and(|extension| extension.eq_ignore_ascii_case("gbp"))
             {
                 Side::Bottom
             } else {
@@ -1017,8 +1038,27 @@ fn main() -> Result<()> {
             };
             ensure!(
                 bottom_input.is_none() || input_side == Side::Top,
-                "Eagle mountsmd --bottom-input needs a top .mnt input file"
+                "--bottom-input needs a top-side input file"
             );
+            if format == ImportFormat::GerberSolderPaste {
+                let reader = BufReader::new(
+                    File::open(&input).with_context(|| format!("opening {}", input.display()))?,
+                );
+                let mut pads = openpnp::gerber::gerber_solder_paste(reader, input_side)
+                    .with_context(|| format!("importing {}", input.display()))?;
+                if let Some(bottom) = &bottom_input {
+                    let reader = BufReader::new(
+                        File::open(bottom)
+                            .with_context(|| format!("opening {}", bottom.display()))?,
+                    );
+                    pads.extend(
+                        openpnp::gerber::gerber_solder_paste(reader, Side::Bottom)
+                            .with_context(|| format!("importing {}", bottom.display()))?,
+                    );
+                }
+                openpnp::gerber::write_solder_paste_board(io::stdout().lock(), &name, &pads)?;
+                return Ok(());
+            }
             let reader = BufReader::new(
                 File::open(&input).with_context(|| format!("opening {}", input.display()))?,
             );
@@ -1058,6 +1098,7 @@ fn main() -> Result<()> {
                     }
                     Ok(placements)
                 }
+                ImportFormat::GerberSolderPaste => unreachable!("handled above"),
             }
             .with_context(|| format!("importing {}", input.display()))?;
             let part_ids = if value_only {
@@ -1072,6 +1113,18 @@ fn main() -> Result<()> {
                 &placements,
                 part_ids,
             )?;
+        }
+        Command::ImportFootprint { input, format } => {
+            let reader = BufReader::new(
+                File::open(&input).with_context(|| format!("opening {}", input.display()))?,
+            );
+            match format {
+                FootprintFormat::KicadMod => {
+                    let footprint = openpnp::kicad_mod::kicad_mod_footprint(reader)
+                        .with_context(|| format!("importing {}", input.display()))?;
+                    openpnp::kicad_mod::write_footprint(io::stdout().lock(), &footprint)?;
+                }
+            }
         }
         Command::MeasureFiducial {
             job,

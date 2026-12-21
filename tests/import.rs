@@ -1,4 +1,4 @@
-use std::io::Cursor;
+use std::{fs, io::Cursor, process::Command};
 
 use openpnp::{
     geometry::Side,
@@ -459,4 +459,115 @@ fn eagle_mountsmd_ulp_package_fallback_and_errors() {
     assert!(format!("{error:#}").contains("non-finite X"));
     let rows = eagle_mountsmd_ulp(Cursor::new("\nC1 1 2 0 value C0805\n"), Side::Bottom).unwrap();
     assert_eq!(rows[0].side, Side::Bottom);
+}
+
+#[test]
+fn cli_imports_gerber_solder_paste_top_and_bottom_files() {
+    let output = Command::new(env!("CARGO_BIN_EXE_openpnp"))
+        .args([
+            "import",
+            "samples/Demo Board/Demo Board v2.GTP",
+            "--format",
+            "gerber-solder-paste",
+            "--name",
+            "Demo Paste",
+            "--bottom-input",
+            "samples/Demo Board/Demo Board v2.GBP",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let board =
+        openpnp::model::Board::from_xml(&String::from_utf8(output.stdout).unwrap()).unwrap();
+    assert_eq!(board.name.as_deref(), Some("Demo Paste"));
+    assert!(board.placements.is_empty());
+    assert!(!board.solder_paste_pads.is_empty());
+    assert!(
+        board
+            .solder_paste_pads
+            .iter()
+            .any(|pad| pad.side == Side::Top)
+    );
+    assert!(
+        board
+            .solder_paste_pads
+            .iter()
+            .any(|pad| pad.side == Side::Bottom)
+    );
+    assert!(board.solder_paste_pads.iter().all(|pad| {
+        pad.name
+            .as_deref()
+            .is_some_and(|name| name.starts_with('D'))
+    }));
+
+    // A single .GBP input is imported on the bottom side.
+    let bottom = Command::new(env!("CARGO_BIN_EXE_openpnp"))
+        .args([
+            "import",
+            "samples/Demo Board/Demo Board v2.GBP",
+            "--format",
+            "gerber-solder-paste",
+            "--name",
+            "Bottom Paste",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        bottom.status.success(),
+        "{}",
+        String::from_utf8_lossy(&bottom.stderr)
+    );
+    let board =
+        openpnp::model::Board::from_xml(&String::from_utf8(bottom.stdout).unwrap()).unwrap();
+    assert!(!board.solder_paste_pads.is_empty());
+    assert!(
+        board
+            .solder_paste_pads
+            .iter()
+            .all(|pad| pad.side == Side::Bottom)
+    );
+}
+
+#[test]
+fn cli_imports_a_kicad_footprint_as_package_xml() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("example.kicad_mod");
+    fs::write(
+        &path,
+        "(module Example)\n\
+         (pad \"1\" smd rect (at -1 2) (size 0.5 1) (layers F.Cu F.Paste F.Mask))\n\
+         (pad 2 smd roundrect (at 1 -2 45) (size 1.2 0.8) (roundrect_rratio 0.25) (layers F.Cu))\n\
+         (pad 3 thru_hole circle (at 0 0) (size 1 1) (layers *.Cu))\n",
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_openpnp"))
+        .args([
+            "import-footprint",
+            path.to_str().unwrap(),
+            "--format",
+            "kicad-mod",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = String::from_utf8(output.stdout).unwrap();
+    let document = roxmltree::Document::parse(&text).unwrap();
+    let pads: Vec<_> = document
+        .descendants()
+        .filter(|node| node.has_tag_name("pad"))
+        .collect();
+    assert_eq!(pads.len(), 2);
+    assert_eq!(pads[0].attribute("name"), Some("1"));
+    assert_eq!(pads[0].attribute("y"), Some("-2"));
+    assert_eq!(pads[1].attribute("name"), Some("2"));
+    assert_eq!(pads[1].attribute("rotation"), Some("45"));
+    assert_eq!(pads[1].attribute("roundness"), Some("25"));
 }

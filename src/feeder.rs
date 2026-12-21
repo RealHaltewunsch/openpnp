@@ -70,7 +70,7 @@ pub(crate) fn parse_live_feeder(
     ensure!(
         mode == "Normal"
             || (matches!(mode, "Disable" | "SkipNext")
-                && matches!(class, Some(AUTO_FEEDER | SLOT_AUTO_FEEDER))),
+                && matches!(class, Some(AUTO_FEEDER | SLOT_AUTO_FEEDER | TRAY_FEEDER))),
         "feeder {id} needs unsupported mutable feed state"
     );
     let location = xml::child(node, "location")
@@ -2543,6 +2543,11 @@ impl Feeder {
         matches!(&self.geometry, Geometry::Tray(tray) if tray.rotated)
     }
 
+    /// Saved `feed-options` from the feeder definition.
+    pub(crate) fn feed_options(&self) -> FeedOptions {
+        self.initial.mode
+    }
+
     /// Legacy rotated-tray migration data captured while parsing the model.
     pub(crate) fn legacy_tray_rotation(&self) -> Option<LegacyTrayRotation> {
         match &self.geometry {
@@ -2738,7 +2743,7 @@ impl Feeder {
                     return Ok(None);
                 }
                 let pocket = cursor.next_pocket()?;
-                (pocket, tray.pose(pocket))
+                (pocket, tray.pick_pose_for_count(pocket))
             }
             Geometry::Strip(strip) => {
                 let pocket = cursor.next_pocket()?;
@@ -3003,6 +3008,17 @@ impl Tray {
             rotated,
             legacy_rotation_migration,
         })
+    }
+
+    /// Java `getPickLocation` treats feed count zero as the first pocket and
+    /// clamps a count above the tray capacity to the last pocket.
+    fn pick_pose_for_count(&self, feed_count: u64) -> Pose {
+        let pocket = if feed_count == 0 {
+            1
+        } else {
+            feed_count.min(self.capacity)
+        };
+        self.pose(pocket)
     }
 
     fn pose(&self, pocket: u64) -> Pose {
@@ -4865,6 +4881,198 @@ mod tests {
     }
 
     #[test]
+    fn standard_tray_maps_pockets_by_layout_and_clamps_pick_location() {
+        let x_major = parse(
+            r#"<feeder class="ReferenceTrayFeeder" tray-count-x="3" tray-count-y="2">
+                   <location units="Millimeters" x="30" y="35" z="-10" rotation="45"/>
+                   <offsets units="Millimeters" x="2" y="3"/>
+               </feeder>"#,
+        );
+        let Geometry::Tray(tray) = &x_major.geometry else {
+            panic!("expected a tray feeder");
+        };
+        for (feed_count, x, y) in [
+            (0, 30.0, 35.0),
+            (1, 30.0, 35.0),
+            (2, 30.0, 38.0),
+            (4, 32.0, 38.0),
+            (6, 34.0, 38.0),
+            (99, 34.0, 38.0),
+        ] {
+            let pose = tray.pick_pose_for_count(feed_count);
+            assert_eq!((pose.x_mm, pose.y_mm), (x, y), "feed count {feed_count}");
+            assert_eq!(pose.z_mm, -10.0);
+            assert_eq!(pose.rotation_deg, 45.0);
+        }
+
+        let mut cursor = x_major.cursor();
+        let pockets: Vec<_> = std::iter::from_fn(|| x_major.feed(&mut cursor).unwrap())
+            .map(|slot| slot.pocket.unwrap())
+            .collect();
+        assert_eq!(pockets, vec![1, 2, 3, 4, 5, 6]);
+
+        let y_major = parse(
+            r#"<feeder class="ReferenceTrayFeeder" tray-count-x="2" tray-count-y="3">
+                   <location units="Millimeters" x="30" y="35" z="-10"/>
+                   <offsets units="Millimeters" x="2" y="3"/>
+               </feeder>"#,
+        );
+        let Geometry::Tray(tray) = &y_major.geometry else {
+            panic!("expected a tray feeder");
+        };
+        assert_eq!(
+            (
+                tray.pick_pose_for_count(2).x_mm,
+                tray.pick_pose_for_count(2).y_mm
+            ),
+            (32.0, 35.0)
+        );
+        assert_eq!(
+            (
+                tray.pick_pose_for_count(3).x_mm,
+                tray.pick_pose_for_count(3).y_mm
+            ),
+            (30.0, 38.0)
+        );
+    }
+
+    #[test]
+    fn standard_tray_honors_skip_next_and_disable_feed_options() {
+        let classic = parse(
+            r#"<feeder class="ReferenceTrayFeeder" tray-count-x="3" tray-count-y="1"
+                       feed-count="2" feed-options="SkipNext">
+                   <location units="Millimeters" x="30" y="35" z="-10"/>
+                   <offsets units="Millimeters" x="10" y="0"/>
+               </feeder>"#,
+        );
+        let mut cursor = classic.cursor();
+        let first = classic.feed(&mut cursor).unwrap().unwrap();
+        assert_eq!(first.pocket, Some(2));
+        assert_eq!(first.pick_pose.unwrap().x_mm, 40.0);
+        let second = classic.feed(&mut cursor).unwrap().unwrap();
+        assert_eq!(second.pocket, Some(3));
+        assert_eq!(second.pick_pose.unwrap().x_mm, 50.0);
+        assert!(classic.feed(&mut cursor).unwrap().is_none());
+
+        // Java advances the first feed even for Disable when feedCount is zero.
+        let disabled_zero = parse(
+            r#"<feeder class="ReferenceTrayFeeder" tray-count-x="2" tray-count-y="1"
+                       feed-count="0" feed-options="Disable">
+                   <location units="Millimeters" x="30" y="35" z="-10"/>
+                   <offsets units="Millimeters" x="10" y="0"/>
+               </feeder>"#,
+        );
+        let mut cursor = disabled_zero.cursor();
+        for _ in 0..3 {
+            let slot = disabled_zero.feed(&mut cursor).unwrap().unwrap();
+            assert_eq!(slot.pocket, Some(1));
+            assert_eq!(slot.pick_pose.unwrap().x_mm, 30.0);
+        }
+
+        let skipped_zero = parse(
+            r#"<feeder class="ReferenceTrayFeeder" tray-count-x="2" tray-count-y="1"
+                       feed-count="0" feed-options="SkipNext">
+                   <location units="Millimeters" x="30" y="35" z="-10"/>
+                   <offsets units="Millimeters" x="10" y="0"/>
+               </feeder>"#,
+        );
+        let mut cursor = skipped_zero.cursor();
+        assert_eq!(
+            skipped_zero.feed(&mut cursor).unwrap().unwrap().pocket,
+            Some(1)
+        );
+        assert_eq!(
+            skipped_zero.feed(&mut cursor).unwrap().unwrap().pocket,
+            Some(2)
+        );
+        assert!(skipped_zero.feed(&mut cursor).unwrap().is_none());
+    }
+
+    #[test]
+    fn rotated_tray_maps_rows_legacy_columns_and_component_rotation() {
+        let rows = parse(
+            r#"<feeder class="ReferenceRotatedTrayFeeder" tray-count-cols="3" tray-count-rows="2"
+                       component-rotation-in-tray="45" feed-options="Disable">
+                   <location units="Millimeters" x="30" y="40" z="-10" rotation="0"/>
+                   <offsets units="Millimeters" x="5" y="10"/>
+               </feeder>"#,
+        );
+        // Java's rotated tray always advances and ignores feed-options.
+        let mut cursor = rows.cursor();
+        let mut pockets = Vec::new();
+        while let Some(slot) = rows.feed(&mut cursor).unwrap() {
+            pockets.push((slot.pocket.unwrap(), slot.pick_pose.unwrap()));
+        }
+        let positions: Vec<_> = pockets
+            .iter()
+            .map(|(pocket, pose)| (*pocket, pose.x_mm, pose.y_mm, pose.rotation_deg))
+            .collect();
+        assert_eq!(
+            positions,
+            vec![
+                (1, 30.0, 40.0, 45.0),
+                (2, 35.0, 40.0, 45.0),
+                (3, 40.0, 40.0, 45.0),
+                (4, 30.0, 30.0, 45.0),
+                (5, 35.0, 30.0, 45.0),
+                (6, 40.0, 30.0, 45.0),
+            ]
+        );
+
+        let legacy = parse(
+            r#"<feeder class="ReferenceRotatedTrayFeeder" tray-count-cols="3" tray-count-rows="2"
+                       legacy-picking-in-progress="true">
+                   <location units="Millimeters" x="30" y="40" z="-10"/>
+                   <offsets units="Millimeters" x="5" y="10"/>
+               </feeder>"#,
+        );
+        let Geometry::Tray(tray) = &legacy.geometry else {
+            panic!("expected a tray feeder");
+        };
+        // Legacy horizontal trays step through every row before the next column.
+        assert_eq!(
+            (
+                tray.pick_pose_for_count(2).x_mm,
+                tray.pick_pose_for_count(2).y_mm
+            ),
+            (30.0, 30.0)
+        );
+        assert_eq!(
+            (
+                tray.pick_pose_for_count(4).x_mm,
+                tray.pick_pose_for_count(4).y_mm
+            ),
+            (35.0, 30.0)
+        );
+    }
+
+    #[test]
+    fn rotated_tray_migrates_legacy_tray_rotation_and_cursor() {
+        let feeder = parse(
+            r#"<feeder class="ReferenceRotatedTrayFeeder" tray-count-cols="2" tray-count-rows="2"
+                       feed-count="2" tray-rotation="10">
+                   <location units="Millimeters" x="30" y="40" z="-10" rotation="25"/>
+                   <offsets units="Millimeters" x="5" y="10"/>
+               </feeder>"#,
+        );
+        let migration = feeder.legacy_tray_rotation().unwrap();
+        assert_eq!(migration.tray_rotation_deg, 10.0);
+        assert_eq!(migration.component_rotation_deg, 15.0);
+        assert!(migration.legacy_order);
+        // Java bumped feedCount from 2 to 3 during migration, so the next feed is pocket 4.
+        let mut cursor = feeder.cursor();
+        let slot = feeder.feed(&mut cursor).unwrap().unwrap();
+        assert_eq!(slot.pocket, Some(4));
+        let pose = slot.pick_pose.unwrap();
+        assert_eq!(pose.rotation_deg, 25.0);
+        // Legacy order with cols >= rows: index 3 -> column 1, row 1.
+        let (sin, cos) = 10.0_f64.to_radians().sin_cos();
+        assert!((pose.x_mm - (30.0 + 5.0 * cos - (-10.0) * sin)).abs() < 1e-8);
+        assert!((pose.y_mm - (40.0 + 5.0 * sin + (-10.0) * cos)).abs() < 1e-8);
+        assert!(feeder.feed(&mut cursor).unwrap().is_none());
+    }
+
+    #[test]
     fn rotated_tray_advances_across_rows_and_stops_at_capacity() {
         let feeder = parse(
             r#"<feeder class="ReferenceRotatedTrayFeeder" tray-count-cols="2" tray-count-rows="2"
@@ -4933,6 +5141,8 @@ mod tests {
 
         let disabled = auto.replace("actuator-name", r#"feed-options="Disable" actuator-name"#);
         assert_eq!(live(&disabled).unwrap().pockets, None);
+        let tray = r#"<feeder class="org.openpnp.machine.reference.feeder.ReferenceTrayFeeder" id="F" feed-options="SkipNext" tray-count-x="2" tray-count-y="1"><location units="Millimeters" x="30" y="35" z="-3"/><offsets units="Millimeters" x="10" y="0"/></feeder>"#;
+        assert_eq!(live(tray).unwrap().pockets, Some((0, 2)));
         let tube = r#"<feeder class="org.openpnp.machine.reference.feeder.ReferenceTubeFeeder" id="F" feed-options="Disable"><location units="Millimeters" x="30" y="35" z="-3"/></feeder>"#;
         assert!(
             format!("{:#}", live(tube).unwrap_err())

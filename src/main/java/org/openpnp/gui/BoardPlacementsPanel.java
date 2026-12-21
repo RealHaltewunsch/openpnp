@@ -70,7 +70,6 @@ import org.openpnp.events.DefinitionStructureChangedEvent;
 import org.openpnp.events.PlacementSelectedEvent;
 import org.openpnp.gui.components.AutoSelectTextTable;
 import org.openpnp.gui.importer.BoardImporter;
-import org.openpnp.gui.importer.SolderPasteGerberImporter;
 import org.openpnp.gui.support.ActionGroup;
 import org.openpnp.gui.support.CustomBooleanRenderer;
 import org.openpnp.gui.support.MonospacedFontTableCellRenderer;
@@ -153,12 +152,7 @@ public class BoardPlacementsPanel extends JPanel {
                     throw new Error(e);
                 }
                 
-                //For now, skip the solder paste importer
                 Logger.trace(boardImporter.getClass().getSimpleName());
-                if (boardImporter.getClass() == SolderPasteGerberImporter.class) {
-                    continue;
-                }
-                
                 boardImporters.add(boardImporter);
             }
         }

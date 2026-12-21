@@ -37,7 +37,7 @@ pub use actuator::{
 };
 pub use area::{Area, AreaUnit};
 pub use axis::{AxisKind, AxisType, BacklashCompensationMethod, LengthSyntax, ReferenceAxis};
-pub use board::Board;
+pub use board::{Board, BoardPad, BoardPadShape, BoardPadType};
 pub use camera::{
     CameraAdvancedCalibration, CameraBackgroundScenario, CameraCaptureProperty,
     CameraLensCalibration, CameraLooking, CameraSettleMethod, FocusSensingMethod, ReferenceCamera,

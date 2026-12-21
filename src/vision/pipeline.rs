@@ -1380,22 +1380,6 @@ fn build_catalog() -> Vec<StageDescriptor> {
             vec![],
         ),
         stage(
-            "org.openpnp.vision.pipeline.stages.SetModel",
-            None,
-            "Programmatic stage that returns a fixed model object.",
-            StageExecutionSupport::NotPorted,
-            vec![],
-            vec![],
-        ),
-        stage(
-            "org.openpnp.vision.pipeline.stages.SetResult",
-            None,
-            "Programmatic stage that returns a fixed image and model result.",
-            StageExecutionSupport::NotPorted,
-            vec![],
-            vec![],
-        ),
-        stage(
             "org.openpnp.vision.pipeline.stages.ScriptRun",
             None,
             "Runs an arbitrary script file with pipeline and stage exposed as globals.",
