@@ -20,7 +20,7 @@ use anyhow::{Context, Result, bail, ensure};
 use roxmltree::{Document, Node};
 
 use crate::geometry::Side;
-use crate::model::{Board, ErrorHandling, LengthUnit, Panel};
+use crate::model::{Board, ErrorHandling, Length, LengthUnit, Package, Panel, Part};
 use crate::xml::{self, Element};
 
 /// A unit-aware placement location edit.
@@ -854,4 +854,691 @@ fn remove_catalog_reference(
     )
     .with_context(|| format!("editing {}", catalog.display()))?;
     write_configuration_xml(catalog, &updated)
+}
+
+/// User-editable fields of one `parts.xml` entry.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PartValues {
+    pub id: String,
+    pub name: Option<String>,
+    pub package_id: String,
+    pub height: Length,
+    pub through_board_depth: Length,
+    pub speed: f64,
+    pub pick_retry_count: u32,
+}
+
+/// User-editable fields of one `packages.xml` entry.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PackageValues {
+    pub id: String,
+    pub description: Option<String>,
+    pub tape_specification: Option<String>,
+    pub pick_vacuum_level: f64,
+    pub place_blow_off_level: f64,
+    pub compatible_nozzle_tip_ids: Vec<String>,
+    pub body_width: Length,
+    pub body_height: Length,
+}
+
+impl PartValues {
+    pub fn validate(&self) -> Result<()> {
+        validate_identifier("part", &self.id)?;
+        if let Some(name) = &self.name {
+            ensure_no_control_characters("part name", name)?;
+        }
+        ensure_no_control_characters("part package ID", &self.package_id)?;
+        validate_non_negative_length("part height", self.height)?;
+        validate_non_negative_length("part through-board depth", self.through_board_depth)?;
+        ensure!(
+            self.speed.is_finite() && self.speed > 0.0,
+            "part speed must be a positive finite number"
+        );
+        Ok(())
+    }
+}
+
+impl PackageValues {
+    pub fn validate(&self) -> Result<()> {
+        validate_identifier("package", &self.id)?;
+        if let Some(description) = &self.description {
+            ensure_no_control_characters("package description", description)?;
+        }
+        if let Some(tape) = &self.tape_specification {
+            ensure_no_control_characters("package tape specification", tape)?;
+        }
+        ensure!(
+            self.pick_vacuum_level.is_finite(),
+            "package pick vacuum level must be finite"
+        );
+        ensure!(
+            self.place_blow_off_level.is_finite(),
+            "package place blow-off level must be finite"
+        );
+        validate_non_negative_length("package body width", self.body_width)?;
+        validate_non_negative_length("package body height", self.body_height)?;
+        ensure!(
+            self.body_width.units() == self.body_height.units(),
+            "package body width and height must use the same units"
+        );
+        let mut seen = HashSet::new();
+        for tip in &self.compatible_nozzle_tip_ids {
+            ensure!(
+                !tip.is_empty(),
+                "compatible nozzle tip ID must not be empty"
+            );
+            ensure!(
+                tip.trim() == tip,
+                "compatible nozzle tip ID must not have leading or trailing whitespace"
+            );
+            ensure_no_control_characters("compatible nozzle tip ID", tip)?;
+            ensure!(
+                seen.insert(tip.clone()),
+                "duplicate compatible nozzle tip ID {tip:?}"
+            );
+        }
+        Ok(())
+    }
+}
+
+impl From<&Part> for PartValues {
+    fn from(part: &Part) -> Self {
+        Self {
+            id: part.id.clone(),
+            name: part.name.clone(),
+            package_id: part.package_id.clone(),
+            height: part.height,
+            through_board_depth: part.through_board_depth,
+            speed: part.speed,
+            pick_retry_count: part.pick_retry_count,
+        }
+    }
+}
+
+impl From<&Package> for PackageValues {
+    fn from(package: &Package) -> Self {
+        Self {
+            id: package.id.clone(),
+            description: package.description.clone(),
+            tape_specification: package.tape_specification.clone(),
+            pick_vacuum_level: package.pick_vacuum_level,
+            place_blow_off_level: package.place_blow_off_level,
+            compatible_nozzle_tip_ids: package.compatible_nozzle_tip_ids.clone(),
+            body_width: package.body_width(),
+            body_height: package.body_height(),
+        }
+    }
+}
+
+/// Add a `<part>` entry to `parts.xml` content without touching other markup.
+pub fn add_part_xml(source: &str, part: &PartValues) -> Result<String> {
+    part.validate()?;
+    let existing_ids = validate_parts_xml(source)?;
+    ensure!(
+        !existing_ids.contains(&part.id),
+        "duplicate part ID {:?}",
+        part.id
+    );
+    let doc = Document::parse(source).context("parsing source parts XML")?;
+    let root = doc.root_element();
+    let mut edits = Vec::new();
+    append_children(source, root, vec![part_markup(part)?], &mut edits)?;
+    let updated = apply_edits(source, edits)?;
+    validate_parts_xml(&updated)?;
+    Ok(updated)
+}
+
+/// Update an existing `<part>` entry in `parts.xml` content losslessly.
+///
+/// Only attributes whose parsed model value changed are rewritten; unrelated
+/// markup, comments and unknown attributes stay byte-identical.
+pub fn update_part_xml(source: &str, part: &PartValues) -> Result<String> {
+    part.validate()?;
+    validate_parts_xml(source)?;
+    let doc = Document::parse(source).context("parsing source parts XML")?;
+    let root = doc.root_element();
+    let entry = find_unique_entry(root, "part", &part.id, "part")?;
+    let existing = Part::parse(entry).with_context(|| format!("reading part {:?}", part.id))?;
+    let mut edits = Vec::new();
+
+    if existing.name != part.name {
+        update_attribute(source, entry, "name", part.name.as_deref(), &mut edits)?;
+    }
+    if existing.package_id != part.package_id {
+        let value = (!part.package_id.is_empty()).then_some(part.package_id.as_str());
+        update_attribute(source, entry, "package-id", value, &mut edits)?;
+    }
+    if existing.height != part.height {
+        let units = part.height.units().context("part height requires units")?;
+        update_attribute(
+            source,
+            entry,
+            "height-units",
+            Some(units_name(units)),
+            &mut edits,
+        )?;
+        update_number_attribute(source, entry, "height", part.height.value(), &mut edits)?;
+    }
+    if existing.through_board_depth != part.through_board_depth {
+        let units = part
+            .through_board_depth
+            .units()
+            .context("part through-board depth requires units")?;
+        update_attribute(
+            source,
+            entry,
+            "through-board-depth-units",
+            Some(units_name(units)),
+            &mut edits,
+        )?;
+        update_number_attribute(
+            source,
+            entry,
+            "through-board-depth",
+            part.through_board_depth.value(),
+            &mut edits,
+        )?;
+    }
+    if existing.speed != part.speed {
+        update_number_attribute(source, entry, "speed", part.speed, &mut edits)?;
+    }
+    if existing.pick_retry_count != part.pick_retry_count {
+        update_attribute(
+            source,
+            entry,
+            "pick-retry-count",
+            Some(&part.pick_retry_count.to_string()),
+            &mut edits,
+        )?;
+    }
+    let updated = apply_edits(source, edits)?;
+    validate_parts_xml(&updated)?;
+    Ok(updated)
+}
+
+/// Remove one `<part>` entry from `parts.xml` content.
+pub fn remove_part_xml(source: &str, id: &str) -> Result<String> {
+    validate_identifier("part", id)?;
+    validate_parts_xml(source)?;
+    let doc = Document::parse(source).context("parsing source parts XML")?;
+    let root = doc.root_element();
+    let entry = find_unique_entry(root, "part", id, "part")?;
+    let edits = vec![Edit {
+        range: removable_line_range(source, entry),
+        replacement: String::new(),
+    }];
+    let updated = apply_edits(source, edits)?;
+    validate_parts_xml(&updated)?;
+    Ok(updated)
+}
+
+/// Add a `<package>` entry to `packages.xml` content without touching other markup.
+pub fn add_package_xml(source: &str, package: &PackageValues) -> Result<String> {
+    package.validate()?;
+    let existing_ids = validate_packages_xml(source)?;
+    ensure!(
+        !existing_ids.contains(&package.id),
+        "duplicate package ID {:?}",
+        package.id
+    );
+    let doc = Document::parse(source).context("parsing source packages XML")?;
+    let root = doc.root_element();
+    let mut edits = Vec::new();
+    append_children(source, root, vec![package_markup(package)?], &mut edits)?;
+    let updated = apply_edits(source, edits)?;
+    validate_packages_xml(&updated)?;
+    Ok(updated)
+}
+
+/// Update an existing `<package>` entry in `packages.xml` content losslessly.
+///
+/// Description, tape, vacuum levels, body size and compatible tips are changed
+/// only when their semantic value differs from the parsed entry. Footprint pads,
+/// outlines, comments and legacy class attributes stay untouched.
+pub fn update_package_xml(source: &str, package: &PackageValues) -> Result<String> {
+    package.validate()?;
+    validate_packages_xml(source)?;
+    let doc = Document::parse(source).context("parsing source packages XML")?;
+    let root = doc.root_element();
+    let entry = find_unique_entry(root, "package", &package.id, "package")?;
+    let existing =
+        Package::parse(entry).with_context(|| format!("reading package {:?}", package.id))?;
+    let mut edits = Vec::new();
+    let mut appended = Vec::new();
+
+    if existing.description != package.description {
+        update_attribute(
+            source,
+            entry,
+            "description",
+            package.description.as_deref(),
+            &mut edits,
+        )?;
+    }
+    if existing.tape_specification != package.tape_specification {
+        update_attribute(
+            source,
+            entry,
+            "tape-specification",
+            package.tape_specification.as_deref(),
+            &mut edits,
+        )?;
+    }
+    if existing.pick_vacuum_level != package.pick_vacuum_level {
+        update_number_attribute(
+            source,
+            entry,
+            "pick-vacuum-level",
+            package.pick_vacuum_level,
+            &mut edits,
+        )?;
+    }
+    if existing.place_blow_off_level != package.place_blow_off_level {
+        update_number_attribute(
+            source,
+            entry,
+            "place-blow-off-level",
+            package.place_blow_off_level,
+            &mut edits,
+        )?;
+    }
+
+    let width_units = package
+        .body_width
+        .units()
+        .context("package body width requires units")?;
+    let footprint = entry
+        .children()
+        .find(|node| node.is_element() && node.has_tag_name("footprint"));
+    match footprint {
+        Some(footprint) => {
+            if existing.footprint.units != width_units {
+                update_attribute(
+                    source,
+                    footprint,
+                    "units",
+                    Some(units_name(width_units)),
+                    &mut edits,
+                )?;
+            }
+            if existing.footprint.body_width != package.body_width.value() {
+                update_number_attribute(
+                    source,
+                    footprint,
+                    "body-width",
+                    package.body_width.value(),
+                    &mut edits,
+                )?;
+            }
+            if existing.footprint.body_height != package.body_height.value() {
+                update_number_attribute(
+                    source,
+                    footprint,
+                    "body-height",
+                    package.body_height.value(),
+                    &mut edits,
+                )?;
+            }
+        }
+        None if package.body_width.value() != 0.0
+            || package.body_height.value() != 0.0
+            || width_units != LengthUnit::Millimeters =>
+        {
+            appended.push(footprint_markup(package)?);
+        }
+        None => {}
+    }
+
+    let existing_tips = existing
+        .compatible_nozzle_tip_ids
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>();
+    let new_tips = package
+        .compatible_nozzle_tip_ids
+        .iter()
+        .map(|tip| tip.trim())
+        .collect::<Vec<_>>();
+    if existing_tips != new_tips {
+        let lists = entry
+            .children()
+            .filter(|node| node.is_element() && node.has_tag_name("compatible-nozzle-tip-ids"))
+            .collect::<Vec<_>>();
+        if new_tips.is_empty() {
+            for list in lists {
+                edits.push(Edit {
+                    range: removable_line_range(source, list),
+                    replacement: String::new(),
+                });
+            }
+        } else {
+            let class = lists.first().and_then(|node| node.attribute("class"));
+            let markup = tip_list_markup(class, &new_tips)?;
+            if let Some(first) = lists.first().copied() {
+                replace_range(first.range(), markup, &mut edits);
+                for extra in lists.iter().skip(1).copied() {
+                    edits.push(Edit {
+                        range: removable_line_range(source, extra),
+                        replacement: String::new(),
+                    });
+                }
+            } else {
+                appended.push(markup);
+            }
+        }
+    }
+    if !appended.is_empty() {
+        append_children(source, entry, appended, &mut edits)?;
+    }
+
+    let updated = apply_edits(source, edits)?;
+    validate_packages_xml(&updated)?;
+    Ok(updated)
+}
+
+/// Remove one `<package>` entry from `packages.xml` content.
+pub fn remove_package_xml(source: &str, id: &str) -> Result<String> {
+    validate_identifier("package", id)?;
+    validate_packages_xml(source)?;
+    let doc = Document::parse(source).context("parsing source packages XML")?;
+    let root = doc.root_element();
+    let entry = find_unique_entry(root, "package", id, "package")?;
+    let edits = vec![Edit {
+        range: removable_line_range(source, entry),
+        replacement: String::new(),
+    }];
+    let updated = apply_edits(source, edits)?;
+    validate_packages_xml(&updated)?;
+    Ok(updated)
+}
+
+/// Add a part to an existing `parts.xml`, or create the file with a standard
+/// root when it does not exist yet.
+pub fn add_part(catalog: impl AsRef<Path>, part: &PartValues) -> Result<()> {
+    let path = catalog.as_ref();
+    let source = if path.exists() {
+        fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?
+    } else {
+        "<openpnp-parts>\n</openpnp-parts>\n".to_owned()
+    };
+    let updated =
+        add_part_xml(&source, part).with_context(|| format!("editing {}", path.display()))?;
+    write_configuration_xml(path, &updated)
+}
+
+/// Update an existing part in `parts.xml` and save atomically.
+pub fn update_part(catalog: impl AsRef<Path>, part: &PartValues) -> Result<()> {
+    let path = catalog.as_ref();
+    let source = read_existing_catalog(path, "parts.xml")?;
+    let updated =
+        update_part_xml(&source, part).with_context(|| format!("editing {}", path.display()))?;
+    write_configuration_xml(path, &updated)
+}
+
+/// Remove an existing part from `parts.xml` and save atomically.
+pub fn remove_part(catalog: impl AsRef<Path>, id: &str) -> Result<()> {
+    let path = catalog.as_ref();
+    let source = read_existing_catalog(path, "parts.xml")?;
+    let updated =
+        remove_part_xml(&source, id).with_context(|| format!("editing {}", path.display()))?;
+    write_configuration_xml(path, &updated)
+}
+
+/// Add a package to an existing `packages.xml`, or create the file with a
+/// standard root when it does not exist yet.
+pub fn add_package(catalog: impl AsRef<Path>, package: &PackageValues) -> Result<()> {
+    let path = catalog.as_ref();
+    let source = if path.exists() {
+        fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?
+    } else {
+        "<openpnp-packages>\n</openpnp-packages>\n".to_owned()
+    };
+    let updated =
+        add_package_xml(&source, package).with_context(|| format!("editing {}", path.display()))?;
+    write_configuration_xml(path, &updated)
+}
+
+/// Update an existing package in `packages.xml` and save atomically.
+pub fn update_package(catalog: impl AsRef<Path>, package: &PackageValues) -> Result<()> {
+    let path = catalog.as_ref();
+    let source = read_existing_catalog(path, "packages.xml")?;
+    let updated = update_package_xml(&source, package)
+        .with_context(|| format!("editing {}", path.display()))?;
+    write_configuration_xml(path, &updated)
+}
+
+/// Remove an existing package from `packages.xml` and save atomically.
+pub fn remove_package(catalog: impl AsRef<Path>, id: &str) -> Result<()> {
+    let path = catalog.as_ref();
+    let source = read_existing_catalog(path, "packages.xml")?;
+    let updated =
+        remove_package_xml(&source, id).with_context(|| format!("editing {}", path.display()))?;
+    write_configuration_xml(path, &updated)
+}
+
+fn validate_identifier(kind: &str, id: &str) -> Result<()> {
+    ensure!(!id.is_empty(), "{kind} ID must not be empty");
+    ensure!(
+        id.trim() == id,
+        "{kind} ID must not have leading or trailing whitespace"
+    );
+    ensure_no_control_characters(&format!("{kind} ID"), id)
+}
+
+fn ensure_no_control_characters(label: &str, value: &str) -> Result<()> {
+    ensure!(
+        !value.chars().any(char::is_control),
+        "{label} contains a control character"
+    );
+    Ok(())
+}
+
+fn validate_non_negative_length(label: &str, value: Length) -> Result<()> {
+    ensure!(value.units().is_some(), "{label} requires units");
+    ensure!(value.value().is_finite(), "{label} must be finite");
+    ensure!(value.value() >= 0.0, "{label} must not be negative");
+    Ok(())
+}
+
+fn validate_parts_xml(source: &str) -> Result<HashSet<String>> {
+    let doc = Document::parse(source).context("parsing parts.xml")?;
+    let root = doc.root_element();
+    ensure!(
+        root.has_tag_name("openpnp-parts"),
+        "parts.xml: expected <openpnp-parts>, found <{}>",
+        root.tag_name().name()
+    );
+    let mut ids = HashSet::new();
+    for entry in root
+        .children()
+        .filter(|node| node.is_element() && node.has_tag_name("part"))
+    {
+        let part = Part::parse(entry).context("reading part entry")?;
+        ensure!(
+            ids.insert(part.id.clone()),
+            "duplicate part ID {:?}",
+            part.id
+        );
+    }
+    Ok(ids)
+}
+
+fn validate_packages_xml(source: &str) -> Result<HashSet<String>> {
+    let doc = Document::parse(source).context("parsing packages.xml")?;
+    let root = doc.root_element();
+    ensure!(
+        root.has_tag_name("openpnp-packages"),
+        "packages.xml: expected <openpnp-packages>, found <{}>",
+        root.tag_name().name()
+    );
+    let mut ids = HashSet::new();
+    for entry in root
+        .children()
+        .filter(|node| node.is_element() && node.has_tag_name("package"))
+    {
+        let package = Package::parse(entry).context("reading package entry")?;
+        ensure!(
+            ids.insert(package.id.clone()),
+            "duplicate package ID {:?}",
+            package.id
+        );
+    }
+    Ok(ids)
+}
+
+fn find_unique_entry<'a, 'input>(
+    root: Element<'a, 'input>,
+    tag: &str,
+    id: &str,
+    kind: &str,
+) -> Result<Element<'a, 'input>> {
+    let matches = root
+        .children()
+        .filter(|node| {
+            node.is_element() && node.has_tag_name(tag) && node.attribute("id") == Some(id)
+        })
+        .collect::<Vec<_>>();
+    match matches.as_slice() {
+        [] => bail!("unknown {kind} {id:?}"),
+        [entry] => Ok(*entry),
+        _ => bail!("duplicate {kind} ID {id:?}"),
+    }
+}
+
+fn part_markup(part: &PartValues) -> Result<String> {
+    let mut markup = format!("<part id=\"{}\"", escape_xml_attribute(&part.id)?);
+    if let Some(name) = &part.name {
+        markup.push_str(&format!(" name=\"{}\"", escape_xml_attribute(name)?));
+    }
+    if !part.package_id.is_empty() {
+        markup.push_str(&format!(
+            " package-id=\"{}\"",
+            escape_xml_attribute(&part.package_id)?
+        ));
+    }
+    let height_units = part.height.units().context("part height requires units")?;
+    markup.push_str(&format!(
+        " height-units=\"{}\" height=\"{}\"",
+        units_name(height_units),
+        format_number(part.height.value())
+    ));
+    let depth_units = part
+        .through_board_depth
+        .units()
+        .context("part through-board depth requires units")?;
+    markup.push_str(&format!(
+        " through-board-depth-units=\"{}\" through-board-depth=\"{}\"",
+        units_name(depth_units),
+        format_number(part.through_board_depth.value())
+    ));
+    markup.push_str(&format!(" speed=\"{}\"", format_number(part.speed)));
+    if part.pick_retry_count != 0 {
+        markup.push_str(&format!(" pick-retry-count=\"{}\"", part.pick_retry_count));
+    }
+    markup.push_str("/>");
+    Ok(markup)
+}
+
+fn footprint_markup(package: &PackageValues) -> Result<String> {
+    let units = package
+        .body_width
+        .units()
+        .context("package body width requires units")?;
+    Ok(format!(
+        "<footprint units=\"{}\" body-width=\"{}\" body-height=\"{}\"/>",
+        units_name(units),
+        format_number(package.body_width.value()),
+        format_number(package.body_height.value())
+    ))
+}
+
+fn package_markup(package: &PackageValues) -> Result<String> {
+    let mut markup = format!("<package id=\"{}\"", escape_xml_attribute(&package.id)?);
+    if let Some(description) = &package.description {
+        markup.push_str(&format!(
+            " description=\"{}\"",
+            escape_xml_attribute(description)?
+        ));
+    }
+    if let Some(tape) = &package.tape_specification {
+        markup.push_str(&format!(
+            " tape-specification=\"{}\"",
+            escape_xml_attribute(tape)?
+        ));
+    }
+    if package.pick_vacuum_level != 0.0 {
+        markup.push_str(&format!(
+            " pick-vacuum-level=\"{}\"",
+            format_number(package.pick_vacuum_level)
+        ));
+    }
+    if package.place_blow_off_level != 0.0 {
+        markup.push_str(&format!(
+            " place-blow-off-level=\"{}\"",
+            format_number(package.place_blow_off_level)
+        ));
+    }
+    let width_units = package
+        .body_width
+        .units()
+        .context("package body width requires units")?;
+    let has_footprint = package.body_width.value() != 0.0
+        || package.body_height.value() != 0.0
+        || width_units != LengthUnit::Millimeters;
+    let mut children = String::new();
+    if has_footprint {
+        children.push_str(&footprint_markup(package)?);
+    }
+    if !package.compatible_nozzle_tip_ids.is_empty() {
+        let tips = package
+            .compatible_nozzle_tip_ids
+            .iter()
+            .map(|tip| tip.trim())
+            .collect::<Vec<_>>();
+        children.push_str(&tip_list_markup(None, &tips)?);
+    }
+    if children.is_empty() {
+        markup.push_str("/>");
+        Ok(markup)
+    } else {
+        markup.push('>');
+        markup.push_str(&children);
+        markup.push_str("</package>");
+        Ok(markup)
+    }
+}
+
+fn tip_list_markup(class: Option<&str>, tips: &[&str]) -> Result<String> {
+    let class = class.unwrap_or("java.util.ArrayList");
+    let mut markup = format!(
+        "<compatible-nozzle-tip-ids class=\"{}\">",
+        escape_xml_attribute(class)?
+    );
+    for tip in tips {
+        markup.push_str("<string>");
+        markup.push_str(&escape_xml_text(tip)?);
+        markup.push_str("</string>");
+    }
+    markup.push_str("</compatible-nozzle-tip-ids>");
+    Ok(markup)
+}
+
+fn update_number_attribute(
+    source: &str,
+    node: Element<'_, '_>,
+    name: &str,
+    value: f64,
+    edits: &mut Vec<Edit>,
+) -> Result<()> {
+    let formatted = format_number(value);
+    update_attribute(source, node, name, Some(&formatted), edits)
+}
+
+fn read_existing_catalog(path: &Path, filename: &str) -> Result<String> {
+    ensure!(
+        path.exists(),
+        "{filename} does not exist: {}",
+        path.display()
+    );
+    fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))
 }

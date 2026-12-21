@@ -19,11 +19,13 @@ use crate::xml;
 
 pub mod edit;
 pub use edit::{
-    LocationEdit, PlacementEdit, PlacementHolderEdit, add_board_reference, add_board_reference_xml,
-    add_panel_reference, add_panel_reference_xml, remove_board_reference,
-    remove_board_reference_xml, remove_panel_reference, remove_panel_reference_xml,
-    update_board_file, update_board_xml, update_panel_file, update_panel_xml,
-    write_configuration_xml,
+    LocationEdit, PackageValues, PartValues, PlacementEdit, PlacementHolderEdit,
+    add_board_reference, add_board_reference_xml, add_package, add_package_xml,
+    add_panel_reference, add_panel_reference_xml, add_part, add_part_xml, remove_board_reference,
+    remove_board_reference_xml, remove_package, remove_package_xml, remove_panel_reference,
+    remove_panel_reference_xml, remove_part, remove_part_xml, update_board_file, update_board_xml,
+    update_package, update_package_xml, update_panel_file, update_panel_xml, update_part,
+    update_part_xml, write_configuration_xml,
 };
 
 /// A board referenced from `boards.xml`.

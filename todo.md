@@ -313,12 +313,62 @@ und dem vorhandenen eframe/egui 0.31.1 abgestimmt werden.
   Panels); Clippy `--all-features --all-targets -- -D warnings`,
   `cargo +1.85.0 fmt --all --check`, `git diff --check` und der GNU-Build
   bestanden. Es wurden keine Java-Dateien entfernt; verbleibend: 585.
-- **Nächster Schritt:** Phase 5: Kamera- und Vision-Zoom/Pan mit Overlays,
-  Pipeline-Vorschau und Live-Bildanzeige im Dock-Layout sowie lange Kamera-,
-  Job- und Einrichtungsaufgaben über Hintergrund-Threads mit Fortschritt und
-  Abbruch; offene Phase-4-Punkte: Bearbeitungsdialoge/Wizards für
-  Boards/Panels an die vorhandenen XML-Helfer anbinden und Schreib-Backends
-  für Parts/Packages/Vision/Machine prüfen, soweit benötigt.
+- **Stand 21. Dezember 2026 (Verlustfreie Konfigurationsbearbeitung, Paket 1: Boards/Panels und Parts/Packages):**
+  In `src/configuration/edit.rs` wurden verlustfreie XML- und Dateihelfer für
+  `parts.xml` und `packages.xml` ergänzt (`PartValues`, `PackageValues`,
+  `add/update/remove_part`, `add/update/remove_package` mit `_xml`-Varianten,
+  Validierung und `From<&Part>`/`From<&Package>`). Geändert werden nur Felder,
+  deren Modellwert sich ändert; Kommentare, unbekannte Attribute/Elemente,
+  Legacy-Klassennamen, Fußabdruck-Pads und unveränderte Zahlenformate bleiben
+  byteweise erhalten. Paket-Updates decken Beschreibung, Tape-Angabe,
+  Vakuum-/Blow-off-Werte, Körpermaße/Einheit und kompatible Tips ab; der
+  `class`-Wert der Tip-Liste bleibt erhalten. Hinzufügen legt fehlende
+  Katalogdateien mit Standardwurzel an, Ändern/Löschen verlangen die Datei.
+  Schreibvorgänge sind atomar und validieren das vollständige Ergebnis vor dem
+  Schreiben; Fehler lassen Dateien unverändert.
+  In der Desktop-Oberfläche sind die Boards/Panels-Dialoge an die vorhandenen
+  XML-Helfer angebunden: Referenz hinzufügen (mit Existenz-/Modellprüfung und
+  Dateiauswahl), Referenz entfernen (mit Bestätigung), Name/Maße bearbeiten
+  sowie ausgewählte Platzierung/Fiduzial bearbeiten (aktiviert, Teil, Rang,
+  Kommentar, Fehlerbehandlung, Lage/Einheiten). Hinzufügen/Entfernen von
+  Platzierungen/Fiduzialen, Panel-Kinder/Pseudo-IDs/Legacy-Felder und
+  Lötpasten-Pads bleiben klar gekennzeichnet lesend. Parts und Packages haben
+  Dialoge zum Hinzufügen, Bearbeiten und Löschen mit geprüfter Eingabe,
+  Warnungen (fehlendes Paket, unbekannte Höhe, leere Tip-Liste) und der
+  Java-Regel, dass Packages mit verwendenden Teilen nicht gelöscht werden;
+  reine Legacy-Package-Zeilen ohne `packages.xml`-Eintrag sind geschützt.
+  Pad-Geometrie bleibt beim Package-Edit unverändert. Erfolgreiche Änderungen
+  laden die Konfiguration neu und wählen den geänderten Eintrag aus. Die
+  Aktionsknöpfe in schmalen Panels umbrechen statt die Breite zu sprengen.
+  Tests: neue Integrationstests `tests/configuration_parts_packages_edit.rs`
+  (7 Tests) auf temporären Kopien von `JobProcessorTest` und der
+  Standardkataloge aus `src/main/resources/config`; sie prüfen
+  Hinzufügen/Ändern/Löschen, Verlustfreiheit von Kommentaren, Pads,
+  Legacy-Klassen und unveränderten Einträgen, semantische No-op-Updates,
+  Einheiten, fehlende Kataloge, Validierungsfehler ohne Dateiänderung und
+  unveränderte Original-Fixtures. Dazu 8 neue Desktop-Tests (61 gesamt) für
+  Dialogformulare, Referenzpfade, Löschschutz und temporäre Kataloge.
+  Visuell auf isolierten Kopien der `%USERPROFILE%\.openpnp2`-Dateien,
+  einer Kopie von `board.board.xml`, `pnp-test`-Board/-Panel und `EAT001`
+  unter Windows x64 GNU geprüft: Teil `UI-TEST-PART` über den Dialog
+  hinzugefügt (dynamische Warnung verschwindet nach Höhenänderung), Package
+  `UI-TEST-PKG` mit Maßen und Tips hinzugefügt, Board-Name auf `UI board`
+  geändert und neu geladen; Originalsha256sums unverändert, Kopien nur an
+  den erwarteten Dateien geändert, keine Job-, Journal- oder Lock-Dateien,
+  temporäre Daten entfernt. Der zuletzt ergänzte Knopfumbruch in schmalen
+  Panels wurde gebaut, nach Trennung der Remote-Desktop-Sitzung aber nicht
+  erneut visuell geprüft. Geprüft mit Rust 1.85.0: `cargo +1.85.0 test
+  --locked --all-features` bestand mit 707 Tests (0 Fehler), davon 61
+  Desktop-Tests; Clippy `--all-features --all-targets -- -D warnings`,
+  `cargo +1.85.0 fmt --all --check`, `git diff --check` und der GNU-Build
+  bestanden. Es wurden keine Java-Dateien entfernt; verbleibend: 585.
+- **Nächster Schritt:** Verlustfreie Konfigurationsbearbeitung fortsetzen:
+  Schreib-Backend und Dialoge für Vision-Settings sowie Feeder- und
+  Maschinenkonfiguration ergänzen (gleiche Validierungs-/No-op-Regeln,
+  temporäre Kopiertests); danach Phase 5 mit Kamera-/Vision-Zoom/Pan,
+  Pipeline-Vorschau, Live-Bildanzeige und Hintergrund-Threads mit Fortschritt
+  und Abbruch. Offen bleiben außerdem Pad-Bearbeitung, ID-Umbenennungen mit
+  Referenzprüfung sowie das Hinzufügen/Entfernen von Platzierungen.
 
 ### Allgemeine Kompatibilitäts- und Abnahmearbeiten
 
