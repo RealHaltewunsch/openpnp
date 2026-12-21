@@ -4,21 +4,21 @@ use std::sync::Arc;
 
 use eframe::egui::{self, Color32};
 
-pub(super) const BACKGROUND: Color32 = Color32::from_rgb(15, 20, 26);
-pub(super) const SURFACE: Color32 = Color32::from_rgb(23, 31, 40);
-pub(super) const TEXT: Color32 = Color32::from_rgb(230, 238, 242);
-pub(super) const MUTED: Color32 = Color32::from_rgb(149, 169, 181);
-pub(super) const TEAL: Color32 = Color32::from_rgb(88, 220, 187);
-pub(super) const AMBER: Color32 = Color32::from_rgb(242, 187, 98);
+pub(super) const BACKGROUND: Color32 = Color32::from_rgb(236, 241, 245);
+pub(super) const SURFACE: Color32 = Color32::from_rgb(250, 251, 252);
+pub(super) const TEXT: Color32 = Color32::from_rgb(28, 36, 44);
+pub(super) const MUTED: Color32 = Color32::from_rgb(78, 92, 104);
+pub(super) const TEAL: Color32 = Color32::from_rgb(0, 112, 100);
+pub(super) const AMBER: Color32 = Color32::from_rgb(158, 82, 0);
 
-const DIVIDER: Color32 = Color32::from_rgb(36, 48, 60);
-const TAB_ACTIVE: Color32 = Color32::from_rgb(31, 43, 55);
-const TAB_HOVERED: Color32 = Color32::from_rgb(28, 39, 51);
-const BUTTON: Color32 = Color32::from_rgb(31, 43, 55);
-const BUTTON_HOVERED: Color32 = Color32::from_rgb(40, 56, 71);
-const BUTTON_ACTIVE: Color32 = Color32::from_rgb(45, 74, 80);
-const FAINT_BG: Color32 = Color32::from_rgb(27, 36, 46);
-const SEPARATOR: Color32 = Color32::from_rgb(45, 60, 74);
+const DIVIDER: Color32 = Color32::from_rgb(203, 213, 222);
+const TAB_ACTIVE: Color32 = Color32::from_rgb(255, 255, 255);
+const TAB_HOVERED: Color32 = Color32::from_rgb(224, 239, 236);
+const BUTTON: Color32 = Color32::from_rgb(232, 238, 243);
+const BUTTON_HOVERED: Color32 = Color32::from_rgb(218, 236, 232);
+const BUTTON_ACTIVE: Color32 = Color32::from_rgb(200, 229, 223);
+const FAINT_BG: Color32 = Color32::from_rgb(241, 245, 248);
+const SEPARATOR: Color32 = Color32::from_rgb(172, 186, 198);
 
 pub(super) fn apply_theme(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
@@ -35,20 +35,19 @@ pub(super) fn apply_theme(ctx: &egui::Context) {
         .insert(0, "Atkinson Hyperlegible Next".into());
     ctx.set_fonts(fonts);
 
-    // Without an explicit theme preference the first frame follows the OS
-    // theme, which would replace the dark visuals with the default light
-    // widget style on a light Windows desktop.
-    ctx.set_theme(egui::Theme::Dark);
+    // Force the light theme so an OS dark theme cannot replace the light
+    // visuals with default dark widget colors.
+    ctx.set_theme(egui::Theme::Light);
 
-    let mut visuals = egui::Visuals::dark();
+    let mut visuals = egui::Visuals::light();
     visuals.panel_fill = SURFACE;
     visuals.window_fill = SURFACE;
-    visuals.extreme_bg_color = BACKGROUND;
+    visuals.extreme_bg_color = Color32::WHITE;
     visuals.faint_bg_color = FAINT_BG;
     visuals.code_bg_color = BACKGROUND;
     visuals.window_stroke = egui::Stroke::new(1.0, DIVIDER);
     visuals.override_text_color = Some(TEXT);
-    visuals.selection.bg_fill = Color32::from_rgb(36, 82, 82);
+    visuals.selection.bg_fill = Color32::from_rgb(196, 231, 226);
     visuals.selection.stroke = egui::Stroke::new(1.0, TEXT);
     visuals.hyperlink_color = TEAL;
 
@@ -161,7 +160,8 @@ pub(super) fn dock_style(egui_style: &egui::Style) -> egui_dock::Style {
     style.buttons.minimize_window_bg_fill = BACKGROUND;
     style.buttons.minimize_window_border_color = DIVIDER;
 
-    style.overlay.selection_color = TEAL.linear_multiply(0.35);
+    style.overlay.selection_color =
+        Color32::from_rgba_unmultiplied(TEAL.r(), TEAL.g(), TEAL.b(), 96);
     style
 }
 
@@ -198,17 +198,18 @@ mod tests {
     }
 
     #[test]
-    fn apply_theme_forces_dark_theme_and_widget_palette() {
+    fn apply_theme_forces_light_theme_and_widget_palette() {
         let ctx = egui::Context::default();
         apply_theme(&ctx);
-        assert_eq!(ctx.theme(), egui::Theme::Dark);
+        assert_eq!(ctx.theme(), egui::Theme::Light);
         let style = ctx.style();
         let visuals = &style.visuals;
         assert_eq!(visuals.panel_fill, SURFACE);
         assert_eq!(visuals.window_fill, SURFACE);
-        assert_eq!(visuals.extreme_bg_color, BACKGROUND);
+        assert_eq!(visuals.extreme_bg_color, Color32::WHITE);
         assert_eq!(visuals.faint_bg_color, FAINT_BG);
         assert_eq!(visuals.override_text_color, Some(TEXT));
+        assert_eq!(visuals.hyperlink_color, TEAL);
         assert_eq!(visuals.widgets.noninteractive.fg_stroke.color, MUTED);
         assert_eq!(visuals.widgets.inactive.weak_bg_fill, BUTTON);
         assert_eq!(visuals.widgets.inactive.fg_stroke.color, TEXT);

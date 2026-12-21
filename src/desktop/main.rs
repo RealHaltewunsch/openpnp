@@ -427,7 +427,7 @@ fn placement_color(row: &PlacementTarget) -> Color32 {
     if !row.enabled {
         MUTED
     } else if row.already_placed {
-        Color32::from_rgb(129, 158, 238)
+        Color32::from_rgb(44, 82, 160)
     } else {
         match row.side {
             Side::Top => TEAL,

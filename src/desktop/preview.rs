@@ -2,7 +2,7 @@ use eframe::egui::{self, Color32, Pos2, Rect, Stroke, Vec2, pos2, vec2};
 use openpnp::{geometry::Side, job::JobPlan};
 
 use crate::placement_color;
-use crate::theme::{AMBER, BACKGROUND, MUTED, TEAL};
+use crate::theme::{AMBER, BACKGROUND, MUTED, TEAL, TEXT};
 
 pub struct Preview {
     zoom: f32,
@@ -93,7 +93,7 @@ impl Preview {
                 continue;
             }
             corners.push(corners[0]);
-            let strength = if board.enabled { 0.5 } else { 0.25 };
+            let strength = if board.enabled { 0.75 } else { 0.4 };
             painter.add(egui::Shape::line(
                 corners,
                 Stroke::new(1.0_f32, tint.gamma_multiply(strength)),
@@ -104,7 +104,7 @@ impl Preview {
                     egui::Align2::LEFT_BOTTOM,
                     &board.id,
                     egui::FontId::proportional(12.0),
-                    tint.gamma_multiply(0.7),
+                    tint.gamma_multiply(0.85),
                 );
             }
         }
@@ -122,7 +122,7 @@ impl Preview {
             let color = placement_color(row);
             painter.circle_filled(point, if selected { 5.0 } else { 2.8 }, color);
             if selected {
-                painter.circle_stroke(point, 8.0, Stroke::new(1.2_f32, Color32::WHITE));
+                painter.circle_stroke(point, 8.0, Stroke::new(1.2_f32, TEXT));
             }
             if let Some(cursor) = cursor {
                 let distance = point.distance(cursor);
@@ -138,7 +138,7 @@ impl Preview {
             }
             let point = screen([mark.pose.x_mm, mark.pose.y_mm]);
             if rect.contains(point) {
-                painter.circle_stroke(point, 4.5, Stroke::new(1.0_f32, Color32::WHITE));
+                painter.circle_stroke(point, 4.5, Stroke::new(1.0_f32, TEXT));
             }
         }
         if response.clicked() {
@@ -155,7 +155,7 @@ fn grid(painter: &egui::Painter, rect: Rect, origin: Pos2, step: f32) {
     if !origin.is_finite() || !(10.0..=500.0).contains(&step) {
         return;
     }
-    let stroke = Stroke::new(1.0_f32, Color32::from_rgb(28, 40, 50));
+    let stroke = Stroke::new(1.0_f32, Color32::from_rgb(205, 214, 222));
     let mut x = rect.left() + (origin.x - rect.left()).rem_euclid(step);
     while x < rect.right() {
         painter.vline(x, rect.y_range(), stroke);

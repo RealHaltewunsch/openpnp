@@ -110,7 +110,12 @@ pub(super) fn show(
         if let Some([x, y]) = mark.point {
             let at = image.min + egui::vec2(x as f32, y as f32) / size * image.size();
             let stroke = egui::Stroke::new(1.5_f32, AMBER);
+            let halo = egui::Stroke::new(4.0_f32, egui::Color32::from_white_alpha(220));
             let painter = ui.painter().with_clip_rect(image.intersect(ui.clip_rect()));
+            painter.circle_stroke(at, 6.0, halo);
+            for offset in [egui::vec2(11.0, 0.0), egui::vec2(0.0, 11.0)] {
+                painter.line_segment([at - offset, at + offset], halo);
+            }
             painter.circle_stroke(at, 6.0, stroke);
             for offset in [egui::vec2(11.0, 0.0), egui::vec2(0.0, 11.0)] {
                 painter.line_segment([at - offset, at + offset], stroke);

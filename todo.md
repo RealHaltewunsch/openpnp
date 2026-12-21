@@ -261,6 +261,25 @@ und dem vorhandenen eframe/egui 0.31.1 abgestimmt werden.
   Datentabellen (Parts, Packages, Feeders, Vision, Machine Setup,
   Boards/Panels) scrollen in schmalen Panels horizontal; das gehört zum
   Ausbau der Tabellen in Phase 4.
+- **Stand 21. Dezember 2026 (helles Theme statt Dunkelmodus):**
+  Auf Nutzerwunsch wurde der erzwungene Dunkelmodus durch ein helles Theme
+  ersetzt: `Context::set_theme(Theme::Light)` und `Visuals::light()` mit
+  hellem Hintergrund (236, 241, 245), nahezu weißen Panels (250, 251, 252),
+  dunklem Text (28, 36, 44), dunklem Grau-Blau für Nebentext (78, 92, 104),
+  dunklem Teal (0, 112, 100) und dunklem Amber (158, 82, 0) für Warnungen;
+  Tab-, Button-, Auswahl- und Trennlinienfarben sowie die Theme-Tests wurden
+  passend umgestellt. Vorschau-Gitter, Auswahl- und Fiduzialringe sowie die
+  Farbe bereits platzierter Bauteile wurden für den hellen Hintergrund
+  angepasst; die Kamera-Messmarke bekam einen weißen Halo. Mit isolierten
+  Kopien der `%USERPROFILE%\.openpnp2`-Konfiguration und des Beispieljobs
+  `EAT001` unter Windows x64 GNU per Screenshot geprüft (Hauptansicht,
+  Fehlerleiste, Vision, Setup, Machine Setup, Live Run, Auswahl); Originale
+  und Kopien blieben unverändert, keine Job-, Journal- oder Lock-Dateien,
+  temporäre Dateien entfernt. Geprüft mit Rust 1.85.0: `cargo +1.85.0 test
+  --locked --all-features` bestand mit 679 Tests (0 Fehler), davon 40
+  Desktop-Tests; Clippy `--all-features --all-targets -- -D warnings`,
+  `cargo +1.85.0 fmt --all --check` und `git diff --check` bestanden. Es
+  wurden keine Java-Dateien entfernt; verbleibend: 585.
 - **Nächster Schritt:** Panel-Formulare und Tabellen (Parts, Packages,
   Vision, Feeders, Machine Setup, Boards/Panels) ausbauen, lange Zellen
   lesbar kürzen oder umbrechen und Kamera-/Vision-Zoom/Pan mit Overlays
