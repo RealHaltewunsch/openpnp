@@ -6,7 +6,7 @@ Ziel ist ein vollständiger Windows-x64-Port von OpenPnP in Rust mit
 MSI-Auslieferung und **0 Java-Dateien im Branch**. Bestehende
 Maschinenkonfigurationen, Jobs, Bauteil- und Paketdaten müssen weiter
 funktionieren. Der Ausgangscommit hatte 795 Java-Dateien. Der aktuelle Stand
-hat 591 nach 204 Löschungen ungenutzter oder ersetzter Klassen.
+hat 587 nach 208 Löschungen ungenutzter oder ersetzter Klassen.
 
 **Fokus:** Es geht um den allgemeinen OpenPnP-Port, nicht um Blade10, eine
 einzelne Leiterplatte oder eine bestimmte Maschine. Zuerst wird die Struktur
@@ -84,11 +84,11 @@ unter Windows ausführen. macOS und Linux liegen außerhalb dieses Port-Auftrags
 
 ### Java-Abbau nach Funktionsbereichen (Stand 21. Dezember 2026)
 
-`git ls-files '*.java' | wc -l` ergibt **644** Java-Dateien (577 unter
-`src/main/java`, 60 unter `src/test/java`, 6 Skript-Beispiele unter
+`git ls-files '*.java' | wc -l` ergibt **587** Java-Dateien (540 unter
+`src/main/java`, 40 unter `src/test/java`, 6 Skript-Beispiele unter
 `src/test/resources/config/ScriptingTest`, 1
 `vision-service/scripts/nozzle/NozzleReplay.java`). Insgesamt wurden
-151 Java-Dateien entfernt; zuletzt 6 ersetzte Pipeline-Klassen (siehe
+208 Java-Dateien entfernt; zuletzt 4 ersetzte Feeder- und Wizard-Klassen (siehe
 Arbeitspakete unten). Die übrigen Klassen ohne direkte
 Erwähnung sind überwiegend JUnit-Testklassen sowie Pipeline- oder
 JAXB-Klassen, die per Reflection, Paket-Scan, JAXB oder XML-Klassenname geladen
@@ -159,14 +159,14 @@ Fully-Qualified-Namen ebenfalls nach (`tests/live_job.rs:73,623,711,1334`,
   `feeder/wizards/ReferenceSlotAutoFeederConfigurationWizard.java`,
   `SlotSchultzFeederConfigurationWizard.java`; verwandte Klassen
   `ReferenceAutoFeeder.java`, `ReferenceTubeFeeder.java`,
-  `ReferenceTrayFeeder.java`, `ReferenceRotatedTrayFeeder.java`,
-  `ReferenceStripFeeder.java`, `ReferenceDragFeeder.java`,
-  `ReferenceLeverFeeder.java`, `ReferencePushPullFeeder.java`,
+  `ReferenceStripFeeder.java`, `ReferencePushPullFeeder.java`,
   `ReferenceHeapFeeder.java`, `BlindsFeeder.java`,
   `ReferenceLoosePartFeeder.java`, `AdvancedLoosePartFeeder.java`,
   `StripTapeHoleDetector.java` und die zugehörigen Wizards; Tests
   `BlindsFeederTest.java`, `StripTapeAutoSetupTest.java`,
-  `StripTapeHoleDetectorTest.java`.
+  `StripTapeHoleDetectorTest.java`. (`ReferenceDragFeeder` und
+  `ReferenceLeverFeeder` wurden inzwischen live portiert und mit ihren Wizards
+  entfernt.)
 - **Rust-Ersatz:** `src/feeder.rs` (`Feeder::parse`, `Feeder::parse_slot`,
   `slot_assignment`, `slot_pick_pose`, `live_pockets_with_vision`,
   `requires_live_vision`), `src/machine.rs` (`feeders`), `src/runtime/auto_feed.rs`,
@@ -1310,6 +1310,61 @@ Ausgangsstand wurden 204 Java-Dateien entfernt.
   Skript-Java-Klassen portieren und entfernen; die Live-String- und
   Photon-Ausgabe an realer Hardware und in der Desktop-Oberfläche prüfen.
 
+**Arbeitspaket 21. Dezember 2026 (Drag- und Lever-Feeder live portiert und vier Java-Dateien entfernt, Commit `1d8d369f`):**
+Java-Dateien entfernt: **4**; verbleibend: **587** (`git ls-files '*.java'`:
+540 unter `src/main/java`, 40 unter `src/test/java`, 6 unter
+`src/test/resources`, 1 unter `vision-service/scripts/nozzle`). Seit dem
+Ausgangsstand wurden 208 Java-Dateien entfernt.
+- `src/feeder.rs`: Die Live-Vorabprüfung akzeptiert `ReferenceDragFeeder` und
+  `ReferenceLeverFeeder` mit festem Standort (x/y/z), normalen Feed-Optionen und
+  deaktivierter Vision; Vision-fähige Feeder und veränderliche Feed-Optionen
+  werden vor dem Verbindungsaufbau abgelehnt. Ein nicht auflösbarer
+  Peel-off-Aktuator wird beim Lever-Feeder wie in Java ignoriert. Die
+  Vision-Fehlermeldung der Vorschau ist für Offline- und Live-Pfad vereinheitlicht.
+- Live-Ausführung: `auto_feed::Action::FeedSteps` und
+  `StepPreview::feed_steps` reichen die vorgeprüften Drag-/Lever-Schritte an den
+  Live-Planer weiter, ohne die Offline-Vorschau zu verändern.
+  `LivePlan::compile_feeder_steps` wandelt die Schritte in geprüfte
+  `LiveAction::Move`-, `Actuate`- und `ActuateNumeric`-Aktionen um, prüft
+  Treiber, Achsen, Soft-Grenzen, Einheiten und gerenderte Befehle und hebt die
+  Düse vor und nach dem Feed auf Safe Z. Die verfolgte Rohachs-Position wird
+  nach Aktuatorbewegungen aktualisiert; Richtungs-Backlash auf bewegten Achsen
+  wird vor der Bewegung abgelehnt. Der 2-mm-Teileabstand überspringt wie in der
+  Vorschau jeden zweiten physischen Feed.
+- Entfernte Java-Klassen (4 Dateien): `ReferenceDragFeeder.java`,
+  `ReferenceLeverFeeder.java`, `ReferenceDragFeederConfigurationWizard.java` und
+  `ReferenceLeverFeederConfigurationWizard.java`. In `ReferenceMachine.java`
+  wurden die beiden Importe und Klassenregistrierungen entfernt; `git grep`
+  findet keine verbleibenden Java-/XML-Referenzen, nur historische Kommentare
+  in Pandaplacer-, PushPull- und FeederVisionHelper-Dateien.
+- Prüfung: `tests/live_feeders.rs` prüft mit Loopback-Firmware Drag-Feed mit
+  Peel-off, Backoff und Feed-Geschwindigkeit, Lever-Push/Rücklauf, den
+  2-mm-Skiptakt sowie die Vorabprüfung vision-fähiger Feeder (4 Tests);
+  `tests/feeder_java_removal.rs` lädt und simuliert die alten XML-Klassennamen
+  (2 Tests). `tests/drag_feeder.rs` besteht mit 10, `tests/lever_feeder.rs` mit
+  12 Tests. `cargo test --locked --all-features` bestand mit 648 Tests
+  (0 Fehler); Clippy mit `--all-features --all-targets -- -D warnings`,
+  `cargo fmt --all --check` und `git diff --check` bestanden. Die Java-Tests
+  mit Maven 3.9.9 und JDK 21 bestanden offline (`mvn -o test`: Tests run: 125,
+  Failures: 0, Errors: 0, Skipped: 3, BUILD SUCCESS in 6:43 min). Der
+  MSVC-Linker fehlt weiterhin, daher nur GNU-Build; die Desktop-Oberfläche wurde
+  nicht visuell geprüft und reale Hardware nicht getestet. Commit `1d8d369f`
+  und Push auf `codex/rust-port`.
+- Bekannte Grenzen: Vision-fähige Drag-/Lever-Feeder (Template-Matching)
+  bleiben im Live-Lauf nicht unterstützt und werden vor der Verbindung
+  abgelehnt; der Java-2-mm-Fallback `isPart0402()` über die Package-ID
+  (`C0402`/`R0402`) ist in Rust nicht abgebildet, es gilt der konfigurierte
+  `part-pitch`. Die Wizards wurden nicht in die Desktop-Oberfläche portiert.
+- Nächster offener Schritt: die übrigen Referenz-Feeder (`ReferenceAutoFeeder`,
+  `ReferenceTubeFeeder`, `ReferenceStripFeeder`, `ReferencePushPullFeeder`,
+  `ReferenceLoosePartFeeder`, `AdvancedLoosePartFeeder`, `ReferenceHeapFeeder`,
+  `BlindsFeeder`, `Neoden4Feeder`, `BambooFeederAutoVision`) samt zugehörigen
+  Wizards sowie die restlichen Maschinen-, GUI-, Test- und
+  Skript-Java-Klassen portieren und entfernen; für die Vision-Feeder zuerst
+  die fehlenden Pipeline-Stufen (Kamera-Lesen, Template-Matching, Modell-Stufen)
+  und die Live-Vorabprüfung anbinden; die Live-Ausgabe an realer Hardware und
+  in der Desktop-Oberfläche prüfen.
+
 ### Bisheriger Funktionsstand
 
 | Bereich | Gewicht | Ausgangsstand | Aktuell | Geprüfter Stand und nächste Abnahme |
@@ -1317,7 +1372,7 @@ Ausgangsstand wurden 204 Java-Dateien entfernt.
 | Desktop | 15 | 4 | 7 | Offline-Planung und Kamera waren vorhanden. Live-Job und Safe-Z-Einrichtung sind angebunden. Ein vollständiger Bedienablauf mit Einrichtung, Kalibrierung und maschineller Fehlerbehebung fehlt noch. |
 | CLI und Dateikompatibilität | 10 | 5 | 8 | Lesen, Import und Simulation waren vorhanden. Rust nutzt bestehende Konfigurationsordner, bearbeitet Jobs und führt sie aus. Weitere reale Maschinenkonfigurationen und gespeicherte Jobvarianten prüfen. |
 | Maschinensteuerung | 15 | 3 | 8 | Aus einer Positionsabfrage wurde eine persistente Steuerung mit Bewegungsbestätigung, Sensoren und Safe-Z-XY-Jog. Früherer Controller-Test bestätigte Homing und XY. Erweiterte Fehlerfälle, Rückmeldungen und weitere Treiberkonfigurationen prüfen. |
-| Jobausführung | 20 | 3 | 10 | Aus Vorschau und Simulation wurde ein Live-Pick-and-Place-Ablauf mit Vakuumprüfungen, Feedern, Rotationsmodi und Wiederherstellung bestätigter Platzierungen. Photon-Feeder sind mit Slot-Erkennung und Bus-Feed im Loopback-Test angebunden, passive Düsenwechsel im Live-Lauf mit Windows-Loopback-Tests geprüft. Hardwareabnahme, weitere Feeder und ein produktiver Maschinenlauf fehlen. |
+| Jobausführung | 20 | 3 | 10 | Aus Vorschau und Simulation wurde ein Live-Pick-and-Place-Ablauf mit Vakuumprüfungen, Feedern, Rotationsmodi und Wiederherstellung bestätigter Platzierungen. Photon-Feeder sind mit Slot-Erkennung und Bus-Feed im Loopback-Test angebunden, Drag- und Lever-Feeder mit Aktuatorbewegungen, Peel-off und 2-mm-Takt; passive Düsenwechsel sind im Live-Lauf mit Windows-Loopback-Tests geprüft. Hardwareabnahme, weitere Feeder und ein produktiver Maschinenlauf fehlen. |
 | Kamera und Vision | 15 | 4 | 7 | Auf die Einzelbildaufnahme, Kalibrierungsdaten und Inferenz folgten Live-Korrekturen für Sprossenlöcher und Bottom-Vision sowie erweiterte Kamerakalibrierung im Live-Pfad. Reale Abnahme, Beleuchtungssteuerung, Kalibrierabläufe und lose Teile bleiben offen. |
 | Maschineneinrichtung | 10 | 1 | 5 | Rust kann roh homen, die Referenzmarke auf Safe Z anfahren, optisch messen und das XY-System korrigieren. Die kombinierte Sequenz ist mit Testdoppeln geprüft. Abnahme an der Maschine und die vollständige Einrichtung fehlen. |
 | Installer, CI und Release | 15 | 0 | 9 | Windows x64 GNU wurde installiert, gestartet, aktualisiert und deinstalliert. Die reguläre MSVC-Auslieferung und ein signierter Release stehen aus. |
