@@ -67,6 +67,135 @@ Schritt festhalten. Rust-Code ohne Java-Löschung als Portierung oder
 Vorbereitung verbuchen, nicht als Java-Abbau. Tests bei Bedarf gebündelt
 unter Windows ausführen. macOS und Linux liegen außerhalb dieses Port-Auftrags.
 
+### Neue Desktop-Oberfläche (Entscheidung: egui/eframe)
+
+**Nutzeranforderung (21. Dezember 2026):** Die aktuelle OpenPnP-Oberfläche ist
+unzureichend („terrible“). Für den Rust-Port wird eine neue Desktop-Oberfläche
+gewünscht. Die bestehende eframe/egui-Oberfläche in `src/desktop/` (eframe
+0.31.1 mit egui/glow) soll nicht als endgültige Oberfläche weiter ausgebaut
+werden; sie wird mit egui/eframe neu aufgebaut.
+
+**Entscheidung (21. Dezember 2026):** Der Nutzer hat **egui/eframe** für die
+neue Desktop-Oberfläche gewählt. Gründe: Der aktuelle Build-Pfad und die
+vorhandene Rust-Logik bleiben nutzbar, es gibt keine WebView und keine
+Website-Oberfläche, und mit `egui_dock` (andockbare Panels), `egui_extras`
+(virtualisierte Tabellen) sowie `egui_plot` (Live-Diagramme) stehen passende
+Bausteine bereit. Die direkte Bildanzeige eignet sich für Kamera und Vision.
+Alternativen (iced, Slint, GPUI sowie Dioxus Desktop und experimentelle
+Toolkits) wurden geprüft und für diesen Umbau verworfen. egui bleibt eine
+0.x-Reihe; die neue Oberfläche braucht daher einen klaren Aufbau, ein eigenes
+Theme und Versionspflege. Die Bausteine müssen vor dem Hinzufügen mit Rust 1.85
+und dem vorhandenen eframe/egui 0.31.1 abgestimmt werden.
+
+- **Ziele und Mindestanforderungen:** native Windows-x64-Desktop-Anwendung
+  (keine Website/Web-Oberfläche), vereinbar mit Rust 1.85, dem aktuellen
+  GNU-Build und dem späteren MSVC-Build, GPL-3-kompatible Abhängigkeiten,
+  Arbeitsoberfläche mit mehreren Panels/Menüs, datendichten Tabellen und
+  Formularen, Zoom/Pan für Job-/Board-Vorschau, Live-Kamera- und
+  Vision-Bildanzeige mit Overlays, Dialoge/Wizards, Tastenkürzel,
+  Drag-and-drop und Dateiauswahl sowie Hintergrund-Threads mit
+  Fortschritt/Abbruch für Job, Kamera und Maschineneinrichtung.
+- **Abzudeckende OpenPnP-Bereiche:** Job/Placements bearbeiten und ausführen,
+  Boards/Panels, Parts/Packages, Feeders, Vision/Pipelines, Machine Setup,
+  Issues and Solutions und Log. Die aktuelle Oberfläche ist in vielen
+  Konfigurationsbereichen nur lesend (Parts, Packages, Vision, Feeders,
+  Machine Setup); Bearbeitung und Java-Wizards fehlen. Boards/Panels zeigen
+  Modelldaten, aber keine vollständige Bearbeitung. Jobbearbeitung,
+  Offline-Simulation, Live-Lauf, Kamera-Fenster und einfache
+  Maschineneinrichtung sind vorhanden.
+- **Bausteine und Versionen:** eframe/egui 0.31.1 mit dem `glow`-Renderer und
+  `rfd` 0.15.3 bleiben die Basis; ein Wechsel auf wgpu ist nicht geplant, damit
+  der GNU-Build stabil bleibt. Passend zu egui 0.31.1 werden exakt
+  `egui_extras = 0.31.1` (virtualisierte Tabellen),
+  `egui_plot = 0.32.1` (interaktive Diagramme) und `egui_dock = 0.16.0`
+  (Andock-Panels, optional mit `serde` für Layoutzustand) gewählt; alle drei
+  kommen hinter das bestehende Feature `desktop`. Die Versionen werden in
+  Phase 1 mit `Cargo.lock` und Rust 1.85 geprüft. egui 0.32.3 wäre die letzte
+  noch mit Rust 1.85 kompatible Generation, ist für den Umbau aber nicht
+  nötig; egui 0.33 oder neuer verlangt mindestens Rust 1.88. Abhängigkeiten
+  mit `windows-sys >= 0.61` werden vermieden, weil der Windows-GNU-Build damit
+  Linkerprobleme bekommen kann.
+- **Zielstruktur:** `main.rs` bleibt für eframe-Start, Fenster und Laden des
+  CLI-Pfads zuständig. Neu entstehen `app.rs` (`DesktopApp`,
+  `eframe::App::update`, Tastenkürzel, Befehlsschleife), `state.rs`
+  (testbarer Sitzungszustand: Konfiguration, Job, bearbeitete Änderungen,
+  Auswahl, Filter, Simulation, Aufgabenstatus; UI-Zustand: Dock-Baum, Tabs,
+  Dialoge, Zoom/Pan, Tabellensortierung), `commands.rs` (`AppCommand`, damit
+  Menüs, Werkzeugleiste, Kürzel und Panels Aktionen sammeln und erst nach dem
+  Zeichnen anwenden), `theme.rs`, `dock.rs` (`PanelTab`,
+  Standard-`DockState`, Layout zurücksetzen), `panels/` (Job, Boards, Panels,
+  Parts, Packages, Vision, Feeders, Machine Setup, Issues, Log, Simulation,
+  Live-Lauf, Einrichtung), `widgets/` (Bildbetrachter mit Zoom/Pan/Overlays,
+  Tabellen, Formularzeilen, Statusanzeige, Dialoge) und `tasks.rs`
+  (Hintergrund-Threads mit `mpsc`, Fortschritt und Abbruch). Vorhandene Logik
+  in `camera.rs`, `preview.rs` und `playback.rs` bleibt erhalten und wird als
+  Panel-Inhalt eingebunden.
+- **Standard-Arbeitsfläche:** Obere Menü- und Werkzeugleiste (Job öffnen,
+  speichern, verwerfen, Journal wiederherstellen; Ansicht; Werkzeuge;
+  Diagnose). Andockbarer Arbeitsbereich mit Platzierungstabelle links,
+  Job-/Board-Vorschau in der Mitte, Platzierungsdetails und Issues rechts
+  sowie Log, Offline-Simulation und Diagnose als untere Tabs. Kamera und
+  Machine Setup sind Tabs oder eigene Fenster. Alle zehn bisherigen Bereiche
+  bleiben über das Ansicht-Menü erreichbar; das Layout lässt sich zurücksetzen
+  und wird nur im App-Zustand gespeichert, nie in Maschinen- oder Jobdateien.
+- **Umbauplan in Phasen:**
+  1. **Bestand und Sicherheitsnetz:** Verhalten der vorhandenen Dateien unter
+     `src/desktop/` (`main.rs`, `shell.rs`, `job.rs`, `preview.rs`,
+     `playback.rs`, `camera.rs`, `live_run.rs`, `setup.rs`) erfassen, die 26
+     Desktop-Tests als Basis erhalten und die öffentlichen Schnittstellen aus
+     `src/runtime/`, `src/job.rs` und `src/configuration.rs` nicht verändern.
+     Die drei neuen Crates hinter `desktop` hinzufügen und mit
+     `cargo check --locked --all-features`, Clippy und Tests unter Rust 1.85 /
+     GNU prüfen; kein UI-Verhalten ändern. Danach gemeinsamen App-Zustand,
+     Designregeln und Panel-Landkarte entwerfen. Kein Big-Bang-Umbau.
+  2. **`shell.rs` in Module aufteilen:** Die etwa 3.400 Zeilen große Datei in
+     App-Zustand/Router, Panel-Module (Job, Panels, Boards, Parts, Packages,
+     Vision, Feeders, Machine Setup, Issues and Solutions, Log) und gemeinsame
+     Widgets (Tabellen, Formulare, Dialoge, Statusleiste, Fehleranzeige)
+     gliedern. Vorhandene Funktionen und Tests bleiben dabei erhalten.
+  3. **Dock-Layout und Shell:** `egui_dock` als Arbeitsfläche einführen,
+     Menüs, Werkzeugleiste, Tabs, andockbare Panel-Fenster sowie ein klares
+     Theme aufbauen. Status-, Fortschritts- und Abbruchanzeige für
+     Hintergrundaufgaben zusammenführen; Tastenkürzel, Dateidialoge und
+     Drag-and-drop anbinden. Bestehende Simulations-, Live-, Setup- und
+     Kamera-Fenster in das neue Layout überführen.
+  4. **Panels und Formulare fertigstellen:** Parts, Packages, Vision, Feeders,
+     Machine Setup sowie Boards/Panels und Job mit Bearbeitung, Validierung
+     und Dialogen/Wizards ausbauen, soweit die Rust-Modelle das tragen. Fehlende
+     Backend-Funktionen klar als Portierungsstand kennzeichnen statt falsche
+     Bedienelemente zu zeigen. Issues and Solutions und Log anbinden.
+  5. **Kamera, Vision und Live-Abläufe:** Zoom/Pan für Kamera- und
+     Vision-Bilder mit Overlays, Pipeline-Vorschau und Live-Bildanzeige in das
+     Dock-Layout einbinden. Lange Job-, Kamera- und Einrichtungsaufgaben über
+     Hintergrund-Threads mit Fortschritt und Abbruch führen; der UI-Thread
+     bleibt frei von blockierender Arbeit.
+  6. **Tests und Abnahme:** Die 26 Desktop-Tests und die vorhandenen
+     Integrationstests erhalten und um Zustands- und Panel-Tests ergänzen.
+     `cargo test --locked --all-features`, Clippy und `cargo fmt --all --check`
+     bestehen; GNU-Build jetzt und MSVC-Build später prüfen. Alte Oberfläche
+     erst entfernen, wenn die neue Oberfläche die Abläufe übernimmt; die
+     Oberfläche anschließend visuell prüfen und dokumentieren.
+- **Stand 21. Dezember 2026 (Phase 1 umgesetzt):**
+  `egui_extras 0.31.1`, `egui_plot 0.32.1` und `egui_dock 0.16.0` (mit `serde`)
+  sind als optionale Abhängigkeiten hinter dem Feature `desktop` eingetragen
+  und in `Cargo.lock` aufgelöst; eframe/egui 0.31.1 mit `glow`, `rfd` 0.15.3
+  und der GNU-Build-Pfad bleiben unverändert. `src/desktop/shell.rs` ist
+  mechanisch in die Module `boards_panels`, `feeders`, `format`, `issues_log`,
+  `machine`, `parts_packages`, `tests`, `vision` und `widgets` unter
+  `src/desktop/shell/` aufgeteilt; alle Labels, Reihenfolgen, Funktionen und
+  die 10 Shell-Tests (26 Desktop-Tests) bleiben unverändert. Geprüft mit
+  Rust 1.85.0: `cargo +1.85.0 test --locked --all-features` bestand mit 665
+  Tests (0 Fehler), Clippy `--all-features --all-targets -- -D warnings`,
+  `cargo +1.85.0 fmt --all --check` und `git diff --check` bestanden; zwei
+  bestehende Clippy-1.85-Hinweise in `src/photon/protocol.rs` und
+  `src/vision/pipeline_exec.rs` wurden ohne Verhaltensänderung behoben. Es
+  wurden keine Java-Dateien entfernt; verbleibend: 585. Die Desktop-Oberfläche
+  wurde nicht visuell geprüft.
+- **Nächster Schritt:** Die weitergehende Trennung in App-/UI-Zustand,
+  Befehlsliste, Theme und `egui_dock`-Arbeitsfläche vorbereiten und dann mit
+  dem Dock-Layout und der neuen Shell beginnen; sichtbare UI-Teile erst
+  ersetzen, wenn die Tests der alten Oberfläche abgesichert sind.
+
 ### Allgemeine Kompatibilitäts- und Abnahmearbeiten
 
 - Bestehende Maschinenkonfigurationen, Jobs, Board-, Panel-, Parts- und

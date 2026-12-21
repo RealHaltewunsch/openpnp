@@ -2131,12 +2131,10 @@ fn draw_rotated_rects(stage: &CvStage, state: &mut ExecutionState) -> Result<()>
         ),
     };
     let thickness = int_property_any(stage, &["thickness"])?.unwrap_or(1);
-    let thickness = if thickness < 0 {
-        -thickness
-    } else if thickness == 0 {
-        1
-    } else {
-        thickness
+    let thickness = match thickness.cmp(&0) {
+        std::cmp::Ordering::Less => -thickness,
+        std::cmp::Ordering::Equal => 1,
+        std::cmp::Ordering::Greater => thickness,
     };
     let explicit_color = if stage.property_value("color").is_some() {
         Some(color_property(stage, "color")?.context("invalid color")?)

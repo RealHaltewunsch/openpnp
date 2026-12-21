@@ -101,7 +101,12 @@ impl Packet {
         let slice = self
             .payload
             .get(starting_at_index..starting_at_index.checked_add(12)?)?;
-        Some(slice.iter().map(|byte| format!("{byte:02X}")).collect())
+        use std::fmt::Write as _;
+        let mut result = String::with_capacity(slice.len() * 2);
+        for byte in slice {
+            let _ = write!(&mut result, "{byte:02X}");
+        }
+        Some(result)
     }
 
     pub fn uint16(&self, starting_at_index: usize) -> Option<u16> {
