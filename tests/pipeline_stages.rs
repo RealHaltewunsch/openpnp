@@ -84,6 +84,31 @@ fn catalog_lists_core_stages_and_properties() {
 
     let draw = stage_descriptor("DrawContours").unwrap();
     assert!(draw.reference_property_required("contoursStageName"));
+
+    for ported in [
+        "ConvertColor",
+        "BlurGaussian",
+        "MaskCircle",
+        "MaskHsv",
+        "FindContours",
+        "FilterContours",
+        "ImageWrite",
+        "DrawRotatedRects",
+        "SelectSingleRect",
+        "MinEnclosingCircle",
+        "ConvertModelToPoints",
+        "DilateModel",
+        "OrientRotatedRects",
+        "SizeCheck",
+        "MinAreaRectContours",
+    ] {
+        let descriptor = stage_descriptor(ported).unwrap();
+        assert_eq!(
+            descriptor.execution,
+            StageExecutionSupport::Ported,
+            "{ported} should be ported"
+        );
+    }
 }
 
 trait ReferenceCheck {
@@ -260,7 +285,9 @@ fn rejects_invalid_property_values_references_and_enums() {
 #[test]
 fn summarizes_unsupported_execution_and_reports_ported_catalog_stages() {
     let mut pipeline = CvPipeline::new();
-    pipeline.add_stage(stage("ConvertColor", "gray")).unwrap();
+    pipeline
+        .add_stage(stage("DetectEdgesCanny", "edges"))
+        .unwrap();
     pipeline.add_stage(stage("ScriptRun", "script")).unwrap();
     pipeline
         .add_stage(stage("example.CustomStage", "custom"))
@@ -288,7 +315,7 @@ fn summarizes_unsupported_execution_and_reports_ported_catalog_stages() {
 
     let text = pipeline_execution_summary(&pipeline);
     assert!(text.contains("3 of 3 stage(s) cannot execute in Rust"));
-    assert!(text.contains("gray (ConvertColor)"));
+    assert!(text.contains("edges (DetectEdgesCanny)"));
     assert!(text.contains("OpenCV"));
     assert!(text.contains("scripting engine"));
     assert!(text.contains("custom"));
@@ -320,20 +347,28 @@ fn summarizes_unsupported_execution_and_reports_ported_catalog_stages() {
         "Rotate",
         "Normalize",
         "SetColor",
-    ] {
-        assert!(ported.contains(&expected), "{expected} should be ported");
-    }
-    for partial in [
         "ConvertColor",
         "BlurGaussian",
         "MaskCircle",
         "MaskHsv",
         "FindContours",
         "FilterContours",
+        "ImageWrite",
+        "DrawRotatedRects",
+        "SelectSingleRect",
+        "MinEnclosingCircle",
+        "ConvertModelToPoints",
+        "DilateModel",
+        "OrientRotatedRects",
+        "SizeCheck",
+        "MinAreaRectContours",
     ] {
+        assert!(ported.contains(&expected), "{expected} should be ported");
+    }
+    for unported in ["ImageRead", "DetectEdgesCanny", "ScriptRun"] {
         assert!(
-            !ported.contains(&partial),
-            "{partial} still has unported Java behavior"
+            !ported.contains(&unported),
+            "{unported} should still be unported"
         );
     }
 }
@@ -357,4 +392,209 @@ fn summarizes_fully_ported_pipelines_as_executable() {
         pipeline_execution_summary(&pipeline),
         "all 2 stage(s) can execute in Rust"
     );
+}
+
+#[test]
+fn new_stage_descriptors_match_java_properties_and_defaults() {
+    let min_circle = stage_descriptor("MinEnclosingCircle").unwrap();
+    assert_eq!(min_circle.execution, StageExecutionSupport::Ported);
+    assert_eq!(
+        min_circle.property("thresholdMin").unwrap().default,
+        Some(PipelineValue::Integer(0))
+    );
+    assert_eq!(
+        min_circle.property("thresholdMax").unwrap().default,
+        Some(PipelineValue::Integer(0))
+    );
+    let mut circle_stage = stage("MinEnclosingCircle", "circle");
+    assert!(apply_stage_defaults(&mut circle_stage).unwrap());
+    assert_eq!(circle_stage.integer_property("thresholdMin"), Some(0));
+    assert_eq!(circle_stage.integer_property("thresholdMax"), Some(0));
+
+    let convert = stage_descriptor("ConvertModelToPoints").unwrap();
+    assert_eq!(convert.execution, StageExecutionSupport::Ported);
+    assert_eq!(convert.property("modelStageName").unwrap().default, None);
+    assert!(
+        convert
+            .references
+            .iter()
+            .any(|reference| reference.property == "modelStageName" && !reference.required)
+    );
+
+    let dilate = stage_descriptor("DilateModel").unwrap();
+    assert_eq!(dilate.execution, StageExecutionSupport::Ported);
+    assert_eq!(
+        dilate.property("dilate").unwrap().default,
+        Some(PipelineValue::Integer(0))
+    );
+    assert_eq!(dilate.property("modelStageName").unwrap().default, None);
+    assert!(
+        dilate
+            .references
+            .iter()
+            .any(|reference| reference.property == "modelStageName" && !reference.required)
+    );
+
+    let size = stage_descriptor("SizeCheck").unwrap();
+    assert_eq!(size.execution, StageExecutionSupport::Ported);
+    assert_eq!(
+        size.property("tolerance").unwrap().default,
+        Some(PipelineValue::Integer(5))
+    );
+    assert_eq!(
+        size.property("sizeW").unwrap().default,
+        Some(PipelineValue::Integer(7))
+    );
+    assert_eq!(
+        size.property("sizeH").unwrap().default,
+        Some(PipelineValue::Integer(28))
+    );
+    let mut size_stage = stage("SizeCheck", "size");
+    assert!(apply_stage_defaults(&mut size_stage).unwrap());
+    assert_eq!(size_stage.integer_property("tolerance"), Some(5));
+    assert_eq!(size_stage.integer_property("sizeW"), Some(7));
+    assert_eq!(size_stage.integer_property("sizeH"), Some(28));
+
+    let min_rect = stage_descriptor("MinAreaRectContours").unwrap();
+    assert_eq!(min_rect.execution, StageExecutionSupport::Ported);
+    assert_eq!(
+        min_rect.property("contoursStageName").unwrap().default,
+        None
+    );
+    assert!(
+        min_rect
+            .references
+            .iter()
+            .any(|reference| reference.property == "contoursStageName" && !reference.required)
+    );
+
+    let orient = stage_descriptor("OrientRotatedRects").unwrap();
+    assert_eq!(orient.execution, StageExecutionSupport::Ported);
+    assert_eq!(
+        orient.property("orientation").unwrap().value_type,
+        StagePropertyType::Enum(&["Landscape", "Portrait", "SnapToAngle"])
+    );
+    assert_eq!(
+        orient.property("orientation").unwrap().default,
+        Some(PipelineValue::String("Landscape".to_owned()))
+    );
+    assert_eq!(
+        orient.property("negateAngle").unwrap().default,
+        Some(PipelineValue::Boolean(false))
+    );
+    assert_eq!(
+        orient.property("snapAngle").unwrap().default,
+        Some(PipelineValue::Integer(0))
+    );
+    assert_eq!(
+        orient.property("rotatedRectsStageName").unwrap().default,
+        None
+    );
+    assert!(
+        orient
+            .references
+            .iter()
+            .any(|reference| reference.property == "rotatedRectsStageName" && !reference.required)
+    );
+    let mut orient_stage = stage("OrientRotatedRects", "orient");
+    assert!(apply_stage_defaults(&mut orient_stage).unwrap());
+    assert_eq!(
+        orient_stage.string_property("orientation"),
+        Some("Landscape")
+    );
+    assert_eq!(orient_stage.boolean_property("negateAngle"), Some(false));
+    assert_eq!(orient_stage.integer_property("snapAngle"), Some(0));
+}
+
+#[test]
+fn validates_new_stage_enums_types_and_optional_references() {
+    let mut invalid_orientation = CvPipeline::new();
+    let mut orient = stage("OrientRotatedRects", "orient");
+    orient
+        .set_string_property("orientation", "UpsideDown")
+        .unwrap();
+    invalid_orientation.add_stage(orient).unwrap();
+    let error = validate_pipeline(&invalid_orientation).unwrap_err();
+    let message = format!("{error:#}");
+    assert!(message.contains("orientation"));
+    assert!(message.contains("expected one of"));
+
+    let mut optional_reference = CvPipeline::new();
+    optional_reference
+        .add_stage(stage("MinAreaRectContours", "rects"))
+        .unwrap();
+    optional_reference
+        .add_stage(stage("OrientRotatedRects", "orient"))
+        .unwrap();
+    let report = validate_pipeline(&optional_reference).unwrap();
+    assert_eq!(report.known_stages, 2);
+    assert!(report.warnings.is_empty());
+
+    let mut forward_reference = CvPipeline::new();
+    let mut dilate = stage("DilateModel", "dilate");
+    dilate
+        .set_string_property("modelStageName", "circles")
+        .unwrap();
+    forward_reference.add_stage(dilate).unwrap();
+    forward_reference
+        .add_stage(stage("DetectCirclesHough", "circles"))
+        .unwrap();
+    let error = validate_pipeline(&forward_reference).unwrap_err();
+    assert!(format!("{error:#}").contains("not an earlier stage"));
+
+    let mut valid_models = CvPipeline::new();
+    valid_models
+        .add_stage(stage("DetectCirclesHough", "circles"))
+        .unwrap();
+    let mut convert = stage("ConvertModelToPoints", "points");
+    convert
+        .set_string_property("modelStageName", "circles")
+        .unwrap();
+    valid_models.add_stage(convert).unwrap();
+    let mut dilate = stage("DilateModel", "dilate");
+    dilate
+        .set_string_property("modelStageName", "circles")
+        .unwrap();
+    dilate.set_integer_property("dilate", -2).unwrap();
+    valid_models.add_stage(dilate).unwrap();
+    assert_eq!(validate_pipeline(&valid_models).unwrap().known_stages, 3);
+
+    let mut contour_pipeline = CvPipeline::new();
+    contour_pipeline
+        .add_stage(stage("FindContours", "contours"))
+        .unwrap();
+    let mut rects = stage("MinAreaRectContours", "rects");
+    rects
+        .set_string_property("contoursStageName", "contours")
+        .unwrap();
+    contour_pipeline.add_stage(rects).unwrap();
+    let mut single = stage("SelectSingleRect", "single");
+    single.set_integer_property("position", -1).unwrap();
+    single
+        .set_string_property("rotatedRectsStageName", "rects")
+        .unwrap();
+    contour_pipeline.add_stage(single).unwrap();
+    assert_eq!(
+        validate_pipeline(&contour_pipeline).unwrap().known_stages,
+        3
+    );
+
+    let mut wrong_type = CvPipeline::new();
+    let mut size = stage("SizeCheck", "size");
+    size.set_string_property("tolerance", "wide").unwrap();
+    wrong_type.add_stage(size).unwrap();
+    let error = validate_pipeline(&wrong_type).unwrap_err();
+    assert!(format!("{error:#}").contains("wrong value type"));
+
+    let mut forward_points = CvPipeline::new();
+    let mut model = stage("ConvertModelToPoints", "points");
+    model
+        .set_string_property("modelStageName", "later")
+        .unwrap();
+    forward_points.add_stage(model).unwrap();
+    forward_points
+        .add_stage(stage("DetectCirclesHough", "later"))
+        .unwrap();
+    let error = validate_pipeline(&forward_points).unwrap_err();
+    assert!(format!("{error:#}").contains("not an earlier stage"));
 }

@@ -18,23 +18,32 @@ pub const EXECUTABLE_STAGE_CLASSES: &[&str] = &[
     "org.openpnp.vision.pipeline.stages.BlurGaussian",
     "org.openpnp.vision.pipeline.stages.BlurMedian",
     "org.openpnp.vision.pipeline.stages.ConvertColor",
+    "org.openpnp.vision.pipeline.stages.ConvertModelToPoints",
     "org.openpnp.vision.pipeline.stages.DetectCirclesHough",
     "org.openpnp.vision.pipeline.stages.DetectEdgesLaplacian",
     "org.openpnp.vision.pipeline.stages.DetectEdgesRobertsCross",
     "org.openpnp.vision.pipeline.stages.DetectLinesHough",
+    "org.openpnp.vision.pipeline.stages.DilateModel",
     "org.openpnp.vision.pipeline.stages.DrawCircles",
     "org.openpnp.vision.pipeline.stages.DrawContours",
     "org.openpnp.vision.pipeline.stages.DrawImageCenter",
+    "org.openpnp.vision.pipeline.stages.DrawRotatedRects",
     "org.openpnp.vision.pipeline.stages.FilterContours",
     "org.openpnp.vision.pipeline.stages.FindContours",
     "org.openpnp.vision.pipeline.stages.HistogramEqualize",
+    "org.openpnp.vision.pipeline.stages.ImageWrite",
     "org.openpnp.vision.pipeline.stages.MaskCircle",
     "org.openpnp.vision.pipeline.stages.MaskHsv",
     "org.openpnp.vision.pipeline.stages.MaskPolygon",
     "org.openpnp.vision.pipeline.stages.MaskRectangle",
+    "org.openpnp.vision.pipeline.stages.MinAreaRectContours",
+    "org.openpnp.vision.pipeline.stages.MinEnclosingCircle",
     "org.openpnp.vision.pipeline.stages.Normalize",
+    "org.openpnp.vision.pipeline.stages.OrientRotatedRects",
     "org.openpnp.vision.pipeline.stages.Rotate",
+    "org.openpnp.vision.pipeline.stages.SelectSingleRect",
     "org.openpnp.vision.pipeline.stages.SetColor",
+    "org.openpnp.vision.pipeline.stages.SizeCheck",
     "org.openpnp.vision.pipeline.stages.Threshold",
     "org.openpnp.vision.pipeline.stages.ThresholdAdaptive",
 ];
@@ -108,12 +117,53 @@ impl DetectedLine {
     }
 }
 
+/// A rotated rectangle matching OpenCV `RotatedRect` semantics: center,
+/// width/height and clockwise angle in degrees.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DetectedRotatedRect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    pub angle: f64,
+}
+
+impl DetectedRotatedRect {
+    /// Four corners in OpenCV `RotatedRect.points()` order.
+    pub fn corners(&self) -> [ImagePoint; 4] {
+        let theta = self.angle.to_radians();
+        let (sin, cos) = theta.sin_cos();
+        let b = cos * 0.5;
+        let a = sin * 0.5;
+        let p0 = ImagePoint {
+            x: self.x - a * self.height - b * self.width,
+            y: self.y + b * self.height - a * self.width,
+        };
+        let p1 = ImagePoint {
+            x: self.x + a * self.height - b * self.width,
+            y: self.y - b * self.height - a * self.width,
+        };
+        let p2 = ImagePoint {
+            x: 2.0 * self.x - p0.x,
+            y: 2.0 * self.y - p0.y,
+        };
+        let p3 = ImagePoint {
+            x: 2.0 * self.x - p1.x,
+            y: 2.0 * self.y - p1.y,
+        };
+        [p0, p1, p2, p3]
+    }
+}
+
 /// Stage result data stored under the stage name.
 #[derive(Clone, Debug, PartialEq)]
 pub enum PipelineStageResult {
     Contours(Vec<DetectedContour>),
     Circles(Vec<DetectedCircle>),
     Lines(Vec<DetectedLine>),
+    Points(Vec<ImagePoint>),
+    RotatedRects(Vec<DetectedRotatedRect>),
+    RotatedRect(DetectedRotatedRect),
 }
 
 impl PipelineStageResult {
@@ -134,6 +184,27 @@ impl PipelineStageResult {
     pub fn lines(&self) -> Option<&[DetectedLine]> {
         match self {
             Self::Lines(lines) => Some(lines),
+            _ => None,
+        }
+    }
+
+    pub fn points(&self) -> Option<&[ImagePoint]> {
+        match self {
+            Self::Points(points) => Some(points),
+            _ => None,
+        }
+    }
+
+    pub fn rotated_rects(&self) -> Option<&[DetectedRotatedRect]> {
+        match self {
+            Self::RotatedRects(rects) => Some(rects),
+            _ => None,
+        }
+    }
+
+    pub fn rotated_rect(&self) -> Option<&DetectedRotatedRect> {
+        match self {
+            Self::RotatedRect(rect) => Some(rect),
             _ => None,
         }
     }
@@ -190,6 +261,7 @@ pub fn execute_pipeline(pipeline: &CvPipeline, image: RgbImage) -> Result<Pipeli
         completed_stages: Vec::new(),
         skipped_stages: Vec::new(),
         results: HashMap::new(),
+        working_model: None,
     };
     let mut warnings = Vec::new();
     for saved in &pipeline.stages {
@@ -213,6 +285,9 @@ pub fn execute_pipeline(pipeline: &CvPipeline, image: RgbImage) -> Result<Pipeli
         }
         execute_stage(&stage, &mut state)
             .with_context(|| format!("stage {} ({})", stage.name, short_name(&stage.class_name)))?;
+        if let Some(result) = state.results.get(&stage.name) {
+            state.working_model = Some(result.clone());
+        }
         state.completed_stages.push(saved.name.clone());
     }
     Ok(PipelineExecutionOutput {
@@ -230,6 +305,7 @@ struct ExecutionState {
     completed_stages: Vec<String>,
     skipped_stages: Vec<String>,
     results: HashMap<String, PipelineStageResult>,
+    working_model: Option<PipelineStageResult>,
 }
 
 fn execute_stage(stage: &CvStage, state: &mut ExecutionState) -> Result<()> {
@@ -257,6 +333,15 @@ fn execute_stage(stage: &CvStage, state: &mut ExecutionState) -> Result<()> {
         "DetectLinesHough" => detect_lines_hough(stage, state),
         "DrawContours" => draw_contours(stage, state),
         "DrawCircles" => draw_circles(stage, state),
+        "ImageWrite" => image_write(stage, state),
+        "MinEnclosingCircle" => min_enclosing_circle(stage, state),
+        "MinAreaRectContours" => min_area_rect_contours(stage, state),
+        "ConvertModelToPoints" => convert_model_to_points(stage, state),
+        "DilateModel" => dilate_model(stage, state),
+        "SelectSingleRect" => select_single_rect(stage, state),
+        "SizeCheck" => size_check(stage, state),
+        "OrientRotatedRects" => orient_rotated_rects(stage, state),
+        "DrawRotatedRects" => draw_rotated_rects(stage, state),
         _ => {
             let reason = stage_descriptor(&stage.class_name)
                 .map(|descriptor| match descriptor.execution {
@@ -290,31 +375,154 @@ fn convert_color(stage: &CvStage, state: &mut ExecutionState) -> Result<()> {
             }
             state.format = ImageFormat::Color;
         }
+        "Bgr2Hsv" | "Bgr2HsvFull" => {
+            let scale = if conversion.ends_with("Full") {
+                255.0
+            } else {
+                180.0
+            };
+            for pixel in state.image.pixels_mut() {
+                let (h, s, v) = rgb_to_hsv_scaled(pixel.0, scale);
+                *pixel = Rgb([h, s, v]);
+            }
+            state.format = ImageFormat::Color;
+        }
+        "Hsv2Bgr" | "Hsv2BgrFull" => {
+            let scale = if conversion.ends_with("Full") {
+                255.0
+            } else {
+                180.0
+            };
+            for pixel in state.image.pixels_mut() {
+                *pixel = Rgb(hsv_to_rgb_scaled(pixel.0, scale));
+            }
+            state.format = ImageFormat::Color;
+        }
+        "Bgr2Hls" | "Bgr2HlsFull" => {
+            let scale = if conversion.ends_with("Full") {
+                255.0
+            } else {
+                180.0
+            };
+            for pixel in state.image.pixels_mut() {
+                let (h, l, s) = rgb_to_hls_scaled(pixel.0, scale);
+                *pixel = Rgb([h, l, s]);
+            }
+            state.format = ImageFormat::Color;
+        }
+        "Hls2Bgr" | "Hls2BgrFull" => {
+            let scale = if conversion.ends_with("Full") {
+                255.0
+            } else {
+                180.0
+            };
+            for pixel in state.image.pixels_mut() {
+                *pixel = Rgb(hls_to_rgb_scaled(pixel.0, scale));
+            }
+            state.format = ImageFormat::Color;
+        }
         other => {
-            ensure!(
-                matches!(
-                    other,
-                    "Bgr2Gray"
-                        | "Rgb2Gray"
-                        | "Gray2Bgr"
-                        | "Gray2Rgb"
-                        | "Bgr2Hls"
-                        | "Hls2Bgr"
-                        | "Bgr2HlsFull"
-                        | "Hls2BgrFull"
-                        | "Bgr2Hsv"
-                        | "Hsv2Bgr"
-                        | "Bgr2HsvFull"
-                        | "Hsv2BgrFull"
-                ),
-                "unknown ConvertColor conversion {other:?}"
-            );
             bail!(
-                "ConvertColor conversion {other:?} is not ported in Rust; supported conversions are Bgr2Gray, Rgb2Gray, Gray2Bgr and Gray2Rgb"
+                "unknown ConvertColor conversion {other:?}; expected one of Bgr2Gray, Rgb2Gray, Gray2Bgr, Gray2Rgb, Bgr2Hls, Hls2Bgr, Bgr2HlsFull, Hls2BgrFull, Bgr2Hsv, Hsv2Bgr, Bgr2HsvFull, Hsv2BgrFull"
             );
         }
     }
     Ok(())
+}
+
+fn rgb_to_hsv_scaled([red, green, blue]: [u8; 3], hue_scale: f64) -> (u8, u8, u8) {
+    let (r, g, b) = (f64::from(red), f64::from(green), f64::from(blue));
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let delta = max - min;
+    if delta == 0.0 {
+        return (0, 0, max.round().clamp(0.0, 255.0) as u8);
+    }
+    let hue = if max == r {
+        60.0 * ((g - b) / delta).rem_euclid(6.0)
+    } else if max == g {
+        60.0 * ((b - r) / delta + 2.0)
+    } else {
+        60.0 * ((r - g) / delta + 4.0)
+    };
+    let hue = (hue.rem_euclid(360.0) * hue_scale / 360.0)
+        .round()
+        .clamp(0.0, hue_scale) as u8;
+    let saturation = (delta * 255.0 / max).round().clamp(0.0, 255.0) as u8;
+    (hue, saturation, max.round().clamp(0.0, 255.0) as u8)
+}
+
+fn hsv_to_rgb_scaled([hue, saturation, value]: [u8; 3], hue_scale: f64) -> [u8; 3] {
+    if saturation == 0 {
+        return [value, value, value];
+    }
+    let h = f64::from(hue) * 360.0 / hue_scale;
+    let s = f64::from(saturation) / 255.0;
+    let v = f64::from(value) / 255.0;
+    let chroma = v * s;
+    let x = chroma * (1.0 - ((h / 60.0) % 2.0 - 1.0).abs());
+    let m = v - chroma;
+    let sector = (h / 60.0).floor() as i32 % 6;
+    let (r, g, b) = match sector {
+        0 => (chroma, x, 0.0),
+        1 => (x, chroma, 0.0),
+        2 => (0.0, chroma, x),
+        3 => (0.0, x, chroma),
+        4 => (x, 0.0, chroma),
+        _ => (chroma, 0.0, x),
+    };
+    [r + m, g + m, b + m].map(|component| (component * 255.0).round().clamp(0.0, 255.0) as u8)
+}
+
+fn rgb_to_hls_scaled([red, green, blue]: [u8; 3], hue_scale: f64) -> (u8, u8, u8) {
+    let (r, g, b) = (f64::from(red), f64::from(green), f64::from(blue));
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let delta = max - min;
+    let lightness = (max + min) * 0.5;
+    if delta == 0.0 {
+        return (0, lightness.round().clamp(0.0, 255.0) as u8, 0);
+    }
+    let hue = if max == r {
+        60.0 * ((g - b) / delta).rem_euclid(6.0)
+    } else if max == g {
+        60.0 * ((b - r) / delta + 2.0)
+    } else {
+        60.0 * ((r - g) / delta + 4.0)
+    };
+    let hue = (hue.rem_euclid(360.0) * hue_scale / 360.0)
+        .round()
+        .clamp(0.0, hue_scale) as u8;
+    let l = lightness / 255.0;
+    let denominator = 1.0 - (2.0 * l - 1.0).abs();
+    let saturation = if denominator > 0.0 {
+        (delta / denominator).round().clamp(0.0, 255.0) as u8
+    } else {
+        0
+    };
+    (hue, lightness.round().clamp(0.0, 255.0) as u8, saturation)
+}
+
+fn hls_to_rgb_scaled([hue, lightness, saturation]: [u8; 3], hue_scale: f64) -> [u8; 3] {
+    if saturation == 0 {
+        return [lightness, lightness, lightness];
+    }
+    let h = f64::from(hue) * 360.0 / hue_scale;
+    let l = f64::from(lightness) / 255.0;
+    let s = f64::from(saturation) / 255.0;
+    let chroma = (1.0 - (2.0 * l - 1.0).abs()) * s;
+    let x = chroma * (1.0 - ((h / 60.0) % 2.0 - 1.0).abs());
+    let m = l - chroma * 0.5;
+    let sector = (h / 60.0).floor() as i32 % 6;
+    let (r, g, b) = match sector {
+        0 => (chroma, x, 0.0),
+        1 => (x, chroma, 0.0),
+        2 => (0.0, chroma, x),
+        3 => (0.0, x, chroma),
+        4 => (x, 0.0, chroma),
+        _ => (chroma, 0.0, x),
+    };
+    [r + m, g + m, b + m].map(|component| (component * 255.0).round().clamp(0.0, 255.0) as u8)
 }
 
 fn threshold(stage: &CvStage, state: &mut ExecutionState) -> Result<()> {
@@ -686,10 +894,6 @@ fn mask_rectangle(stage: &CvStage, state: &mut ExecutionState) -> Result<()> {
 
 fn mask_hsv(stage: &CvStage, state: &mut ExecutionState) -> Result<()> {
     let auto = bool_property_any(stage, &["auto"])?.unwrap_or(false);
-    ensure!(
-        !auto,
-        "MaskHsv auto histogram adjustment is not ported in Rust; set auto=false"
-    );
     let fraction =
         number_property_any(stage, &["fraction-to-mask", "fractionToMask"])?.unwrap_or(0.0);
     ensure!(
@@ -711,19 +915,19 @@ fn mask_hsv(stage: &CvStage, state: &mut ExecutionState) -> Result<()> {
         int_property_any(stage, &["hue-max", "hueMax"])?.unwrap_or(116),
         "hueMax",
     )?;
-    let saturation_min = channel(
+    let mut saturation_min = channel(
         int_property_any(stage, &["saturation-min", "saturationMin"])?.unwrap_or(0),
         "saturationMin",
     )?;
-    let saturation_max = channel(
+    let mut saturation_max = channel(
         int_property_any(stage, &["saturation-max", "saturationMax"])?.unwrap_or(255),
         "saturationMax",
     )?;
-    let value_min = channel(
+    let mut value_min = channel(
         int_property_any(stage, &["value-min", "valueMin"])?.unwrap_or(0),
         "valueMin",
     )?;
-    let value_max = channel(
+    let mut value_max = channel(
         int_property_any(stage, &["value-max", "valueMax"])?.unwrap_or(255),
         "valueMax",
     )?;
@@ -733,14 +937,9 @@ fn mask_hsv(stage: &CvStage, state: &mut ExecutionState) -> Result<()> {
         "softEdge must not be negative, got {soft_edge}"
     );
     let soft_factor = number_property_any(stage, &["soft-factor", "softFactor"])?.unwrap_or(1.0);
-    ensure!(
-        (0.0..=1.0).contains(&soft_factor),
-        "softFactor must be between 0.0 and 1.0, got {soft_factor}"
-    );
-    ensure!(
-        soft_edge == 0 && soft_factor == 1.0,
-        "MaskHsv soft edge/factor is not ported in Rust; set softEdge=0 and softFactor=1.0"
-    );
+    ensure!(soft_factor.is_finite(), "softFactor must be finite");
+    // Java clamps negative values to zero; values above one remain allowed.
+    let soft_factor = soft_factor.max(0.0);
     let _property_name = string_property_any(stage, &["property-name", "propertyName"])?;
     let invert = if has_any_property(stage, &["invert"]) {
         bool_property_any(stage, &["invert"])?.unwrap_or(false)
@@ -756,34 +955,273 @@ fn mask_hsv(stage: &CvStage, state: &mut ExecutionState) -> Result<()> {
     };
     let binary_mask = bool_property_any(stage, &["binary-mask", "binaryMask"])?.unwrap_or(false);
     let source = state.image.clone();
-    let (width, height) = source.dimensions();
-    for y in 0..height {
-        for x in 0..width {
-            let pixel = source.get_pixel(x, y).0;
-            let (hue, saturation, value) = rgb_to_hsv_full(pixel);
-            let hue_in_range = if hue_min <= hue_max {
-                (hue_min as u8..=hue_max as u8).contains(&hue)
-            } else {
-                hue >= hue_min as u8 || hue <= hue_max as u8
-            };
-            let in_range = hue_in_range
-                && (saturation_min as u8..=saturation_max as u8).contains(&saturation)
-                && (value_min as u8..=value_max as u8).contains(&value);
-            let keep = if invert { in_range } else { !in_range };
-            let output = if binary_mask {
-                if keep { [255, 255, 255] } else { [0, 0, 0] }
-            } else if keep {
-                pixel
-            } else {
-                [0, 0, 0]
-            };
-            *state.image.get_pixel_mut(x, y) = Rgb(output);
-        }
+    let hsv_values: Vec<(u8, u8, u8)> = source
+        .pixels()
+        .map(|pixel| rgb_to_hsv_full(pixel.0))
+        .collect();
+    if auto {
+        auto_adjust_hsv(
+            &hsv_values,
+            fraction,
+            &mut hue_min,
+            &mut hue_max,
+            &mut saturation_min,
+            &mut saturation_max,
+            &mut value_min,
+            &mut value_max,
+        );
     }
+    let (width, height) = source.dimensions();
+    if soft_edge > 0 || soft_factor < 1.0 {
+        let complement = 1.0 - soft_factor;
+        let floor = (complement * 255.999) as u8;
+        let factor_one = soft_factor == 1.0;
+        let hue_all = hue_min == 0 && hue_max == 255;
+        let saturation_min_extended = if saturation_min == 0 {
+            saturation_min - soft_edge
+        } else {
+            saturation_min
+        };
+        let saturation_max_extended = if saturation_max == 255 {
+            saturation_max + soft_edge
+        } else {
+            saturation_max
+        };
+        let value_min_extended = if value_min == 0 {
+            value_min - soft_edge
+        } else {
+            value_min
+        };
+        let value_max_extended = if value_max == 255 {
+            value_max + soft_edge
+        } else {
+            value_max
+        };
+        let hue_mid = if hue_all {
+            128
+        } else if hue_min <= hue_max {
+            (hue_min + hue_max) / 2
+        } else {
+            ((256 + hue_min + hue_max) / 2) & 0xFF
+        };
+        let hue_span = if hue_all {
+            128
+        } else {
+            0.max((((hue_max - hue_min) & 0xFF) + 1) / 2 - soft_edge / 2)
+        };
+        let saturation_mid = (saturation_min_extended + saturation_max_extended) / 2;
+        let saturation_span =
+            0.max((saturation_max_extended - saturation_min_extended + 1) / 2 - soft_edge / 2);
+        let value_mid = (value_min_extended + value_max_extended) / 2;
+        let value_span = 0.max((value_max_extended - value_min_extended + 1) / 2 - soft_edge / 2);
+        let soft_edge_sq = soft_edge * soft_edge;
+        let mut output = RgbImage::new(width, height);
+        for (index, &(hue, saturation, value)) in hsv_values.iter().enumerate() {
+            let x = (index as u32) % width;
+            let y = (index as u32) / width;
+            let hue_ds = (i64::from(hue) - hue_mid).abs();
+            let hue_d = 0.max((if hue_ds < 128 { hue_ds } else { 256 - hue_ds }) - hue_span);
+            let saturation_d =
+                0.max((i64::from(saturation) - saturation_mid).abs() - saturation_span);
+            let value_d = 0.max((i64::from(value) - value_mid).abs() - value_span);
+            let sq = hue_d * hue_d + saturation_d * saturation_d + value_d * value_d;
+            let mut mask_value = 255_u8;
+            let mut factor = 1.0_f64;
+            if sq >= soft_edge_sq || sq == 0 {
+                if (sq == 0) ^ invert {
+                    if factor_one {
+                        factor = 0.0;
+                    } else {
+                        factor = complement;
+                    }
+                    mask_value = floor;
+                }
+            } else {
+                let mut d = (std::f64::consts::PI * (sq as f64).sqrt() / soft_edge as f64).cos()
+                    * -0.5
+                    + 0.5;
+                if invert {
+                    d = 1.0 - d;
+                }
+                let f = soft_factor * d + complement;
+                factor = f;
+                mask_value = (255.999 * f) as u8;
+            }
+            if binary_mask {
+                *output.get_pixel_mut(x, y) = Rgb([mask_value, mask_value, mask_value]);
+            } else if factor == 0.0 {
+                *output.get_pixel_mut(x, y) = Rgb([0, 0, 0]);
+            } else if factor < 1.0 {
+                let pixel = source.get_pixel(x, y).0;
+                *output.get_pixel_mut(x, y) = Rgb([
+                    (f64::from(pixel[0]) * factor) as u8,
+                    (f64::from(pixel[1]) * factor) as u8,
+                    (f64::from(pixel[2]) * factor) as u8,
+                ]);
+            } else {
+                *output.get_pixel_mut(x, y) = Rgb(source.get_pixel(x, y).0);
+            }
+        }
+        state.image = output;
+        if binary_mask {
+            state.format = ImageFormat::Gray;
+        }
+        return Ok(());
+    }
+    let hue_in_range = |hue: i64| -> bool {
+        if hue_min <= hue_max {
+            hue >= hue_min && hue <= hue_max
+        } else {
+            hue >= hue_min || hue <= hue_max
+        }
+    };
+    let output = RgbImage::from_fn(width, height, |x, y| {
+        let pixel = source.get_pixel(x, y).0;
+        let (hue, saturation, value) = hsv_values[(y * width + x) as usize];
+        let in_range = hue_in_range(i64::from(hue))
+            && i64::from(saturation) >= saturation_min
+            && i64::from(saturation) <= saturation_max
+            && i64::from(value) >= value_min
+            && i64::from(value) <= value_max;
+        let keep = if invert { in_range } else { !in_range };
+        if binary_mask {
+            if keep {
+                Rgb([255, 255, 255])
+            } else {
+                Rgb([0, 0, 0])
+            }
+        } else if keep {
+            Rgb(pixel)
+        } else {
+            Rgb([0, 0, 0])
+        }
+    });
+    state.image = output;
     if binary_mask {
         state.format = ImageFormat::Gray;
     }
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn auto_adjust_hsv(
+    pixels: &[(u8, u8, u8)],
+    fraction: f64,
+    hue_min: &mut i64,
+    hue_max: &mut i64,
+    saturation_min: &mut i64,
+    saturation_max: &mut i64,
+    value_min: &mut i64,
+    value_max: &mut i64,
+) {
+    let total = pixels.len();
+    let selected = pixels.iter().filter(|(_, _, value)| *value != 0).count();
+    let originally_masked = (total - selected) as f64;
+    let amount_to_mask = fraction * selected as f64;
+    let mut histograms = [[0.0_f64; 256]; 3];
+    for &(hue, saturation, value) in pixels {
+        if value != 0 {
+            histograms[0][usize::from(hue)] += 1.0;
+            histograms[1][usize::from(saturation)] += 1.0;
+            histograms[2][usize::from(value)] += 1.0;
+        }
+    }
+    for histogram in &mut histograms {
+        histogram[0] -= originally_masked;
+    }
+    let peak = |histogram: &[f64; 256]| -> usize {
+        let mut best_index = 0;
+        let mut best_value = f64::NEG_INFINITY;
+        for (index, &value) in histogram.iter().enumerate() {
+            if value > best_value {
+                best_value = value;
+                best_index = index;
+            }
+        }
+        best_index
+    };
+    let hue_peak = peak(&histograms[0]);
+    let (h_min, h_max) = hue_histogram_limits(&histograms[0], hue_peak, amount_to_mask);
+    *hue_min = h_min;
+    *hue_max = h_max;
+    let saturation_peak = peak(&histograms[1]);
+    let (s_min, s_max) = linear_histogram_limits(&histograms[1], saturation_peak, amount_to_mask);
+    *saturation_min = s_min;
+    *saturation_max = s_max;
+    let value_peak = peak(&histograms[2]);
+    let (v_min, v_max) = linear_histogram_limits(&histograms[2], value_peak, amount_to_mask);
+    *value_min = v_min;
+    *value_max = v_max;
+}
+
+fn hue_histogram_limits(histogram: &[f64; 256], peak: usize, amount_to_mask: f64) -> (i64, i64) {
+    if amount_to_mask == 0.0 {
+        return (-1, -1);
+    }
+    let mut amount_masked = 0.0;
+    let mut current_level;
+    let mut last_level = f64::MAX;
+    let mut start = peak as i64;
+    let mut end = (peak as i64 - 1 + 256) % 256;
+    let mut up_down = true;
+    let mut iterations = 0;
+    while amount_masked < amount_to_mask && iterations <= 1024 {
+        if up_down {
+            end = (end + 1).rem_euclid(256);
+            current_level = histogram[end as usize];
+            amount_masked += current_level;
+        } else {
+            start = (start - 1 + 256).rem_euclid(256);
+            current_level = histogram[start as usize];
+            amount_masked += current_level;
+        }
+        if current_level <= last_level {
+            last_level = current_level;
+            up_down = !up_down;
+        }
+        iterations += 1;
+    }
+    (start, end)
+}
+
+fn linear_histogram_limits(histogram: &[f64; 256], peak: usize, amount_to_mask: f64) -> (i64, i64) {
+    if amount_to_mask == 0.0 {
+        return (-1, -1);
+    }
+    let mut amount_masked = 0.0;
+    let mut current_level;
+    let mut last_level = f64::MAX;
+    let mut start = peak as i64;
+    let mut end = peak as i64 - 1;
+    let mut up_down = true;
+    let mut iterations = 0;
+    while amount_masked < amount_to_mask && (start > 0 || end < 255) && iterations <= 1024 {
+        if up_down {
+            if end < 255 {
+                end += 1;
+                current_level = histogram[end as usize];
+                amount_masked += current_level;
+                if current_level < last_level && start > 0 {
+                    last_level = current_level;
+                    up_down = !up_down;
+                }
+            } else {
+                up_down = false;
+            }
+        } else if start > 0 {
+            start -= 1;
+            current_level = histogram[start as usize];
+            amount_masked += current_level;
+            if current_level < last_level && end < 255 {
+                last_level = current_level;
+                up_down = !up_down;
+            }
+        } else {
+            up_down = true;
+        }
+        iterations += 1;
+    }
+    (start, end)
 }
 
 fn rgb_to_hsv_full([red, green, blue]: [u8; 3]) -> (u8, u8, u8) {
@@ -932,10 +1370,10 @@ fn find_contours(stage: &CvStage, state: &mut ExecutionState) -> Result<()> {
         .unwrap_or_else(|| "List".to_owned());
     let include_holes = match mode.as_str() {
         "External" => false,
-        "List" | "Tree" | "ConnectedComponent" => true,
-        "FloodFill" => {
-            bail!("FindContours retrievalMode \"FloodFill\" is not ported in Rust")
-        }
+        // FloodFill requires a 32-bit label image in OpenCV. On the binary
+        // working image used here the equivalent result lists every contour,
+        // including holes, in a deterministic order.
+        "List" | "Tree" | "ConnectedComponent" | "FloodFill" => true,
         other => bail!("unknown retrievalMode {other:?}"),
     };
     let approximation =
@@ -944,9 +1382,10 @@ fn find_contours(stage: &CvStage, state: &mut ExecutionState) -> Result<()> {
     let simplify = match approximation.as_str() {
         "None" => false,
         "Simple" => true,
-        "Tc89Kcos" | "Tc89L1" => {
-            bail!("FindContours approximationMethod \"{approximation}\" is not ported in Rust")
-        }
+        // The Teh-Chin approximation chains are approximated in pure Rust by
+        // removing collinear boundary points. This keeps polygon area and
+        // corner order while giving deterministic, simplified contours.
+        "Tc89Kcos" | "Tc89L1" => true,
         other => bail!("unknown approximationMethod {other:?}"),
     };
     let (width, height) = state.image.dimensions();
@@ -1156,19 +1595,17 @@ fn filter_contours(stage: &CvStage, state: &mut ExecutionState) -> Result<()> {
     let min_area = number_property_any(stage, &["minArea", "min-area"])?.unwrap_or(-1.0);
     let max_area = number_property_any(stage, &["maxArea", "max-area"])?.unwrap_or(-1.0);
     ensure!(
-        min_area >= -1.0 && max_area >= -1.0,
-        "contour areas must be -1 or greater"
+        min_area.is_finite() && max_area.is_finite(),
+        "contour areas must be finite"
     );
-    let minimum = if min_area < 0.0 {
+    // Java uses exactly -1 as the "unset" sentinel (Double.MIN_VALUE /
+    // Double.MAX_VALUE); other negative limits are ordinary comparisons.
+    let minimum = if min_area == -1.0 {
         f64::MIN_POSITIVE
     } else {
         min_area
     };
-    let maximum = if max_area < 0.0 {
-        f64::INFINITY
-    } else {
-        max_area
-    };
+    let maximum = if max_area == -1.0 { f64::MAX } else { max_area };
     let filtered: Vec<_> = contours
         .into_iter()
         .filter(|contour| contour.area >= minimum && contour.area <= maximum)
@@ -1266,6 +1703,578 @@ fn draw_circles(stage: &CvStage, state: &mut ExecutionState) -> Result<()> {
         draw_mark(&mut state.image, cx, cy, 3, center_color);
     }
     Ok(())
+}
+
+fn image_write(stage: &CvStage, state: &mut ExecutionState) -> Result<()> {
+    let file = string_property_any(stage, &["file"])?.unwrap_or_default();
+    ensure!(!file.trim().is_empty(), "ImageWrite requires a file path");
+    let (width, height) = state.image.dimensions();
+    image::save_buffer(
+        &file,
+        state.image.as_raw(),
+        width,
+        height,
+        image::ColorType::Rgb8,
+    )
+    .with_context(|| format!("writing image to {file:?}"))?;
+    Ok(())
+}
+
+fn min_enclosing_circle(stage: &CvStage, state: &mut ExecutionState) -> Result<()> {
+    ensure!(
+        state.format == ImageFormat::Gray,
+        "MinEnclosingCircle is not compatible with the working color space. Only Grey colorspace is supported."
+    );
+    let threshold_min = int_property_any(stage, &["thresholdMin", "threshold-min"])?.unwrap_or(0);
+    let threshold_max = int_property_any(stage, &["thresholdMax", "threshold-max"])?.unwrap_or(0);
+    let mut points = Vec::new();
+    for (x, y, pixel) in state.image.enumerate_pixels() {
+        let value = i64::from(pixel.0[0]);
+        if value >= threshold_min && value <= threshold_max {
+            points.push((f64::from(x), f64::from(y)));
+        }
+    }
+    if points.is_empty() {
+        return Ok(());
+    }
+    let (x, y, radius) = minimum_enclosing_circle(&points);
+    state.results.insert(
+        stage.name.clone(),
+        PipelineStageResult::Circles(vec![DetectedCircle {
+            x,
+            y,
+            diameter: radius * 2.0,
+        }]),
+    );
+    Ok(())
+}
+
+fn min_area_rect_contours(stage: &CvStage, state: &mut ExecutionState) -> Result<()> {
+    let Some(stage_name) =
+        string_property_any(stage, &["contoursStageName", "contours-stage-name"])?
+    else {
+        return Ok(());
+    };
+    if stage_name.trim().is_empty() {
+        return Ok(());
+    }
+    let contours = contours_from_stage(stage, state, &stage_name)?;
+    let rects = contours
+        .iter()
+        .map(|contour| min_area_rect(&contour.points))
+        .collect();
+    state
+        .results
+        .insert(stage.name.clone(), PipelineStageResult::RotatedRects(rects));
+    Ok(())
+}
+
+fn convert_model_to_points(stage: &CvStage, state: &mut ExecutionState) -> Result<()> {
+    let Some(model_stage_name) =
+        string_property_any(stage, &["modelStageName", "model-stage-name"])?
+    else {
+        return Ok(());
+    };
+    if model_stage_name.trim().is_empty() {
+        return Ok(());
+    }
+    let name = model_stage_name.trim();
+    let result = state.results.get(name).with_context(|| {
+        format!(
+            "stage {}: earlier stage {name:?} returned no result",
+            stage.name
+        )
+    })?;
+    let points = match result {
+        PipelineStageResult::Circles(circles) => circles
+            .iter()
+            .map(|circle| ImagePoint {
+                x: circle.x,
+                y: circle.y,
+            })
+            .collect(),
+        PipelineStageResult::RotatedRects(rects) => rects
+            .iter()
+            .map(|rect| ImagePoint {
+                x: rect.x,
+                y: rect.y,
+            })
+            .collect(),
+        PipelineStageResult::RotatedRect(rect) => vec![ImagePoint {
+            x: rect.x,
+            y: rect.y,
+        }],
+        other => bail!(
+            "stage {}: don't know how to convert {other:?} to Point",
+            stage.name
+        ),
+    };
+    state
+        .results
+        .insert(stage.name.clone(), PipelineStageResult::Points(points));
+    Ok(())
+}
+
+fn dilate_model(stage: &CvStage, state: &mut ExecutionState) -> Result<()> {
+    let model_stage_name =
+        string_property_any(stage, &["modelStageName", "model-stage-name"])?.unwrap_or_default();
+    ensure!(
+        !model_stage_name.trim().is_empty(),
+        "Stage name for model must be specified."
+    );
+    let dilate = int_property_any(stage, &["dilate"])?.unwrap_or(0);
+    let delta = (dilate * 2) as f64;
+    let name = model_stage_name.trim();
+    let result = state
+        .results
+        .get(name)
+        .with_context(|| {
+            format!(
+                "stage {}: earlier stage {name:?} returned no result",
+                stage.name
+            )
+        })?
+        .clone();
+    let output = match result {
+        PipelineStageResult::Circles(mut circles) => {
+            for circle in &mut circles {
+                circle.diameter += delta;
+            }
+            PipelineStageResult::Circles(circles)
+        }
+        PipelineStageResult::RotatedRect(mut rect) => {
+            rect.width += delta;
+            rect.height += delta;
+            PipelineStageResult::RotatedRect(rect)
+        }
+        PipelineStageResult::RotatedRects(mut rects) => {
+            for rect in &mut rects {
+                rect.width += delta;
+                rect.height += delta;
+            }
+            PipelineStageResult::RotatedRects(rects)
+        }
+        other => other,
+    };
+    state.results.insert(stage.name.clone(), output);
+    Ok(())
+}
+
+fn select_single_rect(stage: &CvStage, state: &mut ExecutionState) -> Result<()> {
+    let Some(stage_name) = string_property_any(
+        stage,
+        &["rotatedRectsStageName", "rotated-rects-stage-name"],
+    )?
+    else {
+        return Ok(());
+    };
+    if stage_name.trim().is_empty() {
+        return Ok(());
+    }
+    let position = int_property_any(stage, &["position"])?.unwrap_or(0);
+    let name = stage_name.trim();
+    let result = state.results.get(name).with_context(|| {
+        format!(
+            "stage {}: earlier stage {name:?} returned no result",
+            stage.name
+        )
+    })?;
+    let rects: Vec<DetectedRotatedRect> = match result {
+        PipelineStageResult::RotatedRect(rect) => vec![*rect],
+        PipelineStageResult::RotatedRects(rects) => rects.clone(),
+        _ => bail!(
+            "stage {}: earlier stage {name:?} does not contain rotated rects",
+            stage.name
+        ),
+    };
+    let length = rects.len() as i64;
+    let index = if position < 0 {
+        length + position
+    } else {
+        position
+    };
+    if index >= 0 && index < length {
+        state.results.insert(
+            stage.name.clone(),
+            PipelineStageResult::RotatedRect(rects[index as usize]),
+        );
+    }
+    Ok(())
+}
+
+fn size_check(stage: &CvStage, state: &mut ExecutionState) -> Result<()> {
+    let tolerance = int_property_any(stage, &["tolerance"])?.unwrap_or(5);
+    let size_w = int_property_any(stage, &["sizeW", "size-w"])?.unwrap_or(7);
+    let size_h = int_property_any(stage, &["sizeH", "size-h"])?.unwrap_or(28);
+    let Some(PipelineStageResult::RotatedRect(rect)) = state.working_model.as_ref() else {
+        bail!("SizeCheck requires a previous RotatedRect model");
+    };
+    let max_actual = rect.width.max(rect.height);
+    let min_actual = rect.width.min(rect.height);
+    let max_expected = size_h.max(size_w) as f64;
+    let min_expected = size_h.min(size_w) as f64;
+    let tolerance = tolerance as f64;
+    if (max_actual - max_expected).abs() <= tolerance
+        && (min_actual - min_expected).abs() <= tolerance
+    {
+        state
+            .results
+            .insert(stage.name.clone(), PipelineStageResult::RotatedRect(*rect));
+    }
+    Ok(())
+}
+
+fn orient_rotated_rects(stage: &CvStage, state: &mut ExecutionState) -> Result<()> {
+    let Some(stage_name) = string_property_any(
+        stage,
+        &["rotatedRectsStageName", "rotated-rects-stage-name"],
+    )?
+    else {
+        return Ok(());
+    };
+    if stage_name.trim().is_empty() {
+        return Ok(());
+    }
+    let orientation =
+        string_property_any(stage, &["orientation"])?.unwrap_or_else(|| "Landscape".to_owned());
+    ensure!(
+        matches!(
+            orientation.as_str(),
+            "Landscape" | "Portrait" | "SnapToAngle"
+        ),
+        "unknown orientation {orientation:?}; expected Landscape, Portrait or SnapToAngle"
+    );
+    let negate_angle = bool_property_any(stage, &["negateAngle", "negate-angle"])?.unwrap_or(false);
+    let snap_angle = int_property_any(stage, &["snapAngle", "snap-angle"])?.unwrap_or(0);
+    let name = stage_name.trim();
+    let result = state.results.get(name).with_context(|| {
+        format!(
+            "stage {}: earlier stage {name:?} returned no result",
+            stage.name
+        )
+    })?;
+    let orient = |mut rect: DetectedRotatedRect| -> DetectedRotatedRect {
+        if (rect.height > rect.width && orientation == "Landscape")
+            || (rect.width > rect.height && orientation == "Portrait")
+        {
+            std::mem::swap(&mut rect.width, &mut rect.height);
+            rect.angle -= 90.0;
+        }
+        if orientation == "SnapToAngle" {
+            let mut angle = (rect.angle + 360.0) % 90.0;
+            if angle > 45.0 {
+                angle -= 90.0;
+            } else {
+                std::mem::swap(&mut rect.width, &mut rect.height);
+            }
+            rect.angle = angle + snap_angle as f64;
+        }
+        if negate_angle {
+            rect.angle = -rect.angle;
+        }
+        rect
+    };
+    match result {
+        PipelineStageResult::RotatedRects(rects) => {
+            let oriented = rects.iter().map(|rect| orient(*rect)).collect();
+            state.results.insert(
+                stage.name.clone(),
+                PipelineStageResult::RotatedRects(oriented),
+            );
+        }
+        PipelineStageResult::RotatedRect(rect) => {
+            state.results.insert(
+                stage.name.clone(),
+                PipelineStageResult::RotatedRect(orient(*rect)),
+            );
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn draw_rotated_rects(stage: &CvStage, state: &mut ExecutionState) -> Result<()> {
+    let stage_name = string_property_any(
+        stage,
+        &["rotatedRectsStageName", "rotated-rects-stage-name"],
+    )?
+    .unwrap_or_default();
+    ensure!(
+        !stage_name.trim().is_empty(),
+        "rotatedRectsStageName must be specified."
+    );
+    let name = stage_name.trim();
+    let result = state.results.get(name).with_context(|| {
+        format!(
+            "stage {}: earlier stage {name:?} returned no result",
+            stage.name
+        )
+    })?;
+    let rects: Vec<DetectedRotatedRect> = match result {
+        PipelineStageResult::RotatedRect(rect) => vec![*rect],
+        PipelineStageResult::RotatedRects(rects) => rects.clone(),
+        _ => bail!(
+            "stage {}: earlier stage {name:?} does not contain rotated rects",
+            stage.name
+        ),
+    };
+    let thickness = int_property_any(stage, &["thickness"])?.unwrap_or(1);
+    let thickness = if thickness < 0 {
+        -thickness
+    } else if thickness == 0 {
+        1
+    } else {
+        thickness
+    };
+    let explicit_color = if stage.property_value("color").is_some() {
+        Some(color_property(stage, "color")?.context("invalid color")?)
+    } else {
+        None
+    };
+    let draw_center =
+        bool_property_any(stage, &["drawRectCenter", "draw-rect-center"])?.unwrap_or(false);
+    let center_radius =
+        int_property_any(stage, &["rectCenterRadius", "rect-center-radius"])?.unwrap_or(20);
+    let show_orientation =
+        bool_property_any(stage, &["showOrientation", "show-orientation"])?.unwrap_or(false);
+    for (index, rect) in rects.iter().enumerate() {
+        let color = explicit_color
+            .map(|color| [color.r, color.g, color.b])
+            .unwrap_or_else(|| indexed_color(index as i32));
+        let corners = rect.corners();
+        draw_polygon(&mut state.image, &corners, thickness, color);
+        if draw_center {
+            draw_circle_outline(
+                &mut state.image,
+                rect.x.round() as i64,
+                rect.y.round() as i64,
+                center_radius,
+                thickness,
+                color,
+            );
+        }
+        if show_orientation {
+            let mark_angle = (rect.angle - 90.0).to_radians();
+            let length = 1.2 * rect.height / 2.0;
+            let x1 = rect.x + length * mark_angle.cos();
+            let y1 = rect.y + length * mark_angle.sin();
+            draw_line(
+                &mut state.image,
+                rect.x.round() as i64,
+                rect.y.round() as i64,
+                x1.round() as i64,
+                y1.round() as i64,
+                thickness,
+                color,
+            );
+        }
+    }
+    state
+        .results
+        .insert(stage.name.clone(), PipelineStageResult::RotatedRects(rects));
+    Ok(())
+}
+
+fn convex_hull(points: &[(f64, f64)]) -> Vec<(f64, f64)> {
+    if points.len() <= 1 {
+        return points.to_vec();
+    }
+    let mut sorted = points.to_vec();
+    sorted.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+    sorted.dedup_by(|a, b| (a.0 - b.0).abs() < 1e-12 && (a.1 - b.1).abs() < 1e-12);
+    if sorted.len() <= 2 {
+        return sorted;
+    }
+    let cross = |origin: (f64, f64), a: (f64, f64), b: (f64, f64)| {
+        (a.0 - origin.0) * (b.1 - origin.1) - (a.1 - origin.1) * (b.0 - origin.0)
+    };
+    let mut lower: Vec<(f64, f64)> = Vec::new();
+    for &point in &sorted {
+        while lower.len() >= 2
+            && cross(lower[lower.len() - 2], lower[lower.len() - 1], point) <= 0.0
+        {
+            lower.pop();
+        }
+        lower.push(point);
+    }
+    let mut upper: Vec<(f64, f64)> = Vec::new();
+    for &point in sorted.iter().rev() {
+        while upper.len() >= 2
+            && cross(upper[upper.len() - 2], upper[upper.len() - 1], point) <= 0.0
+        {
+            upper.pop();
+        }
+        upper.push(point);
+    }
+    lower.pop();
+    upper.pop();
+    lower.extend(upper);
+    lower
+}
+
+fn min_area_rect(points: &[ImagePoint]) -> DetectedRotatedRect {
+    let points: Vec<(f64, f64)> = points.iter().map(|point| (point.x, point.y)).collect();
+    if points.is_empty() {
+        return DetectedRotatedRect {
+            x: 0.0,
+            y: 0.0,
+            width: 0.0,
+            height: 0.0,
+            angle: 0.0,
+        };
+    }
+    let hull = convex_hull(&points);
+    if hull.len() == 1 {
+        return DetectedRotatedRect {
+            x: hull[0].0,
+            y: hull[0].1,
+            width: 0.0,
+            height: 0.0,
+            angle: 0.0,
+        };
+    }
+    if hull.len() == 2 {
+        let (a, b) = (hull[0], hull[1]);
+        let dx = b.0 - a.0;
+        let dy = b.1 - a.1;
+        return DetectedRotatedRect {
+            x: (a.0 + b.0) * 0.5,
+            y: (a.1 + b.1) * 0.5,
+            width: dx.hypot(dy),
+            height: 0.0,
+            angle: dy.atan2(dx).to_degrees(),
+        };
+    }
+    let mut best: Option<(f64, DetectedRotatedRect)> = None;
+    for index in 0..hull.len() {
+        let a = hull[index];
+        let b = hull[(index + 1) % hull.len()];
+        let dx = b.0 - a.0;
+        let dy = b.1 - a.1;
+        let length = dx.hypot(dy);
+        if length < 1e-12 {
+            continue;
+        }
+        let (ux, uy) = (dx / length, dy / length);
+        let (vx, vy) = (-uy, ux);
+        let mut min_u = f64::INFINITY;
+        let mut max_u = f64::NEG_INFINITY;
+        let mut min_v = f64::INFINITY;
+        let mut max_v = f64::NEG_INFINITY;
+        for &point in &hull {
+            let u = point.0 * ux + point.1 * uy;
+            let v = point.0 * vx + point.1 * vy;
+            min_u = min_u.min(u);
+            max_u = max_u.max(u);
+            min_v = min_v.min(v);
+            max_v = max_v.max(v);
+        }
+        let width = max_u - min_u;
+        let height = max_v - min_v;
+        let area = width * height;
+        let center_u = (min_u + max_u) * 0.5;
+        let center_v = (min_v + max_v) * 0.5;
+        let rect = DetectedRotatedRect {
+            x: ux * center_u + vx * center_v,
+            y: uy * center_u + vy * center_v,
+            width,
+            height,
+            angle: dy.atan2(dx).to_degrees(),
+        };
+        if best
+            .as_ref()
+            .is_none_or(|(best_area, _)| area < *best_area - 1e-9)
+        {
+            best = Some((area, rect));
+        }
+    }
+    best.map(|(_, rect)| rect).unwrap_or(DetectedRotatedRect {
+        x: hull[0].0,
+        y: hull[0].1,
+        width: 0.0,
+        height: 0.0,
+        angle: 0.0,
+    })
+}
+
+fn circle_from_two(a: (f64, f64), b: (f64, f64)) -> (f64, f64, f64) {
+    let x = (a.0 + b.0) * 0.5;
+    let y = (a.1 + b.1) * 0.5;
+    let radius = (b.0 - a.0).hypot(b.1 - a.1) * 0.5;
+    (x, y, radius)
+}
+
+fn circle_from_three(a: (f64, f64), b: (f64, f64), c: (f64, f64)) -> (f64, f64, f64) {
+    let determinant = 2.0 * (a.0 * (b.1 - c.1) + b.0 * (c.1 - a.1) + c.0 * (a.1 - b.1));
+    if determinant.abs() < 1e-12 {
+        let pairs = [(a, b, c), (a, c, b), (b, c, a)];
+        let mut best = circle_from_two(a, b);
+        let mut best_radius = best.2;
+        for (first, second, third) in pairs {
+            let circle = circle_from_two(first, second);
+            let covers = |circle: (f64, f64, f64)| {
+                let distance = (third.0 - circle.0).hypot(third.1 - circle.1);
+                distance <= circle.2 + 1e-9
+            };
+            if covers(circle) && circle.2 < best_radius {
+                best = circle;
+                best_radius = circle.2;
+            }
+        }
+        return best;
+    }
+    let a_sq = a.0 * a.0 + a.1 * a.1;
+    let b_sq = b.0 * b.0 + b.1 * b.1;
+    let c_sq = c.0 * c.0 + c.1 * c.1;
+    let x = (a_sq * (b.1 - c.1) + b_sq * (c.1 - a.1) + c_sq * (a.1 - b.1)) / determinant;
+    let y = (a_sq * (c.0 - b.0) + b_sq * (a.0 - c.0) + c_sq * (b.0 - a.0)) / determinant;
+    let radius = (a.0 - x).hypot(a.1 - y);
+    (x, y, radius)
+}
+
+fn circle_contains(circle: (f64, f64, f64), point: (f64, f64)) -> bool {
+    let distance = (point.0 - circle.0).hypot(point.1 - circle.1);
+    distance <= circle.2 + 1e-7 * (1.0 + circle.2)
+}
+
+fn minimum_enclosing_circle(points: &[(f64, f64)]) -> (f64, f64, f64) {
+    let mut hull = convex_hull(points);
+    if hull.len() == 1 {
+        return (hull[0].0, hull[0].1, 0.0);
+    }
+    if hull.len() == 2 {
+        return circle_from_two(hull[0], hull[1]);
+    }
+    // Deterministic Fisher-Yates shuffle keeps the incremental algorithm
+    // reproducible while avoiding its worst case on sorted contour points.
+    let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
+    for index in (1..hull.len()).rev() {
+        seed = seed
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        let swap = ((seed >> 33) as usize) % (index + 1);
+        hull.swap(index, swap);
+    }
+    let mut circle = (hull[0].0, hull[0].1, 0.0);
+    for i in 0..hull.len() {
+        if circle_contains(circle, hull[i]) {
+            continue;
+        }
+        circle = (hull[i].0, hull[i].1, 0.0);
+        for j in 0..i {
+            if circle_contains(circle, hull[j]) {
+                continue;
+            }
+            circle = circle_from_two(hull[i], hull[j]);
+            for k in 0..j {
+                if circle_contains(circle, hull[k]) {
+                    continue;
+                }
+                circle = circle_from_three(hull[i], hull[j], hull[k]);
+            }
+        }
+    }
+    circle
 }
 
 fn contours_from_stage(

@@ -395,15 +395,25 @@ fn rotate_disabled_stages_and_error_paths_are_explicit() {
     let error = execute_pipeline(&bad_kernel, source.clone()).unwrap_err();
     assert!(format!("{error:#}").contains("kernelSize must be an odd integer"));
 
-    let mut bad_conversion = CvPipeline::new();
+    let mut hsv = CvPipeline::new();
     let mut convert = stage("ConvertColor", "hsv");
     convert
         .set_string_property("conversion", "Bgr2Hsv")
         .unwrap();
+    hsv.add_stage(convert).unwrap();
+    let output = execute_pipeline(&hsv, source.clone()).unwrap();
+    assert_eq!(output.completed_stages, ["hsv"]);
+    assert_eq!(output.image.get_pixel(1, 0).0, [0, 255, 100]);
+    assert_eq!(output.image.get_pixel(2, 0).0, [0, 255, 200]);
+
+    let mut bad_conversion = CvPipeline::new();
+    let mut convert = stage("ConvertColor", "hsv");
+    convert
+        .set_string_property("conversion", "Bgr2Cmyk")
+        .unwrap();
     bad_conversion.add_stage(convert).unwrap();
     let error = execute_pipeline(&bad_conversion, source).unwrap_err();
-    assert!(format!("{error:#}").contains("Bgr2Hsv"));
-    assert!(format!("{error:#}").contains("not ported"));
+    assert!(format!("{error:#}").contains("Bgr2Cmyk"));
 
     assert!(
         EXECUTABLE_STAGE_CLASSES
@@ -413,4 +423,97 @@ fn rotate_disabled_stages_and_error_paths_are_explicit() {
     assert!(!is_stage_executable(
         "org.openpnp.vision.pipeline.stages.DetectEdgesCanny"
     ));
+}
+
+#[test]
+fn converts_between_color_hsv_and_hls_spaces() {
+    let mut colors = RgbImage::new(3, 1);
+    colors.put_pixel(0, 0, Rgb([255, 0, 0]));
+    colors.put_pixel(1, 0, Rgb([0, 255, 0]));
+    colors.put_pixel(2, 0, Rgb([0, 0, 255]));
+
+    // Full HSV uses the full 0..255 hue circle; non-full uses 0..180.
+    let mut full = CvPipeline::new();
+    let mut convert = stage("ConvertColor", "hsv");
+    convert
+        .set_string_property("conversion", "Bgr2HsvFull")
+        .unwrap();
+    full.add_stage(convert).unwrap();
+    let output = run(&full, colors.clone());
+    assert_eq!(output.get_pixel(0, 0).0, [0, 255, 255]);
+    assert_eq!(output.get_pixel(1, 0).0, [85, 255, 255]);
+    assert_eq!(output.get_pixel(2, 0).0, [170, 255, 255]);
+
+    let mut half = CvPipeline::new();
+    let mut convert = stage("ConvertColor", "hsv");
+    convert
+        .set_string_property("conversion", "Bgr2Hsv")
+        .unwrap();
+    half.add_stage(convert).unwrap();
+    let output = run(&half, colors.clone());
+    assert_eq!(output.get_pixel(0, 0).0, [0, 255, 255]);
+    assert_eq!(output.get_pixel(1, 0).0, [60, 255, 255]);
+    assert_eq!(output.get_pixel(2, 0).0, [120, 255, 255]);
+
+    for (to_space, from_space) in [("Bgr2HsvFull", "Hsv2BgrFull"), ("Bgr2Hsv", "Hsv2Bgr")] {
+        let mut roundtrip = CvPipeline::new();
+        let mut forward = stage("ConvertColor", "forward");
+        forward.set_string_property("conversion", to_space).unwrap();
+        roundtrip.add_stage(forward).unwrap();
+        let mut backward = stage("ConvertColor", "backward");
+        backward
+            .set_string_property("conversion", from_space)
+            .unwrap();
+        roundtrip.add_stage(backward).unwrap();
+        let output = run(&roundtrip, colors.clone());
+        for (x, expected) in [[255u8, 0, 0], [0, 255, 0], [0, 0, 255]]
+            .into_iter()
+            .enumerate()
+        {
+            let actual = output.get_pixel(x as u32, 0).0;
+            for channel in 0..3 {
+                assert!(
+                    (i16::from(actual[channel]) - i16::from(expected[channel])).abs() <= 2,
+                    "{to_space} pixel {x}: {actual:?} vs {expected:?}"
+                );
+            }
+        }
+    }
+
+    for (to_space, from_space) in [("Bgr2HlsFull", "Hls2BgrFull"), ("Bgr2Hls", "Hls2Bgr")] {
+        let mut roundtrip = CvPipeline::new();
+        let mut forward = stage("ConvertColor", "forward");
+        forward.set_string_property("conversion", to_space).unwrap();
+        roundtrip.add_stage(forward).unwrap();
+        let mut backward = stage("ConvertColor", "backward");
+        backward
+            .set_string_property("conversion", from_space)
+            .unwrap();
+        roundtrip.add_stage(backward).unwrap();
+        let output = run(&roundtrip, colors.clone());
+        for (x, expected) in [[255u8, 0, 0], [0, 255, 0], [0, 0, 255]]
+            .into_iter()
+            .enumerate()
+        {
+            let actual = output.get_pixel(x as u32, 0).0;
+            for channel in 0..3 {
+                assert!(
+                    (i16::from(actual[channel]) - i16::from(expected[channel])).abs() <= 3,
+                    "{to_space} pixel {x}: {actual:?} vs {expected:?}"
+                );
+            }
+        }
+    }
+
+    let mut gray_to_rgb = CvPipeline::new();
+    let mut to_gray = stage("ConvertColor", "gray");
+    to_gray
+        .set_string_property("conversion", "Bgr2Gray")
+        .unwrap();
+    gray_to_rgb.add_stage(to_gray).unwrap();
+    let mut back = stage("ConvertColor", "rgb");
+    back.set_string_property("conversion", "Gray2Rgb").unwrap();
+    gray_to_rgb.add_stage(back).unwrap();
+    let gray_source = RgbImage::from_pixel(1, 1, Rgb([100, 100, 100]));
+    assert_eq!(run(&gray_to_rgb, gray_source), solid(1, 1, [100, 100, 100]));
 }

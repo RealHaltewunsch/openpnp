@@ -337,21 +337,44 @@ fn detector_and_drawing_stages_report_errors_and_stay_out_of_catalog_summary() {
     ));
 
     let source = solid(8, 8, [0, 0, 0]);
+    let mut shape = solid(10, 10, [0, 0, 0]);
+    fill_rect(&mut shape, 2, 2, 7, 7, [255, 255, 255]);
+
     let mut flood = CvPipeline::new();
     let mut find = stage("FindContours", "contours");
     find.set_string_property("retrievalMode", "FloodFill")
         .unwrap();
     flood.add_stage(find).unwrap();
-    let error = execute_pipeline(&flood, source.clone()).unwrap_err();
-    assert!(format!("{error:#}").contains("FloodFill"));
+    let output = run(&flood, shape.clone());
+    let contours = output.result("contours").unwrap().contours().unwrap();
+    assert_eq!(contours.len(), 1);
+    assert!((contours[0].area - 25.0).abs() < 1e-9);
 
     let mut approximation = CvPipeline::new();
     let mut find = stage("FindContours", "contours");
     find.set_string_property("approximationMethod", "Tc89L1")
         .unwrap();
     approximation.add_stage(find).unwrap();
-    let error = execute_pipeline(&approximation, source.clone()).unwrap_err();
-    assert!(format!("{error:#}").contains("not ported"));
+    let output = run(&approximation, shape.clone());
+    let contours = output.result("contours").unwrap().contours().unwrap();
+    assert_eq!(contours.len(), 1);
+    assert!(!contours[0].points.is_empty());
+    assert!((contours[0].area - 25.0).abs() < 1e-9);
+
+    let mut kcos = CvPipeline::new();
+    let mut find = stage("FindContours", "contours");
+    find.set_string_property("approximationMethod", "Tc89Kcos")
+        .unwrap();
+    kcos.add_stage(find).unwrap();
+    let output = run(&kcos, shape);
+    assert!(
+        !output
+            .result("contours")
+            .unwrap()
+            .contours()
+            .unwrap()
+            .is_empty()
+    );
 
     let mut wrong_result = CvPipeline::new();
     wrong_result

@@ -38,6 +38,7 @@ const RETRIEVAL_MODES: &[&str] = &[
     "Tree",
 ];
 const APPROXIMATION_METHODS: &[&str] = &["None", "Simple", "Tc89Kcos", "Tc89L1"];
+const ROTATED_RECT_ORIENTATIONS: &[&str] = &["Landscape", "Portrait", "SnapToAngle"];
 const CHANNELS_TO_EQUALIZE: &[&str] = &[
     "First",
     "Second",
@@ -827,7 +828,7 @@ fn build_catalog() -> Vec<StageDescriptor> {
             "org.openpnp.vision.pipeline.stages.ConvertColor",
             Some("Color Space"),
             "Converts the internal representation of an image from one color space to another.",
-            StageExecutionSupport::RequiresOpenCv,
+            StageExecutionSupport::Ported,
             vec![enum_prop(
                 "conversion",
                 "Selects the from/to color space conversion.",
@@ -878,7 +879,7 @@ fn build_catalog() -> Vec<StageDescriptor> {
             "org.openpnp.vision.pipeline.stages.BlurGaussian",
             Some("Image Processing"),
             "Performs Gaussian blurring on the working image.",
-            StageExecutionSupport::RequiresOpenCv,
+            StageExecutionSupport::Ported,
             vec![
                 int_prop(
                     "kernelSize",
@@ -909,7 +910,7 @@ fn build_catalog() -> Vec<StageDescriptor> {
             "org.openpnp.vision.pipeline.stages.MaskCircle",
             None,
             "Masks everything outside a circle centered in the working image.",
-            StageExecutionSupport::RequiresOpenCv,
+            StageExecutionSupport::Ported,
             vec![
                 int_prop(
                     "diameter",
@@ -963,7 +964,7 @@ fn build_catalog() -> Vec<StageDescriptor> {
             "org.openpnp.vision.pipeline.stages.MaskHsv",
             None,
             "Masks pixels in an HSV color range.",
-            StageExecutionSupport::RequiresOpenCv,
+            StageExecutionSupport::Ported,
             vec![
                 bool_prop(
                     "auto",
@@ -1093,7 +1094,7 @@ fn build_catalog() -> Vec<StageDescriptor> {
             "org.openpnp.vision.pipeline.stages.FindContours",
             None,
             "Finds contours in the working image and stores them as model data.",
-            StageExecutionSupport::RequiresOpenCv,
+            StageExecutionSupport::Ported,
             vec![
                 enum_prop(
                     "retrievalMode",
@@ -1114,7 +1115,7 @@ fn build_catalog() -> Vec<StageDescriptor> {
             "org.openpnp.vision.pipeline.stages.FilterContours",
             None,
             "Filters contours from an earlier stage by area.",
-            StageExecutionSupport::RequiresOpenCv,
+            StageExecutionSupport::Ported,
             vec![
                 string_prop(
                     "contoursStageName",
@@ -1137,6 +1138,18 @@ fn build_catalog() -> Vec<StageDescriptor> {
                     Some("FilterContours"),
                 ),
             ],
+            vec![reference("contoursStageName", "contours", false)],
+        ),
+        stage(
+            "org.openpnp.vision.pipeline.stages.MinAreaRectContours",
+            None,
+            "Finds the smallest rotated rectangle enclosing each contour from an earlier stage.",
+            StageExecutionSupport::Ported,
+            vec![string_prop(
+                "contoursStageName",
+                "Previous stage that outputs contours.",
+                None,
+            )],
             vec![reference("contoursStageName", "contours", false)],
         ),
         stage(
@@ -1178,7 +1191,7 @@ fn build_catalog() -> Vec<StageDescriptor> {
             "org.openpnp.vision.pipeline.stages.SelectSingleRect",
             Some("Image Processing"),
             "Selects one rotated rectangle from an earlier stage's model list.",
-            StageExecutionSupport::RequiresOpenCv,
+            StageExecutionSupport::Ported,
             vec![
                 int_prop("position", "Position in the list (0=first, -1=last).", 0),
                 string_prop(
@@ -1188,6 +1201,90 @@ fn build_catalog() -> Vec<StageDescriptor> {
                 ),
             ],
             vec![reference("rotatedRectsStageName", "rotated rect", false)],
+        ),
+        stage(
+            "org.openpnp.vision.pipeline.stages.MinEnclosingCircle",
+            None,
+            "Finds the smallest circle that encloses pixels in the given grayscale range.",
+            StageExecutionSupport::Ported,
+            vec![
+                int_prop("thresholdMin", "Minimum grayscale threshold.", 0),
+                int_prop("thresholdMax", "Maximum grayscale threshold.", 0),
+            ],
+            vec![],
+        ),
+        stage(
+            "org.openpnp.vision.pipeline.stages.ConvertModelToPoints",
+            None,
+            "Converts model circles, key points, or rotated rectangles to their center points.",
+            StageExecutionSupport::Ported,
+            vec![string_prop(
+                "modelStageName",
+                "Previous stage that outputs a model.",
+                None,
+            )],
+            vec![reference("modelStageName", "model", false)],
+        ),
+        stage(
+            "org.openpnp.vision.pipeline.stages.DilateModel",
+            Some("Image Processing"),
+            "Dilates or contracts a model by a given number of pixels.",
+            StageExecutionSupport::Ported,
+            vec![
+                string_prop(
+                    "modelStageName",
+                    "Name of stage to input model data from.",
+                    None,
+                ),
+                int_prop(
+                    "dilate",
+                    "Dilate the model by given pixels. Negative values contract the model.",
+                    0,
+                ),
+            ],
+            vec![reference("modelStageName", "model", false)],
+        ),
+        stage(
+            "org.openpnp.vision.pipeline.stages.OrientRotatedRects",
+            Some("Model Transforms"),
+            "Sets the angle of rotated rectangles to a landscape, portrait, or snapped orientation.",
+            StageExecutionSupport::Ported,
+            vec![
+                string_prop(
+                    "rotatedRectsStageName",
+                    "Name of a prior stage containing a RotatedRect or List<RotatedRect>.",
+                    None,
+                ),
+                enum_prop(
+                    "orientation",
+                    "Target orientation of the rectangles.",
+                    "Landscape",
+                    ROTATED_RECT_ORIENTATIONS,
+                ),
+                bool_prop("negateAngle", "Negate the resulting angle.", false),
+                int_prop(
+                    "snapAngle",
+                    "Expected angle during perfect pick operation.",
+                    0,
+                ),
+            ],
+            vec![reference("rotatedRectsStageName", "rotated rect", false)],
+        ),
+        stage(
+            "org.openpnp.vision.pipeline.stages.SizeCheck",
+            None,
+            "Checks a rotated rectangle model against expected pixel sizes within a tolerance.",
+            StageExecutionSupport::Ported,
+            vec![
+                int_prop(
+                    "tolerance",
+                    "Inaccuracy tolerance +/- pixel size considered valid.",
+                    5,
+                ),
+                int_prop("sizeW", "First component size in pixels.", 7),
+                int_prop("sizeH", "Second component size in pixels.", 28),
+            ],
+            vec![],
         ),
         stage(
             "org.openpnp.vision.pipeline.stages.DrawCircles",
@@ -1247,7 +1344,7 @@ fn build_catalog() -> Vec<StageDescriptor> {
             "org.openpnp.vision.pipeline.stages.DrawRotatedRects",
             Some("Image Processing"),
             "Draws one or many rotated rectangles from an earlier stage's model.",
-            StageExecutionSupport::RequiresOpenCv,
+            StageExecutionSupport::Ported,
             vec![
                 color_prop("color", "Rectangle outline color.", None),
                 required(string_prop(
@@ -1316,7 +1413,7 @@ fn build_catalog() -> Vec<StageDescriptor> {
             "org.openpnp.vision.pipeline.stages.ImageWrite",
             None,
             "Saves the working image to a path chosen from the file extension.",
-            StageExecutionSupport::RequiresOpenCv,
+            StageExecutionSupport::Ported,
             vec![string_prop(
                 "file",
                 "Path of the image file to write.",

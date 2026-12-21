@@ -245,6 +245,49 @@ fn detects_edges_with_roberts_cross_and_laplacian() {
 }
 
 #[test]
+fn masks_hsv_auto_adjusts_histogram_and_soft_edge_blends() {
+    let source = rgb_row(&[[255, 0, 0], [255, 0, 0], [255, 0, 0], [0, 255, 0]]);
+
+    let mut auto = CvPipeline::new();
+    let mut mask = stage("MaskHsv", "mask");
+    mask.set_boolean_property("auto", true).unwrap();
+    mask.set_number_property("fractionToMask", 0.5).unwrap();
+    auto.add_stage(mask).unwrap();
+    let output = run(&auto, source.clone());
+    for x in 0..3 {
+        assert_eq!(output.get_pixel(x, 0).0, [0, 0, 0], "red {x}");
+    }
+    assert_eq!(output.get_pixel(3, 0).0, [0, 255, 0]);
+
+    let soft_source = rgb_row(&[[255, 0, 0], [0, 255, 0]]);
+    let mut binary = CvPipeline::new();
+    let mut mask = stage("MaskHsv", "mask");
+    mask.set_integer_property("hue-min", 0).unwrap();
+    mask.set_integer_property("hue-max", 0).unwrap();
+    mask.set_integer_property("soft-edge", 100).unwrap();
+    mask.set_boolean_property("binaryMask", true).unwrap();
+    binary.add_stage(mask).unwrap();
+    let output = run(&binary, soft_source.clone());
+    assert_eq!(output.get_pixel(0, 0).0, [0, 0, 0]);
+    let edge = output.get_pixel(1, 0).0[0];
+    assert!((240..=245).contains(&edge), "soft edge mask {edge}");
+
+    let mut factor = CvPipeline::new();
+    let mut mask = stage("MaskHsv", "mask");
+    mask.set_integer_property("hue-min", 0).unwrap();
+    mask.set_integer_property("hue-max", 0).unwrap();
+    mask.set_integer_property("soft-edge", 100).unwrap();
+    mask.set_number_property("softFactor", 0.5).unwrap();
+    factor.add_stage(mask).unwrap();
+    let output = run(&factor, soft_source);
+    let red = output.get_pixel(0, 0).0;
+    assert!((126..=128).contains(&red[0]), "dimmed red {red:?}");
+    assert_eq!(red[1], 0);
+    let green = output.get_pixel(1, 0).0;
+    assert!((245..=250).contains(&green[1]), "soft green {green:?}");
+}
+
+#[test]
 fn skips_disabled_new_stages_and_reports_invalid_properties() {
     let source = solid(2, 2, [10, 20, 30]);
 
@@ -263,21 +306,11 @@ fn skips_disabled_new_stages_and_reports_invalid_properties() {
             {
                 let mut pipeline = CvPipeline::new();
                 let mut mask = stage("MaskHsv", "mask");
-                mask.set_boolean_property("auto", true).unwrap();
+                mask.set_integer_property("soft-edge", -1).unwrap();
                 pipeline.add_stage(mask).unwrap();
                 pipeline
             },
-            "auto",
-        ),
-        (
-            {
-                let mut pipeline = CvPipeline::new();
-                let mut mask = stage("MaskHsv", "mask");
-                mask.set_integer_property("soft-edge", 2).unwrap();
-                pipeline.add_stage(mask).unwrap();
-                pipeline
-            },
-            "soft edge",
+            "softEdge must not be negative",
         ),
         (
             {
