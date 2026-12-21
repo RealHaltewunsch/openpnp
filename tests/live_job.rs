@@ -237,6 +237,10 @@ fn firmware_with_position(
                 assert_eq!(z, 0.0, "numeric feeder actuated before safe Z");
                 "ok\n"
             }
+            "M603 A1 8" => {
+                assert_eq!(z, 0.0, "string feeder actuated before safe Z");
+                "ok\n"
+            }
             "M42 P3 S0" => {
                 assert_eq!(z, 0.0, "feeder actuated before safe Z");
                 "ok\n"
@@ -511,6 +515,78 @@ fn live_numeric_auto_feeder_executes_only_qualified_outputs() {
             );
         }
         assert_eq!(fs::read_to_string(&machine).unwrap(), xml);
+    }
+}
+
+#[test]
+fn live_rapid_feeder_executes_only_qualified_string_outputs() {
+    for (template, expected_error) in [
+        ("M603 {StringValue}", None),
+        ("G1 X{StringValue}", Some("unsupported live String output")),
+        ("M105 {StringValue}", Some("unsupported live String output")),
+        ("PUSH {StringValue}", Some("unsupported live String output")),
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let source = fixture_with_feeder(
+            directory.path(),
+            listener.local_addr().unwrap().port(),
+            r#"<feeder class="org.openpnp.machine.rapidplacer.RapidFeeder" id="F"
+                enabled="true" part-id="P" address="A1" pitch="8">
+                <location units="Millimeters" x="30" y="35" z="-3" rotation="37.5"/>
+            </feeder>"#,
+        );
+        let machine = directory.path().join("machine.xml");
+        let xml = fs::read_to_string(&machine)
+            .unwrap()
+            .replace(
+                "</actuators>",
+                r#"<actuator class="org.openpnp.machine.reference.ReferenceActuator"
+                id="RS" name="RAPIDFEEDER" driver-id="D" value-type="String"/></actuators>"#,
+            )
+            .replace(
+                "</driver>",
+                &format!(
+                    r#"<command type="ACTUATE_STRING_COMMAND" head-mountable-id="RS">
+                <text>{template}</text></command></driver>"#
+                ),
+            );
+        fs::write(&machine, &xml).unwrap();
+
+        let output = directory.path().join("rapid-feeder-placed.job.xml");
+        let peer = thread::spawn(move || firmware(listener, false));
+        let result = run(&source, &output);
+        let trace = peer.join().unwrap();
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        if let Some(expected_error) = expected_error {
+            assert!(!result.status.success());
+            assert!(stderr.contains(expected_error), "{stderr}");
+            assert!(
+                trace
+                    .iter()
+                    .all(|line| matches!(line.as_str(), "G21" | "G90" | "M114" | "M400"))
+            );
+            assert!(!output.exists());
+        } else {
+            assert!(result.status.success(), "{stderr}");
+            assert_eq!(load_job(&output).unwrap().pending().count(), 0);
+            let events: Vec<_> = trace
+                .iter()
+                .filter_map(|line| {
+                    if line == "M603 A1 8" {
+                        Some("feed")
+                    } else if line.split_whitespace().any(|word| word == "Z-3.0000") {
+                        Some("pick")
+                    } else if line.split_whitespace().any(|word| word == "Z-4.0000") {
+                        Some("place")
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            assert_eq!(events, ["feed", "pick", "place", "feed", "pick", "place"]);
+            assert_eq!(fs::read_to_string(&machine).unwrap(), xml);
+        }
     }
 }
 

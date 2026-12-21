@@ -224,6 +224,68 @@ fn detect_circles_hough_and_draw_circles_use_stage_results() {
 }
 
 #[test]
+fn filled_contours_and_circles_fill_when_thickness_is_negative() {
+    let mut image = solid(24, 12, [0, 0, 0]);
+    fill_rect(&mut image, 4, 2, 10, 8, [255, 255, 255]);
+
+    let mut contours = CvPipeline::new();
+    contours
+        .add_stage(stage("FindContours", "contours"))
+        .unwrap();
+    let mut fill_black = stage("SetColor", "black");
+    fill_black
+        .set_color_property("color", [0, 0, 0, 255])
+        .unwrap();
+    contours.add_stage(fill_black).unwrap();
+    let mut draw = stage("DrawContours", "draw");
+    draw.set_string_property("contoursStageName", "contours")
+        .unwrap();
+    draw.set_color_property("color", [255, 0, 0, 255]).unwrap();
+    draw.set_integer_property("thickness", -1).unwrap();
+    contours.add_stage(draw).unwrap();
+    let output = run(&contours, image.clone());
+    for y in 2..=8 {
+        for x in 4..=10 {
+            assert_eq!(output.image.get_pixel(x, y).0, [255, 0, 0], "({x},{y})");
+        }
+    }
+    assert_eq!(output.image.get_pixel(0, 0).0, [0, 0, 0]);
+
+    let mut circle_image = solid(41, 41, [0, 0, 0]);
+    fill_circle(&mut circle_image, 20.5, 20.5, 8.0, [255, 255, 255]);
+    let mut circles = CvPipeline::new();
+    let mut detect = stage("DetectCirclesHough", "circles");
+    detect.set_integer_property("minDiameter", 12).unwrap();
+    detect.set_integer_property("maxDiameter", 20).unwrap();
+    detect.set_integer_property("minDistance", 5).unwrap();
+    detect.set_number_property("param1", 20.0).unwrap();
+    detect.set_number_property("param2", 5.0).unwrap();
+    circles.add_stage(detect).unwrap();
+    let mut draw_circles = stage("DrawCircles", "draw");
+    draw_circles
+        .set_string_property("circlesStageName", "circles")
+        .unwrap();
+    draw_circles
+        .set_color_property("color", [255, 0, 0, 255])
+        .unwrap();
+    draw_circles
+        .set_color_property("centerColor", [0, 255, 0, 255])
+        .unwrap();
+    draw_circles.set_integer_property("thickness", -1).unwrap();
+    circles.add_stage(draw_circles).unwrap();
+    let output = run(&circles, circle_image);
+    let found = output.result("circles").unwrap().circles().unwrap();
+    // DrawCircles paints every detected circle in order; use the last one so
+    // later filled circles cannot cover its center mark.
+    let last = *found.last().unwrap();
+    let cx = last.x.round() as u32;
+    let cy = last.y.round() as u32;
+    assert_eq!(output.image.get_pixel(cx, cy).0, [0, 255, 0]);
+    assert_eq!(output.image.get_pixel(cx, cy - 3).0, [255, 0, 0]);
+    assert_eq!(output.image.get_pixel(0, 0).0, [0, 0, 0]);
+}
+
+#[test]
 fn detect_lines_hough_finds_horizontal_and_vertical_lines() {
     let mut horizontal = solid(32, 32, [0, 0, 0]);
     fill_rect(&mut horizontal, 5, 10, 26, 10, [255, 255, 255]);

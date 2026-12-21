@@ -2939,7 +2939,7 @@ mod tests {
         let (known, execution) = vision_stage_catalog_status(&pipeline.stages[0]);
         assert!(known.contains("known"));
         assert!(known.contains("Threshold"));
-        assert!(execution.contains("OpenCV"));
+        assert_eq!(execution, "ported: stage execution is ported");
         let (known, execution) = vision_stage_catalog_status(&pipeline.stages[1]);
         assert_eq!(known, "unknown");
         assert!(execution.contains("unknown stage class"));

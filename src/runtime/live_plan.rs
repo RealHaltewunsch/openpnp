@@ -24,7 +24,7 @@ use crate::{
         ReferenceAxis, ReferenceNozzle,
     },
     motion::{AxisCoordinate, AxisType, Kinematics},
-    routes::{BooleanActuation, FeederActuation, NumericActuation},
+    routes::{BooleanActuation, FeederActuation, NumericActuation, StringActuation},
     simulation::OwnedOperation,
     xml,
 };
@@ -41,6 +41,7 @@ pub enum LiveAction {
         action: BooleanActuation,
     },
     ActuateNumeric(NumericActuation),
+    ActuateString(StringActuation),
     CheckVacuumBeforePlace {
         nozzle_id: String,
     },
@@ -864,6 +865,14 @@ impl LivePlan {
                         "live actuation uses another controller"
                     );
                     actions.push(LiveAction::ActuateNumeric(action.clone()));
+                }
+                PreviewEvent::Feed(FeederActuation::String(action))
+                | PreviewEvent::PostPick(FeederActuation::String(action)) => {
+                    ensure!(
+                        action.driver_id == self.driver_id,
+                        "live actuation uses another controller"
+                    );
+                    actions.push(LiveAction::ActuateString(action.clone()));
                 }
                 PreviewEvent::Vacuum(action) if action.on => {
                     ensure!(
@@ -2331,6 +2340,38 @@ mod tests {
             LiveAction::CheckVacuum { holding: true, .. }
         ));
         assert!(matches!(&pick[5], LiveAction::Actuate(action) if action.actuator_id == "R"));
+    }
+
+    #[test]
+    fn rapid_feeder_compiles_string_actuation_action() {
+        let machine = MACHINE
+            .replace(
+                r#"org.openpnp.machine.reference.feeder.ReferenceTubeFeeder" id="F""#,
+                r#"org.openpnp.machine.rapidplacer.RapidFeeder" id="F" address="A1" pitch="8""#,
+            )
+            .replace(
+                "</actuators>",
+                r#"<actuator class="org.openpnp.machine.reference.ReferenceActuator" id="SR" name="RAPIDFEEDER" driver-id="D" value-type="String"/></actuators>"#,
+            )
+            .replace(
+                "</driver>",
+                r#"<command type="ACTUATE_STRING_COMMAND" head-mountable-id="SR"><text>RAPID {Id} {StringValue}</text></command></driver>"#,
+            );
+        let (config, job) = fixture(&machine);
+        let steps = LivePlan::prepare(&job, config.path(), "D", 120.0)
+            .unwrap()
+            .commands(&reported())
+            .unwrap();
+        let action = steps[0]
+            .iter()
+            .find_map(|action| match action {
+                LiveAction::ActuateString(action) => Some(action),
+                _ => None,
+            })
+            .expect("missing RapidFeeder live actuation");
+        assert_eq!(action.actuator_id, "SR");
+        assert_eq!(action.commands, ["RAPID SR A1 8"]);
+        assert_eq!(action.value, "A1 8");
     }
 
     #[test]

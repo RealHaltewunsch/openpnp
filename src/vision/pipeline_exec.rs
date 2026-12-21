@@ -318,15 +318,13 @@ fn convert_color(stage: &CvStage, state: &mut ExecutionState) -> Result<()> {
 }
 
 fn threshold(stage: &CvStage, state: &mut ExecutionState) -> Result<()> {
-    let threshold = int_property(stage, "threshold")?
-        .unwrap_or(100)
-        .clamp(0, 255) as u8;
+    let threshold = int_property(stage, "threshold")?.unwrap_or(100);
     let auto = bool_property(stage, "auto")?.unwrap_or(false);
     let invert = bool_property(stage, "invert")?.unwrap_or(false);
     if auto {
-        let threshold = otsu_threshold(&state.image);
+        let threshold = i64::from(otsu_threshold(&state.image));
         for pixel in state.image.pixels_mut() {
-            let value = if (luminance(pixel.0) > threshold) ^ invert {
+            let value = if (i64::from(luminance(pixel.0)) > threshold) ^ invert {
                 255
             } else {
                 0
@@ -337,7 +335,7 @@ fn threshold(stage: &CvStage, state: &mut ExecutionState) -> Result<()> {
     } else {
         for pixel in state.image.pixels_mut() {
             for channel in &mut pixel.0 {
-                let on = (*channel > threshold) ^ invert;
+                let on = (i64::from(*channel) > threshold) ^ invert;
                 *channel = if on { 255 } else { 0 };
             }
         }
@@ -354,8 +352,8 @@ fn threshold_adaptive(stage: &CvStage, state: &mut ExecutionState) -> Result<()>
     let invert = bool_property(stage, "invert")?.unwrap_or(false);
     let block_size = int_property(stage, "blockSize")?.unwrap_or(127);
     ensure!(
-        block_size >= 3 && block_size % 2 == 1 && block_size <= 101,
-        "blockSize must be an odd integer between 3 and 101, got {block_size}"
+        block_size >= 3 && block_size % 2 == 1,
+        "blockSize must be an odd integer >= 3, got {block_size}"
     );
     let c_parm = int_property(stage, "cParm")?.unwrap_or(80);
     let block_size = block_size as usize;
@@ -389,8 +387,8 @@ fn threshold_adaptive(stage: &CvStage, state: &mut ExecutionState) -> Result<()>
 fn blur_gaussian(stage: &CvStage, state: &mut ExecutionState) -> Result<()> {
     let kernel_size = int_property(stage, "kernelSize")?.unwrap_or(3);
     ensure!(
-        kernel_size >= 3 && kernel_size % 2 == 1 && kernel_size <= 101,
-        "kernelSize must be an odd integer between 3 and 101, got {kernel_size}"
+        kernel_size >= 3 && kernel_size % 2 == 1,
+        "kernelSize must be an odd integer >= 3, got {kernel_size}"
     );
     let kernel = gaussian_kernel(kernel_size as usize);
     let mut output = state.image.clone();
@@ -415,8 +413,8 @@ fn blur_gaussian(stage: &CvStage, state: &mut ExecutionState) -> Result<()> {
 fn blur_median(stage: &CvStage, state: &mut ExecutionState) -> Result<()> {
     let kernel_size = int_property(stage, "kernelSize")?.unwrap_or(3);
     ensure!(
-        kernel_size >= 3 && kernel_size % 2 == 1 && kernel_size <= 31,
-        "kernelSize must be an odd integer between 3 and 31, got {kernel_size}"
+        kernel_size >= 3 && kernel_size % 2 == 1,
+        "kernelSize must be an odd integer >= 3, got {kernel_size}"
     );
     let (width, height) = state.image.dimensions();
     let (w, h) = (width as usize, height as usize);
@@ -471,7 +469,7 @@ fn mask_polygon(stage: &CvStage, state: &mut ExecutionState) -> Result<()> {
         b: 0,
         a: 255,
     });
-    let shapes = parse_shapes(&shapes)?;
+    let shapes = parse_shapes(&shapes);
     let (width, height) = state.image.dimensions();
     for y in 0..height {
         for x in 0..width {
@@ -574,11 +572,13 @@ fn draw_image_center(stage: &CvStage, state: &mut ExecutionState) -> Result<()> 
         None => indexed_color(0),
     };
     let thickness = int_property(stage, "thickness")?.unwrap_or(2).max(1);
-    let size = int_property(stage, "size")?.unwrap_or(40).max(0);
+    let size = int_property(stage, "size")?.unwrap_or(40);
     let (width, height) = state.image.dimensions();
     let cx = (width / 2) as i64;
     let cy = (height / 2) as i64;
-    let half = size / 2;
+    // Java integer division truncates toward zero, so a negative size mirrors
+    // the line endpoints around the center.
+    let half = (size.unsigned_abs() / 2) as i64;
     for x in (cx - half)..=(cx + half) {
         draw_mark(&mut state.image, x, cy, thickness, color);
     }
@@ -589,9 +589,11 @@ fn draw_image_center(stage: &CvStage, state: &mut ExecutionState) -> Result<()> 
 }
 
 fn draw_mark(image: &mut RgbImage, x: i64, y: i64, thickness: i64, color: [u8; 3]) {
-    let radius = thickness / 2;
-    for dy in -radius..=radius {
-        for dx in -radius..=radius {
+    let thickness = thickness.max(1);
+    let low = -(thickness / 2);
+    let high = (thickness - 1) / 2;
+    for dy in low..=high {
+        for dx in low..=high {
             let px = x + dx;
             let py = y + dy;
             if px >= 0 && py >= 0 && px < i64::from(image.width()) && py < i64::from(image.height())
@@ -1183,10 +1185,8 @@ fn draw_contours(stage: &CvStage, state: &mut ExecutionState) -> Result<()> {
     ensure!(!stage_name.trim().is_empty(), "requires contoursStageName");
     let contours = contours_from_stage(stage, state, &stage_name)?;
     let thickness = int_property_any(stage, &["thickness"])?.unwrap_or(1);
-    ensure!(
-        thickness >= 1,
-        "thickness must be positive, got {thickness}"
-    );
+    let fill = thickness < 0;
+    let thickness = if thickness == 0 { 1 } else { thickness };
     let index = int_property_any(stage, &["index"])?.unwrap_or(-1);
     let explicit_color = stage
         .property_value("color")
@@ -1208,12 +1208,16 @@ fn draw_contours(stage: &CvStage, state: &mut ExecutionState) -> Result<()> {
     };
     for contour_index in selected {
         let color = explicit_color.unwrap_or_else(|| indexed_color(contour_index as i32));
-        draw_polygon(
-            &mut state.image,
-            &contours[contour_index].points,
-            thickness,
-            color,
-        );
+        if fill {
+            fill_polygon(&mut state.image, &contours[contour_index].points, color);
+        } else {
+            draw_polygon(
+                &mut state.image,
+                &contours[contour_index].points,
+                thickness,
+                color,
+            );
+        }
     }
     Ok(())
 }
@@ -1228,10 +1232,8 @@ fn draw_circles(stage: &CvStage, state: &mut ExecutionState) -> Result<()> {
     }
     let circles = circles_from_stage(stage, state, &stage_name)?;
     let thickness = int_property_any(stage, &["thickness"])?.unwrap_or(1);
-    ensure!(
-        thickness >= 1,
-        "thickness must be positive, got {thickness}"
-    );
+    let fill = thickness < 0;
+    let thickness = if thickness == 0 { 1 } else { thickness };
     let explicit_color = if stage.property_value("color").is_some() {
         Some(color_property(stage, "color")?.context("invalid color")?)
     } else {
@@ -1256,7 +1258,11 @@ fn draw_circles(stage: &CvStage, state: &mut ExecutionState) -> Result<()> {
         let cx = circle.x.round() as i64;
         let cy = circle.y.round() as i64;
         let radius = (circle.diameter / 2.0).trunc().max(0.0) as i64;
-        draw_circle_outline(&mut state.image, cx, cy, radius, thickness, color);
+        if fill {
+            fill_circle(&mut state.image, cx, cy, radius, color);
+        } else {
+            draw_circle_outline(&mut state.image, cx, cy, radius, thickness, color);
+        }
         draw_mark(&mut state.image, cx, cy, 3, center_color);
     }
     Ok(())
@@ -1614,6 +1620,71 @@ fn detect_lines_hough(stage: &CvStage, state: &mut ExecutionState) -> Result<()>
     Ok(())
 }
 
+fn fill_polygon(image: &mut RgbImage, points: &[ImagePoint], color: [u8; 3]) {
+    if points.len() < 3 {
+        draw_polygon(image, points, 1, color);
+        return;
+    }
+    let shape = Shape::Polygon(points.iter().map(|point| (point.x, point.y)).collect());
+    let max_x = i64::from(image.width()) - 1;
+    let max_y = i64::from(image.height()) - 1;
+    let min_x = points
+        .iter()
+        .map(|point| point.x)
+        .fold(f64::INFINITY, f64::min)
+        .floor()
+        .clamp(0.0, max_x as f64) as i64;
+    let max_x = points
+        .iter()
+        .map(|point| point.x)
+        .fold(f64::NEG_INFINITY, f64::max)
+        .ceil()
+        .clamp(0.0, max_x as f64) as i64;
+    let min_y = points
+        .iter()
+        .map(|point| point.y)
+        .fold(f64::INFINITY, f64::min)
+        .floor()
+        .clamp(0.0, max_y as f64) as i64;
+    let max_y = points
+        .iter()
+        .map(|point| point.y)
+        .fold(f64::NEG_INFINITY, f64::max)
+        .ceil()
+        .clamp(0.0, max_y as f64) as i64;
+    for y in min_y..=max_y {
+        for x in min_x..=max_x {
+            if shape.contains(x as f64, y as f64) {
+                *image.get_pixel_mut(x as u32, y as u32) = Rgb(color);
+            }
+        }
+    }
+}
+
+fn fill_circle(image: &mut RgbImage, cx: i64, cy: i64, radius: i64, color: [u8; 3]) {
+    if radius <= 0 {
+        draw_mark(image, cx, cy, 1, color);
+        return;
+    }
+    let max_x = i64::from(image.width()) - 1;
+    let max_y = i64::from(image.height()) - 1;
+    for y in cy.saturating_sub(radius)..=cy.saturating_add(radius) {
+        if y < 0 || y > max_y {
+            continue;
+        }
+        for x in cx.saturating_sub(radius)..=cx.saturating_add(radius) {
+            if x < 0 || x > max_x {
+                continue;
+            }
+            let dx = x - cx;
+            let dy = y - cy;
+            if dx * dx + dy * dy <= radius * radius {
+                *image.get_pixel_mut(x as u32, y as u32) = Rgb(color);
+            }
+        }
+    }
+}
+
 fn draw_polygon(image: &mut RgbImage, points: &[ImagePoint], thickness: i64, color: [u8; 3]) {
     if points.is_empty() {
         return;
@@ -1956,10 +2027,10 @@ enum Shape {
         radius: f64,
     },
     Rectangle {
-        cx: f64,
-        cy: f64,
-        width: f64,
-        height: f64,
+        min_x: f64,
+        max_x: f64,
+        min_y: f64,
+        max_y: f64,
     },
     Polygon(Vec<(f64, f64)>),
 }
@@ -1971,14 +2042,11 @@ impl Shape {
                 (x - cx).powi(2) + (y - cy).powi(2) <= radius * radius
             }
             Self::Rectangle {
-                cx,
-                cy,
-                width,
-                height,
-            } => {
-                (x >= cx - width / 2.0 && x <= cx + width / 2.0)
-                    && (y >= cy - height / 2.0 && y <= cy + height / 2.0)
-            }
+                min_x,
+                max_x,
+                min_y,
+                max_y,
+            } => x >= *min_x && x <= *max_x && y >= *min_y && y <= *max_y,
             Self::Polygon(points) => {
                 let mut inside = false;
                 for index in 0..points.len() {
@@ -2008,7 +2076,7 @@ fn point_on_segment(px: f64, py: f64, x1: f64, y1: f64, x2: f64, y2: f64) -> boo
         && py <= y1.max(y2) + 1e-9
 }
 
-fn parse_shapes(shapes: &str) -> Result<Vec<Shape>> {
+fn parse_shapes(shapes: &str) -> Vec<Shape> {
     let mut parsed = Vec::new();
     for item in shapes
         .split(';')
@@ -2029,61 +2097,79 @@ fn parse_shapes(shapes: &str) -> Result<Vec<Shape>> {
                     .filter(|value| !value.is_empty())
                     .collect();
                 if coords.len() == 3 {
-                    let cx = parse_shape_number(coords[0], "circle center X")?;
-                    let cy = parse_shape_number(coords[1], "circle center Y")?;
-                    let radius = parse_shape_number(coords[2], "circle radius")?;
-                    ensure!(radius >= 0.0, "circle radius must not be negative");
-                    parsed.push(Shape::Circle { cx, cy, radius });
+                    let (Some(cx), Some(cy), Some(radius)) = (
+                        parse_shape_int(coords[0]),
+                        parse_shape_int(coords[1]),
+                        parse_shape_int(coords[2]),
+                    ) else {
+                        // Java logs and skips a shape whose numbers do not parse.
+                        continue;
+                    };
+                    if radius >= 0 {
+                        parsed.push(Shape::Circle {
+                            cx: cx as f64,
+                            cy: cy as f64,
+                            radius: radius as f64,
+                        });
+                    }
                 } else if coords.len() == 4 {
-                    let cx = parse_shape_number(coords[0], "rectangle center X")?;
-                    let cy = parse_shape_number(coords[1], "rectangle center Y")?;
-                    let width = parse_shape_number(coords[2], "rectangle width")?;
-                    let height = parse_shape_number(coords[3], "rectangle height")?;
+                    let mut values = [0_i64; 4];
+                    let mut valid = true;
+                    for (value, raw) in values.iter_mut().zip(coords) {
+                        match parse_shape_int(raw) {
+                            Some(parsed) => *value = parsed,
+                            None => {
+                                valid = false;
+                                break;
+                            }
+                        }
+                    }
+                    if !valid {
+                        continue;
+                    }
+                    let [cx, cy, width, height] = values;
+                    let (x1, x2) = (cx - width / 2, cx + width / 2);
+                    let (y1, y2) = (cy + height / 2, cy - height / 2);
                     parsed.push(Shape::Rectangle {
-                        cx,
-                        cy,
-                        width,
-                        height,
+                        min_x: x1.min(x2) as f64,
+                        max_x: x1.max(x2) as f64,
+                        min_y: y1.min(y2) as f64,
+                        max_y: y1.max(y2) as f64,
                     });
-                } else {
-                    bail!("invalid two-point shape {item:?}: expected X,Y:R or X,Y:W,H");
                 }
             }
             _ => {
                 let mut points = Vec::with_capacity(atoms.len());
+                let mut valid = true;
                 for atom in atoms {
                     let coords: Vec<&str> = atom
                         .split(',')
                         .map(str::trim)
                         .filter(|value| !value.is_empty())
                         .collect();
-                    ensure!(
-                        coords.len() == 2,
-                        "invalid polygon point {atom:?}: expected X,Y"
-                    );
-                    points.push((
-                        parse_shape_number(coords[0], "polygon X")?,
-                        parse_shape_number(coords[1], "polygon Y")?,
-                    ));
+                    if coords.len() != 2 {
+                        valid = false;
+                        break;
+                    }
+                    let (Some(x), Some(y)) =
+                        (parse_shape_int(coords[0]), parse_shape_int(coords[1]))
+                    else {
+                        valid = false;
+                        break;
+                    };
+                    points.push((x as f64, y as f64));
                 }
-                ensure!(
-                    points.len() >= 3,
-                    "polygon {item:?} has fewer than 3 points"
-                );
-                parsed.push(Shape::Polygon(points));
+                if valid && points.len() >= 3 {
+                    parsed.push(Shape::Polygon(points));
+                }
             }
         }
     }
-    ensure!(!parsed.is_empty(), "shapes does not define any shape");
-    Ok(parsed)
+    parsed
 }
 
-fn parse_shape_number(raw: &str, what: &str) -> Result<f64> {
-    let value = raw
-        .parse::<f64>()
-        .with_context(|| format!("invalid {what} {raw:?}"))?;
-    ensure!(value.is_finite(), "invalid {what} {raw:?}");
-    Ok(value)
+fn parse_shape_int(raw: &str) -> Option<i64> {
+    raw.parse::<i64>().ok()
 }
 
 fn indexed_color(index: i32) -> [u8; 3] {

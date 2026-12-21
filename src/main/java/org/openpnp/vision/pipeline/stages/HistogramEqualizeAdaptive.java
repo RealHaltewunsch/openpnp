@@ -9,7 +9,6 @@ import org.openpnp.vision.pipeline.CvPipeline;
 import org.openpnp.vision.pipeline.CvStage;
 import org.openpnp.vision.pipeline.Property;
 import org.openpnp.vision.pipeline.Stage;
-import org.openpnp.vision.pipeline.stages.ThresholdAdaptive.AdaptiveMethod;
 import org.simpleframework.xml.Attribute;
 import org.simpleframework.xml.Root;
 

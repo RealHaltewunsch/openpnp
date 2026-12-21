@@ -1,12 +1,15 @@
 //! Fixed-position feeder actuation and post-pick commands.
 use std::{collections::HashMap, path::Path};
 
-use super::actuator::{boolean_actuation, checked_actuator, numeric_actuation, unique};
+use super::actuator::{
+    boolean_actuation, checked_actuator, numeric_actuation, string_actuation, unique,
+};
 use crate::{
     feeder::{
         AUTO_FEEDER, AutoFeeder, DRAG_FEEDER, FeedOptions, LEVER_FEEDER, PUSH_PULL_FEEDER,
-        PushPullFeeder, SLOT_AUTO_FEEDER, SLOT_SCHULTZ_FEEDER, SchultzFeeder,
-        preview_drag_feed_for_node, preview_lever_feed_for_node, slot_assignment, slot_pick_pose,
+        PushPullFeeder, RAPID_FEEDER, RapidFeeder, SLOT_AUTO_FEEDER, SLOT_SCHULTZ_FEEDER,
+        SchultzFeeder, preview_drag_feed_for_node, preview_lever_feed_for_node, slot_assignment,
+        slot_pick_pose,
     },
     gcode::GcodeConfiguration,
     geometry::Pose,
@@ -62,10 +65,22 @@ impl Feeder {
         } else {
             None
         };
-        let mode = match (&auto, &schultz_model) {
-            (Some(auto), _) => auto.feed_options,
-            (_, Some(schultz)) => schultz.feed_options,
-            _ => anyhow::bail!("unsupported auto-feeder class {class:?}"),
+        let rapid_model = if matches!(class, Some(RAPID_FEEDER)) {
+            Some(
+                RapidFeeder::parse(node, node.attribute("id").unwrap_or("?"))
+                    .context("validating RapidFeeder")?,
+            )
+        } else {
+            None
+        };
+        let mode = if rapid_model.is_some() {
+            FeedOptions::Normal
+        } else {
+            match (&auto, &schultz_model) {
+                (Some(auto), _) => auto.feed_options,
+                (_, Some(schultz)) => schultz.feed_options,
+                _ => anyhow::bail!("unsupported auto-feeder class {class:?}"),
+            }
         };
         ensure!(
             mode == FeedOptions::Normal
@@ -99,6 +114,55 @@ impl Feeder {
         let nozzle_models = xml::elements(head, "nozzles")
             .map(|node| ReferenceNozzle::parse_for_head(node, Some(head_model.id.clone())))
             .collect::<Result<Vec<_>>>()?;
+        if let Some(rapid) = &rapid_model {
+            let name = "RAPIDFEEDER";
+            let owner = if head_actuators
+                .iter()
+                .any(|actuator| actuator.name.as_deref() == Some(name))
+            {
+                ensure!(
+                    head_model.pump_actuator_name.as_deref() != Some(name)
+                        || head_model.vacuum_pump_control == VacuumPumpControl::None,
+                    "actuator {name} assigned to both feeder and pump"
+                );
+                for nozzle in &nozzle_models {
+                    ensure!(
+                        nozzle.vacuum_actuator_name.as_deref() != Some(name),
+                        "actuator {name} assigned to both feeder and vacuum valve"
+                    );
+                    ensure!(
+                        nozzle.blow_off_actuator_name.as_deref() != Some(name)
+                            && nozzle.vacuum_sense_actuator_name.as_deref() != Some(name),
+                        "actuator {name} assigned to both feeder and nozzle"
+                    );
+                }
+                head
+            } else {
+                machine
+            };
+            let mut matches = xml::elements(owner, "actuators")
+                .filter(|actuator| actuator.attribute("name") == Some(name));
+            let actuator_node = match matches.next() {
+                Some(node) => {
+                    ensure!(
+                        matches.next().is_none(),
+                        "ambiguous actuators entry with name {name:?}"
+                    );
+                    node
+                }
+                None => anyhow::bail!("Feed failed. Unable to find an actuator named {name}"),
+            };
+            let actuator = checked_actuator(owner, actuator_node)
+                .with_context(|| format!("rapid feeder {}", node.attribute("id").unwrap_or("?")))?;
+            let feed = string_actuation(&actuator, &rapid.actuator_value(), gcode)
+                .with_context(|| format!("rapid feeder actuator {name:?}"))?;
+            return Ok(Self {
+                feed: Some(FeederActuation::String(feed)),
+                move_before_feed: None,
+                post_pick: None,
+                skip_next: false,
+            });
+        }
         let resolve = |name: &str,
                        value: f64,
                        legacy: Option<(&str, &str)>|
@@ -406,7 +470,13 @@ pub(super) fn plan(
                 std::collections::hash_map::Entry::Vacant(slot) => {
                     if !matches!(
                         node.attribute("class"),
-                        Some(AUTO_FEEDER | SCHULTZ_FEEDER | SLOT_AUTO_FEEDER | SLOT_SCHULTZ_FEEDER)
+                        Some(
+                            AUTO_FEEDER
+                                | SCHULTZ_FEEDER
+                                | SLOT_AUTO_FEEDER
+                                | SLOT_SCHULTZ_FEEDER
+                                | RAPID_FEEDER
+                        )
                     ) {
                         continue;
                     }

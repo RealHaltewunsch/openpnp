@@ -60,6 +60,49 @@ fn converts_to_gray_and_thresholds_color_frames() {
 }
 
 #[test]
+fn threshold_handles_extreme_values_and_large_odd_kernels() {
+    let source = solid(2, 2, [10, 20, 30]);
+    for (threshold, expected) in [(-1, [255, 255, 255]), (300, [0, 0, 0])] {
+        let mut pipeline = CvPipeline::new();
+        let mut binary = stage("Threshold", "binary");
+        binary.set_integer_property("threshold", threshold).unwrap();
+        pipeline.add_stage(binary).unwrap();
+        assert_eq!(run(&pipeline, source.clone()), solid(2, 2, expected));
+    }
+
+    let small = solid(3, 3, [50, 60, 70]);
+    let mut adaptive = CvPipeline::new();
+    let mut stage_adaptive = stage("ThresholdAdaptive", "adaptive");
+    stage_adaptive
+        .set_integer_property("blockSize", 103)
+        .unwrap();
+    stage_adaptive.set_integer_property("cParm", 0).unwrap();
+    adaptive.add_stage(stage_adaptive).unwrap();
+    assert_eq!(run(&adaptive, small.clone()), solid(3, 3, [0, 0, 0]));
+
+    let mut gaussian = CvPipeline::new();
+    let mut stage_gaussian = stage("BlurGaussian", "blur");
+    stage_gaussian
+        .set_integer_property("kernelSize", 103)
+        .unwrap();
+    gaussian.add_stage(stage_gaussian).unwrap();
+    assert_eq!(run(&gaussian, small.clone()), small);
+
+    let mut median = CvPipeline::new();
+    let mut stage_median = stage("BlurMedian", "median");
+    stage_median.set_integer_property("kernelSize", 33).unwrap();
+    median.add_stage(stage_median).unwrap();
+    assert_eq!(run(&median, small.clone()), small);
+
+    let mut invalid = CvPipeline::new();
+    let mut stage_median = stage("BlurMedian", "median");
+    stage_median.set_integer_property("kernelSize", 32).unwrap();
+    invalid.add_stage(stage_median).unwrap();
+    let error = execute_pipeline(&invalid, small).unwrap_err();
+    assert!(format!("{error:#}").contains("kernelSize must be an odd integer"));
+}
+
+#[test]
 fn adaptive_threshold_uses_local_neighborhood_mean_and_gaussian() {
     let mut image = solid(3, 3, [0, 0, 0]);
     image.put_pixel(1, 1, Rgb([255, 255, 255]));
@@ -211,6 +254,89 @@ fn set_color_normalize_and_center_mark_follow_saved_properties() {
         .unwrap();
     hidden.add_stage(center).unwrap();
     assert_eq!(run(&hidden, solid(5, 5, [0, 0, 0])), solid(5, 5, [0, 0, 0]));
+}
+
+#[test]
+fn mask_polygon_skips_malformed_shapes_and_honors_negative_rectangles() {
+    let base = solid(5, 5, [10, 20, 30]);
+    let mut pipeline = CvPipeline::new();
+    let mut mask = stage("MaskPolygon", "polygon");
+    mask.set_string_property("shapes", "bad; 2,2:1; 1,1:2,x")
+        .unwrap();
+    mask.set_color_property("color", [255, 0, 255, 255])
+        .unwrap();
+    pipeline.add_stage(mask).unwrap();
+    let output = run(&pipeline, base.clone());
+    assert_eq!(output.get_pixel(2, 2).0, [10, 20, 30]);
+    assert_eq!(output.get_pixel(1, 2).0, [10, 20, 30]);
+    assert_eq!(output.get_pixel(0, 0).0, [255, 0, 255]);
+
+    let mut invalid_only = CvPipeline::new();
+    let mut mask = stage("MaskPolygon", "polygon");
+    mask.set_string_property("shapes", "not-a-shape").unwrap();
+    mask.set_color_property("color", [255, 0, 255, 255])
+        .unwrap();
+    invalid_only.add_stage(mask).unwrap();
+    assert_eq!(run(&invalid_only, base.clone()), solid(5, 5, [255, 0, 255]));
+
+    let mut negative = CvPipeline::new();
+    let mut mask = stage("MaskPolygon", "polygon");
+    mask.set_string_property("shapes", "2,2:-2,2").unwrap();
+    mask.set_color_property("color", [255, 0, 255, 255])
+        .unwrap();
+    negative.add_stage(mask).unwrap();
+    let output = run(&negative, base);
+    for y in 1..=3 {
+        for x in 1..=3 {
+            assert_eq!(output.get_pixel(x, y).0, [10, 20, 30], "pixel ({x},{y})");
+        }
+    }
+    assert_eq!(output.get_pixel(0, 0).0, [255, 0, 255]);
+}
+
+#[test]
+fn draw_image_center_handles_negative_size_and_even_thickness() {
+    let mut positive = CvPipeline::new();
+    let mut center = stage("DrawImageCenter", "center");
+    center.set_integer_property("size", 4).unwrap();
+    center.set_integer_property("thickness", 1).unwrap();
+    center
+        .set_color_property("color", [255, 0, 0, 255])
+        .unwrap();
+    positive.add_stage(center).unwrap();
+    let output = run(&positive, solid(5, 5, [0, 0, 0]));
+    for x in 0..5 {
+        assert_eq!(output.get_pixel(x, 2).0, [255, 0, 0]);
+    }
+
+    let mut negative = CvPipeline::new();
+    let mut center = stage("DrawImageCenter", "center");
+    center.set_integer_property("size", -4).unwrap();
+    center.set_integer_property("thickness", 1).unwrap();
+    center
+        .set_color_property("color", [255, 0, 0, 255])
+        .unwrap();
+    negative.add_stage(center).unwrap();
+    assert_eq!(run(&negative, solid(5, 5, [0, 0, 0])), output);
+
+    let mut even = CvPipeline::new();
+    let mut center = stage("DrawImageCenter", "center");
+    center.set_integer_property("size", 4).unwrap();
+    center.set_integer_property("thickness", 2).unwrap();
+    center
+        .set_color_property("color", [255, 0, 0, 255])
+        .unwrap();
+    even.add_stage(center).unwrap();
+    let output = run(&even, solid(5, 5, [0, 0, 0]));
+    let red = output
+        .pixels()
+        .filter(|pixel| pixel.0 == [255, 0, 0])
+        .count();
+    let single = run(&positive, solid(5, 5, [0, 0, 0]))
+        .pixels()
+        .filter(|pixel| pixel.0 == [255, 0, 0])
+        .count();
+    assert!(red > single, "thickness 2 should draw a wider mark");
 }
 
 #[test]

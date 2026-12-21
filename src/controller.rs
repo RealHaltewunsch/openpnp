@@ -25,7 +25,7 @@ use crate::{
         ReferenceMachine, SerialDataBits, SerialFlowControl, SerialParity, SerialStopBits,
     },
     motion::{AxisCoordinate, AxisType, AxisUnit},
-    routes::{BooleanActuation, NumericActuation},
+    routes::{BooleanActuation, NumericActuation, StringActuation},
     xml::{self, Element},
 };
 
@@ -922,6 +922,13 @@ impl ConnectedController {
             .with_context(|| format!("executing numeric output {}", action.actuator_id))
     }
 
+    pub(crate) fn execute_string(&mut self, action: &StringActuation) -> Result<()> {
+        let result = validate_live_string(action, &self.driver_id)
+            .and_then(|_| self.send_live_output(&action.commands, 0));
+        self.finish_live(result)
+            .with_context(|| format!("executing String output {}", action.actuator_id))
+    }
+
     fn execute_output(&mut self, action: &BooleanActuation, camera_light: bool) -> Result<()> {
         let result = validate_boolean_output(action, &self.driver_id, camera_light)
             .and_then(|_| self.send_live_output(&action.commands, action.dwell_ms));
@@ -1557,6 +1564,132 @@ pub(crate) fn validate_live_numeric(action: &NumericActuation, driver_id: &str) 
     Ok(())
 }
 
+/// Qualify String feeder output as one bounded, non-motion controller command.
+///
+/// String actuators can render opaque device-specific M-codes such as
+/// `M603 A1 8`, so live execution cannot use the numeric output whitelist.
+/// Accept single-line printable M-codes, validate known output M-codes with
+/// their bounded arguments, and reject motion, homing, program control,
+/// queries, configuration changes, waits, and resets.
+pub(crate) fn validate_live_string(action: &StringActuation, driver_id: &str) -> Result<()> {
+    ensure!(
+        action.driver_id == driver_id && !action.commands.is_empty(),
+        "string feeder actuator {} has no output on driver {driver_id}",
+        action.actuator_id
+    );
+    for line in &action.commands {
+        validate_live_string_command(line).with_context(|| {
+            format!(
+                "unsupported live String output {line:?} for actuator {}",
+                action.actuator_id
+            )
+        })?;
+    }
+    Ok(())
+}
+
+fn live_string_opcode(line: &str) -> Result<u16> {
+    let code = live_command_code(line)?;
+    ensure!(
+        code.bytes()
+            .all(|byte| byte.is_ascii_graphic() || matches!(byte, b' ' | b'\t')),
+        "live String output must be printable ASCII"
+    );
+    ensure!(
+        !code.contains(['{', '}', '¿']),
+        "unresolved live String output variable"
+    );
+    let bytes = code.as_bytes();
+    ensure!(
+        bytes
+            .first()
+            .is_some_and(|byte| byte.eq_ignore_ascii_case(&b'M')),
+        "live String output must start with an M-code"
+    );
+    let digits = bytes
+        .iter()
+        .skip(1)
+        .take_while(|byte| byte.is_ascii_digit())
+        .count();
+    ensure!(digits > 0, "live String output has no M-code number");
+    let end = digits + 1;
+    ensure!(
+        end == bytes.len() || bytes[end].is_ascii_whitespace(),
+        "invalid live String M-code"
+    );
+    code[1..end]
+        .parse::<u16>()
+        .context("invalid live String M-code")
+}
+
+fn validate_live_string_command(line: &str) -> Result<()> {
+    let opcode = live_string_opcode(line)?;
+    let valid_address =
+        |address: &f64| (0.0..=f64::from(i32::MAX)).contains(address) && address.fract() == 0.0;
+    let valid_level = |level: &f64| (0.0..=255.0).contains(level);
+    let valid = match opcode {
+        8 | 9 => {
+            let (_, words) = live_words(line)?;
+            words.is_empty()
+        }
+        42 => {
+            let (_, words) = live_words(line)?;
+            words.len() == 2
+                && words.get(&'P').is_some_and(valid_address)
+                && words.get(&'S').is_some_and(valid_level)
+        }
+        106 => {
+            let (_, words) = live_words(line)?;
+            words.keys().all(|word| matches!(word, 'P' | 'S'))
+                && words.get(&'P').is_none_or(valid_address)
+                && words.get(&'S').is_some_and(valid_level)
+        }
+        107 => {
+            let (_, words) = live_words(line)?;
+            words.keys().all(|word| matches!(word, 'P'))
+        }
+        150 => {
+            let (_, words) = live_words(line)?;
+            !words.is_empty()
+                && words.iter().all(|(letter, value)| {
+                    value.fract() == 0.0
+                        && match letter {
+                            'S' => (0.0..=1.0).contains(value),
+                            'P' | 'R' | 'U' | 'B' | 'W' => (0.0..=255.0).contains(value),
+                            _ => false,
+                        }
+                })
+        }
+        _ => !matches!(
+            opcode,
+            0..=5
+                | 17
+                | 18
+                | 24
+                | 25
+                | 30
+                | 60
+                | 82..=84
+                | 92
+                | 98
+                | 99
+                | 105
+                | 112
+                | 114
+                | 115
+                | 119
+                | 201..=209
+                | 400
+                | 500..=503
+                | 540
+                | 600
+                | 999
+        ),
+    };
+    ensure!(valid, "unsupported live String M-code M{opcode}");
+    Ok(())
+}
+
 pub(crate) fn live_output_channel(line: &str) -> Result<(u16, u64)> {
     let ((_, opcode), words) = live_words(line)?;
     let group = match opcode {
@@ -1566,6 +1699,13 @@ pub(crate) fn live_output_channel(line: &str) -> Result<(u16, u64)> {
     };
     let address = words.get(&'P').copied().unwrap_or_default();
     Ok((group, if address == 0.0 { 0 } else { address.to_bits() }))
+}
+
+pub(crate) fn live_string_output_channel(line: &str) -> Result<(u16, u64)> {
+    if let Ok(channel) = live_output_channel(line) {
+        return Ok(channel);
+    }
+    Ok((live_string_opcode(line)?, 0))
 }
 
 /// Find common output addresses between two preflighted Boolean valves or pumps.
@@ -1810,6 +1950,60 @@ mod illumination_tests {
         for rejected in ["M3427", "M3427 T0", "M3427 T3", "M3427 P1", "M3427 T1 S1"] {
             assert!(live_sensor_channel(rejected).is_err(), "{rejected}");
         }
+    }
+
+    #[test]
+    fn live_string_output_allows_opaque_mcodes_and_rejects_unsafe_commands() {
+        let action = |commands: Vec<String>| StringActuation {
+            actuator_id: "rapid".into(),
+            driver_id: "D".into(),
+            value: "A1 8".into(),
+            commands,
+        };
+        for command in [
+            "M603 A1 8",
+            "m603 A1 8",
+            "M8 ; feeder on",
+            "M42 P3 S1.50",
+            "M106 P0 S255",
+            "M107 P1",
+            "M150 S1 P192 R255",
+        ] {
+            assert!(
+                validate_live_string(&action(vec![command.into()]), "D").is_ok(),
+                "{command}"
+            );
+        }
+        assert!(validate_live_string(&action(vec!["M603 A1 8".into()]), "other").is_err());
+        assert!(validate_live_string(&action(Vec::new()), "D").is_err());
+        for command in [
+            "",
+            "RAPID A1 8",
+            "G1 X1",
+            "G28",
+            "M0",
+            "M105",
+            "M112",
+            "M114",
+            "M400",
+            "M500",
+            "M999",
+            "M603 {StringValue}",
+            "M603 A1\nG1 X1",
+            "M42 P1 X5",
+            "M42 P1 S300",
+            "M603 A1 ; comment\nG1 X1",
+        ] {
+            assert!(
+                validate_live_string(&action(vec![command.into()]), "D").is_err(),
+                "{command:?}"
+            );
+        }
+        assert_eq!(live_string_output_channel("M603 A1 8").unwrap(), (603, 0));
+        assert_eq!(
+            live_string_output_channel("M42 P3 S1").unwrap(),
+            live_output_channel("M42 P3 S1").unwrap()
+        );
     }
 
     #[test]

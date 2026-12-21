@@ -258,7 +258,7 @@ fn rejects_invalid_property_values_references_and_enums() {
 }
 
 #[test]
-fn summarizes_unsupported_execution_without_claiming_any_executor() {
+fn summarizes_unsupported_execution_and_reports_ported_catalog_stages() {
     let mut pipeline = CvPipeline::new();
     pipeline.add_stage(stage("ConvertColor", "gray")).unwrap();
     pipeline.add_stage(stage("ScriptRun", "script")).unwrap();
@@ -297,9 +297,64 @@ fn summarizes_unsupported_execution_without_claiming_any_executor() {
     let summary = execution_summary(&empty);
     assert!(summary.is_fully_executable());
     assert_eq!(summary.describe(), "pipeline has no stages");
-    assert!(
-        stage_catalog()
-            .iter()
-            .all(|descriptor| !descriptor.is_executable())
+
+    let ported: Vec<_> = stage_catalog()
+        .iter()
+        .filter(|descriptor| descriptor.is_executable())
+        .map(|descriptor| descriptor.short_name())
+        .collect();
+    for expected in [
+        "Threshold",
+        "ThresholdAdaptive",
+        "BlurMedian",
+        "MaskPolygon",
+        "MaskRectangle",
+        "DetectEdgesLaplacian",
+        "DetectEdgesRobertsCross",
+        "DetectCirclesHough",
+        "DetectLinesHough",
+        "DrawCircles",
+        "DrawContours",
+        "DrawImageCenter",
+        "HistogramEqualize",
+        "Rotate",
+        "Normalize",
+        "SetColor",
+    ] {
+        assert!(ported.contains(&expected), "{expected} should be ported");
+    }
+    for partial in [
+        "ConvertColor",
+        "BlurGaussian",
+        "MaskCircle",
+        "MaskHsv",
+        "FindContours",
+        "FilterContours",
+    ] {
+        assert!(
+            !ported.contains(&partial),
+            "{partial} still has unported Java behavior"
+        );
+    }
+}
+
+#[test]
+fn summarizes_fully_ported_pipelines_as_executable() {
+    let mut pipeline = CvPipeline::new();
+    pipeline.add_stage(stage("Threshold", "binary")).unwrap();
+    pipeline
+        .add_stage(stage("DrawImageCenter", "center"))
+        .unwrap();
+
+    let summary = execution_summary(&pipeline);
+    assert_eq!(summary.total_stages, 2);
+    assert_eq!(summary.executable_stages, 2);
+    assert!(summary.is_fully_executable());
+    assert!(summary.unknown_stages.is_empty());
+    assert!(summary.unsupported_stages.is_empty());
+    assert_eq!(summary.describe(), "all 2 stage(s) can execute in Rust");
+    assert_eq!(
+        pipeline_execution_summary(&pipeline),
+        "all 2 stage(s) can execute in Rust"
     );
 }

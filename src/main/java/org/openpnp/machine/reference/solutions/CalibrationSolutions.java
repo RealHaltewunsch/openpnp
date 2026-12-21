@@ -25,11 +25,15 @@ import java.awt.Color;
 import java.util.ArrayList;
 import java.util.Collections;
 
+import javax.swing.Action;
+
 import org.opencv.core.Size;
 import org.openpnp.gui.MainFrame;
 import org.openpnp.gui.components.CameraView;
 import org.openpnp.gui.processes.CalibrateCameraProcess;
 import org.openpnp.gui.support.LengthConverter;
+import org.openpnp.gui.support.Wizard;
+import org.openpnp.machine.reference.ReferenceFeeder;
 import org.openpnp.machine.reference.ReferenceHead;
 import org.openpnp.machine.reference.ReferenceMachine;
 import org.openpnp.machine.reference.ReferenceNozzle;
@@ -38,7 +42,6 @@ import org.openpnp.machine.reference.axis.ReferenceControllerAxis.BacklashCompen
 import org.openpnp.machine.reference.camera.ImageCamera;
 import org.openpnp.machine.reference.camera.ReferenceCamera;
 import org.openpnp.machine.reference.camera.calibration.AdvancedCalibration;
-import org.openpnp.machine.reference.feeder.ReferenceTubeFeeder;
 import org.openpnp.model.AxesLocation;
 import org.openpnp.model.Configuration;
 import org.openpnp.model.Length;
@@ -56,6 +59,7 @@ import org.openpnp.spi.Head;
 import org.openpnp.spi.HeadMountable;
 import org.openpnp.spi.MotionPlanner.CompletionType;
 import org.openpnp.spi.Nozzle;
+import org.openpnp.spi.PropertySheetHolder;
 import org.openpnp.spi.base.AbstractHead.VisualHomingMethod;
 import org.openpnp.util.MovableUtils;
 import org.openpnp.util.NanosecondTime;
@@ -1125,7 +1129,36 @@ public class CalibrationSolutions implements Solutions.Subject {
                 Package packag = new Package("TEST-OBJECT-PACKAGE");
                 testPart.setPackage(packag);
             }
-            ReferenceTubeFeeder feeder = new ReferenceTubeFeeder();
+            ReferenceFeeder feeder = new ReferenceFeeder() {
+                @Override
+                public Location getPickLocation() {
+                    return getLocation();
+                }
+
+                @Override
+                public void feed(Nozzle nozzle) {
+                }
+
+                @Override
+                public Wizard getConfigurationWizard() {
+                    return null;
+                }
+
+                @Override
+                public String getPropertySheetHolderTitle() {
+                    return getClass().getSimpleName();
+                }
+
+                @Override
+                public PropertySheetHolder[] getChildPropertySheetHolders() {
+                    return null;
+                }
+
+                @Override
+                public Action[] getPropertySheetHolderActions() {
+                    return null;
+                }
+            };
             feeder.setPart(testPart);
             // Get the initial precise test object location. It must lay on the primary fiducial. 
             MovableUtils.moveToLocationAtSafeZ(defaultCamera, head.getCalibrationPrimaryFiducialLocation());

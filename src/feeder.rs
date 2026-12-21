@@ -33,6 +33,7 @@ pub(crate) const DRAG_FEEDER: &str = "org.openpnp.machine.reference.feeder.Refer
 pub(crate) const LEVER_FEEDER: &str = "org.openpnp.machine.reference.feeder.ReferenceLeverFeeder";
 pub(crate) const PUSH_PULL_FEEDER: &str =
     "org.openpnp.machine.reference.feeder.ReferencePushPullFeeder";
+pub(crate) const RAPID_FEEDER: &str = "org.openpnp.machine.rapidplacer.RapidFeeder";
 
 /// Check that a feeder location has explicit X, Y and Z attributes.
 ///
@@ -86,6 +87,7 @@ pub(crate) fn parse_live_feeder(
                 | Some(TRAY_FEEDER)
                 | Some(ROTATED_TRAY_FEEDER)
                 | Some(STRIP_FEEDER)
+                | Some(RAPID_FEEDER)
         ),
         "feeder {id} requires unsupported live feeder behavior"
     );
@@ -412,6 +414,107 @@ impl TubeFeeder {
 
     pub fn supports_feed_options(&self) -> bool {
         false
+    }
+}
+
+/// Saved `RapidFeeder` configuration from `org.openpnp.machine.rapidplacer`.
+///
+/// The feeder always picks at its saved location and feeds through the
+/// head-or-machine actuator named `RAPIDFEEDER`. Its String actuator value is
+/// `"<address> <pitch>"`; a missing Java address is formatted as `null`.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct RapidFeeder {
+    pub location: Pose,
+    pub scan_start_location: Pose,
+    pub scan_end_location: Pose,
+    pub scan_increment_mm: f64,
+    pub address: Option<String>,
+    pub pitch: i32,
+}
+
+impl RapidFeeder {
+    pub fn from_xml(source: &str) -> Result<Self> {
+        xml::parse_source(Path::new("rapid-feeder.xml"), source, "feeder", |node| {
+            ensure!(
+                matches!(
+                    node.attribute("class")
+                        .and_then(|class| class.rsplit('.').next()),
+                    None | Some("RapidFeeder")
+                ),
+                "expected a RapidFeeder"
+            );
+            Self::parse(node, node.attribute("id").unwrap_or("rapid"))
+        })
+    }
+
+    pub(crate) fn parse(node: Element<'_, '_>, id: &str) -> Result<Self> {
+        let location = xml::location(node, "location")
+            .with_context(|| format!("rapid feeder {id} location"))?;
+        let scan_start_location = xml::location(node, "scan-start-location")
+            .with_context(|| format!("rapid feeder {id} scan-start-location"))?;
+        let scan_end_location = xml::location(node, "scan-end-location")
+            .with_context(|| format!("rapid feeder {id} scan-end-location"))?;
+        let scan_increment_mm = match xml::child(node, "scan-increment") {
+            None => 4.0,
+            Some(length) => {
+                let units = xml::required(length, "units")
+                    .with_context(|| format!("rapid feeder {id} scan-increment units"))?;
+                let units = LengthUnit::parse(units)
+                    .with_context(|| format!("rapid feeder {id} scan-increment units"))?;
+                let raw = xml::required(length, "value")
+                    .with_context(|| format!("rapid feeder {id} scan-increment"))?;
+                let value = raw.trim().parse::<f64>().with_context(|| {
+                    format!("rapid feeder {id} invalid scan-increment value {raw:?}")
+                })?;
+                ensure!(
+                    value.is_finite(),
+                    "rapid feeder {id} scan-increment must be finite"
+                );
+                Length::new(value, units)
+                    .convert_to_units(LengthUnit::Millimeters)
+                    .with_context(|| format!("rapid feeder {id} scan-increment"))?
+                    .value()
+            }
+        };
+        ensure!(
+            scan_increment_mm.is_finite(),
+            "rapid feeder {id} scan-increment must be finite"
+        );
+        let address = node.attribute("address").map(str::to_owned);
+        let pitch = match node.attribute("pitch") {
+            Some(raw) => raw
+                .trim()
+                .parse::<i32>()
+                .with_context(|| format!("rapid feeder {id} invalid pitch {raw:?}"))?,
+            None => 4,
+        };
+        Ok(Self {
+            location,
+            scan_start_location,
+            scan_end_location,
+            scan_increment_mm,
+            address,
+            pitch,
+        })
+    }
+
+    /// Java `getPickLocation` returns the inherited saved location.
+    pub fn pick_location(&self) -> Pose {
+        self.location
+    }
+
+    /// Java `ReferenceFeeder.supportsFeedOptions` defaults to false.
+    pub fn supports_feed_options(&self) -> bool {
+        false
+    }
+
+    /// Java `String.format("%s %d", address, pitch)` where null is `null`.
+    pub fn actuator_value(&self) -> String {
+        format!(
+            "{} {}",
+            self.address.as_deref().unwrap_or("null"),
+            self.pitch
+        )
     }
 }
 
@@ -2343,6 +2446,7 @@ fn ocr_corner(region: Element<'_, '_>, name: &str, id: &str) -> Result<Pose> {
 #[derive(Debug)]
 enum Geometry {
     Fixed(Option<Pose>),
+    Rapid(RapidFeeder),
     Tube(TubeFeeder),
     Auto(AutoFeeder),
     Schultz(Box<SchultzFeeder>),
@@ -2443,6 +2547,7 @@ impl Feeder {
             mode: FeedOptions::parse(node.attribute("feed-options").unwrap_or("Normal"))?,
         };
         let geometry = match class {
+            Some("RapidFeeder") => Geometry::Rapid(RapidFeeder::parse(node, id)?),
             Some("ReferenceAutoFeeder") => {
                 let auto = AutoFeeder::parse(node, id)?;
                 initial.mode = auto.feed_options;
@@ -2612,6 +2717,12 @@ impl Feeder {
                 return Ok(Some(FeedSlot {
                     pocket: None,
                     pick_pose: *pose,
+                }));
+            }
+            Geometry::Rapid(rapid) => {
+                return Ok(Some(FeedSlot {
+                    pocket: None,
+                    pick_pose: Some(rapid.pick_location()),
                 }));
             }
             Geometry::Tube(tube) => {

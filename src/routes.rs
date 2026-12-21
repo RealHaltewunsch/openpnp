@@ -43,6 +43,7 @@ pub struct BooleanActuation {
 pub enum FeederActuation {
     Boolean(BooleanActuation),
     Numeric(NumericActuation),
+    String(StringActuation),
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -50,6 +51,14 @@ pub struct NumericActuation {
     pub driver_id: String,
     pub actuator_id: String,
     pub value: f64,
+    pub commands: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct StringActuation {
+    pub driver_id: String,
+    pub actuator_id: String,
+    pub value: String,
     pub commands: Vec<String>,
 }
 

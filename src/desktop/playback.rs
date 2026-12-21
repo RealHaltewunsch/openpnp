@@ -264,6 +264,16 @@ fn show_event(ui: &mut egui::Ui, event: PreviewEvent<'_>) {
                 ui.monospace(command);
             }
         }
+        Feed(openpnp::routes::FeederActuation::String(action))
+        | PostPick(openpnp::routes::FeederActuation::String(action)) => {
+            ui.strong(format!(
+                "{name} {} · {} · {}",
+                action.value, action.actuator_id, action.driver_id
+            ));
+            for command in &action.commands {
+                ui.monospace(command);
+            }
+        }
         Feed(openpnp::routes::FeederActuation::Boolean(action))
         | PostPick(openpnp::routes::FeederActuation::Boolean(action))
         | Pump(action)

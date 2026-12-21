@@ -97,9 +97,11 @@ fn validate_live_outputs(
 ) -> Result<()> {
     let mut boolean_channels = std::collections::HashSet::new();
     let mut numeric_channels = std::collections::HashSet::new();
+    let mut string_channels = std::collections::HashSet::new();
     for action in plan.commands(initial)?.iter().flatten() {
         use crate::controller::{
-            live_output_channel, validate_live_boolean, validate_live_numeric,
+            live_output_channel, live_string_output_channel, validate_live_boolean,
+            validate_live_numeric, validate_live_string,
         };
         match action {
             LiveAction::Actuate(action) | LiveAction::OpenPickVacuum { action, .. } => {
@@ -114,12 +116,26 @@ fn validate_live_outputs(
                     numeric_channels.insert(live_output_channel(line)?);
                 }
             }
+            LiveAction::ActuateString(action) => {
+                validate_live_string(action, driver_id)?;
+                for line in &action.commands {
+                    string_channels.insert(live_string_output_channel(line)?);
+                }
+            }
             _ => (),
         }
     }
     ensure!(
         boolean_channels.is_disjoint(&numeric_channels),
         "numeric feeder output shares a controller address with a Boolean actuator"
+    );
+    ensure!(
+        string_channels.is_disjoint(&boolean_channels),
+        "String feeder output shares a controller address with a Boolean actuator"
+    );
+    ensure!(
+        string_channels.is_disjoint(&numeric_channels),
+        "String feeder output shares a controller address with a numeric feeder"
     );
     Ok(())
 }
@@ -749,6 +765,7 @@ fn dispatch(
             mounted_vacuum(vacuum, current_tips, nozzle_id)?.open_pick_vacuum(controller, action)
         }
         LiveAction::ActuateNumeric(action) => controller.execute_numeric(action),
+        LiveAction::ActuateString(action) => controller.execute_string(action),
         LiveAction::CheckVacuumBeforePlace { nozzle_id } => {
             mounted_vacuum(vacuum, current_tips, nozzle_id)?.check_part_on_before_place(controller)
         }

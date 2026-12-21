@@ -4,11 +4,11 @@ import java.util.Queue;
 
 import org.apache.commons.io.FileUtils;
 import org.junit.jupiter.api.Test;
+import org.openpnp.machine.reference.ReferenceFeeder;
 import org.openpnp.machine.reference.ReferenceMachine;
 import org.openpnp.machine.reference.ReferencePnpJobProcessor;
 import org.openpnp.machine.reference.driver.test.TestDriver;
 import org.openpnp.machine.reference.driver.test.TestDriver.TestDriverDelegate;
-import org.openpnp.machine.reference.feeder.ReferenceTubeFeeder;
 import org.openpnp.model.Abstract2DLocatable.Side;
 import org.openpnp.model.AxesLocation;
 import org.openpnp.model.Board;
@@ -67,7 +67,7 @@ public class BasicJobTest {
         testDriver.setDelegate(delegate);
         
         // Set feeder to Z-10 
-        ReferenceTubeFeeder feeder = (ReferenceTubeFeeder) machine.getFeeder("F1");
+        ReferenceFeeder feeder = (ReferenceFeeder) machine.getFeeder("F1");
         feeder.setLocation(feeder.getLocation().derive(null, null, -10.0, null));
 
         Job job = createSimpleJob();

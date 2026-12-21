@@ -2,7 +2,7 @@
 use crate::{
     gcode::GcodeConfiguration,
     model::{ReferenceActuator, ReferenceCamera},
-    routes::{BooleanActuation, FeederActuation, NumericActuation},
+    routes::{BooleanActuation, FeederActuation, NumericActuation, StringActuation},
     xml::{self, Element},
 };
 use anyhow::{Context, Result, ensure};
@@ -103,6 +103,27 @@ pub(super) fn numeric_actuation(
     })
 }
 
+/// Validate a parsed actuator model as one String ReferenceActuator and render
+/// its configured G-code commands.
+pub(super) fn string_actuation(
+    model: &ReferenceActuator,
+    value: &str,
+    gcode: &GcodeConfiguration,
+) -> Result<StringActuation> {
+    validate_actuator(model, "String")?;
+    let name = model.name.as_deref().context("<actuator> requires name")?;
+    let driver_id = model
+        .driver_id
+        .as_deref()
+        .context("<actuator> requires driver-id")?;
+    Ok(StringActuation {
+        driver_id: driver_id.into(),
+        actuator_id: model.id.clone(),
+        value: value.to_owned(),
+        commands: gcode.string_actuator_commands(driver_id, &model.id, name, model.index, value)?,
+    })
+}
+
 fn validate_actuator(model: &ReferenceActuator, value_type: &str) -> Result<()> {
     ensure!(
         model.class_name.as_deref() == Some("org.openpnp.machine.reference.ReferenceActuator")
@@ -177,6 +198,9 @@ pub(super) fn check_roles(run: &super::JobRun) -> Result<()> {
                     (&a.actuator_id, &a.driver_id, &a.commands, "feeder")
                 }
                 Feed(FeederActuation::Numeric(a)) | PostPick(FeederActuation::Numeric(a)) => {
+                    (&a.actuator_id, &a.driver_id, &a.commands, "feeder")
+                }
+                Feed(FeederActuation::String(a)) | PostPick(FeederActuation::String(a)) => {
                     (&a.actuator_id, &a.driver_id, &a.commands, "feeder")
                 }
                 _ => continue,

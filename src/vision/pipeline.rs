@@ -475,14 +475,6 @@ fn validate_property_value(
                 stage_name
             );
         }
-        ("Threshold", "threshold") => {
-            let threshold = integer_value(value).context("threshold integer")?;
-            ensure!(
-                (0..=255).contains(&threshold),
-                "stage {} (Threshold): threshold must be between 0 and 255, got {threshold}",
-                stage.name
-            );
-        }
         ("MaskHsv", "fractionToMask") => {
             let fraction = number_value(value).context("fractionToMask number")?;
             ensure!(
@@ -848,7 +840,7 @@ fn build_catalog() -> Vec<StageDescriptor> {
             "org.openpnp.vision.pipeline.stages.Threshold",
             None,
             "Thresholds the working image, optionally using Otsu's method and inverting the result.",
-            StageExecutionSupport::RequiresOpenCv,
+            StageExecutionSupport::Ported,
             vec![
                 int_prop("threshold", "Threshold value.", 100),
                 bool_prop("auto", "Use Otsu's automatic threshold selection.", false),
@@ -860,7 +852,7 @@ fn build_catalog() -> Vec<StageDescriptor> {
             "org.openpnp.vision.pipeline.stages.ThresholdAdaptive",
             Some("Image Processing"),
             "Performs adaptive thresholding on the working image.",
-            StageExecutionSupport::RequiresOpenCv,
+            StageExecutionSupport::Ported,
             vec![
                 enum_prop(
                     "adaptiveMethod",
@@ -905,7 +897,7 @@ fn build_catalog() -> Vec<StageDescriptor> {
             "org.openpnp.vision.pipeline.stages.BlurMedian",
             Some("Image Processing"),
             "Performs median blurring on the working image.",
-            StageExecutionSupport::RequiresOpenCv,
+            StageExecutionSupport::Ported,
             vec![int_prop(
                 "kernelSize",
                 "Width and height of the blurring kernel; odd and >= 3.",
@@ -936,7 +928,7 @@ fn build_catalog() -> Vec<StageDescriptor> {
             "org.openpnp.vision.pipeline.stages.MaskPolygon",
             Some("Image Processing"),
             "Masks an image with multiple shapes formed from numeric data.",
-            StageExecutionSupport::RequiresOpenCv,
+            StageExecutionSupport::Ported,
             vec![
                 color_prop("color", "Color of mask.", Some(black_color())),
                 required(string_prop(
@@ -945,6 +937,25 @@ fn build_catalog() -> Vec<StageDescriptor> {
                     None,
                 )),
                 bool_prop("inverted", "Invert the mask.", false),
+            ],
+            vec![],
+        ),
+        stage(
+            "org.openpnp.vision.pipeline.stages.MaskRectangle",
+            Some("Image Processing"),
+            "Masks everything outside a rectangle centered in the working image.",
+            StageExecutionSupport::Ported,
+            vec![
+                int_prop(
+                    "width",
+                    "Rectangle width; negative values invert the mask.",
+                    100,
+                ),
+                int_prop(
+                    "height",
+                    "Rectangle height; negative values invert the mask.",
+                    100,
+                ),
             ],
             vec![],
         ),
@@ -1001,7 +1012,7 @@ fn build_catalog() -> Vec<StageDescriptor> {
             "org.openpnp.vision.pipeline.stages.DetectEdgesLaplacian",
             None,
             "Applies Laplacian edge detection to the working image.",
-            StageExecutionSupport::RequiresOpenCv,
+            StageExecutionSupport::Ported,
             vec![],
             vec![],
         ),
@@ -1009,7 +1020,7 @@ fn build_catalog() -> Vec<StageDescriptor> {
             "org.openpnp.vision.pipeline.stages.DetectEdgesRobertsCross",
             None,
             "Applies Roberts cross edge detection to the working image.",
-            StageExecutionSupport::RequiresOpenCv,
+            StageExecutionSupport::Ported,
             vec![],
             vec![],
         ),
@@ -1017,7 +1028,7 @@ fn build_catalog() -> Vec<StageDescriptor> {
             "org.openpnp.vision.pipeline.stages.DetectCirclesHough",
             None,
             "Finds circles in the working image and stores them as model data.",
-            StageExecutionSupport::RequiresOpenCv,
+            StageExecutionSupport::Ported,
             vec![
                 int_prop(
                     "minDistance",
@@ -1056,7 +1067,7 @@ fn build_catalog() -> Vec<StageDescriptor> {
             "org.openpnp.vision.pipeline.stages.DetectLinesHough",
             None,
             "Finds line segments in the working image and stores them as model data.",
-            StageExecutionSupport::RequiresOpenCv,
+            StageExecutionSupport::Ported,
             vec![
                 number_prop("rho", "Distance resolution from center.", 0.5),
                 number_prop(
@@ -1182,7 +1193,7 @@ fn build_catalog() -> Vec<StageDescriptor> {
             "org.openpnp.vision.pipeline.stages.DrawCircles",
             None,
             "Draws circles from an earlier stage's model onto the working image.",
-            StageExecutionSupport::RequiresOpenCv,
+            StageExecutionSupport::Ported,
             vec![
                 color_prop("color", "Circle outline color.", None),
                 color_prop("centerColor", "Circle center color.", None),
@@ -1199,7 +1210,7 @@ fn build_catalog() -> Vec<StageDescriptor> {
             "org.openpnp.vision.pipeline.stages.DrawContours",
             None,
             "Draws contours from an earlier stage's model onto the working image.",
-            StageExecutionSupport::RequiresOpenCv,
+            StageExecutionSupport::Ported,
             vec![
                 color_prop("color", "Contour color.", None),
                 required(string_prop(
@@ -1267,7 +1278,7 @@ fn build_catalog() -> Vec<StageDescriptor> {
             "org.openpnp.vision.pipeline.stages.DrawImageCenter",
             Some("Image Processing"),
             "Draws a mark at the center of the image.",
-            StageExecutionSupport::RequiresOpenCv,
+            StageExecutionSupport::Ported,
             vec![
                 bool_prop(
                     "showImageCenter",
@@ -1328,7 +1339,7 @@ fn build_catalog() -> Vec<StageDescriptor> {
             "org.openpnp.vision.pipeline.stages.HistogramEqualize",
             None,
             "Applies histogram equalization to selected channels.",
-            StageExecutionSupport::RequiresOpenCv,
+            StageExecutionSupport::Ported,
             vec![enum_prop(
                 "channelsToEqualize",
                 "Channels of the image to equalize.",
@@ -1359,7 +1370,7 @@ fn build_catalog() -> Vec<StageDescriptor> {
             "org.openpnp.vision.pipeline.stages.Rotate",
             None,
             "Rotates the working image and expands it to fit the rotated bounds.",
-            StageExecutionSupport::RequiresOpenCv,
+            StageExecutionSupport::Ported,
             vec![number_prop("degrees", "Rotation angle in degrees.", 0.0)],
             vec![],
         ),
@@ -1367,7 +1378,7 @@ fn build_catalog() -> Vec<StageDescriptor> {
             "org.openpnp.vision.pipeline.stages.Normalize",
             None,
             "Normalizes grayscale images or applies RGB max normalization to color images.",
-            StageExecutionSupport::RequiresOpenCv,
+            StageExecutionSupport::Ported,
             vec![],
             vec![],
         ),
@@ -1375,7 +1386,7 @@ fn build_catalog() -> Vec<StageDescriptor> {
             "org.openpnp.vision.pipeline.stages.SetColor",
             None,
             "Sets all pixels of the working image to a color.",
-            StageExecutionSupport::RequiresOpenCv,
+            StageExecutionSupport::Ported,
             vec![color_prop("color", "Color for all pixels.", None)],
             vec![],
         ),
