@@ -261,7 +261,7 @@ und dem vorhandenen eframe/egui 0.31.1 abgestimmt werden.
   Datentabellen (Parts, Packages, Feeders, Vision, Machine Setup,
   Boards/Panels) scrollen in schmalen Panels horizontal; das gehört zum
   Ausbau der Tabellen in Phase 4.
-- **Stand 21. Dezember 2026 (helles Theme statt Dunkelmodus):**
+- **Stand 21. Dezember 2026 (helles Theme statt Dunkelmodus, Commit `fa355b1d` und Push auf `codex/rust-port`):**
   Auf Nutzerwunsch wurde der erzwungene Dunkelmodus durch ein helles Theme
   ersetzt: `Context::set_theme(Theme::Light)` und `Visuals::light()` mit
   hellem Hintergrund (236, 241, 245), nahezu weißen Panels (250, 251, 252),
