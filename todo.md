@@ -236,7 +236,7 @@ und dem vorhandenen eframe/egui 0.31.1 abgestimmt werden.
   `--all-features --all-targets -- -D warnings`, `cargo +1.85.0 fmt --all
   --check` und `git diff --check` bestanden. Es wurden keine Java-Dateien
   entfernt; verbleibend: 585. Die Oberfläche wurde nicht visuell geprüft.
-- **Stand 21. Dezember 2026 (Phase 3 visuell geprüft):**
+- **Stand 21. Dezember 2026 (Phase 3 visuell geprüft, Commit `d4d31173` und Push auf `codex/rust-port`):**
   Die Desktop-Oberfläche wurde unter Windows x64 GNU mit isolierten Kopien
   der Konfiguration (`%USERPROFILE%\.openpnp2`-XML-Dateien) und der
   Beispieljobs `pnp-test` und `EAT001` gestartet und per Screenshot geprüft;
