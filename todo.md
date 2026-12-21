@@ -215,7 +215,7 @@ und dem vorhandenen eframe/egui 0.31.1 abgestimmt werden.
   `--all-features --all-targets -- -D warnings`, `cargo +1.85.0 fmt --all
   --check` und `git diff --check` bestanden. Es wurden keine Java-Dateien
   entfernt; verbleibend: 585. Die neue Oberfläche wurde nicht visuell geprüft.
-- **Stand 21. Dezember 2026 (Phase 3 umgesetzt):**
+- **Stand 21. Dezember 2026 (Phase 3 umgesetzt, Commit `a902b734` und Push auf `codex/rust-port`):**
   `MainPanel` enthält zusätzlich `Simulation`, `LiveRun`, `Setup` und `Camera`
   (14 Tabs); das Standardlayout zeigt sie rechts (Camera, Setup) und unten
   (Simulation, Live Run). Die bisherigen Fenster „Offline simulation“,
