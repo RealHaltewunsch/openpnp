@@ -280,7 +280,7 @@ und dem vorhandenen eframe/egui 0.31.1 abgestimmt werden.
   Desktop-Tests; Clippy `--all-features --all-targets -- -D warnings`,
   `cargo +1.85.0 fmt --all --check` und `git diff --check` bestanden. Es
   wurden keine Java-Dateien entfernt; verbleibend: 585.
-- **Stand 21. Dezember 2026 (Phase 4 umgesetzt):**
+- **Stand 21. Dezember 2026 (Phase 4 umgesetzt, Commit `8efc772d` und Push auf `codex/rust-port`):**
   Gemeinsame Tabellen- und Formularbausteine in
   `src/desktop/shell/widgets.rs` (virtualisierte `egui_extras`-Tabellen mit
   größenänderbaren Spalten, gekürzten Zellen mit Tooltip, Zeilenauswahl,
