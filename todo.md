@@ -6,7 +6,7 @@ Ziel ist ein vollständiger Windows-x64-Port von OpenPnP in Rust mit
 MSI-Auslieferung und **0 Java-Dateien im Branch**. Bestehende
 Maschinenkonfigurationen, Jobs, Bauteil- und Paketdaten müssen weiter
 funktionieren. Der Ausgangscommit hatte 795 Java-Dateien. Der aktuelle Stand
-hat 650 nach 145 Löschungen ungenutzter oder ersetzter Klassen.
+hat 644 nach 151 Löschungen ungenutzter oder ersetzter Klassen.
 
 **Fokus:** Es geht um den allgemeinen OpenPnP-Port, nicht um Blade10, eine
 einzelne Leiterplatte oder eine bestimmte Maschine. Zuerst wird die Struktur
@@ -84,12 +84,12 @@ unter Windows ausführen. macOS und Linux liegen außerhalb dieses Port-Auftrags
 
 ### Java-Abbau nach Funktionsbereichen (Stand 21. Dezember 2026)
 
-`git ls-files '*.java' | wc -l` ergibt **650** Java-Dateien (583 unter
+`git ls-files '*.java' | wc -l` ergibt **644** Java-Dateien (577 unter
 `src/main/java`, 60 unter `src/test/java`, 6 Skript-Beispiele unter
 `src/test/resources/config/ScriptingTest`, 1
 `vision-service/scripts/nozzle/NozzleReplay.java`). Insgesamt wurden
-145 Java-Dateien entfernt; zuletzt 18 ersetzte Feeder-, RapidFeeder- und
-Pipeline-Klassen (siehe Arbeitspakete unten). Die übrigen Klassen ohne direkte
+151 Java-Dateien entfernt; zuletzt 6 ersetzte Pipeline-Klassen (siehe
+Arbeitspakete unten). Die übrigen Klassen ohne direkte
 Erwähnung sind überwiegend JUnit-Testklassen sowie Pipeline- oder
 JAXB-Klassen, die per Reflection, Paket-Scan, JAXB oder XML-Klassenname geladen
 werden.
@@ -1197,6 +1197,57 @@ Ausgangsstand wurden 145 Java-Dateien entfernt.
   die zurückgehaltenen Java-Klassen erst beim endgültigen Entfernen der
   Java-Start- und Standard-Pipeline-Nutzung löschen. Die Live-String-Ausgabe
   an realer Hardware und in der Desktop-Oberfläche prüfen.
+
+**Arbeitspaket 21. Dezember 2026 (Pipeline-Stufen fertiggestellt und sechs Java-Stufen entfernt, Commit `9aef43c0`):**
+Java-Dateien entfernt: **6**; verbleibend: **644** (`git ls-files '*.java'`:
+577 unter `src/main/java`, 60 unter `src/test/java`, 6 unter
+`src/test/resources`, 1 unter `vision-service/scripts/nozzle`). Seit dem
+Ausgangsstand wurden 151 Java-Dateien entfernt.
+- `src/vision/pipeline_exec.rs`, `src/vision/pipeline.rs`, `tests/pipeline_*.rs`:
+  ConvertColor unterstützt alle 12 Java-Farbraumcodes (BGR/RGB/Grau sowie
+  HSV/HLS halb und voll); MaskHsv bildet Histogramm-Autoanpassung,
+  Soft-Edge/Soft-Factor, Binärmaske und die Legacy-Invert-Migration ab;
+  FindContours führt FloodFill und die Tc89-Näherungen deterministisch aus;
+  FilterContours nutzt die Java-Grenzwerte. BlurGaussian und MaskCircle wurden
+  gegen Java geprüft. Die Deskriptoren dieser sechs Stufen gelten jetzt als
+  portiert.
+- Neue reine Rust-Ausführer und Ergebnismodelle (`DetectedRotatedRect`, Points,
+  RotatedRects/RotatedRect, Arbeitsmodell): ImageWrite, MinEnclosingCircle,
+  MinAreaRectContours, ConvertModelToPoints, DilateModel, SelectSingleRect,
+  SizeCheck, OrientRotatedRects und DrawRotatedRects.
+  `tests/pipeline_model_stages.rs` und die erweiterten Pipeline-Tests decken
+  Schreiben, minimale Hüllkreise, RotatedRect-Berechnung,
+  Auswahl/Dilatierung/Punkte, Größenprüfung, Orientierung und Zeichnen ab.
+- Entfernte Java-Klassen (6 Dateien, keine verbleibenden Java-/XML-Referenzen
+  laut `git grep`): `vision/pipeline/stages/ImageWrite.java`,
+  `MinEnclosingCircle.java`, `ConvertModelToPoints.java`, `DilateModel.java`,
+  `SelectSingleRect.java`, `SizeCheck.java`. Im `CvPipelineEditor` wurden die
+  zugehörigen Importe und Registrierungen entfernt.
+- Prüfung: `cargo test --locked --all-features` bestand mit 485 Tests
+  (0 Fehler); Clippy mit `--all-features --all-targets -- -D warnings`,
+  `cargo fmt --all --check` und `git diff --check` bestanden. Die vollständigen
+  Java-Tests mit Maven 3.9.9 und JDK 21 bestanden offline (`mvn -o test`:
+  Tests run: 291, Failures: 0, Errors: 0, Skipped: 3, BUILD SUCCESS). Der
+  MSVC-Linker fehlt weiterhin, daher nur GNU-Build; die Desktop-Oberfläche
+  wurde nicht visuell geprüft und reale Hardware nicht getestet. Commit
+  `9aef43c0` und Push auf `codex/rust-port`.
+- Bekannte Grenzen: `ImageRead`, `MinAreaRect`, `DrawEllipses`,
+  `MatchTemplate`, `CreateModelTemplateImage`, `DetectCircularSymmetry`,
+  `SimpleOcr`, `HistogramEqualizeAdaptive` und weitere Stock-Pipeline-Stufen
+  bleiben nicht portiert oder nur als Deskriptor erfasst; `ActuatorWrite`,
+  `CreateShapeTemplateImage`, `DetectRectangleHough`, `GrabCut`,
+  `ReadModelProperty`, `ScriptRun` und die Pipeline-UI bleiben in Java, weil
+  Kamera-/Maschinenkontext, AWT, OpenCV-Algorithmen oder Skripting fehlen.
+  Stock-Pipeline-Klassen wie `ConvertColor`, `BlurGaussian`, `MaskCircle`,
+  `MaskHsv`, `FindContours` und `FilterContours` bleiben im Java-Baum, weil
+  Java-Standardpipelines und Testkonfigurationen sie laden.
+- Nächster offener Schritt: weitere Stock-Pipeline-Stufen (`MinAreaRect`,
+  `DrawEllipses`, `FitEllipseContours`, `MatchTemplate`,
+  `CreateModelTemplateImage`, `DetectCircularSymmetry`, `ImageRead` mit
+  Kameraemulation, `SimpleOcr`) in Rust ausführen und danach die
+  Java-Standardpipeline-Nutzung samt zurückgehaltener Stufenklassen ersetzen;
+  anschließend die übrigen Feeder-, Maschinen-, GUI-, Test- und
+  Skript-Java-Klassen abbauen.
 
 ### Bisheriger Funktionsstand
 
