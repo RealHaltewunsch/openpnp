@@ -6,7 +6,7 @@ Ziel ist ein vollständiger Windows-x64-Port von OpenPnP in Rust mit
 MSI-Auslieferung und **0 Java-Dateien im Branch**. Bestehende
 Maschinenkonfigurationen, Jobs, Bauteil- und Paketdaten müssen weiter
 funktionieren. Der Ausgangscommit hatte 795 Java-Dateien. Der aktuelle Stand
-hat 682 nach 113 Löschungen ungenutzter oder ersetzter Klassen.
+hat 650 nach 145 Löschungen ungenutzter oder ersetzter Klassen.
 
 **Fokus:** Es geht um den allgemeinen OpenPnP-Port, nicht um Blade10, eine
 einzelne Leiterplatte oder eine bestimmte Maschine. Zuerst wird die Struktur
@@ -82,16 +82,17 @@ unter Windows ausführen. macOS und Linux liegen außerhalb dieses Port-Auftrags
   Start und Deinstallation belegen. Der Windows-PC hat derzeit keinen
   MSVC-Linker; der GNU-Lebenszyklus ist geprüft.
 
-### Java-Abbau nach Funktionsbereichen (Stand 20. Dezember 2026)
+### Java-Abbau nach Funktionsbereichen (Stand 21. Dezember 2026)
 
-`git ls-files '*.java' | wc -l` ergibt **682** Java-Dateien (614 unter
-`src/main/java`, 61 unter `src/test/java`, 6 Skript-Beispiele unter
+`git ls-files '*.java' | wc -l` ergibt **650** Java-Dateien (583 unter
+`src/main/java`, 60 unter `src/test/java`, 6 Skript-Beispiele unter
 `src/test/resources/config/ScriptingTest`, 1
 `vision-service/scripts/nozzle/NozzleReplay.java`). Insgesamt wurden
-113 Java-Dateien entfernt; zuletzt 88 ersetzte Importer- und Eagle-Klassen
-(siehe Arbeitspakete unten). Die übrigen Klassen ohne direkte Erwähnung sind
-überwiegend JUnit-Testklassen sowie Pipeline- oder JAXB-Klassen, die per
-Reflection, Paket-Scan, JAXB oder XML-Klassenname geladen werden.
+145 Java-Dateien entfernt; zuletzt 18 ersetzte Feeder-, RapidFeeder- und
+Pipeline-Klassen (siehe Arbeitspakete unten). Die übrigen Klassen ohne direkte
+Erwähnung sind überwiegend JUnit-Testklassen sowie Pipeline- oder
+JAXB-Klassen, die per Reflection, Paket-Scan, JAXB oder XML-Klassenname geladen
+werden.
 
 Legacy-Klassennamen in gespeicherten XML-Dateien bleiben lesbar:
 `GcodeDriver`/`GcodeAsyncDriver` in `src/controller.rs:378`, `src/gcode.rs:55`,
@@ -1128,6 +1129,74 @@ Paket wurden 10 Dateien entfernt.
   und entfernen; die verbleibende Roh-XML-Nutzung für Quellbereichsbearbeitung,
   Validierung und Feeder-Suche weiter abbauen sowie Live-Fehlerpfade an realer
   Hardware und in der Desktop-Oberfläche prüfen.
+
+**Arbeitspaket 21. Dezember 2026 (RapidFeeder, Pipeline-Parität und Live-String-Ansteuerung, Commit `941db92`):**
+Java-Dateien entfernt: **18**; verbleibend: **650** (`git ls-files '*.java'`:
+583 unter `src/main/java`, 60 unter `src/test/java`, 6 unter
+`src/test/resources`, 1 unter `vision-service/scripts/nozzle`). Seit dem
+Ausgangsstand wurden 145 Java-Dateien entfernt.
+- `src/feeder.rs`, `src/routes.rs`, `src/gcode.rs`, `src/runtime/actuator.rs`,
+  `src/runtime/auto_feed.rs`, `src/desktop/playback.rs`, `tests/rapid_feeder.rs`:
+  RapidFeeder ist als Modell und Vorschau portiert (Standort, Scanbereich,
+  Scan-Schritt, Adresse, Pitch mit Java-Standardwerten und `null`-Adresse).
+  Der `RAPIDFEEDER`-Aktor wird zuerst am Head und danach an der Maschine
+  gesucht. Seine String-Ansteuerung bildet `"<address> <pitch>"` sowie
+  `ACTUATE_STRING_COMMAND` mit `Id`, `Name`, `Index` und `StringValue` ab;
+  fehlende oder falsch typisierte Aktoren und ungültige Vorlagen werden mit
+  Java-kompatiblen Fehlern abgelehnt. Die sieben neuen Tests decken Parsing,
+  Simulation, Vorschau, Head-/Maschinen-Aktor und Fehlerfälle ab.
+- Live-String-Pfad: `LiveAction::ActuateString` in `src/runtime/live_plan.rs`
+  ersetzt die bisherige numerische Platzhalteraktion. `src/controller.rs`
+  führt `execute_string`, `validate_live_string` und
+  `live_string_output_channel` ein; `src/runtime/live.rs` prüft String-Ausgaben
+  vor der Ausführung und erkennt Adresskonflikte mit Boolean- und
+  Numerik-Ausgängen. String-Ansteuerungen müssen einzeilige, druckbare M-Codes
+  sein; bekannte Ausgangs-M-Codes werden mit begrenzten Argumenten geprüft,
+  Bewegungs-, Homing-, Programmsteuerungs-, Abfrage-, Konfigurations-,
+  Warte- und Reset-M-Codes werden abgelehnt. Der Windows-Loopback-Test in
+  `tests/live_job.rs` führt `M603 A1 8` aus und prüft die Ablehnung unsicherer
+  Vorlagen vor dem Senden.
+- Pipeline: `src/vision/pipeline.rs` und `src/vision/pipeline_exec.rs` wurden
+  für die 16 vollständig portierten Stufen fertiggestellt (u. a. unbegrenzte
+  ungerade Kernel-/Blockgrößen, Java-Ganzzahlkürzung und Schwellenverhalten,
+  Zeichenstärke). `tests/pipeline_stages.rs`, `tests/pipeline_execution.rs`
+  und `tests/pipeline_detectors.rs` decken die portierten Deskriptoren und
+  Paritätsfälle ab; `src/desktop/shell.rs` prüft den Status `Threshold` als
+  portiert.
+- Entfernte Java-Klassen (18 Dateien, keine verbleibenden Java-Referenzen laut
+  `git grep`): `machine/rapidplacer/RapidFeeder.java`,
+  `RapidFeederConfigurationWizard.java`, `machine/reference/feeder/ReferenceSlotAutoFeeder.java`,
+  `SchultzFeeder.java`, `SlotSchultzFeeder.java`,
+  `wizards/ReferenceSlotAutoFeederConfigurationWizard.java`,
+  `SchultzFeederConfigurationWizard.java`,
+  `SlotSchultzFeederConfigurationWizard.java` sowie
+  `vision/pipeline/stages/DetectEdgesLaplacian.java`,
+  `DetectEdgesRobertsCross.java`, `DetectLinesHough.java`,
+  `DrawImageCenter.java`, `HistogramEqualize.java`, `MaskPolygon.java`,
+  `MaskRectangle.java`, `Rotate.java`, `SetColor.java` und
+  `ThresholdAdaptive.java`. In `ReferenceMachine`, `CvPipelineEditor`,
+  `HistogramEqualizeAdaptive`, `CalibrationSolutions` und `BasicJobTest` wurden
+  die verbliebenen Aufrufe bereinigt. Die sechs Pipeline-Klassen
+  `BlurMedian`, `DetectCirclesHough`, `DrawCircles`, `DrawContours`,
+  `Normalize` und `Threshold` sowie `ReferenceAutoFeeder` und
+  `ReferenceTubeFeeder` mit ihren Wizards bleiben vorerst im Java-Baum, weil
+  Standard-Pipelines und Java-Testkonfigurationen diese Klassennamen laden;
+  ihre Rust-Deskriptoren gelten weiterhin als portiert.
+- Prüfung: `cargo test --locked --all-features` bestand mit 477 Tests in 61
+  Zielen (0 Fehler); Clippy mit `--all-features --all-targets -- -D warnings`,
+  `cargo fmt --all --check` und `git diff --check` bestanden. Die vollständigen
+  Java-Tests mit Maven 3.9.9 und JDK 21 bestanden offline (`mvn -o test`:
+  Tests run: 291, Failures: 0, Errors: 0, Skipped: 3, BUILD SUCCESS in 7:32
+  min). Der MSVC-Linker fehlt weiterhin, daher nur GNU-Build; die
+  Desktop-Oberfläche wurde nicht visuell geprüft und reale Hardware nicht
+  getestet. Commit `941db92` und Push auf `codex/rust-port`.
+- Nächster offener Schritt: die verbleibenden teilweise oder nicht portierten
+  Pipeline-Stufen (`ConvertColor`, `BlurGaussian`, `MaskCircle`, `MaskHsv`,
+  `FindContours`, `FilterContours` und weitere), deren Java-Ressourcen sowie
+  die übrigen ersetzten Feeder- und Maschinenklassen portieren und entfernen;
+  die zurückgehaltenen Java-Klassen erst beim endgültigen Entfernen der
+  Java-Start- und Standard-Pipeline-Nutzung löschen. Die Live-String-Ausgabe
+  an realer Hardware und in der Desktop-Oberfläche prüfen.
 
 ### Bisheriger Funktionsstand
 
