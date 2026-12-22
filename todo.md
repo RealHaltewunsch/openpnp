@@ -492,6 +492,44 @@ und dem vorhandenen eframe/egui 0.31.1 abgestimmt werden.
   ID-Umbenennungen mit Referenzprüfung sowie das Hinzufügen/Entfernen von
   Platzierungen offen.
 
+**Stand 22. Dezember 2026 (Visuelle Prüfung der Motion-Dialoge, Commit `38896f48` auf `codex/rust-port`):**
+- Sichtprüfung mit kopierter Konfiguration: Die Desktop-App wurde mit einer
+  Kopie von `%USERPROFILE%\.openpnp2` unter Mesa/llvmpipe gestartet (die
+  Hardware-OpenGL-Ausgabe blieb in dieser Sitzung weiß; kein App-Fehler).
+  Geprüft wurden Treiber-, Aktor- und Signaler-Dialoge (Bearbeiten, Hinzufügen,
+  Löschen) bei maximiertem Fenster (2560×1392) und im Standardfenster
+  (1162×792), einschließlich Scrollen, Filterauswahl und Fehleranzeige. In der
+  Kopie wurden dafür drei Test-Signaler (ActuatorSignaler, SoundSignaler,
+  unbekannte Klasse) ergänzt; die echte Konfiguration blieb unverändert
+  (sieben Dateien per SHA-256 geprüft), und es entstanden keine Job-, Journal-
+  oder Sperrdateien.
+- Behobene Layout- und Zustandsfehler:
+  - Treiberdialog wuchs durch die lange monospace Firmware-Zeile auf ca.
+    1432 px Breite; Firmware-Text und lange IDs/Scopes umbrechen jetzt,
+    Firmware hat einen Volltext-Tooltip. Dialogbreiten sind auf 580/560/520 px
+    (Löschen 480–520 px) begrenzt, die Scrollhöhe passt sich an die Fensterhöhe
+    an, und Fehlermeldungen bleiben über dem sichtbaren Fußbereich.
+  - Jedes Öffnen eines Dialogs erhält eine neue Generation für Fenster- und
+    Scroll-ID; Scrollposition und Fenstergröße werden nicht mehr zwischen
+    Einträgen oder Bearbeiten/Löschen geteilt, und die Scrollleiste liegt am
+    Dialogrand statt mitten im Inhalt.
+  - Die Auswahl in Aktor-, Treiber- und Signalerlisten folgt jetzt den sichtbar
+    gefilterten Zeilen, sodass Bearbeiten/Löschen und Hinweise nie auf einen
+    ausgeblendeten Eintrag zielen (visuell mit Filter `SIG_RUN` geprüft).
+  - Klasse und Klassenname vorhandener Einträge sind schreibgeschützt (kein
+    versehentliches Zurücksetzen der Einstellungen); die HTTP-/Script-/
+    Thermistor-Felder hängen nur noch von der Klasse ab. Profilwert-Felder
+    sind deaktiviert, solange „Set“ nicht gewählt ist; neue Interlock-Monitore
+    starten mit `SwitchedOn`; Geschwindigkeitsgrenzen zeigen den Hinweis
+    dauerhaft im Label; alte Validierungsfehler verschwinden bei der nächsten
+    Bearbeitung; „Set“ statt „Use saved location“ in neuen Dialogen.
+- Prüfnachweis mit Rust 1.85.0 auf `x86_64-pc-windows-gnu`:
+  `cargo test --locked --all-features` bestand mit **798 Tests (0 Fehler)**;
+  `cargo clippy --locked --all-features --all-targets -- -D warnings`,
+  `cargo fmt --all --check` und `git diff --check` bestanden. Java wurde nicht
+  geändert; verbleibend **522 Java-Dateien im Arbeitsbaum**. Kein Java-Abbau in
+  diesem Schritt. Push auf `codex/rust-port`.
+
 ### Java-Retirement-Karte (Stand 22. Dezember 2026)
 
 Grundlage der Karte ist der Stand vor dem Feeder-Cutover:
