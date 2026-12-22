@@ -99,6 +99,7 @@ impl Desktop {
         }
         self.ui.dock.restore_state(dock_state);
         self.sync_dock_panels();
+        machine::close_machine_motion_dialog_if_machine_setup_hidden(ctx);
     }
 
     fn sync_dock_panels(&mut self) {

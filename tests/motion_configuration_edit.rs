@@ -460,6 +460,103 @@ fn driver_send_on_change_fields_and_firmware_diagnostics_round_trip_losslessly()
 }
 
 #[test]
+fn edits_preserved_driver_backlash_geometry_timeout_and_homing_fields() {
+    let source = MACHINE.replace(
+        r#"id="D1" name="Main""#,
+        r#"id="D1" name="Main" custom-flag="keep""#,
+    );
+    let mut values = DriverValues::from_xml(&source, "D1").unwrap();
+    assert_eq!(values.backlash_offset_x, None);
+    assert_eq!(values.backlash_offset_y, None);
+    assert_eq!(values.backlash_offset_z, None);
+    assert_eq!(values.backlash_offset_r, None);
+    assert_eq!(values.non_squareness_factor, None);
+    assert_eq!(values.backlash_feed_rate_factor, None);
+    assert_eq!(values.infinity_timeout_milliseconds, None);
+    assert_eq!(
+        values.homing_fiducial_location,
+        Some(MotionLocation {
+            units: LengthUnit::Millimeters,
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+            rotation: 0.0,
+        })
+    );
+    assert_eq!(update_driver_xml(&source, &values).unwrap(), source);
+
+    values.backlash_offset_x = Some(-0.5);
+    values.backlash_offset_y = Some(-1.25);
+    values.backlash_offset_z = Some(0.1);
+    values.backlash_offset_r = Some(2.5);
+    values.non_squareness_factor = Some(0.015);
+    values.backlash_feed_rate_factor = Some(0.25);
+    values.infinity_timeout_milliseconds = Some(45_000);
+    values.homing_fiducial_location = Some(MotionLocation {
+        units: LengthUnit::Inches,
+        x: 1.5,
+        y: 2.25,
+        z: 0.5,
+        rotation: 90.0,
+    });
+    values.validate().unwrap();
+
+    let updated = update_driver_xml(&source, &values).unwrap();
+    assert!(updated.contains(r#"backlash-offset-x="-0.5""#));
+    assert!(updated.contains(r#"backlash-offset-y="-1.25""#));
+    assert!(updated.contains(r#"backlash-offset-z="0.1""#));
+    assert!(updated.contains(r#"backlash-offset-r="2.5""#));
+    assert!(updated.contains(r#"non-squareness-factor="0.015""#));
+    assert!(updated.contains(r#"backlash-feed-rate-factor="0.25""#));
+    assert!(updated.contains(r#"infinity-timeout-milliseconds="45000""#));
+    assert!(updated.contains(
+        r#"<homing-fiducial-location units="Inches" x="1.5" y="2.25" z="0.5" rotation="90"/>"#
+    ));
+    assert!(updated.contains(r#"custom-flag="keep""#));
+    assert!(updated.contains("<!-- driver comment -->"));
+    assert!(updated.contains("<!-- machine comment -->"));
+    assert_eq!(DriverValues::from_xml(&updated, "D1").unwrap(), values);
+    assert_eq!(update_driver_xml(&updated, &values).unwrap(), updated);
+    assert_machine_parses(&updated);
+
+    let mut negative_factor = values.clone();
+    negative_factor.backlash_feed_rate_factor = Some(-0.1);
+    assert!(
+        negative_factor
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("backlash-feed-rate-factor must not be negative")
+    );
+    assert!(
+        update_driver_xml(&updated, &negative_factor)
+            .unwrap_err()
+            .to_string()
+            .contains("backlash-feed-rate-factor must not be negative")
+    );
+
+    let mut zero_timeout = values.clone();
+    zero_timeout.infinity_timeout_milliseconds = Some(0);
+    assert!(
+        zero_timeout
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("infinity-timeout-milliseconds must be positive")
+    );
+
+    let mut non_finite = values.clone();
+    non_finite.non_squareness_factor = Some(f64::NAN);
+    assert!(
+        non_finite
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("non-squareness-factor must be finite")
+    );
+}
+
+#[test]
 fn parses_actuator_values_including_head_scope_and_class_fields() {
     let actuators = actuator_values_xml(MACHINE).unwrap();
     assert_eq!(actuators.len(), 11);

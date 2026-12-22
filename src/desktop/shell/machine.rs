@@ -132,6 +132,10 @@ impl Desktop {
         ui: &mut egui::Ui,
         commands: &mut CommandQueue,
     ) {
+        let pass = ui.ctx().cumulative_pass_nr();
+        ui.ctx().data_mut(|data| {
+            data.insert_temp(egui::Id::new(MACHINE_SETUP_VISIBLE_FRAME_KEY), pass);
+        });
         let mut select_config = false;
         let mut open_setup = false;
         ui.heading("Machine Setup");
@@ -1532,6 +1536,7 @@ const MOTION_SIGNALER_SELECTION_KEY: &str = "machine_signaler";
 const MACHINE_DIALOG_KEY: &str = "machine_motion_dialog";
 const MACHINE_DIALOG_FRAME_KEY: &str = "machine_motion_dialog_frame";
 const MACHINE_DIALOG_GENERATION_KEY: &str = "machine_motion_dialog_generation";
+const MACHINE_SETUP_VISIBLE_FRAME_KEY: &str = "machine_setup_visible_frame";
 const DEFAULT_MOTION_DRIVER_CLASS: &str = "org.openpnp.machine.reference.driver.GcodeDriver";
 const DEFAULT_MOTION_ACTUATOR_CLASS: &str = "org.openpnp.machine.reference.ReferenceActuator";
 const DEFAULT_MOTION_SIGNALER_CLASS: &str =
@@ -2113,6 +2118,14 @@ struct DriverDialogState {
     allow_unhomed_motion: bool,
     units: Option<LengthUnit>,
     max_feed_rate: String,
+    backlash_offset_x: String,
+    backlash_offset_y: String,
+    backlash_offset_z: String,
+    backlash_offset_r: String,
+    non_squareness_factor: String,
+    backlash_feed_rate_factor: String,
+    infinity_timeout_ms: String,
+    homing_fiducial_location: MotionLocationForm,
     send_on_change_feed_rate: bool,
     send_on_change_acceleration: bool,
     send_on_change_jerk: bool,
@@ -2185,6 +2198,19 @@ impl DriverDialogState {
             allow_unhomed_motion: base.allow_unhomed_motion.unwrap_or(false),
             units: base.units,
             max_feed_rate: motion_f64_text(base.max_feed_rate),
+            backlash_offset_x: motion_f64_text(base.backlash_offset_x),
+            backlash_offset_y: motion_f64_text(base.backlash_offset_y),
+            backlash_offset_z: motion_f64_text(base.backlash_offset_z),
+            backlash_offset_r: motion_f64_text(base.backlash_offset_r),
+            non_squareness_factor: motion_f64_text(base.non_squareness_factor),
+            backlash_feed_rate_factor: motion_f64_text(base.backlash_feed_rate_factor),
+            infinity_timeout_ms: base
+                .infinity_timeout_milliseconds
+                .map(|value| value.to_string())
+                .unwrap_or_default(),
+            homing_fiducial_location: MotionLocationForm::from_option(
+                base.homing_fiducial_location,
+            ),
             send_on_change_feed_rate: base.send_on_change_feed_rate.unwrap_or(false),
             send_on_change_acceleration: base.send_on_change_acceleration.unwrap_or(false),
             send_on_change_jerk: base.send_on_change_jerk.unwrap_or(false),
@@ -2317,6 +2343,21 @@ fn parse_driver_dialog(state: &DriverDialogState) -> Result<DriverValues, String
         motion_bool_value(base.allow_unhomed_motion, state.allow_unhomed_motion, false);
     values.units = state.units;
     values.max_feed_rate = motion_parse_opt_f64("Max feed rate", &state.max_feed_rate)?;
+    values.backlash_offset_x = motion_parse_opt_f64("Backlash offset X", &state.backlash_offset_x)?;
+    values.backlash_offset_y = motion_parse_opt_f64("Backlash offset Y", &state.backlash_offset_y)?;
+    values.backlash_offset_z = motion_parse_opt_f64("Backlash offset Z", &state.backlash_offset_z)?;
+    values.backlash_offset_r = motion_parse_opt_f64("Backlash offset R", &state.backlash_offset_r)?;
+    values.non_squareness_factor =
+        motion_parse_opt_f64("Non-squareness factor", &state.non_squareness_factor)?;
+    values.backlash_feed_rate_factor = motion_parse_opt_f64(
+        "Backlash feed rate factor",
+        &state.backlash_feed_rate_factor,
+    )?;
+    values.infinity_timeout_milliseconds =
+        motion_parse_opt_i32("Infinity timeout", &state.infinity_timeout_ms)?;
+    values.homing_fiducial_location = state
+        .homing_fiducial_location
+        .to_option("Homing fiducial location")?;
     values.send_on_change_feed_rate = motion_bool_value(
         base.send_on_change_feed_rate,
         state.send_on_change_feed_rate,
@@ -2807,6 +2848,7 @@ impl MotionDialog {
         }
     }
 
+    #[cfg(test)]
     fn is_delete(&self) -> bool {
         matches!(
             self,
@@ -2891,6 +2933,24 @@ fn set_machine_dialog(ui: &egui::Ui, dialog: MotionDialog) {
         data.insert_temp(generation_id, next);
         data.insert_temp(machine_dialog_id(), dialog);
     });
+}
+
+pub(super) fn close_machine_motion_dialog(ctx: &egui::Context) {
+    ctx.data_mut(|data| {
+        data.remove::<MotionDialog>(machine_dialog_id());
+    });
+}
+
+/// Close the motion dialog after switching away from the Machine Setup tab.
+pub(super) fn close_machine_motion_dialog_if_machine_setup_hidden(ctx: &egui::Context) {
+    let pass = ctx.cumulative_pass_nr();
+    let visible = ctx.data(|data| {
+        data.get_temp::<u64>(egui::Id::new(MACHINE_SETUP_VISIBLE_FRAME_KEY)) == Some(pass)
+    });
+    let has_dialog = ctx.data(|data| data.get_temp::<MotionDialog>(machine_dialog_id()).is_some());
+    if has_dialog && !visible {
+        close_machine_motion_dialog(ctx);
+    }
 }
 
 fn apply_machine_motion_dialog_to_file(
@@ -3035,86 +3095,88 @@ impl Desktop {
         let submit_label = dialog.submit_label();
         let window_key = dialog.window_key();
         let dialog_width = dialog.preferred_width();
-        let is_delete = dialog.is_delete();
         let screen_height = ctx.screen_rect().height();
-        let max_scroll_height = (screen_height - 190.0).clamp(120.0, 620.0);
-        let mut open = true;
+        let max_scroll_height = (screen_height - 230.0).clamp(120.0, 580.0);
         let mut submit = false;
         let mut cancel = false;
-        let mut window = egui::Window::new(title)
-            .id(egui::Id::new((window_key, generation)))
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .collapsible(false)
-            .open(&mut open);
-        if is_delete {
-            window = window.resizable(false);
-        } else {
-            window = window.resizable(true).default_size([
-                dialog_width,
-                (max_scroll_height + 110.0).min(screen_height - 24.0),
-            ]);
-        }
-        window.show(ctx, |ui| {
-            ui.set_width(dialog_width);
-            egui::ScrollArea::vertical()
-                .id_salt(("machine_motion_dialog_scroll", generation))
-                .auto_shrink([false, true])
-                .max_height(max_scroll_height)
-                .show(ui, |ui| match &mut dialog {
-                    MotionDialog::DriverEdit(state) => driver_dialog_form(ui, state),
-                    MotionDialog::DriverDelete(state) => motion_delete_body(
-                        ui,
-                        state,
-                        "Only the driver entry is removed. Comments, other drivers and unrelated machine.xml markup stay unchanged. Drivers referenced by axes or actuators cannot be removed.",
-                    ),
-                    MotionDialog::ActuatorEdit(state) => {
-                        actuator_dialog_form(ui, state, &head_ids, &driver_ids)
-                    }
-                    MotionDialog::ActuatorDelete(state) => motion_delete_body(
-                        ui,
-                        state,
-                        "Only the actuator entry is removed. Comments, other actuators and unrelated machine.xml markup stay unchanged. Actuators referenced by nozzles, feeders, cameras, signalers, interlocks or profiles cannot be removed.",
-                    ),
-                    MotionDialog::SignalerEdit(state) => {
-                        signaler_dialog_form(ui, state, &actuator_ids)
-                    }
-                    MotionDialog::SignalerDelete(state) => motion_delete_body(
-                        ui,
-                        state,
-                        "Only the signaler entry is removed. Comments, unknown signaler classes and other machine.xml markup stay unchanged.",
-                    ),
-                });
-            if let Some(error) = dialog.error() {
-                ui.add_space(6.0);
-                egui::ScrollArea::vertical()
-                    .id_salt(("machine_motion_dialog_error", generation))
-                    .auto_shrink([false, true])
-                    .max_height(64.0)
-                    .show(ui, |ui| {
-                        ui.add(
-                            egui::Label::new(RichText::new(wrap_value(error)).color(AMBER))
-                                .wrap_mode(egui::TextWrapMode::Wrap),
-                        );
+        let mut close = false;
+        let style = ctx.style();
+        let modal = egui::Modal::new(egui::Id::new((window_key, generation)))
+            .frame(egui::Frame::popup(style.as_ref()))
+            .show(ctx, |ui| {
+                ui.set_width(dialog_width);
+                ui.horizontal(|ui| {
+                    ui.heading(title);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .button("Close")
+                            .on_hover_text("Close dialog (Esc)")
+                            .clicked()
+                        {
+                            close = true;
+                        }
                     });
-            }
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                if ui.button(submit_label).clicked() {
-                    submit = true;
+                });
+                ui.separator();
+                egui::ScrollArea::vertical()
+                    .id_salt(("machine_motion_dialog_scroll", generation))
+                    .auto_shrink([false, true])
+                    .max_height(max_scroll_height)
+                    .show(ui, |ui| match &mut dialog {
+                        MotionDialog::DriverEdit(state) => driver_dialog_form(ui, state),
+                        MotionDialog::DriverDelete(state) => motion_delete_body(
+                            ui,
+                            state,
+                            "Only the driver entry is removed. Comments, other drivers and unrelated machine.xml markup stay unchanged. Drivers referenced by axes or actuators cannot be removed.",
+                        ),
+                        MotionDialog::ActuatorEdit(state) => {
+                            actuator_dialog_form(ui, state, &head_ids, &driver_ids)
+                        }
+                        MotionDialog::ActuatorDelete(state) => motion_delete_body(
+                            ui,
+                            state,
+                            "Only the actuator entry is removed. Comments, other actuators and unrelated machine.xml markup stay unchanged. Actuators referenced by nozzles, feeders, cameras, signalers, interlocks or profiles cannot be removed.",
+                        ),
+                        MotionDialog::SignalerEdit(state) => {
+                            signaler_dialog_form(ui, state, &actuator_ids)
+                        }
+                        MotionDialog::SignalerDelete(state) => motion_delete_body(
+                            ui,
+                            state,
+                            "Only the signaler entry is removed. Comments, unknown signaler classes and other machine.xml markup stay unchanged.",
+                        ),
+                    });
+                if let Some(error) = dialog.error() {
+                    ui.add_space(6.0);
+                    egui::ScrollArea::vertical()
+                        .id_salt(("machine_motion_dialog_error", generation))
+                        .auto_shrink([false, true])
+                        .max_height(64.0)
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::Label::new(RichText::new(wrap_value(error)).color(AMBER))
+                                    .wrap_mode(egui::TextWrapMode::Wrap),
+                            );
+                        });
                 }
-                if ui.button("Cancel").clicked() {
-                    cancel = true;
-                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button(submit_label).clicked() {
+                        submit = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
             });
-        });
-        if cancel || !open {
-            ctx.data_mut(|data| data.remove::<MotionDialog>(machine_dialog_id()));
+        if cancel || close || modal.should_close() {
+            close_machine_motion_dialog(ctx);
             return;
         }
         if submit {
             match self.apply_machine_motion_dialog(&mut dialog) {
                 Ok(selection) => {
-                    ctx.data_mut(|data| data.remove::<MotionDialog>(machine_dialog_id()));
+                    close_machine_motion_dialog(ctx);
                     if let Some((key, id)) = selection {
                         self.ui.panels.select(key, id);
                     }
@@ -3343,6 +3405,12 @@ fn driver_dialog_form(ui: &mut egui::Ui, state: &mut DriverDialogState) {
             motion_text_row(ui, "Timeout (ms)", &mut state.timeout_ms, "");
             motion_text_row(ui, "Connect wait (ms)", &mut state.connect_wait_ms, "");
             motion_text_row(ui, "Dollar wait (ms)", &mut state.dollar_wait_ms, "");
+            motion_text_row(
+                ui,
+                "Infinity timeout (ms)",
+                &mut state.infinity_timeout_ms,
+                "",
+            );
             motion_check_row(
                 ui,
                 "Connection keep-alive",
@@ -3362,6 +3430,12 @@ fn driver_dialog_form(ui: &mut egui::Ui, state: &mut DriverDialogState) {
                 "",
             );
             motion_check_row(ui, "Visual homing", &mut state.visual_homing_enabled, "");
+            motion_location_row(
+                ui,
+                "Homing fiducial",
+                &mut state.homing_fiducial_location,
+                "machine_driver_homing_fiducial_units",
+            );
             motion_check_row(
                 ui,
                 "Backslash escapes",
@@ -3394,6 +3468,23 @@ fn driver_dialog_form(ui: &mut egui::Ui, state: &mut DriverDialogState) {
                 "NullDriver feed rate",
                 &mut state.feed_rate_mm_per_minute,
                 "mm/min; 0 = no delay",
+            );
+            motion_grid_heading(ui, "Backlash and geometry");
+            motion_text_row(ui, "Backlash offset X", &mut state.backlash_offset_x, "");
+            motion_text_row(ui, "Backlash offset Y", &mut state.backlash_offset_y, "");
+            motion_text_row(ui, "Backlash offset Z", &mut state.backlash_offset_z, "");
+            motion_text_row(ui, "Backlash offset R", &mut state.backlash_offset_r, "");
+            motion_text_row(
+                ui,
+                "Non-squareness factor",
+                &mut state.non_squareness_factor,
+                "",
+            );
+            motion_text_row(
+                ui,
+                "Backlash feed rate factor",
+                &mut state.backlash_feed_rate_factor,
+                "",
             );
             motion_grid_heading(ui, "Serial communications");
             motion_text_row(ui, "Port name", &mut state.serial_port_name, "COM port");
@@ -4297,6 +4388,44 @@ mod tests {
     }
 
     #[test]
+    fn motion_dialog_closes_when_machine_setup_is_not_visible() {
+        let ctx = egui::Context::default();
+        let new_dialog = || MotionDialog::DriverEdit(Box::new(DriverDialogState::new_add()));
+
+        let _ = ctx.run(Default::default(), |ctx| {
+            let pass = ctx.cumulative_pass_nr();
+            ctx.data_mut(|data| {
+                data.insert_temp(egui::Id::new(MACHINE_SETUP_VISIBLE_FRAME_KEY), pass);
+                data.insert_temp(machine_dialog_id(), new_dialog());
+            });
+            close_machine_motion_dialog_if_machine_setup_hidden(ctx);
+            assert!(
+                ctx.data(|data| data.get_temp::<MotionDialog>(machine_dialog_id()).is_some()),
+                "visible Machine Setup must keep its open dialog"
+            );
+        });
+
+        let _ = ctx.run(Default::default(), |ctx| {
+            close_machine_motion_dialog_if_machine_setup_hidden(ctx);
+            assert!(
+                ctx.data(|data| data.get_temp::<MotionDialog>(machine_dialog_id()).is_none()),
+                "switching away must close the dialog"
+            );
+        });
+
+        let _ = ctx.run(Default::default(), |ctx| {
+            ctx.data_mut(|data| {
+                data.insert_temp(machine_dialog_id(), new_dialog());
+            });
+            close_machine_motion_dialog(ctx);
+            assert!(
+                ctx.data(|data| data.get_temp::<MotionDialog>(machine_dialog_id()).is_none()),
+                "explicit close must remove the dialog"
+            );
+        });
+    }
+
+    #[test]
     fn missing_reference_only_warns_when_absent() {
         assert_eq!(missing_reference("driver", "D1", true), None);
         assert_eq!(
@@ -4482,6 +4611,132 @@ mod tests {
                 .unwrap_err()
                 .contains("duplicate")
         );
+    }
+
+    #[test]
+    fn driver_dialog_edits_preserved_geometry_timeout_and_homing_fields() {
+        let directory = tempfile::tempdir().unwrap();
+        let machine = directory.path().join("machine.xml");
+        let source = MOTION_FIXTURE.replace(
+            r#"custom-flag="keep">"#,
+            r#"custom-flag="keep" backlash-offset-x="-0.5" backlash-offset-y="-1.25" backlash-offset-z="0.1" backlash-offset-r="2.5" non-squareness-factor="0.015" backlash-feed-rate-factor="0.25" infinity-timeout-milliseconds="45000">
+        <homing-fiducial-location units="Millimeters" x="1.5" y="2.5" z="0.25" rotation="45"/>"#,
+        );
+        std::fs::write(&machine, &source).unwrap();
+        let saved = driver_values_file(&machine).unwrap();
+        let values = saved.iter().find(|value| value.id == "D1").unwrap();
+        let mut state = DriverDialogState::new_edit(values);
+        assert_eq!(state.backlash_offset_x, "-0.5");
+        assert_eq!(state.backlash_offset_y, "-1.25");
+        assert_eq!(state.backlash_offset_z, "0.1");
+        assert_eq!(state.backlash_offset_r, "2.5");
+        assert_eq!(state.non_squareness_factor, "0.015");
+        assert_eq!(state.backlash_feed_rate_factor, "0.25");
+        assert_eq!(state.infinity_timeout_ms, "45000");
+        assert!(state.homing_fiducial_location.present);
+        assert_eq!(
+            state.homing_fiducial_location.units,
+            MOTION_MILLIMETERS_INDEX
+        );
+        assert_eq!(state.homing_fiducial_location.x, "1.5");
+        assert_eq!(state.homing_fiducial_location.y, "2.5");
+        assert_eq!(state.homing_fiducial_location.z, "0.25");
+        assert_eq!(state.homing_fiducial_location.rotation, "45");
+
+        let mut dialog = MotionDialog::DriverEdit(Box::new(state.clone()));
+        apply_machine_motion_dialog_to_file(&machine, &mut dialog).unwrap();
+        assert_eq!(std::fs::read_to_string(&machine).unwrap(), source);
+
+        state.backlash_offset_x = "0.75".to_owned();
+        state.backlash_offset_y = "-2.5".to_owned();
+        state.backlash_offset_z = "0.125".to_owned();
+        state.backlash_offset_r = "3".to_owned();
+        state.non_squareness_factor = "0.02".to_owned();
+        state.backlash_feed_rate_factor = "0.3".to_owned();
+        state.infinity_timeout_ms = "30000".to_owned();
+        state.homing_fiducial_location.units = 4;
+        state.homing_fiducial_location.x = "1.75".to_owned();
+        state.homing_fiducial_location.y = "2.25".to_owned();
+        state.homing_fiducial_location.z = "0.5".to_owned();
+        state.homing_fiducial_location.rotation = "90".to_owned();
+        let mut changed = MotionDialog::DriverEdit(Box::new(state.clone()));
+        apply_machine_motion_dialog_to_file(&machine, &mut changed).unwrap();
+        let text = std::fs::read_to_string(&machine).unwrap();
+        assert!(text.contains(r#"custom-flag="keep""#));
+        assert!(text.contains("<!-- keep machine comment -->"));
+        assert!(text.contains(r#"backlash-offset-x="0.75""#));
+        assert!(text.contains(r#"backlash-offset-y="-2.5""#));
+        assert!(text.contains(r#"backlash-offset-z="0.125""#));
+        assert!(text.contains(r#"backlash-offset-r="3""#));
+        assert!(text.contains(r#"non-squareness-factor="0.02""#));
+        assert!(text.contains(r#"backlash-feed-rate-factor="0.3""#));
+        assert!(text.contains(r#"infinity-timeout-milliseconds="30000""#));
+        assert!(text.contains(
+            r#"<homing-fiducial-location units="Inches" x="1.75" y="2.25" z="0.5" rotation="90"/>"#
+        ));
+        let updated = driver_values_file(&machine)
+            .unwrap()
+            .into_iter()
+            .find(|value| value.id == "D1")
+            .unwrap();
+        assert_eq!(updated.backlash_offset_x, Some(0.75));
+        assert_eq!(updated.backlash_offset_y, Some(-2.5));
+        assert_eq!(updated.backlash_offset_z, Some(0.125));
+        assert_eq!(updated.backlash_offset_r, Some(3.0));
+        assert_eq!(updated.non_squareness_factor, Some(0.02));
+        assert_eq!(updated.backlash_feed_rate_factor, Some(0.3));
+        assert_eq!(updated.infinity_timeout_milliseconds, Some(30_000));
+        assert_eq!(
+            updated.homing_fiducial_location,
+            Some(MotionLocation {
+                units: LengthUnit::Inches,
+                x: 1.75,
+                y: 2.25,
+                z: 0.5,
+                rotation: 90.0,
+            })
+        );
+
+        let mut zero_timeout = state.clone();
+        zero_timeout.infinity_timeout_ms = "0".to_owned();
+        assert!(
+            parse_driver_dialog(&zero_timeout)
+                .unwrap_err()
+                .contains("infinity-timeout-milliseconds must be positive")
+        );
+        let mut negative_factor = state.clone();
+        negative_factor.backlash_feed_rate_factor = "-0.1".to_owned();
+        assert!(
+            parse_driver_dialog(&negative_factor)
+                .unwrap_err()
+                .contains("backlash-feed-rate-factor must not be negative")
+        );
+        let mut non_finite = state.clone();
+        non_finite.non_squareness_factor = "NaN".to_owned();
+        assert!(
+            parse_driver_dialog(&non_finite)
+                .unwrap_err()
+                .contains("finite")
+        );
+
+        let mut blank = DriverDialogState::new_add();
+        blank.id = "UI-BLANK".to_owned();
+        blank.backlash_offset_x = " ".to_owned();
+        blank.backlash_offset_y = "".to_owned();
+        blank.backlash_offset_z = "".to_owned();
+        blank.backlash_offset_r = "".to_owned();
+        blank.non_squareness_factor = "".to_owned();
+        blank.backlash_feed_rate_factor = "".to_owned();
+        blank.infinity_timeout_ms = "".to_owned();
+        let parsed = parse_driver_dialog(&blank).unwrap();
+        assert_eq!(parsed.backlash_offset_x, None);
+        assert_eq!(parsed.backlash_offset_y, None);
+        assert_eq!(parsed.backlash_offset_z, None);
+        assert_eq!(parsed.backlash_offset_r, None);
+        assert_eq!(parsed.non_squareness_factor, None);
+        assert_eq!(parsed.backlash_feed_rate_factor, None);
+        assert_eq!(parsed.infinity_timeout_milliseconds, None);
+        assert_eq!(parsed.homing_fiducial_location, None);
     }
 
     #[test]
