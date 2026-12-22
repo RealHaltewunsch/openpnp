@@ -3404,6 +3404,28 @@ fn motion_delete_body(ui: &mut egui::Ui, state: &MotionDeleteState, note: &str) 
     );
 }
 
+/// Width of a 360 px text field plus egui's default 4 px horizontal TextEdit margin on both sides.
+const MOTION_FORM_FIELD_COLUMN_WIDTH: f32 = 368.0;
+
+/// Add a wrapped label in the field column of a motion form Grid.
+///
+/// egui measures the last Grid column with the minimum cell width on its first
+/// pass. Without a fixed cell width, long class names and firmware text wrap
+/// into many narrow lines during the modal's hidden sizing pass and change row
+/// heights again on the first visible frame. Reserving the final field column
+/// width keeps the measured row heights stable from the first pass on.
+fn motion_wrapped_cell(ui: &mut egui::Ui, text: impl Into<egui::WidgetText>) -> egui::Response {
+    ui.allocate_ui_with_layout(
+        egui::vec2(MOTION_FORM_FIELD_COLUMN_WIDTH, ui.spacing().interact_size.y),
+        egui::Layout::top_down(egui::Align::Min),
+        |ui| {
+            ui.set_min_width(MOTION_FORM_FIELD_COLUMN_WIDTH);
+            ui.add(egui::Label::new(text).wrap_mode(egui::TextWrapMode::Wrap))
+        },
+    )
+    .inner
+}
+
 fn motion_text_row(ui: &mut egui::Ui, label: &str, value: &mut String, hint: &str) {
     ui.label(label);
     ui.add(
@@ -3522,10 +3544,7 @@ fn driver_dialog_form(ui: &mut egui::Ui, state: &mut DriverDialogState) {
         .show(ui, |ui| {
             ui.label("ID");
             if let Some(id) = &state.original_id {
-                ui.add(
-                    egui::Label::new(RichText::new(wrap_value(id)).strong())
-                        .wrap_mode(egui::TextWrapMode::Wrap),
-                );
+                motion_wrapped_cell(ui, RichText::new(wrap_value(id)).strong());
             } else {
                 ui.add(
                     egui::TextEdit::singleline(&mut state.id)
@@ -3537,10 +3556,7 @@ fn driver_dialog_form(ui: &mut egui::Ui, state: &mut DriverDialogState) {
             motion_text_row(ui, "Name", &mut state.name, "Optional display name");
             ui.label("Class");
             if state.original_id.is_some() {
-                ui.add(
-                    egui::Label::new(wrap_value(motion_short_class(&state.class_name)))
-                        .wrap_mode(egui::TextWrapMode::Wrap),
-                );
+                motion_wrapped_cell(ui, wrap_value(motion_short_class(&state.class_name)));
             } else {
                 let mut chosen: Option<&'static str> = None;
                 egui::ComboBox::from_id_salt("machine_driver_class_pick")
@@ -3565,10 +3581,7 @@ fn driver_dialog_form(ui: &mut egui::Ui, state: &mut DriverDialogState) {
             ui.end_row();
             ui.label("Class name");
             if state.original_id.is_some() {
-                ui.add(
-                    egui::Label::new(RichText::new(wrap_value(&state.class_name)).monospace())
-                        .wrap_mode(egui::TextWrapMode::Wrap),
-                );
+                motion_wrapped_cell(ui, RichText::new(wrap_value(&state.class_name)).monospace());
             } else {
                 ui.add(
                     egui::TextEdit::singleline(&mut state.class_name)
@@ -3832,11 +3845,8 @@ fn driver_dialog_form(ui: &mut egui::Ui, state: &mut DriverDialogState) {
                 .firmware_configuration
                 .as_deref()
                 .unwrap_or("Not available");
-            ui.add(
-                egui::Label::new(RichText::new(wrap_value(firmware)).monospace())
-                    .wrap_mode(egui::TextWrapMode::Wrap),
-            )
-            .on_hover_text(firmware);
+            motion_wrapped_cell(ui, RichText::new(wrap_value(firmware)).monospace())
+                .on_hover_text(firmware);
             ui.end_row();
         });
     ui.add_space(8.0);
@@ -3896,10 +3906,7 @@ fn actuator_dialog_form(
         .show(ui, |ui| {
             ui.label("ID");
             if let Some(id) = &state.original_id {
-                ui.add(
-                    egui::Label::new(RichText::new(wrap_value(id)).strong())
-                        .wrap_mode(egui::TextWrapMode::Wrap),
-                );
+                motion_wrapped_cell(ui, RichText::new(wrap_value(id)).strong());
             } else {
                 ui.add(
                     egui::TextEdit::singleline(&mut state.id)
@@ -3915,9 +3922,7 @@ fn actuator_dialog_form(
                     .original_head_id
                     .as_deref()
                     .unwrap_or("Machine (no head)");
-                ui.add(
-                    egui::Label::new(wrap_value(scope)).wrap_mode(egui::TextWrapMode::Wrap),
-                );
+                motion_wrapped_cell(ui, wrap_value(scope));
             } else {
                 let mut chosen: Option<Option<String>> = None;
                 egui::ComboBox::from_id_salt("machine_actuator_scope")
@@ -3949,10 +3954,7 @@ fn actuator_dialog_form(
             ui.end_row();
             ui.label("Class");
             if state.original_id.is_some() {
-                ui.add(
-                    egui::Label::new(wrap_value(motion_short_class(&state.class_name)))
-                        .wrap_mode(egui::TextWrapMode::Wrap),
-                );
+                motion_wrapped_cell(ui, wrap_value(motion_short_class(&state.class_name)));
             } else {
                 let mut chosen_class: Option<&'static str> = None;
                 egui::ComboBox::from_id_salt("machine_actuator_class_pick")
@@ -3974,11 +3976,9 @@ fn actuator_dialog_form(
             ui.end_row();
             ui.label("Class name");
             if state.original_id.is_some() {
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(wrap_value(&state.class_name)).monospace(),
-                    )
-                    .wrap_mode(egui::TextWrapMode::Wrap),
+                motion_wrapped_cell(
+                    ui,
+                    RichText::new(wrap_value(&state.class_name)).monospace(),
                 );
             } else {
                 ui.add(
@@ -4288,10 +4288,7 @@ fn signaler_dialog_form(
         .show(ui, |ui| {
             ui.label("ID");
             if let Some(id) = &state.original_id {
-                ui.add(
-                    egui::Label::new(RichText::new(wrap_value(id)).strong())
-                        .wrap_mode(egui::TextWrapMode::Wrap),
-                );
+                motion_wrapped_cell(ui, RichText::new(wrap_value(id)).strong());
             } else {
                 ui.add(
                     egui::TextEdit::singleline(&mut state.id)
@@ -4303,10 +4300,7 @@ fn signaler_dialog_form(
             motion_text_row(ui, "Name", &mut state.name, "Optional display name");
             ui.label("Class");
             if state.original_id.is_some() {
-                ui.add(
-                    egui::Label::new(wrap_value(motion_short_class(&state.class_name)))
-                        .wrap_mode(egui::TextWrapMode::Wrap),
-                );
+                motion_wrapped_cell(ui, wrap_value(motion_short_class(&state.class_name)));
             } else {
                 let mut chosen_class: Option<&'static str> = None;
                 egui::ComboBox::from_id_salt("machine_signaler_class_pick")
@@ -4331,10 +4325,7 @@ fn signaler_dialog_form(
             ui.end_row();
             ui.label("Class name");
             if state.original_id.is_some() {
-                ui.add(
-                    egui::Label::new(RichText::new(wrap_value(&state.class_name)).monospace())
-                        .wrap_mode(egui::TextWrapMode::Wrap),
-                );
+                motion_wrapped_cell(ui, RichText::new(wrap_value(&state.class_name)).monospace());
             } else {
                 ui.add(
                     egui::TextEdit::singleline(&mut state.class_name)
@@ -5409,6 +5400,166 @@ mod tests {
             delete.set_confirming_discard(true);
             assert!(!delete.is_confirming_discard());
             assert!(delete.request_dismiss());
+        }
+    }
+
+    fn collect_dialog_text(shape: &egui::Shape, out: &mut Vec<(String, [i32; 4])>) {
+        match shape {
+            egui::Shape::Text(text) => {
+                let size = text.galley.size();
+                out.push((
+                    text.galley.text().to_owned(),
+                    [
+                        (text.pos.x * 10.0).round() as i32,
+                        (text.pos.y * 10.0).round() as i32,
+                        ((text.pos.x + size.x) * 10.0).round() as i32,
+                        ((text.pos.y + size.y) * 10.0).round() as i32,
+                    ],
+                ));
+            }
+            egui::Shape::Vec(shapes) => {
+                for shape in shapes {
+                    collect_dialog_text(shape, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn rounded_rect(rect: egui::Rect) -> [i32; 4] {
+        [
+            (rect.min.x * 10.0).round() as i32,
+            (rect.min.y * 10.0).round() as i32,
+            (rect.max.x * 10.0).round() as i32,
+            (rect.max.y * 10.0).round() as i32,
+        ]
+    }
+
+    #[test]
+    fn motion_edit_dialogs_keep_stable_first_frame_geometry() {
+        let directory = motion_fixture_dir();
+        let machine = directory.path().join("machine.xml");
+        let drivers = driver_values_file(&machine).unwrap();
+        let mut driver =
+            DriverDialogState::new_edit(drivers.iter().find(|v| v.id == "D1").unwrap());
+        driver.base.firmware_configuration = Some(
+            "FIRMWARE_NAME:LongFirmwareName FIRMWARE_VERSION:1.2.3 MACHINE_TYPE:OpenPnP".to_owned(),
+        );
+        let actuators = actuator_values_file(&machine).unwrap();
+        let actuator =
+            ActuatorDialogState::new_edit(actuators.iter().find(|v| v.id == "VAC").unwrap());
+        let signalers = signaler_values_file(&machine).unwrap();
+        let signaler =
+            SignalerDialogState::new_edit(signalers.iter().find(|v| v.id == "SIG1").unwrap());
+        let cases = vec![
+            (
+                "Edit driver",
+                "machine_motion_driver_window",
+                MotionDialog::DriverEdit(Box::new(driver)),
+            ),
+            (
+                "Add driver",
+                "machine_motion_driver_window",
+                MotionDialog::DriverEdit(Box::new(DriverDialogState::new_add())),
+            ),
+            (
+                "Edit actuator",
+                "machine_motion_actuator_window",
+                MotionDialog::ActuatorEdit(Box::new(actuator)),
+            ),
+            (
+                "Add actuator",
+                "machine_motion_actuator_window",
+                MotionDialog::ActuatorEdit(Box::new(ActuatorDialogState::new_add())),
+            ),
+            (
+                "Edit signaler",
+                "machine_motion_signaler_window",
+                MotionDialog::SignalerEdit(Box::new(signaler)),
+            ),
+            (
+                "Add signaler",
+                "machine_motion_signaler_window",
+                MotionDialog::SignalerEdit(Box::new(SignalerDialogState::new_add())),
+            ),
+        ];
+        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1280.0, 900.0));
+        for (title, window_key, dialog) in cases {
+            let ctx = egui::Context::default();
+            let mut desktop = Desktop::default();
+            let modal_id = egui::Id::new((window_key, "edit"));
+            let mut frames = Vec::new();
+            for frame in 0..4 {
+                let state = dialog.clone();
+                let output = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        if frame == 0 {
+                            ctx.data_mut(|data| {
+                                data.insert_temp(machine_dialog_id(), state.clone());
+                                data.insert_temp(
+                                    egui::Id::new(MACHINE_DIALOG_GENERATION_KEY),
+                                    1u64,
+                                );
+                            });
+                        }
+                        desktop.show_machine_motion_dialog(ctx);
+                    },
+                );
+                let mut texts = Vec::new();
+                let mut shapes = Vec::new();
+                for clipped in &output.shapes {
+                    collect_dialog_text(&clipped.shape, &mut texts);
+                    let rect = clipped.shape.visual_bounding_rect();
+                    if rect.is_finite() {
+                        shapes.push(rounded_rect(rect));
+                    }
+                }
+                frames.push((
+                    ctx.memory(|mem| mem.area_rect(modal_id)).map(rounded_rect),
+                    texts,
+                    shapes,
+                ));
+            }
+            // Frame 0 is the hidden sizing pass; it must stay unpainted.
+            assert!(
+                frames[0].1.is_empty() && frames[0].2.is_empty(),
+                "{title}: sizing pass painted dialog content"
+            );
+            let settled = &frames[3];
+            let settled_area = settled.0.expect("settled modal area");
+            let center_x = (settled_area[0] + settled_area[2]) as f32 / 20.0;
+            let center_y = (settled_area[1] + settled_area[3]) as f32 / 20.0;
+            assert!(
+                (center_x - screen.center().x).abs() <= 1.0,
+                "{title}: centered x {center_x}"
+            );
+            assert!(
+                (center_y - screen.center().y).abs() <= 1.0,
+                "{title}: centered y {center_y}"
+            );
+            assert!(
+                settled.1.iter().any(|(text, _)| text.as_str() == title),
+                "{title}: heading missing"
+            );
+            for (index, frame) in frames.iter().enumerate().skip(1) {
+                assert_eq!(
+                    frame.0,
+                    Some(settled_area),
+                    "{title}: frame {index} modal area differs from the settled dialog"
+                );
+                assert_eq!(
+                    frame.1, settled.1,
+                    "{title}: frame {index} text geometry differs from the settled dialog"
+                );
+                assert_eq!(
+                    frame.2, settled.2,
+                    "{title}: frame {index} widget geometry differs from the settled dialog"
+                );
+            }
         }
     }
 
