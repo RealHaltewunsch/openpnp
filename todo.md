@@ -563,6 +563,52 @@ und dem vorhandenen eframe/egui 0.31.1 abgestimmt werden.
   geändert; verbleibend **522 Java-Dateien im Arbeitsbaum**. Kein Java-Abbau in
   diesem Schritt. Push auf `codex/rust-port`.
 
+**Stand 22. Dezember 2026 (Sichtprüfung der Motion-Dialoge und Layoutkorrekturen, Commit `1c4412a2` auf `codex/rust-port`):**
+- Sichtprüfung mit kopierter Konfiguration: Die Desktop-App wurde mit einer
+  Kopie von `%USERPROFILE%\.openpnp2` unter Mesa/llvmpipe gestartet und im
+  Standardfenster (1162×792) sowie maximiert (2560×1392) bedient. Geprüft
+  wurden Bearbeiten, Hinzufügen und Löschen von Treiber- und Aktordialog,
+  Scrollen und Scroll-Reset beim Wiederöffnen, Validierungsfehler,
+  Abbrechen/Close/Escape und der Tab-Klick bei offenem Dialog. Der Klick auf
+  „Packages“ bei offenem Dialog schließt nur den Dialog; der aktive Tab bleibt
+  „Parts“. Beim Wechsel Camera ↔ Machine Setup und zurück erscheint kein
+  alter Dialog.
+- Befund und Korrekturen:
+  - Die Zeile X/Y/Z/R in `motion_location_row` (Homing-Fiducial im
+    Treiberdialog, Head offsets im Aktordialog) ragte mit vier 72-px-Feldern
+    und Standardabstand über die 360-px-Feldspalte hinaus. Die Felder sind
+    jetzt 64 px breit mit 6 px Abstand; die Zeile bleibt einzeilig und endet
+    mit ca. 8 px Abstand zur rechten Feldkante (in beiden Fenstergrößen
+    geprüft).
+  - Die Dialoge erhielten bisher bei jedem Öffnen eine neue `egui::Area`-ID.
+    Dadurch lief beim ersten sichtbaren Frame ein Grid-Sizing mit fehlender
+    ID-Zeile und überlappenden Klassenname-Zeilen. Bearbeiten-Dialoge nutzen
+    jetzt eine feste Area-/Grid-ID je Dialogart; die Generation bleibt für
+    Scroll- und Fehler-IDs erhalten und setzt die Scrollposition beim
+    Wiederöffnen auf den Anfang zurück. Zusätzlich ist eine passende
+    `default_size` gesetzt, damit egui den ersten Sizing-Pass nicht auf
+    600×400 beschneidet. Löschen-Dialoge behalten generationsabhängige IDs.
+  - Hinweis: Beim allerersten Öffnen einer Bearbeiten-Dialogart je
+    App-Sitzung kann der Debug-Build mit llvmpipe im ersten Frame noch den
+    Sizing-Pass zeigen; im Release-Build nicht geprüft. Ab dem zweiten Öffnen
+    (auch sofort danach) ist der Aufbau sauber.
+- Geprüfte Zustände: Die Validierung zeigt bei „Infinity timeout“ = `abc` die
+  Meldung „Infinity timeout must be a whole number.“ und hält den Dialog
+  offen; die Meldung verschwindet bei der nächsten Eingabe. Abbrechen
+  verwirft Änderungen; gespeicherte Werte (u. a. Infinity timeout 30000,
+  Backlash -0.75/0.25, Nicht-Rechtwinkligkeit 0.02, Homing-Fiducial in Inch
+  1.5/2.25) erscheinen nach dem Wiederöffnen und in der Zusammenfassung.
+  Die kopierte `machine.xml` behält dabei ihren Hash `f0ee2b3f…` aus dem
+  früheren Speichertest; die echten Konfigurationsdateien sind per SHA-256
+  unverändert, und in der Kopie gibt es keine Job-, Journal- oder
+  Sperrdateien.
+- Prüfnachweis mit Rust 1.85.0 auf `x86_64-pc-windows-gnu`:
+  `cargo test --locked --all-features` bestand mit **801 Tests (0 Fehler)**;
+  `cargo clippy --locked --all-features --all-targets -- -D warnings`,
+  `cargo fmt --all --check` und `git diff --check` bestanden. Java wurde nicht
+  geändert; verbleibend **522 Java-Dateien im Arbeitsbaum**. Kein Java-Abbau in
+  diesem Schritt. Push auf `codex/rust-port`.
+
 ### Java-Retirement-Karte (Stand 22. Dezember 2026)
 
 Grundlage der Karte ist der Stand vor dem Feeder-Cutover:
