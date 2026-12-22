@@ -530,6 +530,39 @@ und dem vorhandenen eframe/egui 0.31.1 abgestimmt werden.
   geändert; verbleibend **522 Java-Dateien im Arbeitsbaum**. Kein Java-Abbau in
   diesem Schritt. Push auf `codex/rust-port`.
 
+**Stand 22. Dezember 2026 (Modale Motion-Dialoge, Tab-Wechsel und Treiberfelder, Commit `7bb9a8d6` auf `codex/rust-port`):**
+- Die Motion-Dialoge (Treiber, Aktor, Signaler; Bearbeiten, Hinzufügen, Löschen)
+  nutzen jetzt `egui::Modal` mit blockierendem Hintergrund. Sie schließen über
+  „Close“, „Cancel“, Klick auf den Hintergrund oder Escape. Beim Wechsel vom
+  Tab „Machine Setup“ zu einem anderen Tab oder beim Schließen des Tabs wird
+  der Dialogzustand über einen Sichtbarkeitsmarker pro egui-Pass verworfen;
+  beim Zurückwechseln erscheint kein alter Dialog und keine alte
+  Scrollposition. Die bisherige Breiten-, Scroll- und Fehlerbegrenzung bleibt
+  erhalten; die Scrollhöhe ist auf `(Fensterhöhe - 230).clamp(120, 580)`
+  angepasst.
+- Abgleich aller `DriverValues`-Felder mit dem Treiberdialog: Acht zuvor nur
+  erhaltene, aber nicht bearbeitbare Einstellungen haben jetzt Eingabefelder:
+  Backlash-Offset X/Y/Z/R, Nicht-Rechtwinkligkeitsfaktor,
+  Backlash-Vorschubfaktor, Unendlich-Timeout (ms) sowie Homing-Fiducial
+  (Einheiten und X/Y/Z/R mit „Set“). Leere optionale Felder bleiben `None`;
+  vorhandene Werte werden verlustfrei geschrieben. Die Firmware-Diagnose
+  (`detected-firmware`, `reported-axes`, `configured-axes`) bleibt absichtlich
+  schreibgeschützt; `relative-deviation`/`variable` der Send-on-Change-Elemente
+  bleiben unverändert erhalten. Keine Backend-Änderung nötig.
+- Neue Tests: `motion_dialog_closes_when_machine_setup_is_not_visible`
+  (Sichtbarkeit, Tabwechsel, explizites Schließen),
+  `driver_dialog_edits_preserved_geometry_timeout_and_homing_fields`
+  (Laden, No-op-Roundtrip, Bearbeiten, Validierungsfehler, leere Optionalfelder)
+  und `edits_preserved_driver_backlash_geometry_timeout_and_homing_fields`
+  (verlustfreie XML-Roundtrips im Backend). Nicht in diesem Durchgang visuell
+  geprüft; die Sichtprüfung bezieht sich auf Commit `38896f48`.
+- Prüfnachweis mit Rust 1.85.0 auf `x86_64-pc-windows-gnu`:
+  `cargo test --locked --all-features` bestand mit **801 Tests (0 Fehler)**;
+  `cargo clippy --locked --all-features --all-targets -- -D warnings`,
+  `cargo fmt --all --check` und `git diff --check` bestanden. Java wurde nicht
+  geändert; verbleibend **522 Java-Dateien im Arbeitsbaum**. Kein Java-Abbau in
+  diesem Schritt. Push auf `codex/rust-port`.
+
 ### Java-Retirement-Karte (Stand 22. Dezember 2026)
 
 Grundlage der Karte ist der Stand vor dem Feeder-Cutover:
