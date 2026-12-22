@@ -7,7 +7,7 @@ import javax.swing.Action;
 import org.junit.jupiter.api.Test;
 import org.openpnp.gui.support.Wizard;
 import org.openpnp.machine.reference.ReferenceActuator;
-import org.openpnp.machine.reference.ReferenceFeeder;
+import org.openpnp.spi.base.AbstractFeeder;
 import org.openpnp.machine.reference.ReferenceHead;
 import org.openpnp.machine.reference.ReferenceMachine;
 import org.openpnp.machine.reference.ReferenceNozzle;
@@ -394,7 +394,7 @@ public class ReferenceJobProcessorRetryTests {
         }
     }
         
-    public static class TestFeeder extends ReferenceFeeder {
+    public static class TestFeeder extends AbstractFeeder {
         int feedCount = 0;
         int partCount = 0;
         boolean reportExplicitEmpty = false;

@@ -46,6 +46,9 @@ pub enum LiveAction {
     ActuateNumeric(NumericActuation),
     ActuateString(StringActuation),
     PhotonFeed(PhotonActuation),
+    Dwell {
+        milliseconds: u64,
+    },
     CheckVacuumBeforePlace {
         nozzle_id: String,
     },
@@ -74,6 +77,8 @@ pub struct LivePlan {
     /// Saved starting pocket and capacity of every feeder that advances pockets.
     pockets: HashMap<String, (u64, u64)>,
     vision_feeders: Vec<String>,
+    /// Cover actuation motion for each BlindsFeeder feed operation.
+    blinds_cover: HashMap<usize, BlindsCoverMotion>,
     /// True when the saved job processor enables nozzle pre-rotation.
     pre_rotate_all_nozzles: bool,
     initial_tips: HashMap<String, Option<String>>,
@@ -101,6 +106,11 @@ pub(super) struct BottomMotion {
     pub retract: Vec<LiveAction>,
     pub inspection_axes: Vec<AxisCoordinate>,
     pub desired: crate::geometry::Pose,
+}
+
+struct BlindsCoverMotion {
+    waypoints: Vec<crate::geometry::Pose>,
+    feed_mm_per_min: f64,
 }
 
 const HORIZONTAL_ROUNDING: f64 = 0.000050001;
@@ -320,6 +330,7 @@ impl LivePlan {
             let query = crate::controller::ActuatorValueQuery::load_photon_data(&path, driver_id)?;
             query.validate_live(driver_id)?;
         }
+        let blinds_cover = prepare_blinds_cover(&path, &run, &machine_config, feed_mm_per_min)?;
         let mut initial_tips = HashMap::new();
         for nozzle in &nozzles {
             initial_tips.insert(
@@ -442,6 +453,7 @@ impl LivePlan {
             backlash,
             pockets,
             vision_feeders,
+            blinds_cover,
             pre_rotate_all_nozzles,
             position_confirmation,
             initial_tips,
@@ -794,11 +806,22 @@ impl LivePlan {
                             format!("feeder {feeder_id} advances pockets the live job cannot track")
                         })?;
                     let advanced = fed.get(feeder_id.as_str()).copied().unwrap_or(0);
+                    let skipped = step.feed_steps().is_some_and(|preview| preview.skipped);
+                    let expected = if skipped {
+                        initial + advanced
+                    } else {
+                        initial + advanced + 1
+                    };
                     ensure!(
-                        *pocket == initial + advanced + 1 && *pocket <= *capacity,
+                        *pocket == expected && *pocket <= *capacity,
                         "feeder {feeder_id} cannot feed pocket {pocket} of {capacity}"
                     );
-                    fed.insert(feeder_id.to_owned(), advanced + 1);
+                    if !skipped {
+                        fed.insert(feeder_id.to_owned(), advanced + 1);
+                    }
+                }
+                if let Some(cover) = self.blinds_cover.get(&index) {
+                    self.compile_blinds_cover(nozzle, current, &mut actions, cover)?;
                 }
             }
             _ => bail!("live jobs cannot change nozzle tips"),
@@ -966,6 +989,36 @@ impl LivePlan {
         Ok(actions)
     }
 
+    fn compile_blinds_cover(
+        &self,
+        nozzle: &str,
+        current: &mut [AxisCoordinate],
+        actions: &mut Vec<LiveAction>,
+        cover: &BlindsCoverMotion,
+    ) -> Result<()> {
+        let safe_z = self.safe_z_for_nozzle(nozzle, current)?;
+        self.move_to_clearance(nozzle, current, safe_z, false, actions)?;
+        for (i, pose) in cover.waypoints.iter().enumerate() {
+            let mut raw = self.kinematics.raw_from_nozzle(nozzle, *pose)?;
+            if i == 0 {
+                let z = z_index(&raw)?;
+                let current_z = current[z_index(current)?].coordinate;
+                raw[z].coordinate = current_z;
+                self.emit_move(
+                    nozzle,
+                    current,
+                    raw.clone(),
+                    cover.feed_mm_per_min,
+                    1e-8,
+                    actions,
+                )?;
+                raw = self.kinematics.raw_from_nozzle(nozzle, *pose)?;
+            }
+            self.emit_move(nozzle, current, raw, cover.feed_mm_per_min, 1e-8, actions)?;
+        }
+        self.move_to_clearance(nozzle, current, safe_z, false, actions)
+    }
+
     fn safe_z_for_nozzle(&self, nozzle: &str, current: &[AxisCoordinate]) -> Result<f64> {
         if let Some((low, high)) = self.shared_z {
             return Ok(current[z_index(current)?].coordinate.clamp(low, high));
@@ -1093,6 +1146,11 @@ impl LivePlan {
                     actions.push(LiveAction::Move {
                         movement,
                         axes: requested,
+                    });
+                }
+                DragFeedStep::Dwell { milliseconds } => {
+                    actions.push(LiveAction::Dwell {
+                        milliseconds: *milliseconds,
                     });
                 }
                 DragFeedStep::Actuate {
@@ -1917,6 +1975,151 @@ fn z_index(axes: &[AxisCoordinate]) -> Result<usize> {
     axes.iter()
         .position(|axis| matches!(axis.axis_type, AxisType::Z))
         .context("missing Z axis")
+}
+
+fn prepare_blinds_cover(
+    path: &Path,
+    run: &JobRun,
+    config: &MachineConfiguration,
+    feed_mm_per_min: f64,
+) -> Result<HashMap<usize, BlindsCoverMotion>> {
+    let models = xml::read(path, "openpnp-machine", |root| {
+        let machine = xml::child(root, "machine").context("missing machine")?;
+        let mut models = HashMap::new();
+        for node in xml::elements(machine, "feeders") {
+            if node.attribute("class") == Some(crate::feeder::BLINDS_FEEDER) {
+                let id = xml::required(node, "id")?.to_owned();
+                models.insert(id.clone(), crate::feeder::BlindsFeeder::parse(node, &id)?);
+            }
+        }
+        Ok(models)
+    })?;
+    if models.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let mut motions = HashMap::new();
+    let mut opened: HashSet<String> = HashSet::new();
+    let mut push_cover_position: HashMap<String, f64> = HashMap::new();
+    for (index, operation) in run.operations().iter().enumerate() {
+        let OwnedOperation::Feed {
+            feeder_id,
+            pocket: Some(pocket),
+            ..
+        } = operation
+        else {
+            continue;
+        };
+        let Some(model) = models.get(feeder_id) else {
+            continue;
+        };
+        let before = pocket
+            .checked_sub(1)
+            .with_context(|| format!("Blinds feeder {feeder_id} has invalid feed count"))?;
+        let nozzle_id = match run.operations().get(index + 1) {
+            Some(OwnedOperation::Pick { nozzle_id, .. }) => nozzle_id,
+            _ => continue,
+        };
+        let tip_id = config
+            .nozzles
+            .iter()
+            .find(|nozzle| nozzle.id == *nozzle_id)
+            .and_then(|nozzle| nozzle.loaded_tip.as_deref())
+            .with_context(|| format!("Blinds feeder {feeder_id} requires a loaded nozzle tip"))?;
+        let tip = config
+            .nozzle_tip(tip_id)
+            .with_context(|| format!("Blinds feeder {feeder_id} unknown nozzle tip {tip_id}"))?;
+        let tip_diameter = tip.diameter_low.value();
+        ensure!(
+            tip_diameter > 0.0,
+            "Blinds feeder {feeder_id} nozzle tip {tip_id} has no push diameter"
+        );
+        let rate = feed_mm_per_min * model.push_speed;
+        let geometry = model.recalculate_geometry();
+        let rotation = model.pick_rotation_in_tape();
+        match model.cover_type {
+            crate::feeder::BlindsCoverType::NoCover => {}
+            crate::feeder::BlindsCoverType::BlindsCover => match model.cover_actuation {
+                crate::feeder::BlindsCoverActuation::Manual => {}
+                crate::feeder::BlindsCoverActuation::CheckOpen => {
+                    // The live runtime verifies the open cover through the
+                    // feeder vision pipeline before this feed is dispatched.
+                }
+                crate::feeder::BlindsCoverActuation::OpenOnFirstUse
+                | crate::feeder::BlindsCoverActuation::OpenOnJobStart => {
+                    if opened.insert((*feeder_id).to_owned()) {
+                        let x0 = -model.edge_open_distance_mm
+                            - model.pocket_pitch_mm * 0.5
+                            - model.sprocket_pitch_mm * 0.5
+                            - tip_diameter * 0.5;
+                        let x1 = -model.edge_open_distance_mm - tip_diameter * 0.5;
+                        let z = model.location.z_mm + model.push_z_offset_mm;
+                        let p0 = model.feeder_to_machine(crate::geometry::Pose {
+                            x_mm: x0,
+                            y_mm: model.pocket_centerline_mm,
+                            z_mm: z,
+                            rotation_deg: rotation,
+                        })?;
+                        let p1 = model.feeder_to_machine(crate::geometry::Pose {
+                            x_mm: x1,
+                            y_mm: model.pocket_centerline_mm,
+                            z_mm: z,
+                            rotation_deg: rotation,
+                        })?;
+                        motions.insert(
+                            index,
+                            BlindsCoverMotion {
+                                waypoints: vec![p0, p1],
+                                feed_mm_per_min: rate,
+                            },
+                        );
+                    }
+                }
+            },
+            crate::feeder::BlindsCoverType::PushCover => {
+                let pocket_number = before as f64 + model.first_pocket as f64;
+                let pick_x =
+                    model.pocket_pitch_mm * (pocket_number - 1.0) + geometry.pocket_distance_mm;
+                let pick_y = model.pocket_centerline_mm;
+                let x0 = if before == 0 || !push_cover_position.contains_key(feeder_id.as_str()) {
+                    -model.pocket_pitch_mm * 0.5 - tip_diameter
+                } else {
+                    push_cover_position[feeder_id.as_str()]
+                        - model.pocket_pitch_mm * 0.5
+                        - tip_diameter
+                };
+                let x1 = pick_x + model.pocket_pitch_mm * 0.5 - tip_diameter * 0.5;
+                let z = model.location.z_mm - model.push_z_offset_mm;
+                let p0 = model.feeder_to_machine(crate::geometry::Pose {
+                    x_mm: x0,
+                    y_mm: pick_y,
+                    z_mm: z,
+                    rotation_deg: rotation,
+                })?;
+                let p1 = model.feeder_to_machine(crate::geometry::Pose {
+                    x_mm: x1,
+                    y_mm: pick_y,
+                    z_mm: z,
+                    rotation_deg: rotation,
+                })?;
+                let pick = model.pick_location_for_feed_count(before + 1)?;
+                let final_pose = crate::geometry::Pose {
+                    x_mm: pick.x_mm,
+                    y_mm: pick.y_mm,
+                    z_mm: p1.z_mm,
+                    rotation_deg: pick.rotation_deg,
+                };
+                push_cover_position.insert((*feeder_id).to_owned(), pick_x);
+                motions.insert(
+                    index,
+                    BlindsCoverMotion {
+                        waypoints: vec![p0, p1, final_pose],
+                        feed_mm_per_min: rate,
+                    },
+                );
+            }
+        }
+    }
+    Ok(motions)
 }
 
 #[cfg(test)]

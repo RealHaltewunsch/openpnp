@@ -63,6 +63,7 @@ const MACHINE: &str = r#"<openpnp-machine>
   </driver></drivers>
   <feeders>@FEEDER@</feeders>
   <nozzle-tips><nozzle-tip class="org.openpnp.machine.reference.ReferenceNozzleTip" id="T">
+    <diameter-low value="1.0" units="Millimeters"/>
     <method-part-on>Absolute</method-part-on>
     <method-part-off>Absolute</method-part-off>
     <vacuum-level-part-on-low>45</vacuum-level-part-on-low>
@@ -90,6 +91,31 @@ const LEVER_FEEDER: &str = r#"<feeder class="org.openpnp.machine.reference.feede
     <part-pitch value="4.0" units="Millimeters"/>
     <feed-speed>1.0</feed-speed>
     <vision enabled="false"/>
+  </feeder>"#;
+
+const PUSH_PULL_FEEDER: &str = r#"<feeder class="org.openpnp.machine.reference.feeder.ReferencePushPullFeeder" id="F" enabled="true" part-id="P" actuator-name="Advance" peel-off-actuator-name="Peel" calibration-trigger="None" included-push-1="true" included-push-2="false" included-push-3="false" included-push-end="true" included-pull-0="true" included-pull-1="false" included-pull-2="false" included-pull-3="false" included-multi-0="true" included-multi-1="false" included-multi-2="false" included-multi-3="false" included-multi-end="true">
+    <location units="Millimeters" x="30" y="35" z="-3" rotation="0"/>
+    <hole-1-location units="Millimeters" x="0" y="0" z="0"/>
+    <hole-2-location units="Millimeters" x="0" y="4" z="0"/>
+    <feed-start-location units="Millimeters" x="10" y="20" z="-3"/>
+    <feed-mid-1-location units="Millimeters" x="11" y="20" z="-3"/>
+    <feed-mid-2-location units="Millimeters" x="12" y="20" z="-3"/>
+    <feed-mid-3-location units="Millimeters" x="13" y="20" z="-3"/>
+    <feed-end-location units="Millimeters" x="14" y="20" z="-3"/>
+    <part-pitch value="4.0" units="Millimeters"/>
+    <feed-pitch value="4.0" units="Millimeters"/>
+  </feeder>"#;
+
+const BLINDS_FEEDER: &str = r#"<feeder class="org.openpnp.machine.reference.feeder.BlindsFeeder" id="F" enabled="true" part-id="P" vision-enabled="false" cover-type="BlindsCover" cover-actuation="OpenOnFirstUse" first-pocket="1" last-pocket="2" feed-count="0" push-speed="0.5">
+    <location units="Millimeters" x="0" y="0" z="-3" rotation="30"/>
+    <fiducial-1-location units="Millimeters" x="0" y="0" z="0" rotation="0"/>
+    <fiducial-2-location units="Millimeters" x="100" y="0" z="0" rotation="0"/>
+    <fiducial-3-location units="Millimeters" x="0" y="100" z="0" rotation="0"/>
+    <tape-length value="10" units="Millimeters"/>
+    <pocket-pitch value="4" units="Millimeters"/>
+    <pocket-centerline value="3" units="Millimeters"/>
+    <edge-open-distance value="5" units="Millimeters"/>
+    <push-z-offset value="0.5" units="Millimeters"/>
   </feeder>"#;
 
 const BOARD: &str = r#"<openpnp-board name="feeder live test">
@@ -407,11 +433,144 @@ fn live_drag_feeder_skips_every_second_physical_feed_for_two_mm_pitch() {
 }
 
 #[test]
-fn live_preflight_rejects_vision_enabled_drag_and_lever_feeders() {
+fn live_push_pull_feeder_executes_push_take_up_and_pull_sequence() {
+    let trace = run_live(PUSH_PULL_FEEDER);
+    let start = line_index(&trace, 0, "M42 P3 S1");
+    let mid = g1_index(&trace, 0, |words| {
+        words.get(&'X') == Some(&10.0)
+            && words.get(&'Y') == Some(&20.0)
+            && !words.contains_key(&'Z')
+    });
+    let contact = g1_index(&trace, mid, |words| {
+        words.get(&'X') == Some(&10.0)
+            && words.get(&'Y') == Some(&20.0)
+            && words.get(&'Z') == Some(&-3.0)
+    });
+    assert!(
+        contact < start,
+        "push-pull should move to feed start before actuating: {trace:#?}"
+    );
+    let push1 = g1_index(&trace, start, |words| {
+        words.get(&'X') == Some(&11.0) && words.get(&'Z') == Some(&-3.0)
+    });
+    let end = g1_index(&trace, push1, |words| {
+        words.get(&'X') == Some(&14.0) && words.get(&'Z') == Some(&-3.0)
+    });
+    let take_up = line_index(&trace, end, "M42 P4 S1");
+    let pull = g1_index(&trace, take_up, |words| {
+        words.get(&'X') == Some(&10.0)
+            && words.get(&'Y') == Some(&20.0)
+            && words.get(&'Z') == Some(&-3.0)
+    });
+    let take_up_off = line_index(&trace, pull, "M42 P4 S0");
+    let release = line_index(&trace, take_up_off, "M42 P3 S0");
+    let pick_xy = g1_index(&trace, release, |words| {
+        words.get(&'X') == Some(&30.0) && words.get(&'Y') == Some(&35.0)
+    });
+    assert!(pick_xy > release);
+}
+
+#[test]
+fn live_push_pull_skip_next_skips_actuation_and_accepts_live_preflight() {
+    let feeder = PUSH_PULL_FEEDER.replace(r#"id="F""#, r#"id="F" feed-options="SkipNext""#);
+    let trace = run_live(&feeder);
+    assert!(
+        !trace.iter().any(|line| line == "M42 P3 S1"),
+        "SkipNext push-pull must not actuate: {trace:#?}"
+    );
+    assert!(
+        !trace.iter().any(|line| line == "M42 P4 S1"),
+        "SkipNext push-pull must not run the take-up actuator: {trace:#?}"
+    );
+}
+
+#[test]
+fn live_push_pull_multi_part_cycle_only_actuates_when_tape_advances() {
+    let feeder = PUSH_PULL_FEEDER.replace(
+        r#"<part-pitch value="4.0" units="Millimeters"/>"#,
+        r#"<part-pitch value="2.0" units="Millimeters"/>"#,
+    );
+    let (count, trace) = run_live_board(&feeder, TWO_PLACEMENT_BOARD);
+    assert_eq!(count, 2);
+    assert_eq!(
+        trace
+            .iter()
+            .filter(|line| line.as_str() == "M42 P3 S1")
+            .count(),
+        1,
+        "the second part in a 2-part cycle must not advance the tape: {trace:#?}"
+    );
+}
+
+#[test]
+fn live_blinds_feeder_opens_the_cover_once_then_feeds_pockets() {
+    let (count, trace) = run_live_board(BLINDS_FEEDER, TWO_PLACEMENT_BOARD);
+    assert_eq!(count, 2);
+    let cover_start = g1_index(&trace, 0, |words| {
+        words.get(&'X') == Some(&-9.5)
+            && words.get(&'Y') == Some(&3.0)
+            && words.get(&'Z') == Some(&0.0)
+    });
+    let cover_down = g1_index(&trace, cover_start, |words| {
+        words.get(&'X') == Some(&-9.5)
+            && words.get(&'Y') == Some(&3.0)
+            && words.get(&'Z') == Some(&-2.5)
+    });
+    let cover_open = g1_index(&trace, cover_down, |words| {
+        words.get(&'X') == Some(&-5.5)
+            && words.get(&'Y') == Some(&3.0)
+            && words.get(&'Z') == Some(&-2.5)
+    });
+    let first_pick = g1_index(&trace, cover_open, |words| {
+        words.get(&'X') == Some(&2.0) && words.get(&'Y') == Some(&3.0)
+    });
+    let first_contact = g1_index(&trace, first_pick, |words| {
+        !words.contains_key(&'X') && !words.contains_key(&'Y') && words.get(&'Z') == Some(&-3.0)
+    });
+    assert!(first_contact > cover_open);
+    assert_eq!(
+        trace
+            .iter()
+            .filter(|line| { matches!(g1_words(line), Some(words) if words.get(&'X') == Some(&-9.5) && words.get(&'Y') == Some(&3.0)) })
+            .count(),
+        2,
+        "OpenOnFirstUse should open the cover only once: {trace:#?}"
+    );
+}
+
+#[test]
+fn live_blinds_push_cover_pushes_once_per_feed() {
+    let feeder = BLINDS_FEEDER
+        .replace("cover-type=\"BlindsCover\"", "cover-type=\"PushCover\"")
+        .replace(
+            "cover-actuation=\"OpenOnFirstUse\"",
+            "cover-actuation=\"Manual\"",
+        );
+    let trace = run_live(&feeder);
+    let push_start = g1_index(&trace, 0, |words| {
+        words.get(&'X') == Some(&-3.0)
+            && words.get(&'Y') == Some(&3.0)
+            && words.get(&'Z') == Some(&-3.5)
+    });
+    let push_end = g1_index(&trace, push_start, |words| {
+        words.get(&'X') == Some(&3.5)
+            && words.get(&'Y') == Some(&3.0)
+            && words.get(&'Z') == Some(&-3.5)
+    });
+    let cover_pick = g1_index(&trace, push_end, |words| {
+        words.get(&'X') == Some(&2.0)
+            && words.get(&'Y') == Some(&3.0)
+            && words.get(&'Z') == Some(&-3.5)
+    });
+    assert!(cover_pick > push_end);
+}
+
+#[test]
+fn live_preflight_vision_enabled_drag_and_lever_feeders_require_a_camera() {
     for feeder in [DRAG_FEEDER, LEVER_FEEDER] {
         let feeder = feeder.replace(
             r#"<vision enabled="false"/>"#,
-            r#"<vision enabled="true"/>"#,
+            r#"<vision enabled="true" template-image-name="tmpl.png"><area-of-interest x="0" y="0" width="20" height="20"/></vision>"#,
         );
         let directory = tempfile::tempdir().unwrap();
         let source = fixture(directory.path(), 9, &feeder);
@@ -426,7 +585,7 @@ fn live_preflight_rejects_vision_enabled_drag_and_lever_feeders() {
         .unwrap_err();
         let message = format!("{error:#}");
         assert!(
-            message.contains("vision is unsupported"),
+            message.contains("feeder F vision requires a camera device"),
             "unexpected error: {message}"
         );
         assert!(!output.exists());

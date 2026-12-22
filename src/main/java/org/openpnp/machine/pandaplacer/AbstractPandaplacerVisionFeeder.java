@@ -1,8 +1,6 @@
 /*
  * Copyright (C) 2024 <pandaplacer.ca@gmail.com>
- * based on the ReferencePushPullFeeder
  * Copyright (C) 2020 <mark@makr.zone>
- * based on the ReferenceLeverFeeder
  * Copyright (C) 2011 Jason von Nieda <jason@vonnieda.org>
  *
  * This file is part of OpenPnP.
@@ -24,7 +22,7 @@
 package org.openpnp.machine.pandaplacer;
 
 import org.openpnp.ConfigurationListener;
-import org.openpnp.machine.reference.ReferenceFeeder;
+import org.openpnp.spi.base.AbstractFeeder;
 import org.openpnp.model.Configuration;
 import org.openpnp.model.Length;
 import org.openpnp.model.LengthUnit;
@@ -43,7 +41,7 @@ import org.pmw.tinylog.Logger;
 import org.simpleframework.xml.Attribute;
 import org.simpleframework.xml.Element;
 
-public abstract class AbstractPandaplacerVisionFeeder extends ReferenceFeeder {
+public abstract class AbstractPandaplacerVisionFeeder extends AbstractFeeder {
 
     // Rotation of the part within the feeder (i.e. within the tape)
     // This is compatible with tonyluken's PR #943 or a similar solution.
@@ -210,7 +208,7 @@ public abstract class AbstractPandaplacerVisionFeeder extends ReferenceFeeder {
         return getPickLocation(partInCycle, visionOffset);
     }
 
-//    // Inherited from ReferenceFeeder. Actual feeders will implement this
+//    // Inherited from AbstractFeeder. Actual feeders will implement this
 //    @Override
 //    public void feed(Nozzle nozzle) throws Exception {
 //    }

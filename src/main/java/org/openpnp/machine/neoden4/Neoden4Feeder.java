@@ -13,7 +13,7 @@ import javax.swing.Action;
 import org.openpnp.ConfigurationListener;
 import org.openpnp.gui.support.Wizard;
 import org.openpnp.machine.neoden4.wizards.Neoden4FeederConfigurationWizard;
-import org.openpnp.machine.reference.ReferenceFeeder;
+import org.openpnp.spi.base.AbstractFeeder;
 import org.openpnp.model.Configuration;
 import org.openpnp.model.Length;
 import org.openpnp.model.LengthUnit;
@@ -32,7 +32,7 @@ import org.simpleframework.xml.Element;
 import org.simpleframework.xml.core.Persist;
 
 
-public class Neoden4Feeder extends ReferenceFeeder {
+public class Neoden4Feeder extends AbstractFeeder {
 
     private final PropertyChangeSupport propertyChangeSupport = new PropertyChangeSupport(this);
     

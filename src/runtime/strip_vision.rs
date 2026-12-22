@@ -22,6 +22,8 @@ const VISION_MATCH_MM: f64 = 1.7;
 pub struct StripVision {
     nominal: Strip,
     extrapolation_mm: f64,
+    parallax_half_mm: [f64; 2],
+    pending_parallax: Option<(StripObservation, Pose)>,
     reference: Option<Pose>,
     last_observation: Option<Pose>,
     last_observed_pocket: Option<u64>,
@@ -33,6 +35,20 @@ pub struct StripObservation {
     pocket: u64,
     is_reference: bool,
     pub expected: Pose,
+    viewpoint_offset_mm: [f64; 2],
+    viewpoint_second: bool,
+}
+
+impl StripObservation {
+    /// Camera position required for this observation. Parallax measures the
+    /// same hole from two viewpoints half a parallax diameter apart.
+    pub fn viewpoint(&self) -> Pose {
+        Pose {
+            x_mm: self.expected.x_mm + self.viewpoint_offset_mm[0],
+            y_mm: self.expected.y_mm + self.viewpoint_offset_mm[1],
+            ..self.expected
+        }
+    }
 }
 
 impl StripVision {
@@ -57,9 +73,12 @@ impl StripVision {
                 "feeder {feeder_id} has vision disabled"
             );
             ensure!(
-                nominal.parallax_diameter_mm == 0.0,
-                "strip vision parallax is unsupported"
+                nominal.parallax_diameter_mm.is_finite() && nominal.parallax_diameter_mm >= 0.0,
+                "strip parallax diameter is invalid"
             );
+            let radius = nominal.parallax_diameter_mm * 0.5;
+            let angle = nominal.parallax_angle_deg.to_radians();
+            let parallax_half_mm = [radius * angle.cos(), radius * angle.sin()];
             ensure!(
                 nominal.has_reference_hole,
                 "missing reference-hole-location"
@@ -76,6 +95,8 @@ impl StripVision {
             Ok(Self {
                 nominal,
                 extrapolation_mm,
+                parallax_half_mm,
+                pending_parallax: None,
                 reference: None,
                 last_observation: None,
                 last_observed_pocket: None,
@@ -87,44 +108,63 @@ impl StripVision {
     /// Call again after each recorded observation until the pocket is calibrated.
     pub fn next_observation(&self, pocket: u64) -> Result<Option<StripObservation>> {
         ensure!(pocket > 0, "strip pockets are numbered from one");
-        if self.reference.is_none() {
-            return Ok(Some(StripObservation {
+        if let Some((mut base, _)) = self.pending_parallax {
+            ensure!(
+                base.pocket == pocket,
+                "strip parallax observation belongs to pocket {}",
+                base.pocket
+            );
+            base.viewpoint_offset_mm = [-self.parallax_half_mm[0], -self.parallax_half_mm[1]];
+            base.viewpoint_second = true;
+            return Ok(Some(base));
+        }
+        let base = if self.reference.is_none() {
+            StripObservation {
                 pocket,
                 is_reference: true,
                 expected: self.nominal.reference,
-            }));
-        }
-        if self.last_observed_pocket == Some(pocket) {
-            return Ok(None);
-        }
-        let (reference, last) = self.ideal_holes();
-        let delta = xy_delta(reference, last);
-        let span = delta[0].hypot(delta[1]);
-        let offset = if self.nominal.part_pitch < SPROCKET_PITCH_MM {
-            SPROCKET_PITCH_MM * ((pocket - 1) / 2) as f64
+                viewpoint_offset_mm: self.parallax_half_mm,
+                viewpoint_second: false,
+            }
         } else {
-            self.nominal.part_pitch * (pocket - 1) as f64
+            if self.last_observed_pocket == Some(pocket) {
+                return Ok(None);
+            }
+            let (reference, last) = self.ideal_holes();
+            let delta = xy_delta(reference, last);
+            let span = delta[0].hypot(delta[1]);
+            let offset = if self.nominal.part_pitch < SPROCKET_PITCH_MM {
+                SPROCKET_PITCH_MM * ((pocket - 1) / 2) as f64
+            } else {
+                self.nominal.part_pitch * (pocket - 1) as f64
+            };
+            let expected = Pose {
+                x_mm: reference.x_mm + offset * delta[0] / span,
+                y_mm: reference.y_mm + offset * delta[1] / span,
+                ..reference
+            };
+            ensure!(
+                expected.x_mm.is_finite() && expected.y_mm.is_finite(),
+                "invalid strip search position"
+            );
+            let previous = self
+                .last_observation
+                .context("strip reference has no observation")?;
+            let distance = xy_distance(previous, expected);
+            let extrapolation = (self.extrapolation_mm * 1.01).min(span * 0.7);
+            let needed = distance >= SPROCKET_PITCH_MM / 2.0 && distance >= extrapolation;
+            if !needed {
+                return Ok(None);
+            }
+            StripObservation {
+                pocket,
+                is_reference: false,
+                expected,
+                viewpoint_offset_mm: self.parallax_half_mm,
+                viewpoint_second: false,
+            }
         };
-        let expected = Pose {
-            x_mm: reference.x_mm + offset * delta[0] / span,
-            y_mm: reference.y_mm + offset * delta[1] / span,
-            ..reference
-        };
-        ensure!(
-            expected.x_mm.is_finite() && expected.y_mm.is_finite(),
-            "invalid strip search position"
-        );
-        let previous = self
-            .last_observation
-            .context("strip reference has no observation")?;
-        let distance = xy_distance(previous, expected);
-        let extrapolation = (self.extrapolation_mm * 1.01).min(span * 0.7);
-        let needed = distance >= SPROCKET_PITCH_MM / 2.0 && distance >= extrapolation;
-        Ok(needed.then_some(StripObservation {
-            pocket,
-            is_reference: false,
-            expected,
-        }))
+        Ok(Some(base))
     }
 
     /// Associate the closest correctly oriented sprocket hole with the expected hole.
@@ -198,11 +238,16 @@ impl StripVision {
             .context("strip needs no further observation for this pocket")?;
         ensure!(
             observation.is_reference == current.is_reference
-                && observation.expected == current.expected,
+                && observation.expected == current.expected
+                && observation.viewpoint_second == current.viewpoint_second,
             "stale strip observation"
         );
         ensure!(
-            xy_distance(current.expected, measured) <= 2.0,
+            xy_distance(current.expected, measured)
+                <= 2.0
+                    + self.parallax_half_mm[0]
+                        .hypot(self.parallax_half_mm[1])
+                        .min(2.0),
             "measured sprocket hole is more than 2 mm from the expected hole"
         );
         let measured = Pose {
@@ -210,12 +255,28 @@ impl StripVision {
             y_mm: measured.y_mm,
             ..current.expected
         };
+        let final_measured = if observation.viewpoint_second {
+            let (_, first) = self
+                .pending_parallax
+                .take()
+                .context("strip parallax second viewpoint has no first measurement")?;
+            Pose {
+                x_mm: (first.x_mm + measured.x_mm) * 0.5,
+                y_mm: (first.y_mm + measured.y_mm) * 0.5,
+                ..current.expected
+            }
+        } else if self.parallax_half_mm[0] != 0.0 || self.parallax_half_mm[1] != 0.0 {
+            self.pending_parallax = Some((current, measured));
+            return Ok(());
+        } else {
+            measured
+        };
         if current.is_reference {
-            self.reference = Some(measured);
+            self.reference = Some(final_measured);
         } else {
             self.last_observed_pocket = Some(current.pocket);
         }
-        self.last_observation = Some(measured);
+        self.last_observation = Some(final_measured);
         Ok(())
     }
 
@@ -331,11 +392,11 @@ mod tests {
             "standard-eia-481=\"true\" vision-enabled=\"false\"",
         );
         assert!(error(&disabled).contains("feeder F has vision disabled"));
-        let parallax = MACHINE.replace(
+        let bad_parallax = MACHINE.replace(
             "<last-hole-location",
-            "<parallax-diameter units=\"Millimeters\" value=\"1\"/>\n<last-hole-location",
+            "<parallax-diameter units=\"Millimeters\" value=\"-1\"/>\n<last-hole-location",
         );
-        assert!(error(&parallax).contains("strip vision parallax is unsupported"));
+        assert!(error(&bad_parallax).contains("strip parallax diameter or angle is invalid"));
         let no_z = MACHINE.replace(" z=\"-5\"", "");
         assert!(error(&no_z).contains("strip vision needs the saved reference hole Z"));
         let no_reference = MACHINE.replace(
@@ -350,6 +411,52 @@ mod tests {
         assert!(error(&negative).contains("strip extrapolation must be nonnegative"));
         let wrong_class = MACHINE.replace("ReferenceStripFeeder", "ReferenceAutoFeeder");
         assert!(error(&wrong_class).contains("feeder F is not a ReferenceStripFeeder"));
+    }
+
+    #[test]
+    fn parallax_observes_two_viewpoints_and_averages_measurements() {
+        let machine = MACHINE.replace(
+            "<last-hole-location",
+            "<parallax-diameter units=\"Millimeters\" value=\"1.0\"/>\n<parallax-angle>90</parallax-angle>\n<last-hole-location",
+        );
+        let _directory = tempfile::tempdir().unwrap();
+        let path = _directory.path().join("machine.xml");
+        std::fs::write(&path, &machine).unwrap();
+        let mut vision = StripVision::load(&path, "F").unwrap();
+        let first = vision.next_observation(1).unwrap().unwrap();
+        assert!(!first.viewpoint_second);
+        assert!((first.viewpoint().x_mm - 1.0).abs() < 1e-9);
+        assert!((first.viewpoint().y_mm - 2.5).abs() < 1e-9);
+        vision
+            .record_hole(
+                first,
+                Pose {
+                    x_mm: 1.2,
+                    y_mm: 2.1,
+                    ..first.expected
+                },
+            )
+            .unwrap();
+        let second = vision.next_observation(1).unwrap().unwrap();
+        assert!(second.viewpoint_second);
+        assert_eq!(second.expected, first.expected);
+        assert!((second.viewpoint().x_mm - 1.0).abs() < 1e-9);
+        assert!((second.viewpoint().y_mm - 1.5).abs() < 1e-9);
+        vision
+            .record_hole(
+                second,
+                Pose {
+                    x_mm: 0.6,
+                    y_mm: 1.7,
+                    ..second.expected
+                },
+            )
+            .unwrap();
+        let reference = vision.reference.unwrap();
+        assert!((reference.x_mm - 0.9).abs() < 1e-9);
+        assert!((reference.y_mm - 1.9).abs() < 1e-9);
+        assert!(vision.next_observation(1).unwrap().is_none());
+        let _ = &mut vision;
     }
 
     #[test]

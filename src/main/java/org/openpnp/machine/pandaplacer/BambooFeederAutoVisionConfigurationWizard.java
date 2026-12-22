@@ -1,8 +1,6 @@
 /*
  * Copyright (C) 2024 <pandaplacer.ca@gmail.com>
- * based on the ReferencePushPullFeeder
  * Copyright (C) 2020 <mark@makr.zone>
- * based on the ReferenceLeverFeeder
  * Copyright (C) 2011 Jason von Nieda <jason@vonnieda.org>
  *
  * This file is part of OpenPnP.
@@ -49,7 +47,7 @@ import org.openpnp.gui.support.LengthConverter;
 import org.openpnp.gui.support.LongConverter;
 import org.openpnp.gui.support.MutableLocationProxy;
 import org.openpnp.gui.support.NamedConverter;
-import org.openpnp.machine.reference.feeder.wizards.AbstractReferenceFeederConfigurationWizard;
+import org.openpnp.gui.support.AbstractFeederConfigurationWizard;
 import org.openpnp.machine.pandaplacer.BambooFeederAutoVision;
 import org.openpnp.machine.pandaplacer.AbstractPandaplacerVisionFeeder.CalibrationTrigger;
 import org.openpnp.model.Configuration;
@@ -69,7 +67,7 @@ import com.jgoodies.forms.layout.RowSpec;
 
 @SuppressWarnings("serial")
 public class BambooFeederAutoVisionConfigurationWizard
-extends AbstractReferenceFeederConfigurationWizard {
+extends AbstractFeederConfigurationWizard {
     private final BambooFeederAutoVision feeder;
 
     public BambooFeederAutoVisionConfigurationWizard(BambooFeederAutoVision feeder) {

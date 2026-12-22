@@ -38,7 +38,7 @@ import org.openpnp.gui.MainFrame;
 import org.openpnp.gui.support.Wizard;
 import org.openpnp.machine.reference.vision.AbstractPartAlignment;
 import org.openpnp.machine.reference.wizards.ReferencePnpJobProcessorConfigurationWizard;
-import org.openpnp.machine.reference.ReferenceFeeder;
+import org.openpnp.spi.base.AbstractFeeder;
 import org.openpnp.model.BoardLocation;
 import org.openpnp.model.Configuration;
 import org.openpnp.model.Job;
@@ -1769,8 +1769,8 @@ public class ReferencePnpJobProcessor extends AbstractPnpJobProcessor {
             
             checkPartOff(nozzle, part);
             
-            if (partsFeeder instanceof ReferenceFeeder) {
-                ((ReferenceFeeder)partsFeeder).recordJobSuccess(getFeederFaultWindowSize());
+            if (partsFeeder instanceof AbstractFeeder) {
+                ((AbstractFeeder)partsFeeder).recordJobSuccess(getFeederFaultWindowSize());
             }
 
             // Mark the placement as finished
@@ -2566,7 +2566,7 @@ public class ReferencePnpJobProcessor extends AbstractPnpJobProcessor {
                         if (e.isInterrupting()) {
                             throw e;
                         }
-                        ReferenceFeeder feeder = getFeederFromException(e);
+                        AbstractFeeder feeder = getFeederFromException(e);
                         if (feeder!=null) {
                             feeder.recordJobFault(getFeederFaultLimit(),getFeederFaultWindowSize(),e);
                             scriptFeederFault(feeder,e);
@@ -2601,24 +2601,24 @@ public class ReferencePnpJobProcessor extends AbstractPnpJobProcessor {
 
     // Find the feeder which was responsible for the problem. Either directly,
     // or indirectly because it provided a part which later caused the problem.
-    ReferenceFeeder getFeederFromException(JobProcessorException e) {
-        if(e.getSource() instanceof ReferenceFeeder) {
-            return (ReferenceFeeder)e.getSource();
+    AbstractFeeder getFeederFromException(JobProcessorException e) {
+        if(e.getSource() instanceof AbstractFeeder) {
+            return (AbstractFeeder)e.getSource();
         }
-        if(e.getSecondarySource() instanceof ReferenceFeeder) {
-            return (ReferenceFeeder)e.getSecondarySource();
+        if(e.getSecondarySource() instanceof AbstractFeeder) {
+            return (AbstractFeeder)e.getSecondarySource();
         }
         Nozzle nozzle;
         if(e.getSource() instanceof Nozzle) {
              nozzle = (Nozzle)e.getSource();
-             if (nozzle.getPartsFeeder() instanceof ReferenceFeeder) {
-                return (ReferenceFeeder)nozzle.getPartsFeeder();
+             if (nozzle.getPartsFeeder() instanceof AbstractFeeder) {
+                return (AbstractFeeder)nozzle.getPartsFeeder();
              }
         }
         if(e.getSecondarySource() instanceof Nozzle) {
              nozzle = (Nozzle)e.getSecondarySource();
-             if (nozzle.getPartsFeeder() instanceof ReferenceFeeder) {
-                return (ReferenceFeeder)nozzle.getPartsFeeder();
+             if (nozzle.getPartsFeeder() instanceof AbstractFeeder) {
+                return (AbstractFeeder)nozzle.getPartsFeeder();
              }
         }
         return null;

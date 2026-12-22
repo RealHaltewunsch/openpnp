@@ -1,5 +1,6 @@
-//! Compatibility checks for saved XML that names the removed Java
-//! `ReferenceDragFeeder` and `ReferenceLeverFeeder` classes.
+//! Compatibility checks for retired Java feeders: the source classes and
+//! wizards are gone, but saved XML using their legacy class names still loads
+//! and previews or simulates through the Rust models.
 
 use std::{fs, path::Path};
 
@@ -67,6 +68,159 @@ fn command_tokens(command: &str) -> Vec<&str> {
     command.split_whitespace().collect()
 }
 
+const REMOVED_FEEDER_JAVA: &[&str] = &[
+    "src/main/java/org/openpnp/machine/reference/ReferenceFeeder.java",
+    "src/main/java/org/openpnp/machine/reference/feeder/AdvancedLoosePartFeeder.java",
+    "src/main/java/org/openpnp/machine/reference/feeder/BlindsFeeder.java",
+    "src/main/java/org/openpnp/machine/reference/feeder/ReferenceAutoFeeder.java",
+    "src/main/java/org/openpnp/machine/reference/feeder/ReferenceHeapFeeder.java",
+    "src/main/java/org/openpnp/machine/reference/feeder/ReferenceLoosePartFeeder.java",
+    "src/main/java/org/openpnp/machine/reference/feeder/ReferencePushPullFeeder.java",
+    "src/main/java/org/openpnp/machine/reference/feeder/ReferenceStripFeeder.java",
+    "src/main/java/org/openpnp/machine/reference/feeder/ReferenceTubeFeeder.java",
+    "src/main/java/org/openpnp/machine/reference/feeder/StripTapeHoleDetector.java",
+    "src/main/java/org/openpnp/machine/reference/feeder/wizards/AbstractReferenceFeederConfigurationWizard.java",
+    "src/main/java/org/openpnp/machine/reference/feeder/wizards/AdvancedLoosePartFeederConfigurationWizard.java",
+    "src/main/java/org/openpnp/machine/reference/feeder/wizards/BlindsFeederArrayConfigurationWizard.java",
+    "src/main/java/org/openpnp/machine/reference/feeder/wizards/BlindsFeederConfigurationWizard.java",
+    "src/main/java/org/openpnp/machine/reference/feeder/wizards/ReferenceAutoFeederConfigurationWizard.java",
+    "src/main/java/org/openpnp/machine/reference/feeder/wizards/ReferenceFeederConfigurationWizard.java",
+    "src/main/java/org/openpnp/machine/reference/feeder/wizards/ReferenceHeapFeederConfigurationWizard.java",
+    "src/main/java/org/openpnp/machine/reference/feeder/wizards/ReferenceLoosePartFeederConfigurationWizard.java",
+    "src/main/java/org/openpnp/machine/reference/feeder/wizards/ReferencePushPullFeederConfigurationWizard.java",
+    "src/main/java/org/openpnp/machine/reference/feeder/wizards/ReferencePushPullMotionConfigurationWizard.java",
+    "src/main/java/org/openpnp/machine/reference/feeder/wizards/ReferenceStripFeederConfigurationWizard.java",
+    "src/test/java/BlindsFeederTest.java",
+    "src/test/java/org/openpnp/machine/reference/feeder/StripTapeAutoSetupTest.java",
+    "src/test/java/org/openpnp/machine/reference/feeder/StripTapeHoleDetectorTest.java",
+];
+
+const REMOVED_FEEDER_CLASSES: &[&str] = &[
+    "AdvancedLoosePartFeeder",
+    "BlindsFeeder",
+    "ReferenceAutoFeeder",
+    "ReferenceHeapFeeder",
+    "ReferenceLoosePartFeeder",
+    "ReferencePushPullFeeder",
+    "ReferenceStripFeeder",
+    "ReferenceTubeFeeder",
+    "StripTapeHoleDetector",
+    "ReferenceFeeder",
+    "AbstractReferenceFeederConfigurationWizard",
+    "AdvancedLoosePartFeederConfigurationWizard",
+    "BlindsFeederArrayConfigurationWizard",
+    "BlindsFeederConfigurationWizard",
+    "ReferenceAutoFeederConfigurationWizard",
+    "ReferenceFeederConfigurationWizard",
+    "ReferenceHeapFeederConfigurationWizard",
+    "ReferenceLoosePartFeederConfigurationWizard",
+    "ReferencePushPullFeederConfigurationWizard",
+    "ReferencePushPullMotionConfigurationWizard",
+    "ReferenceStripFeederConfigurationWizard",
+];
+
+/// Remove Java comments and string/char literals so resource keys and prose
+/// do not look like class references.
+fn java_code_without_comments_or_literals(source: &str) -> String {
+    let mut output = String::with_capacity(source.len());
+    let mut chars = source.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '/' {
+            match chars.peek().copied() {
+                Some('/') => {
+                    chars.next();
+                    for next in chars.by_ref() {
+                        if next == '\n' {
+                            output.push('\n');
+                            break;
+                        }
+                    }
+                }
+                Some('*') => {
+                    chars.next();
+                    let mut previous = ' ';
+                    for next in chars.by_ref() {
+                        if previous == '*' && next == '/' {
+                            break;
+                        }
+                        if next == '\n' {
+                            output.push('\n');
+                        }
+                        previous = next;
+                    }
+                }
+                _ => output.push(c),
+            }
+        } else if c == '"' || c == '\'' {
+            let quote = c;
+            loop {
+                match chars.next() {
+                    Some('\\') => {
+                        chars.next();
+                    }
+                    Some(next) if next == quote => break,
+                    Some('\n') => {
+                        output.push('\n');
+                        break;
+                    }
+                    Some(_) => {}
+                    None => break,
+                }
+            }
+        } else {
+            output.push(c);
+        }
+    }
+    output
+}
+
+fn collect_java_files(directory: &Path, files: &mut Vec<std::path::PathBuf>) {
+    for entry in fs::read_dir(directory).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            collect_java_files(&path, files);
+        } else if path.extension().is_some_and(|ext| ext == "java") {
+            files.push(path);
+        }
+    }
+}
+
+#[test]
+fn removed_feeder_java_sources_are_gone_and_unreferenced() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    for path in REMOVED_FEEDER_JAVA {
+        assert!(
+            !root.join(path).exists(),
+            "retired feeder Java source still exists: {path}"
+        );
+    }
+    assert!(
+        !root
+            .join("src/main/java/org/openpnp/machine/reference/feeder")
+            .exists(),
+        "retired reference feeder Java package still exists"
+    );
+
+    let mut files = Vec::new();
+    collect_java_files(&root.join("src/main/java"), &mut files);
+    collect_java_files(&root.join("src/test/java"), &mut files);
+    let mut references = Vec::new();
+    for file in files {
+        let source = fs::read_to_string(&file).unwrap();
+        let code = java_code_without_comments_or_literals(&source);
+        for token in code.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$')) {
+            if REMOVED_FEEDER_CLASSES.contains(&token) {
+                references.push(format!("{}: {token}", file.display()));
+            }
+        }
+    }
+    assert!(
+        references.is_empty(),
+        "Java source still references removed feeder classes:\n{}",
+        references.join("\n")
+    );
+}
+
 #[test]
 fn legacy_drag_and_lever_xml_still_load_and_preview() {
     let directory = tempfile::tempdir().unwrap();
@@ -122,6 +276,86 @@ fn legacy_drag_and_lever_xml_still_load_and_preview() {
         &lever.steps.last(),
         Some(DragFeedStep::Actuate { commands, on: false, .. }) if commands == &["ACT ADV false"]
     ));
+}
+
+#[test]
+fn retired_feeder_class_names_remain_readable_in_legacy_machine_xml() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let source =
+        fs::read_to_string(root.join("src/test/resources/config/SampleJobTest/machine.xml"))
+            .unwrap();
+    let marker =
+        r#"<feeder class="org.openpnp.machine.reference.feeder.ReferenceStripFeeder" id="F5""#;
+    let start = source.find(marker).unwrap();
+    let end = source[start..].find("</feeder>").unwrap() + start + "</feeder>".len();
+    let job = load_job(root.join("samples/pnp-test/pnp-test.job.xml")).unwrap();
+    let feeders = [
+        r#"<feeder class="org.openpnp.machine.reference.feeder.ReferenceStripFeeder" id="F5" name="Strip" enabled="true" part-id="R0805-1K" vision-enabled="false" standard-eia-481="true">
+            <location units="Millimeters" x="30" y="35" z="-10" rotation="0"/>
+            <reference-hole-location units="Millimeters" x="25" y="35" z="-10"/>
+            <last-hole-location units="Millimeters" x="25" y="25" z="-10"/>
+            <part-pitch value="4" units="Millimeters"/>
+        </feeder>"#,
+        r#"<feeder class="org.openpnp.machine.reference.feeder.ReferenceAutoFeeder" id="F5" name="Auto" enabled="true" part-id="R0805-1K" feed-options="Normal">
+            <location units="Millimeters" x="30" y="35" z="-10" rotation="0"/>
+        </feeder>"#,
+        r#"<feeder class="org.openpnp.machine.reference.feeder.ReferenceTubeFeeder" id="F5" name="Tube" enabled="true" part-id="R0805-1K">
+            <location units="Millimeters" x="30" y="35" z="-10" rotation="0"/>
+        </feeder>"#,
+        r#"<feeder class="org.openpnp.machine.reference.feeder.ReferenceLoosePartFeeder" id="F5" name="Loose" enabled="true" part-id="R0805-1K">
+            <location units="Millimeters" x="30" y="35" z="-10" rotation="0"/>
+        </feeder>"#,
+        r#"<feeder class="org.openpnp.machine.reference.feeder.AdvancedLoosePartFeeder" id="F5" name="AdvancedLoose" enabled="true" part-id="R0805-1K">
+            <location units="Millimeters" x="30" y="35" z="-10" rotation="0"/>
+        </feeder>"#,
+        r#"<feeder class="org.openpnp.machine.reference.feeder.ReferenceHeapFeeder" id="F5" name="Heap" enabled="true" part-id="R0805-1K">
+            <location units="Millimeters" x="30" y="35" z="-10" rotation="0"/>
+        </feeder>"#,
+        r#"<feeder class="org.openpnp.machine.reference.feeder.BlindsFeeder" id="F5" name="Blinds" enabled="true" part-id="R0805-1K" first-pocket="1" last-pocket="20" feed-count="0">
+            <location units="Millimeters" x="0" y="0" z="-10" rotation="0"/>
+            <fiducial-1-location units="Millimeters" x="100" y="50" z="0" rotation="0"/>
+            <fiducial-2-location units="Millimeters" x="110" y="50" z="0" rotation="0"/>
+            <tape-length value="100" units="Millimeters"/>
+            <pocket-pitch value="4" units="Millimeters"/>
+            <pocket-centerline value="0" units="Millimeters"/>
+        </feeder>"#,
+        r#"<feeder class="org.openpnp.machine.reference.feeder.ReferencePushPullFeeder" id="F5" name="PushPull" enabled="true" part-id="R0805-1K" feed-options="Normal">
+            <location units="Millimeters" x="30" y="35" z="-10" rotation="0"/>
+            <hole-1-location units="Millimeters" x="0" y="0" z="0"/>
+            <hole-2-location units="Millimeters" x="0" y="4" z="0"/>
+            <feed-start-location units="Millimeters" x="10" y="20" z="-10"/>
+            <feed-end-location units="Millimeters" x="14" y="20" z="-10"/>
+            <part-pitch value="2.0" units="Millimeters"/>
+            <feed-pitch value="4.0" units="Millimeters"/>
+            <precision-wanted value="0.1" units="Millimeters"/>
+        </feeder>"#,
+    ];
+    for feeder in feeders {
+        let directory = tempfile::tempdir().unwrap();
+        let config = directory.path();
+        for file in ["parts.xml", "packages.xml"] {
+            fs::copy(
+                root.join("src/main/resources/config").join(file),
+                config.join(file),
+            )
+            .unwrap();
+        }
+        fs::write(
+            config.join("machine.xml"),
+            format!("{}{}{}", &source[..start], feeder, &source[end..]),
+        )
+        .unwrap();
+        let loaded = MachineConfiguration::load(config).unwrap();
+        let result = simulate(&job, &loaded).unwrap();
+        assert!(result.operations.iter().any(|operation| matches!(
+            operation,
+            Operation::Pick {
+                feeder_id: "F5",
+                nominal_pose: Some(_),
+                ..
+            }
+        )));
+    }
 }
 
 #[test]

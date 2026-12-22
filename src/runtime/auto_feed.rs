@@ -9,7 +9,8 @@ use crate::{
         AUTO_FEEDER, AutoFeeder, DRAG_FEEDER, FeedOptions, LEVER_FEEDER, PHOTON_FEEDER,
         PUSH_PULL_FEEDER, PhotonFeeder, PushPullFeeder, RAPID_FEEDER, RapidFeeder,
         SLOT_AUTO_FEEDER, SLOT_SCHULTZ_FEEDER, SchultzFeeder, preview_drag_feed_for_node,
-        preview_lever_feed_for_node, slot_assignment, slot_pick_pose,
+        preview_lever_feed_for_node, preview_push_pull_feed_for_node, slot_assignment,
+        slot_pick_pose,
     },
     gcode::GcodeConfiguration,
     geometry::Pose,
@@ -382,6 +383,7 @@ pub(super) fn plan(
         let mut actions = HashMap::new();
         let mut feeders = HashMap::new();
         let mut actuator_counts: HashMap<&str, u64> = HashMap::new();
+        let mut push_pull_modes: HashMap<&str, FeedOptions> = HashMap::new();
         let mut previewed_push_pull = 0usize;
         let mut photon_modes: HashMap<&str, FeedOptions> = HashMap::new();
         for (index, operation) in simulation.operations.iter().enumerate() {
@@ -461,9 +463,43 @@ pub(super) fn plan(
             }
             if feeder_class == Some(PUSH_PULL_FEEDER) {
                 if allow_no_auto_feeders {
-                    anyhow::bail!(
-                        "live ReferencePushPullFeeder {feeder_id} feed is unsupported; use the offline preview"
-                    );
+                    let model = PushPullFeeder::parse(node, feeder_id)
+                        .with_context(|| format!("push-pull feeder {feeder_id}"))?;
+                    ensure_matching_pick(simulation, index, feeder_id)?;
+                    let mode = push_pull_modes
+                        .entry(*feeder_id)
+                        .or_insert(model.feed_options);
+                    let pocket = match operation {
+                        Operation::Feed { pocket, .. } => *pocket,
+                        _ => None,
+                    };
+                    let parts = model.parts_per_feed_cycle()?;
+                    let (physical_feed, skipped) = match *mode {
+                        FeedOptions::Normal => {
+                            let before = pocket
+                                .and_then(|after| after.checked_sub(1))
+                                .unwrap_or(model.feed_count);
+                            (before % parts == 0, false)
+                        }
+                        FeedOptions::SkipNext => {
+                            *mode = FeedOptions::Normal;
+                            (false, true)
+                        }
+                        FeedOptions::Disable => (false, true),
+                    };
+                    let preview = preview_push_pull_feed_for_node(
+                        feeder_id,
+                        node,
+                        machine,
+                        head,
+                        gcode,
+                        feed_mm_per_min,
+                        physical_feed,
+                        skipped,
+                    )
+                    .with_context(|| format!("push-pull feeder {feeder_id}"))?;
+                    actions.insert(index, Action::FeedSteps { preview });
+                    continue;
                 }
                 PushPullFeeder::parse(node, feeder_id)
                     .with_context(|| format!("push-pull feeder {feeder_id}"))?;
@@ -519,6 +555,7 @@ pub(super) fn plan(
                                 commands,
                                 ..
                             } => (driver_id, commands),
+                            crate::feeder::DragFeedStep::Dwell { .. } => continue,
                         };
                         match &driver_id {
                             Some(existing) => ensure!(

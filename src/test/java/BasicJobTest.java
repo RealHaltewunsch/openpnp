@@ -4,7 +4,7 @@ import java.util.Queue;
 
 import org.apache.commons.io.FileUtils;
 import org.junit.jupiter.api.Test;
-import org.openpnp.machine.reference.ReferenceFeeder;
+import org.openpnp.spi.base.AbstractFeeder;
 import org.openpnp.machine.reference.ReferenceMachine;
 import org.openpnp.machine.reference.ReferencePnpJobProcessor;
 import org.openpnp.machine.reference.driver.test.TestDriver;
@@ -67,7 +67,7 @@ public class BasicJobTest {
         testDriver.setDelegate(delegate);
         
         // Set feeder to Z-10 
-        ReferenceFeeder feeder = (ReferenceFeeder) machine.getFeeder("F1");
+        AbstractFeeder feeder = (AbstractFeeder) machine.getFeeder("F1");
         feeder.setLocation(feeder.getLocation().derive(null, null, -10.0, null));
 
         Job job = createSimpleJob();

@@ -1199,6 +1199,18 @@ fn build_catalog() -> Vec<StageDescriptor> {
             vec![reference("contoursStageName", "contours", false)],
         ),
         stage(
+            "org.openpnp.vision.pipeline.stages.FitEllipseContours",
+            None,
+            "Fits a rotated rectangle/ellipse approximation to each contour from an earlier stage.",
+            StageExecutionSupport::Ported,
+            vec![string_prop(
+                "contoursStageName",
+                "Previous stage that outputs contours.",
+                None,
+            )],
+            vec![reference("contoursStageName", "contours", false)],
+        ),
+        stage(
             "org.openpnp.vision.pipeline.stages.MinAreaRect",
             None,
             "Finds the smallest rotated rectangle enclosing pixels in a grayscale range.",

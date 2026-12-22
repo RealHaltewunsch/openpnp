@@ -61,14 +61,6 @@ import org.openpnp.machine.reference.driver.GcodeDriver;
 import org.openpnp.machine.reference.driver.NullDriver;
 import org.openpnp.machine.reference.driver.NullMotionPlanner;
 import org.openpnp.machine.reference.driver.ReferenceAdvancedMotionPlanner;
-import org.openpnp.machine.reference.feeder.AdvancedLoosePartFeeder;
-import org.openpnp.machine.reference.feeder.BlindsFeeder;
-import org.openpnp.machine.reference.feeder.ReferenceAutoFeeder;
-import org.openpnp.machine.reference.feeder.ReferenceHeapFeeder;
-import org.openpnp.machine.reference.feeder.ReferenceLoosePartFeeder;
-import org.openpnp.machine.reference.feeder.ReferencePushPullFeeder;
-import org.openpnp.machine.reference.feeder.ReferenceStripFeeder;
-import org.openpnp.machine.reference.feeder.ReferenceTubeFeeder;
 import org.openpnp.machine.reference.psh.ActuatorsPropertySheetHolder;
 import org.openpnp.machine.reference.psh.AxesPropertySheetHolder;
 import org.openpnp.machine.reference.psh.CamerasPropertySheetHolder;
@@ -424,14 +416,6 @@ public class ReferenceMachine extends AbstractMachine {
     @Override
     public List<Class<? extends Feeder>> getCompatibleFeederClasses() {
         List<Class<? extends Feeder>> l = new ArrayList<>();
-        l.add(ReferenceStripFeeder.class);
-        l.add(ReferencePushPullFeeder.class);
-        l.add(ReferenceTubeFeeder.class);
-        l.add(ReferenceAutoFeeder.class);
-        l.add(ReferenceLoosePartFeeder.class);
-        l.add(AdvancedLoosePartFeeder.class);
-        l.add(ReferenceHeapFeeder.class);
-        l.add(BlindsFeeder.class);
         l.add(Neoden4Feeder.class);
         l.add(BambooFeederAutoVision.class);
         l.addAll(registeredFeederClasses);

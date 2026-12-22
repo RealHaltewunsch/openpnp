@@ -1,8 +1,6 @@
 /*
  * Copyright (C) 2024 <pandaplacer.ca@gmail.com>
- * based on the ReferencePushPullFeeder
  * Copyright (C) 2020 <mark@makr.zone>
- * based on the ReferenceLeverFeeder
  * Copyright (C) 2011 Jason von Nieda <jason@vonnieda.org>
  *
  * This file is part of OpenPnP.
@@ -163,7 +161,7 @@ public class BambooFeederAutoVision extends AbstractPandaplacerVisionFeeder {
         postPickActuatorName = (postPickActuator == null ? null : postPickActuator.getName());
     }
 
-    // inherited from ReferenceFeeder
+    // inherited from AbstractFeeder
     @Override
     public void feed(Nozzle nozzle) throws Exception {
         if (isMoveBeforeFeed()) {

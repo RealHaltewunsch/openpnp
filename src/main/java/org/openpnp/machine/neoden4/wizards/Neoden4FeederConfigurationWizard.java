@@ -35,7 +35,7 @@ import org.openpnp.gui.support.IntegerConverter;
 import org.openpnp.gui.support.LengthConverter;
 import org.openpnp.gui.support.MessageBoxes;
 import org.openpnp.machine.neoden4.Neoden4Feeder;
-import org.openpnp.machine.reference.feeder.wizards.AbstractReferenceFeederConfigurationWizard;
+import org.openpnp.gui.support.AbstractFeederConfigurationWizard;
 import org.openpnp.model.Configuration;
 import org.openpnp.model.Length;
 import org.openpnp.spi.Actuator;
@@ -50,7 +50,7 @@ import com.jgoodies.forms.layout.FormSpecs;
 import com.jgoodies.forms.layout.RowSpec;
 
 @SuppressWarnings("serial")
-public class Neoden4FeederConfigurationWizard extends AbstractReferenceFeederConfigurationWizard {
+public class Neoden4FeederConfigurationWizard extends AbstractFeederConfigurationWizard {
     private final Neoden4Feeder feeder;
 
     private JLabel lblPartPitchInTape;

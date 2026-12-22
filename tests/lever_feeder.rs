@@ -337,7 +337,14 @@ fn rejects_invalid_lever_feeder_configuration_with_clear_errors() {
         ),
         (
             machine().replace(r#"enabled="false""#, r#"enabled="true""#),
-            "vision is unsupported",
+            "requires a non-empty area-of-interest",
+        ),
+        (
+            machine().replace(
+                r#"<vision enabled="false" template-image-name="tmpl.png"/>"#,
+                r#"<vision enabled="true"><area-of-interest x="0" y="0" width="20" height="20"/></vision>"#,
+            ),
+            "requires a template-image-name",
         ),
         (
             machine().replace(
@@ -689,15 +696,27 @@ fn live_preflight_accepts_vision_disabled_lever_feeder() {
 
 #[cfg(feature = "controller")]
 #[test]
-fn live_preflight_rejects_vision_enabled_lever_feeder() {
-    let feeder = LIVE_LEVER_FEEDER.replace(
+fn live_preflight_rejects_vision_enabled_lever_feeder_without_template_or_area() {
+    let missing_area = LIVE_LEVER_FEEDER.replace(
         r#"<vision enabled="false"/>"#,
-        r#"<vision enabled="true"/>"#,
+        r#"<vision enabled="true" template-image-name="tmpl.png"/>"#,
     );
-    let output = live_preflight(&feeder);
+    let output = live_preflight(&missing_area);
     assert!(!output.status.success());
     assert!(
-        String::from_utf8_lossy(&output.stderr).contains("lever feeder F vision is unsupported"),
+        String::from_utf8_lossy(&output.stderr).contains("requires a non-empty area-of-interest"),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let with_template = LIVE_LEVER_FEEDER.replace(
+        r#"<vision enabled="false"/>"#,
+        r#"<vision enabled="true" template-image-name="tmpl.png"><area-of-interest x="0" y="0" width="20" height="20"/></vision>"#,
+    );
+    let output = live_preflight(&with_template);
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("feeder F vision requires a camera device"),
         "unexpected stderr: {}",
         String::from_utf8_lossy(&output.stderr)
     );

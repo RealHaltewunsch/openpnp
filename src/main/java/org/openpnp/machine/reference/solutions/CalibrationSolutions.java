@@ -33,7 +33,7 @@ import org.openpnp.gui.components.CameraView;
 import org.openpnp.gui.processes.CalibrateCameraProcess;
 import org.openpnp.gui.support.LengthConverter;
 import org.openpnp.gui.support.Wizard;
-import org.openpnp.machine.reference.ReferenceFeeder;
+import org.openpnp.spi.base.AbstractFeeder;
 import org.openpnp.machine.reference.ReferenceHead;
 import org.openpnp.machine.reference.ReferenceMachine;
 import org.openpnp.machine.reference.ReferenceNozzle;
@@ -1129,7 +1129,7 @@ public class CalibrationSolutions implements Solutions.Subject {
                 Package packag = new Package("TEST-OBJECT-PACKAGE");
                 testPart.setPackage(packag);
             }
-            ReferenceFeeder feeder = new ReferenceFeeder() {
+            AbstractFeeder feeder = new AbstractFeeder() {
                 @Override
                 public Location getPickLocation() {
                     return getLocation();

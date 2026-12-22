@@ -1,23 +1,23 @@
 /*
  * Copyright (C) 2011 Jason von Nieda <jason@vonnieda.org>
- * 
+ *
  * This file is part of OpenPnP.
- * 
+ *
  * OpenPnP is free software: you can redistribute it and/or modify it under the terms of the GNU
  * General Public License as published by the Free Software Foundation, either version 3 of the
  * License, or (at your option) any later version.
- * 
+ *
  * OpenPnP is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even
  * the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU General
  * Public License for more details.
- * 
+ *
  * You should have received a copy of the GNU General Public License along with OpenPnP. If not, see
  * <http://www.gnu.org/licenses/>.
- * 
+ *
  * For more information about OpenPnP visit http://openpnp.org
  */
 
-package org.openpnp.machine.reference.feeder.wizards;
+package org.openpnp.gui.support;
 
 import javax.swing.JComboBox;
 import javax.swing.JLabel;
@@ -28,14 +28,13 @@ import javax.swing.border.TitledBorder;
 import org.jdesktop.beansbinding.AutoBinding.UpdateStrategy;
 import org.openpnp.gui.components.ComponentDecorators;
 import org.openpnp.gui.components.LocationButtonsPanel;
-import org.openpnp.gui.support.AbstractConfigurationWizard;
 import org.openpnp.gui.support.DoubleConverter;
 import org.openpnp.gui.support.IdentifiableListCellRenderer;
 import org.openpnp.gui.support.IntegerConverter;
 import org.openpnp.gui.support.LengthConverter;
 import org.openpnp.gui.support.MutableLocationProxy;
 import org.openpnp.gui.support.PartsComboBoxModel;
-import org.openpnp.machine.reference.ReferenceFeeder;
+import org.openpnp.spi.base.AbstractFeeder;
 import org.openpnp.model.Configuration;
 import org.openpnp.model.Part;
 import org.openpnp.Translations;
@@ -49,9 +48,9 @@ import com.jgoodies.forms.layout.RowSpec;
 /**
  * TODO: This should become it's own property sheet which the feeders can include.
  */
-public abstract class AbstractReferenceFeederConfigurationWizard
+public abstract class AbstractFeederConfigurationWizard
         extends AbstractConfigurationWizard {
-    private final ReferenceFeeder feeder;
+    private final AbstractFeeder feeder;
     private final boolean includePickLocation;
 
     private JPanel panelLocation;
@@ -75,11 +74,11 @@ public abstract class AbstractReferenceFeederConfigurationWizard
     /**
      * @wbp.parser.constructor
      */
-    public AbstractReferenceFeederConfigurationWizard(ReferenceFeeder feeder) {
+    public AbstractFeederConfigurationWizard(AbstractFeeder feeder) {
         this(feeder, true);
     }
 
-    public AbstractReferenceFeederConfigurationWizard(ReferenceFeeder feeder,
+    public AbstractFeederConfigurationWizard(AbstractFeeder feeder,
             boolean includePickLocation) {
         this.feeder = feeder;
         this.includePickLocation = includePickLocation;
@@ -113,23 +112,23 @@ public abstract class AbstractReferenceFeederConfigurationWizard
             // Swallow this error. This happens during parsing in
             // in WindowBuilder but doesn't happen during normal run.
         }
-        
+
         JLabel lblPart = new JLabel(Translations.getString("AbstractReferenceFeederConfigurationWizard.GeneralPanel.PartLabel.text")); //$NON-NLS-1$
         panelPart.add(lblPart, "2, 2, right, default");
         comboBoxPart.setRenderer(new IdentifiableListCellRenderer<Part>());
         panelPart.add(comboBoxPart, "4, 2, left, default");
-        
+
         JLabel lblRetryCount = new JLabel(Translations.getString("AbstractReferenceFeederConfigurationWizard.GeneralPanel.FeedRetryCountLabel.text")); //$NON-NLS-1$
         panelPart.add(lblRetryCount, "2, 4, right, default");
-        
+
         feedRetryCount = new JTextField();
         feedRetryCount.setText("3");
         panelPart.add(feedRetryCount, "4, 4");
         feedRetryCount.setColumns(3);
-        
+
         lblPickRetryCount = new JLabel(Translations.getString("AbstractReferenceFeederConfigurationWizard.GeneralPanel.PickRetryCountLabel.text")); //$NON-NLS-1$
         panelPart.add(lblPickRetryCount, "2, 6, right, default");
-        
+
         pickRetryCount = new JTextField();
         pickRetryCount.setText("3");
         pickRetryCount.setColumns(3);
@@ -217,7 +216,7 @@ public abstract class AbstractReferenceFeederConfigurationWizard
         ComponentDecorators.decorateWithAutoSelect(feedRetryCount);
         ComponentDecorators.decorateWithAutoSelect(pickRetryCount);
     }
-    
+
     @Override
     public void dispose() {
         super.dispose();

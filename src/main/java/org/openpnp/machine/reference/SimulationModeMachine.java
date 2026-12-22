@@ -35,8 +35,6 @@ import org.openpnp.machine.reference.camera.ReferenceCamera;
 import org.openpnp.machine.reference.driver.GcodeDriver;
 import org.openpnp.machine.reference.driver.NullDriver;
 import org.openpnp.machine.reference.driver.ReferenceDriverCommunications;
-import org.openpnp.machine.reference.feeder.BlindsFeeder;
-import org.openpnp.machine.reference.feeder.ReferenceStripFeeder;
 import org.openpnp.machine.reference.wizards.SimulationModeMachineConfigurationWizard;
 import org.openpnp.model.AxesLocation;
 import org.openpnp.model.BoardLocation;
@@ -55,6 +53,7 @@ import org.openpnp.spi.HeadMountable;
 import org.openpnp.spi.Locatable.LocationOption;
 import org.openpnp.spi.Machine;
 import org.openpnp.spi.Nozzle;
+import org.openpnp.spi.base.AbstractFeeder;
 import org.openpnp.util.Collect;
 import org.openpnp.util.GcodeServer;
 import org.openpnp.util.NanosecondTime;
@@ -284,37 +283,16 @@ public class SimulationModeMachine extends ReferenceMachine {
     }
 
     public void resetAllFeeders() {
-        for (Feeder feeder : getFeeders()) {
-            if (feeder instanceof ReferenceStripFeeder) {
-                ((ReferenceStripFeeder) feeder).setFeedCount(0);
-            }
-            if (feeder instanceof BlindsFeeder) {
-                ((BlindsFeeder) feeder).setFeedCount(0);
-            }
-        }
+        // Legacy strip and blinds feeders were retired; no generic display state remains.
     }
 
     public void setMachineTableZ(Length machineTableZ) {
         for (Feeder feeder : getFeeders()) {
-            if (feeder instanceof ReferenceFeeder) {
-                ((ReferenceFeeder) feeder)
-                .setLocation(((ReferenceFeeder) feeder).getLocation()
+            if (feeder instanceof AbstractFeeder) {
+                ((AbstractFeeder) feeder)
+                .setLocation(((AbstractFeeder) feeder).getLocation()
                         .derive(null, null, 
-                                machineTableZ.convertToUnits(((ReferenceFeeder) feeder).getLocation().getUnits())
-                                .getValue(), 
-                                null));
-            }
-            if (feeder instanceof ReferenceStripFeeder) {
-                ((ReferenceStripFeeder) feeder)
-                .setReferenceHoleLocation(((ReferenceStripFeeder) feeder).getReferenceHoleLocation()
-                        .derive(null, null, 
-                                machineTableZ.convertToUnits(((ReferenceStripFeeder) feeder).getReferenceHoleLocation().getUnits())
-                                .getValue(), 
-                                null));
-                ((ReferenceStripFeeder) feeder)
-                .setLastHoleLocation(((ReferenceStripFeeder) feeder).getLastHoleLocation()
-                        .derive(null, null, 
-                                machineTableZ.convertToUnits(((ReferenceStripFeeder) feeder).getLastHoleLocation().getUnits())
+                                machineTableZ.convertToUnits(((AbstractFeeder) feeder).getLocation().getUnits())
                                 .getValue(), 
                                 null));
             }

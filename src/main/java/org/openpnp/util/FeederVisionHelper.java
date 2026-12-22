@@ -1,8 +1,6 @@
 /*
  * Copyright (C) 2024 <pandaplacer.ca@gmail.com>
- * based on the ReferencePushPullFeeder
  * Copyright (C) 2020 <mark@makr.zone>
- * based on the ReferenceLeverFeeder
  * Copyright (C) 2011 Jason von Nieda <jason@vonnieda.org>
  *
  * This file is part of OpenPnP.
@@ -252,7 +250,7 @@ public class FeederVisionHelper {
         double rotationTape = Math.atan2(unitVector.getY(), unitVector.getX())*180.0/Math.PI;
         Location transform = params.partLocation.derive(null, null, null, rotationTape);
 
-//        // this section is inherited from the original ReferencePushPullFeeder but it was disabled
+//        // this section is inherited from the original push-pull feeder but it was disabled
 //        // the check about rotation being more than 0.1 does not provide significant value
 //        // this was disabled in order to facilitate having all transform functions as static
 //        if (Math.abs(rotationTape - this.settings.partLocation.getRotation()) > 0.1) {

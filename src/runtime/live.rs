@@ -15,16 +15,16 @@ use super::{
     bottom_alignment::correct_bottom_place,
     interrupting,
     live_bottom_camera::{LiveBottomCamera, max_pick_tolerance_for_tip},
-    live_plan::{LiveAction, LivePlan, PositionConfirmation},
-    live_strip_camera::LiveStripCamera,
+    live_plan::{LiveAction, LiveMotion, LivePlan, PositionConfirmation},
+    live_strip_camera::{LiveStripCamera, LiveVision},
     live_tray::TrayCursors,
     live_vacuum::LiveVacuum,
     photon::LivePhoton,
-    strip_vision::StripVision,
 };
 use crate::{
     configuration::Configuration,
     controller::{ConnectedController, ControllerQuery},
+    geometry::Pose,
     job::{
         JobPlan, PlacementStateChange, check_job_dependencies, update_placement_snapshot,
         write_new_job,
@@ -226,23 +226,23 @@ fn run_live_job(
         .iter()
         .filter_map(|(nozzle, tip)| tip.clone().map(|tip| (nozzle.clone(), tip)))
         .collect();
-    let mut strip_vision = plan
+    let mut vision = plan
         .vision_feeders()
         .iter()
         .map(|id| {
             Ok((
                 id.clone(),
-                StripVision::load(&machine, id)
-                    .with_context(|| format!("loading strip vision for {id}"))?,
+                LiveVision::load(&machine, id)
+                    .with_context(|| format!("loading feeder vision for {id}"))?,
             ))
         })
         .collect::<Result<HashMap<_, _>>>()?;
-    let camera = if strip_vision.is_empty() {
+    let camera = if vision.is_empty() {
         None
     } else {
         let device = options
             .strip_camera_device
-            .context("strip vision needs a camera device")?;
+            .context("feeder vision needs a camera device")?;
         Some(LiveStripCamera::load(&machine, options.driver_id, device)?)
     };
     let bottom = if LiveBottomCamera::enabled(&machine)? {
@@ -453,6 +453,67 @@ fn run_live_job(
             ) if feeder_id == feed => Some((feeder_id.clone(), nozzle_id.clone(), *pocket)),
             _ => None,
         };
+        let mut blinds_check = None;
+        if let OwnedOperation::Feed { feeder_id, .. } = &operations[index] {
+            if matches!(vision.get(feeder_id), Some(LiveVision::Blinds(vision)) if vision.supports_cover_check())
+            {
+                let nozzle_id = match operations.get(index + 1) {
+                    Some(OwnedOperation::Pick { nozzle_id, .. }) => nozzle_id.clone(),
+                    _ => anyhow::bail!("Blinds cover check requires a following pick"),
+                };
+                let Some(LiveVision::Blinds(blinds)) = vision.get(feeder_id) else {
+                    unreachable!();
+                };
+                blinds_check = Some((feeder_id.clone(), nozzle_id, blinds.cover_check_target()?));
+            }
+        }
+        let blinds_pick = match (
+            &operations[index],
+            index
+                .checked_sub(1)
+                .and_then(|previous| operations.get(previous)),
+        ) {
+            (
+                OwnedOperation::Pick {
+                    feeder_id,
+                    nozzle_id,
+                    ..
+                },
+                Some(OwnedOperation::Feed {
+                    feeder_id: feed,
+                    pocket: Some(pocket),
+                    ..
+                }),
+            ) if feeder_id == feed
+                && matches!(vision.get(feeder_id), Some(LiveVision::Blinds(_))) =>
+            {
+                Some((feeder_id.clone(), nozzle_id.clone(), *pocket))
+            }
+            _ => None,
+        };
+        let part_vision_pick = match (
+            &operations[index],
+            index
+                .checked_sub(1)
+                .and_then(|previous| operations.get(previous)),
+        ) {
+            (
+                OwnedOperation::Pick {
+                    feeder_id,
+                    nozzle_id,
+                    nominal_pose,
+                    ..
+                },
+                Some(OwnedOperation::Feed {
+                    feeder_id: feed, ..
+                }),
+            ) if feeder_id == feed
+                && matches!(vision.get(feeder_id), Some(LiveVision::Part(_))) =>
+            {
+                Some((feeder_id.clone(), nozzle_id.clone(), *nominal_pose))
+            }
+            _ => None,
+        };
         let skipped_pick = if let OwnedOperation::Pick { feeder_id, .. } = &operations[index] {
             index.checked_sub(1)
                 .and_then(|previous| plan.run().step_preview(previous))
@@ -472,8 +533,72 @@ fn run_live_job(
         };
         let result = (|| {
             let mut corrected_pick = None;
+            if let Some((feeder, nozzle, target)) = &blinds_check {
+                let Some(LiveVision::Blinds(blinds)) = vision.get_mut(feeder) else {
+                    anyhow::bail!("missing preflighted Blinds vision for {feeder}");
+                };
+                let camera = camera
+                    .as_ref()
+                    .context("missing preflighted feeder camera")?;
+                if !blinds.is_calibrated() {
+                    calibrate_blinds_vision(
+                        blinds,
+                        camera,
+                        &plan,
+                        &mut motion,
+                        &mut controller,
+                        nozzle,
+                        &vacuum,
+                        &current_tips,
+                        &mut photon,
+                        position_confirmation,
+                        &cancelled,
+                    )?;
+                }
+                let (frame, camera_pose) = capture_vision_frame(
+                    camera,
+                    &plan,
+                    &mut motion,
+                    &mut controller,
+                    nozzle,
+                    *target,
+                    &vacuum,
+                    &current_tips,
+                    &mut photon,
+                    position_confirmation,
+                    &cancelled,
+                )?;
+                ensure!(
+                    blinds.cover_is_open(camera, &frame, camera_pose)?,
+                    "Feeder {feeder}: cover is not open. Please open manually."
+                );
+            }
+            if let Some((feeder, nozzle, pocket)) = &blinds_pick {
+                let Some(LiveVision::Blinds(blinds)) = vision.get_mut(feeder) else {
+                    anyhow::bail!("missing preflighted Blinds vision for {feeder}");
+                };
+                let camera = camera
+                    .as_ref()
+                    .context("missing preflighted feeder camera")?;
+                if !blinds.is_calibrated() {
+                    calibrate_blinds_vision(
+                        blinds,
+                        camera,
+                        &plan,
+                        &mut motion,
+                        &mut controller,
+                        nozzle,
+                        &vacuum,
+                        &current_tips,
+                        &mut photon,
+                        position_confirmation,
+                        &cancelled,
+                    )?;
+                }
+                corrected_pick = Some(blinds.pick_pose(*pocket)?);
+            }
             if let Some((feeder, nozzle, pocket)) = &tray_pick {
-                if let Some(vision) = strip_vision.get_mut(feeder) {
+                if let Some(LiveVision::Strip(vision)) = vision.get_mut(feeder) {
                     let camera = camera
                         .as_ref()
                         .context("missing preflighted strip camera")?;
@@ -504,6 +629,35 @@ fn run_live_job(
                     }
                     corrected_pick = Some(vision.pick_pose(*pocket)?);
                 }
+            }
+            if let Some((feeder, nozzle, nominal_pose)) = &part_vision_pick {
+                let Some(LiveVision::Part(part)) = vision.get(feeder) else {
+                    anyhow::bail!("missing preflighted part vision for {feeder}");
+                };
+                let camera = camera
+                    .as_ref()
+                    .context("missing preflighted feeder camera")?;
+                let mut target = part.target_for_pick(*nominal_pose);
+                for _ in 0..part.attempts() {
+                    let (frame, camera_pose) = capture_vision_frame(
+                        camera,
+                        &plan,
+                        &mut motion,
+                        &mut controller,
+                        nozzle,
+                        target,
+                        &vacuum,
+                        &current_tips,
+                        &mut photon,
+                        position_confirmation,
+                        &cancelled,
+                    )?;
+                    let Some(found) = camera.locate_part_frame(part, &frame, camera_pose)? else {
+                        anyhow::bail!("Feeder {feeder}: No parts found.");
+                    };
+                    target = found;
+                }
+                corrected_pick = Some(target);
             }
             let correction = if let (
                 Some((nozzle_id, part_id)),
@@ -746,6 +900,80 @@ fn mounted_vacuum<'a>(
         })
 }
 
+#[allow(clippy::too_many_arguments)]
+fn capture_vision_frame(
+    camera: &LiveStripCamera,
+    plan: &LivePlan,
+    motion: &mut LiveMotion,
+    controller: &mut ConnectedController,
+    nozzle: &str,
+    target: Pose,
+    vacuum: &HashMap<(String, String), LiveVacuum>,
+    current_tips: &HashMap<String, String>,
+    photon: &mut LivePhoton,
+    position_confirmation: Option<PositionConfirmation>,
+    cancelled: &impl Fn() -> bool,
+) -> Result<(image::RgbImage, Pose)> {
+    let xy = camera.target_raw_xy_for_location(target);
+    ensure!(!cancelled(), "job cancelled before camera clearance check");
+    camera.verify_clearance(controller, xy)?;
+    let (moves, expected_raw_xy) = plan.camera_xy(motion, nozzle, xy)?;
+    for action in &moves {
+        ensure!(!cancelled(), "job cancelled before camera motion");
+        dispatch(
+            controller,
+            vacuum,
+            current_tips,
+            photon,
+            action,
+            position_confirmation,
+        )?;
+    }
+    camera.capture_frame(controller, target, expected_raw_xy, cancelled)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn calibrate_blinds_vision(
+    blinds: &mut super::live_strip_camera::BlindsVision,
+    camera: &LiveStripCamera,
+    plan: &LivePlan,
+    motion: &mut LiveMotion,
+    controller: &mut ConnectedController,
+    nozzle: &str,
+    vacuum: &HashMap<(String, String), LiveVacuum>,
+    current_tips: &HashMap<String, String>,
+    photon: &mut LivePhoton,
+    position_confirmation: Option<PositionConfirmation>,
+    cancelled: &impl Fn() -> bool,
+) -> Result<()> {
+    let targets = blinds.fiducial_targets();
+    ensure!(
+        !targets.is_empty(),
+        "Blinds feeder {} has no initialized fiducial locations",
+        blinds.feeder_id
+    );
+    for (index, target) in targets {
+        let (frame, camera_pose) = capture_vision_frame(
+            camera,
+            plan,
+            motion,
+            controller,
+            nozzle,
+            target,
+            vacuum,
+            current_tips,
+            photon,
+            position_confirmation,
+            cancelled,
+        )?;
+        let found = blinds
+            .locate_fiducial(camera, &frame, camera_pose, target)?
+            .with_context(|| format!("Feeder {}: Fiducial {index} not found.", blinds.feeder_id))?;
+        blinds.record_fiducial(index, found)?;
+    }
+    blinds.finish_calibration()
+}
+
 fn dispatch(
     controller: &mut ConnectedController,
     vacuum: &HashMap<(String, String), LiveVacuum>,
@@ -800,6 +1028,10 @@ fn dispatch(
         LiveAction::ActuateNumeric(action) => controller.execute_numeric(action),
         LiveAction::ActuateString(action) => controller.execute_string(action),
         LiveAction::PhotonFeed(action) => photon.feed(action, controller),
+        LiveAction::Dwell { milliseconds } => {
+            std::thread::sleep(std::time::Duration::from_millis(*milliseconds));
+            Ok(())
+        }
         LiveAction::CheckVacuumBeforePlace { nozzle_id } => {
             mounted_vacuum(vacuum, current_tips, nozzle_id)?.check_part_on_before_place(controller)
         }

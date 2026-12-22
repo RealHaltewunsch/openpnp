@@ -33,6 +33,12 @@ pub(crate) const DRAG_FEEDER: &str = "org.openpnp.machine.reference.feeder.Refer
 pub(crate) const LEVER_FEEDER: &str = "org.openpnp.machine.reference.feeder.ReferenceLeverFeeder";
 pub(crate) const PUSH_PULL_FEEDER: &str =
     "org.openpnp.machine.reference.feeder.ReferencePushPullFeeder";
+pub(crate) const BLINDS_FEEDER: &str = "org.openpnp.machine.reference.feeder.BlindsFeeder";
+pub(crate) const LOOSE_PART_FEEDER: &str =
+    "org.openpnp.machine.reference.feeder.ReferenceLoosePartFeeder";
+pub(crate) const ADVANCED_LOOSE_PART_FEEDER: &str =
+    "org.openpnp.machine.reference.feeder.AdvancedLoosePartFeeder";
+pub(crate) const HEAP_FEEDER: &str = "org.openpnp.machine.reference.feeder.ReferenceHeapFeeder";
 pub(crate) const RAPID_FEEDER: &str = "org.openpnp.machine.rapidplacer.RapidFeeder";
 pub(crate) const PHOTON_FEEDER: &str = "org.openpnp.machine.photon.PhotonFeeder";
 
@@ -74,8 +80,10 @@ pub(crate) fn parse_live_feeder(
     ensure!(
         mode == "Normal"
             || (matches!(mode, "Disable" | "SkipNext")
-                && (matches!(class, Some(AUTO_FEEDER | SLOT_AUTO_FEEDER | TRAY_FEEDER))
-                    || is_photon)),
+                && (matches!(
+                    class,
+                    Some(AUTO_FEEDER | SLOT_AUTO_FEEDER | TRAY_FEEDER | PUSH_PULL_FEEDER)
+                ) || is_photon)),
         "feeder {id} needs unsupported mutable feed state"
     );
     if is_photon {
@@ -120,18 +128,68 @@ pub(crate) fn parse_live_feeder(
                 | Some(RAPID_FEEDER)
                 | Some(DRAG_FEEDER)
                 | Some(LEVER_FEEDER)
+                | Some(PUSH_PULL_FEEDER)
+                | Some(BLINDS_FEEDER)
+                | Some(LOOSE_PART_FEEDER)
+                | Some(ADVANCED_LOOSE_PART_FEEDER)
+                | Some(HEAP_FEEDER)
         ),
         "feeder {id} requires unsupported live feeder behavior"
     );
     let definition = Feeder::parse(node, id)?;
     match &definition.geometry {
-        Geometry::Drag(drag) => ensure!(
-            !drag.vision_enabled,
-            "drag feeder {id} vision is unsupported in live jobs"
+        Geometry::Drag(drag) if drag.vision_enabled => {
+            ensure!(
+                camera_available,
+                "feeder {id} vision requires a camera device for the live job"
+            );
+            ensure!(
+                drag.vision_template_image_name.is_some(),
+                "drag feeder {id} requires a template-image-name when vision is enabled"
+            );
+            ensure!(
+                drag.vision_area_of_interest.is_some(),
+                "drag feeder {id} requires a non-empty area-of-interest when vision is enabled"
+            );
+        }
+        Geometry::Lever(lever) if lever.vision_enabled => {
+            ensure!(
+                camera_available,
+                "feeder {id} vision requires a camera device for the live job"
+            );
+            ensure!(
+                lever.vision_template_image_name.is_some(),
+                "lever feeder {id} requires a template-image-name when vision is enabled"
+            );
+            ensure!(
+                lever.vision_area_of_interest.is_some(),
+                "lever feeder {id} requires a non-empty area-of-interest when vision is enabled"
+            );
+        }
+        Geometry::PushPull(push_pull) if push_pull.is_vision_enabled() => ensure!(
+            camera_available,
+            "feeder {id} vision requires a camera device for the live job"
         ),
-        Geometry::Lever(lever) => ensure!(
-            !lever.vision_enabled,
-            "lever feeder {id} vision is unsupported in live jobs"
+        Geometry::Blinds(blinds) => {
+            ensure!(
+                blinds.cover_actuation != BlindsCoverActuation::CheckOpen || blinds.vision_enabled,
+                "Blinds feeder {id} cover checking requires vision-enabled=true"
+            );
+            if blinds.vision_enabled {
+                ensure!(
+                    camera_available,
+                    "feeder {id} vision requires a camera device for the live job"
+                );
+                ensure!(
+                    blinds.ocr_action == BlindsOcrAction::None,
+                    "Blinds feeder {id} OCR action is unsupported in live jobs; set ocr-action=None"
+                );
+            }
+        }
+        Geometry::PushPull(_) => {}
+        Geometry::LoosePart(_) | Geometry::AdvancedLoosePart(_) | Geometry::Heap(_) => ensure!(
+            camera_available,
+            "feeder {id} vision requires a camera device for the live job"
         ),
         _ => {}
     }
@@ -2508,8 +2566,8 @@ enum Geometry {
 }
 
 #[derive(Debug)]
-struct Drag {
-    location: Pose,
+pub(crate) struct Drag {
+    pub(crate) location: Pose,
     feed_start: Pose,
     feed_end: Pose,
     part_pitch_mm: f64,
@@ -2517,21 +2575,23 @@ struct Drag {
     actuator_name: String,
     peel_off_actuator_name: Option<String>,
     backoff_distance_mm: f64,
-    vision_enabled: bool,
-    vision_template_image_name: Option<String>,
+    pub(crate) vision_enabled: bool,
+    pub(crate) vision_template_image_name: Option<String>,
+    pub(crate) vision_area_of_interest: Option<[u32; 4]>,
 }
 
 #[derive(Debug)]
-struct Lever {
-    location: Pose,
+pub(crate) struct Lever {
+    pub(crate) location: Pose,
     feed_start: Pose,
     feed_end: Pose,
     part_pitch_mm: f64,
     feed_speed: f64,
     actuator_name: String,
     peel_off_actuator_name: Option<String>,
-    vision_enabled: bool,
-    vision_template_image_name: Option<String>,
+    pub(crate) vision_enabled: bool,
+    pub(crate) vision_template_image_name: Option<String>,
+    pub(crate) vision_area_of_interest: Option<[u32; 4]>,
 }
 
 /// Legacy rotated-tray fields that Java migrates on load.
@@ -2562,10 +2622,12 @@ pub(crate) struct Strip {
     pub(crate) part_pitch: f64,
     pub(crate) class_name: Option<String>,
     pub(crate) parallax_diameter_mm: f64,
+    pub(crate) parallax_angle_deg: f64,
     pub(crate) extrapolation_mm: f64,
     pub(crate) has_reference_hole: bool,
     pub(crate) has_reference_hole_z: bool,
     width: f64,
+    reference_hole_to_part_linear_mm: f64,
     rotation: f64,
     eia: bool,
     capacity: Option<u64>,
@@ -2712,9 +2774,66 @@ impl Feeder {
         }
     }
 
+    pub(crate) fn loose_part(&self) -> Option<&LoosePartFeeder> {
+        match &self.geometry {
+            Geometry::LoosePart(model) => Some(model),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn advanced_loose_part(&self) -> Option<&AdvancedLoosePartFeeder> {
+        match &self.geometry {
+            Geometry::AdvancedLoosePart(model) => Some(model),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn heap(&self) -> Option<&HeapFeeder> {
+        match &self.geometry {
+            Geometry::Heap(model) => Some(model),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn push_pull(&self) -> Option<&PushPullFeeder> {
+        match &self.geometry {
+            Geometry::PushPull(model) => Some(model),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn drag(&self) -> Option<&Drag> {
+        match &self.geometry {
+            Geometry::Drag(model) => Some(model),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn lever(&self) -> Option<&Lever> {
+        match &self.geometry {
+            Geometry::Lever(model) => Some(model),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn blinds(&self) -> Option<&BlindsFeeder> {
+        match &self.geometry {
+            Geometry::Blinds(model) => Some(model),
+            _ => None,
+        }
+    }
+
     #[cfg(feature = "controller")]
     pub fn requires_live_vision(&self) -> bool {
-        matches!(&self.geometry, Geometry::Strip(strip) if strip.vision_enabled)
+        match &self.geometry {
+            Geometry::Strip(strip) => strip.vision_enabled,
+            Geometry::LoosePart(_) | Geometry::AdvancedLoosePart(_) | Geometry::Heap(_) => true,
+            Geometry::Drag(drag) => drag.vision_enabled,
+            Geometry::Lever(lever) => lever.vision_enabled,
+            Geometry::PushPull(push_pull) => push_pull.is_vision_enabled(),
+            Geometry::Blinds(blinds) => blinds.vision_enabled,
+            _ => false,
+        }
     }
 
     /// Saved starting pocket and cursor limit for feeders that advance pockets in live jobs.
@@ -2727,6 +2846,23 @@ impl Feeder {
     pub fn live_pockets_with_vision(&self, allow: bool) -> Result<Option<(u64, u64)>> {
         let capacity = match &self.geometry {
             Geometry::Tray(tray) => tray.capacity,
+            Geometry::PushPull(_) => u64::MAX,
+            Geometry::Blinds(blinds) => {
+                let last = blinds.effective_last_pocket();
+                let capacity = i64::from(last) - i64::from(blinds.first_pocket) + 1;
+                ensure!(
+                    capacity >= 0,
+                    "Blinds feeder {} has an invalid pocket range",
+                    self.id
+                );
+                let capacity = capacity as u64;
+                ensure!(
+                    self.initial.count <= capacity,
+                    "Blinds feeder {} feed-count exceeds its pocket range",
+                    self.id
+                );
+                capacity
+            }
             Geometry::Strip(strip) => {
                 ensure!(
                     allow || !strip.vision_enabled,
@@ -2975,6 +3111,7 @@ struct ActuatorBasics {
     peel_off_actuator_name: Option<String>,
     vision_enabled: bool,
     vision_template_image_name: Option<String>,
+    vision_area_of_interest: Option<[u32; 4]>,
 }
 
 impl ActuatorBasics {
@@ -3030,18 +3167,48 @@ impl ActuatorBasics {
             .map(str::trim)
             .filter(|name| !name.is_empty())
             .map(str::to_owned);
-        let (vision_enabled, vision_template_image_name) =
-            if let Some(vision) = xml::child(node, "vision") {
-                let enabled = xml::bool_attr(vision, "enabled", false)?;
-                let template = vision
-                    .attribute("template-image-name")
-                    .map(str::trim)
-                    .filter(|name| !name.is_empty())
-                    .map(str::to_owned);
-                (enabled, template)
-            } else {
-                (false, None)
+        let (vision_enabled, vision_template_image_name, vision_area_of_interest) = if let Some(
+            vision,
+        ) =
+            xml::child(node, "vision")
+        {
+            let enabled = xml::bool_attr(vision, "enabled", false)?;
+            let template = vision
+                .attribute("template-image-name")
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(str::to_owned);
+            let area = match xml::child(vision, "area-of-interest") {
+                Some(rect) => {
+                    let number = |name: &str| -> Result<i64> {
+                        let raw = rect.attribute(name).with_context(|| {
+                            format!("{kind} feeder {id} area-of-interest requires {name}")
+                        })?;
+                        raw.trim().parse::<i64>().with_context(|| {
+                            format!("{kind} feeder {id} invalid area-of-interest {name} {raw:?}")
+                        })
+                    };
+                    let x = number("x")?;
+                    let y = number("y")?;
+                    let width = number("width")?;
+                    let height = number("height")?;
+                    ensure!(
+                        x >= 0 && y >= 0 && width > 0 && height > 0,
+                        "{kind} feeder {id} area-of-interest must have non-negative x/y and positive width/height"
+                    );
+                    Some([
+                        u32::try_from(x).context("area-of-interest x overflow")?,
+                        u32::try_from(y).context("area-of-interest y overflow")?,
+                        u32::try_from(width).context("area-of-interest width overflow")?,
+                        u32::try_from(height).context("area-of-interest height overflow")?,
+                    ])
+                }
+                None => None,
             };
+            (enabled, template, area)
+        } else {
+            (false, None, None)
+        };
         Ok(Self {
             location,
             feed_start,
@@ -3052,6 +3219,7 @@ impl ActuatorBasics {
             peel_off_actuator_name,
             vision_enabled,
             vision_template_image_name,
+            vision_area_of_interest,
         })
     }
 }
@@ -3068,6 +3236,7 @@ impl Drag {
             peel_off_actuator_name,
             vision_enabled,
             vision_template_image_name,
+            vision_area_of_interest,
         } = ActuatorBasics::parse(node, id, "drag")?;
         let backoff_distance_mm = xml::length_mm_or(node, "backoff-distance", 0.0)
             .with_context(|| format!("drag feeder {id} backoff-distance"))?;
@@ -3086,6 +3255,7 @@ impl Drag {
             backoff_distance_mm,
             vision_enabled,
             vision_template_image_name,
+            vision_area_of_interest,
         })
     }
 }
@@ -3102,6 +3272,7 @@ impl Lever {
             peel_off_actuator_name,
             vision_enabled,
             vision_template_image_name,
+            vision_area_of_interest,
         } = ActuatorBasics::parse(node, id, "lever")?;
         Ok(Self {
             location,
@@ -3113,6 +3284,7 @@ impl Lever {
             peel_off_actuator_name,
             vision_enabled,
             vision_template_image_name,
+            vision_area_of_interest,
         })
     }
 }
@@ -3215,15 +3387,32 @@ impl Strip {
             .and_then(|hole| hole.attribute("z"))
             .is_some();
         let parallax_diameter_mm = xml::length_mm(node, "parallax-diameter")?;
+        let parallax_angle_deg = match xml::child(node, "parallax-angle") {
+            Some(element) => element
+                .text()
+                .context("empty strip parallax-angle")?
+                .trim()
+                .parse::<f64>()
+                .context("invalid strip parallax-angle")?,
+            None => xml::number_attr(node, "parallax-angle", 0.0)?,
+        };
+        ensure!(
+            parallax_diameter_mm.is_finite()
+                && parallax_diameter_mm >= 0.0
+                && parallax_angle_deg.is_finite(),
+            "strip parallax diameter or angle is invalid"
+        );
         let extrapolation_mm = xml::length_mm(node, "extrapolation-distance")?;
         let dx = last.x_mm - reference.x_mm;
         let dy = last.y_mm - reference.y_mm;
         let distance = dx.hypot(dy);
         let width = xml::length_mm_or(node, "tape-width", 8.0)?;
         let part_pitch = xml::length_mm_or(node, "part-pitch", 4.0)?;
+        let reference_hole_to_part_linear_mm =
+            xml::length_mm_or(node, "reference-hole-to-part-linear", 2.0)?;
         ensure!(
-            width > 1.0 && part_pitch > 0.0,
-            "strip tape width or part pitch is invalid"
+            width > 1.0 && part_pitch > 0.0 && reference_hole_to_part_linear_mm.is_finite(),
+            "strip tape width, part pitch or reference-hole-to-part-linear is invalid"
         );
         ensure!(
             distance.is_finite() && distance > 0.0,
@@ -3260,10 +3449,12 @@ impl Strip {
             part_pitch,
             class_name,
             parallax_diameter_mm,
+            parallax_angle_deg,
             extrapolation_mm,
             has_reference_hole,
             has_reference_hole_z,
             width,
+            reference_hole_to_part_linear_mm,
             rotation,
             eia,
             capacity: (maximum > 0).then_some(maximum),
@@ -3308,7 +3499,11 @@ impl Strip {
             .to_degrees()
             - 90.0;
         // The reference hole viewed from the last hole defines the lateral direction.
-        let offset = rotate(self.width / 2.0 - 0.5, 2.0, orientation);
+        let offset = rotate(
+            self.width / 2.0 - 0.5,
+            self.reference_hole_to_part_linear_mm,
+            orientation,
+        );
         let distance = (pocket - 1) as f64 * pitch;
         Pose {
             x_mm: self.reference.x_mm + offset[0] + distance * (dx / span),
@@ -3317,6 +3512,178 @@ impl Strip {
             rotation_deg: orientation + if self.eia { 90.0 } else { 0.0 } + self.rotation,
         }
     }
+
+    /// Port of Java `ReferenceStripFeeder.findOccupiedPocket` for strip auto
+    /// setup. The callback reports whether a probe found a part at `pick`.
+    #[allow(dead_code)]
+    pub(crate) fn find_occupied_pocket(
+        &self,
+        holes: &[Pose],
+        lateral_mm: f64,
+        pitch_mm: f64,
+        rotation_deg: f64,
+        mut probe: impl FnMut(Pose) -> Result<bool>,
+    ) -> Result<StripAutoSetupResult> {
+        ensure!(holes.len() >= 2, "strip setup needs visible sprocket holes");
+        ensure!(
+            holes.iter().all(|hole| [hole.x_mm, hole.y_mm, hole.z_mm]
+                .into_iter()
+                .all(f64::is_finite)),
+            "strip setup holes must be finite"
+        );
+        let last = holes[holes.len() - 1];
+        for index in 1..holes.len() {
+            let previous = holes[index - 1];
+            let reference = holes[index];
+            let forward = if index + 1 < holes.len() {
+                holes[index + 1]
+            } else {
+                Pose {
+                    x_mm: reference.x_mm + (reference.x_mm - previous.x_mm),
+                    y_mm: reference.y_mm + (reference.y_mm - previous.y_mm),
+                    z_mm: reference.z_mm,
+                    rotation_deg: reference.rotation_deg,
+                }
+            };
+            let offsets: &[f64] = if pitch_mm == 2.0 { &[2.0, 0.0] } else { &[2.0] };
+            for &offset in offsets {
+                let pick = strip_offset_from_hole(
+                    reference,
+                    forward,
+                    reference,
+                    lateral_mm,
+                    offset,
+                    rotation_deg,
+                    self.eia,
+                    self.rotation,
+                )?;
+                if probe(pick)? {
+                    return Ok(StripAutoSetupResult {
+                        reference,
+                        last: if index + 1 < holes.len() {
+                            last
+                        } else {
+                            forward
+                        },
+                        linear_offset_mm: offset,
+                    });
+                }
+            }
+        }
+        bail!("No occupied pocket confirmed by vacuum within the visible sprocket row.")
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn with_auto_setup(
+        &self,
+        result: &StripAutoSetupResult,
+        tape_width_mm: f64,
+        part_pitch_mm: f64,
+    ) -> Result<Self> {
+        ensure!(
+            tape_width_mm > 1.0 && part_pitch_mm > 0.0,
+            "invalid strip tape width or part pitch"
+        );
+        Ok(Self {
+            reference: result.reference,
+            last: result.last,
+            part_pitch: part_pitch_mm,
+            width: tape_width_mm,
+            reference_hole_to_part_linear_mm: result.linear_offset_mm,
+            has_reference_hole: true,
+            has_reference_hole_z: true,
+            ..self.clone()
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StripAutoSetupResult {
+    pub reference: Pose,
+    pub last: Pose,
+    pub linear_offset_mm: f64,
+}
+
+#[allow(dead_code, clippy::too_many_arguments)]
+pub(crate) fn strip_offset_from_hole(
+    hole: Pose,
+    forward: Pose,
+    reference: Pose,
+    lateral_mm: f64,
+    linear_mm: f64,
+    rotation_deg: f64,
+    eia: bool,
+    feeder_rotation_deg: f64,
+) -> Result<Pose> {
+    let angle = (reference.y_mm - forward.y_mm)
+        .atan2(reference.x_mm - forward.x_mm)
+        .to_degrees()
+        - 90.0;
+    let offset = rotate(lateral_mm, linear_mm, angle);
+    let pose = Pose {
+        x_mm: hole.x_mm + offset[0],
+        y_mm: hole.y_mm + offset[1],
+        z_mm: hole.z_mm,
+        rotation_deg: angle + if eia { 90.0 } else { 0.0 } + feeder_rotation_deg + rotation_deg,
+    };
+    ensure!(
+        [pose.x_mm, pose.y_mm, pose.z_mm, pose.rotation_deg]
+            .into_iter()
+            .all(f64::is_finite),
+        "strip setup produced a non-finite pocket pose"
+    );
+    Ok(pose)
+}
+
+/// Port of Java `ReferenceStripFeeder.orientSetupHoles`.
+pub fn strip_orient_setup_holes(
+    holes: &mut [Pose],
+    center: Pose,
+    saved_first: Pose,
+    saved_last: Pose,
+    lateral_mm: f64,
+) -> Result<()> {
+    ensure!(holes.len() >= 2, "strip setup needs visible sprocket holes");
+    let first = holes[0];
+    let last = holes[holes.len() - 1];
+    let dx_raw = last.x_mm - first.x_mm;
+    let dy_raw = last.y_mm - first.y_mm;
+    let length = dx_raw.hypot(dy_raw);
+    ensure!(
+        length.is_finite() && length > 0.0,
+        "strip setup holes are coincident"
+    );
+    let dx = dx_raw / length;
+    let dy = dy_raw / length;
+    let relative_x = center.x_mm - first.x_mm;
+    let relative_y = center.y_mm - first.y_mm;
+    let mut side = dx * relative_y - dy * relative_x;
+    if side.abs() < lateral_mm / 2.0 {
+        let saved_start_x = saved_first.x_mm - first.x_mm;
+        let saved_start_y = saved_first.y_mm - first.y_mm;
+        let saved_end_x = saved_last.x_mm - first.x_mm;
+        let saved_end_y = saved_last.y_mm - first.y_mm;
+        let saved_dx = saved_end_x - saved_start_x;
+        let saved_dy = saved_end_y - saved_start_y;
+        let along = dx * saved_dx + dy * saved_dy;
+        let saved_start_along = dx * saved_start_x + dy * saved_start_y;
+        let saved_end_along = dx * saved_end_x + dy * saved_end_y;
+        if (dx * saved_start_y - dy * saved_start_x).abs() > 0.75
+            || (dx * saved_end_y - dy * saved_end_x).abs() > 0.75
+            || along.abs() < 3.5
+            || saved_start_along.min(saved_end_along) > length + 4.0
+            || saved_start_along.max(saved_end_along) < -4.0
+        {
+            bail!(
+                "Found the sprocket row. Aim the camera over the pockets to confirm which side of the row is safe to probe."
+            );
+        }
+        side = along;
+    }
+    if side < 0.0 {
+        holes.reverse();
+    }
+    Ok(())
 }
 
 /// Deterministic offline actuator sequence for one `ReferenceDragFeeder` feed.
@@ -3347,6 +3714,9 @@ pub enum DragFeedStep {
         #[serde(skip_serializing_if = "Option::is_none")]
         value: Option<f64>,
         commands: Vec<String>,
+    },
+    Dwell {
+        milliseconds: u64,
     },
 }
 
@@ -3739,6 +4109,241 @@ pub fn preview_push_pull_feeder(
     })
 }
 
+/// Generate the live actuator step sequence for one physical
+/// `ReferencePushPullFeeder` tape feed cycle. The caller passes the feed count
+/// before the call and whether this call skips physical motion (`SkipNext`,
+/// `Disable`, or a multi-part feed that does not advance the tape).
+#[cfg(feature = "controller")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn preview_push_pull_feed_for_node(
+    feeder_id: &str,
+    node: Element<'_, '_>,
+    machine: Element<'_, '_>,
+    head: Element<'_, '_>,
+    gcode: &GcodeConfiguration,
+    feed_mm_per_min: f64,
+    physical_feed: bool,
+    skipped: bool,
+) -> Result<DragFeedPreview> {
+    ensure!(
+        feed_mm_per_min.is_finite() && feed_mm_per_min > 0.0,
+        "feed rate must be finite and positive"
+    );
+    let push_pull = PushPullFeeder::parse(node, feeder_id)?;
+    let actuator_name = push_pull
+        .actuator_name
+        .as_deref()
+        .context(format!("No feed actuator assigned to feeder {feeder_id}"))?;
+    let actuator = resolve_actuator(
+        "push-pull",
+        feeder_id,
+        machine,
+        head,
+        gcode,
+        actuator_name,
+        "actuator",
+    )?;
+    if skipped || !physical_feed {
+        return Ok(DragFeedPreview {
+            feeder_id: feeder_id.to_owned(),
+            actuator_id: actuator.id.clone(),
+            skipped,
+            steps: Vec::new(),
+        });
+    }
+    let actuator2 = push_pull
+        .peel_off_actuator_name
+        .as_deref()
+        .map(|name| {
+            resolve_actuator(
+                "push-pull",
+                feeder_id,
+                machine,
+                head,
+                gcode,
+                name,
+                "take-up actuator",
+            )
+        })
+        .transpose()?;
+    ensure!(
+        push_pull.feed_multiplier > 0,
+        "push-pull feeder {feeder_id} feed-multiplier must be positive"
+    );
+    let n = push_pull.feeds_per_cycle()?;
+    let machine_speed = machine_speed(machine)?;
+    let normal_rate = feed_mm_per_min * machine_speed;
+    let template = load_move_template(machine, &actuator.id, &actuator.driver_id)?;
+    let start = push_pull.feed_start_location;
+    let mid1 = push_pull.feed_mid1_location;
+    let mid2 = push_pull.feed_mid2_location;
+    let mid3 = push_pull.feed_mid3_location;
+    let end = push_pull.feed_end_location;
+    let mut steps = vec![
+        render_actuator_move(
+            &template,
+            &actuator,
+            "feed-start-xy",
+            start,
+            &[0, 1],
+            normal_rate,
+        )?,
+        render_actuator_move(
+            &template,
+            &actuator,
+            "feed-start",
+            start,
+            &[0, 1, 2, 3],
+            normal_rate,
+        )?,
+    ];
+    for i in 0..n {
+        let is_first = i == 0;
+        let is_last = i + 1 == n;
+        steps.push(actuate_step(
+            &actuator,
+            "actuator",
+            true,
+            actuator.on_commands.clone(),
+            actuator.on_value,
+        ));
+        if push_pull.included_push1 && (is_first || push_pull.included_multi1) {
+            steps.push(render_actuator_move(
+                &template,
+                &actuator,
+                "feed-mid-1",
+                mid1,
+                &[0, 1, 2, 3],
+                normal_rate * push_pull.feed_speed_push1,
+            )?);
+            push_dwell_step(&mut steps, push_pull.delay1);
+        }
+        if push_pull.included_push2 && (is_first || push_pull.included_multi2) {
+            steps.push(render_actuator_move(
+                &template,
+                &actuator,
+                "feed-mid-2",
+                mid2,
+                &[0, 1, 2, 3],
+                normal_rate * push_pull.feed_speed_push2,
+            )?);
+            push_dwell_step(&mut steps, push_pull.delay2);
+        }
+        if push_pull.included_push3 && (is_first || push_pull.included_multi3) {
+            steps.push(render_actuator_move(
+                &template,
+                &actuator,
+                "feed-mid-3",
+                mid3,
+                &[0, 1, 2, 3],
+                normal_rate * push_pull.feed_speed_push3,
+            )?);
+            push_dwell_step(&mut steps, push_pull.delay3);
+        }
+        if push_pull.included_push_end && (is_first || push_pull.included_multi_end) {
+            steps.push(render_actuator_move(
+                &template,
+                &actuator,
+                "feed-end",
+                end,
+                &[0, 1, 2, 3],
+                normal_rate * push_pull.feed_speed_push_end,
+            )?);
+            push_dwell_step(&mut steps, push_pull.delay4);
+        }
+        if let Some(actuator2) = &actuator2 {
+            steps.push(actuate_step(
+                actuator2,
+                "take-up",
+                true,
+                actuator2.on_commands.clone(),
+                actuator2.on_value,
+            ));
+        }
+        if push_pull.included_pull3 && (is_last || push_pull.included_multi3) {
+            steps.push(render_actuator_move(
+                &template,
+                &actuator,
+                "feed-mid-3-pull",
+                mid3,
+                &[0, 1, 2, 3],
+                normal_rate * push_pull.feed_speed_pull3,
+            )?);
+        }
+        if push_pull.included_pull2 && (is_last || push_pull.included_multi2) {
+            steps.push(render_actuator_move(
+                &template,
+                &actuator,
+                "feed-mid-2-pull",
+                mid2,
+                &[0, 1, 2, 3],
+                normal_rate * push_pull.feed_speed_pull2,
+            )?);
+        }
+        if push_pull.included_pull1 && (is_last || push_pull.included_multi1) {
+            steps.push(render_actuator_move(
+                &template,
+                &actuator,
+                "feed-mid-1-pull",
+                mid1,
+                &[0, 1, 2, 3],
+                normal_rate * push_pull.feed_speed_pull1,
+            )?);
+        }
+        if push_pull.included_pull0 && (is_last || push_pull.included_multi0) {
+            steps.push(render_actuator_move(
+                &template,
+                &actuator,
+                "feed-start-pull",
+                start,
+                &[0, 1, 2, 3],
+                normal_rate * push_pull.feed_speed_pull0,
+            )?);
+        }
+        if let Some(actuator2) = &actuator2 {
+            steps.push(actuate_step(
+                actuator2,
+                "take-up",
+                false,
+                actuator2.off_commands.clone(),
+                actuator2.off_value,
+            ));
+        }
+        steps.push(actuate_step(
+            &actuator,
+            "actuator",
+            false,
+            actuator.off_commands.clone(),
+            actuator.off_value,
+        ));
+        if push_pull.included_multi0 && !(is_last || push_pull.included_pull0) {
+            steps.push(render_actuator_move(
+                &template,
+                &actuator,
+                "feed-start-multi",
+                start,
+                &[0, 1, 2, 3],
+                normal_rate * push_pull.feed_speed_pull0,
+            )?);
+        }
+    }
+    Ok(DragFeedPreview {
+        feeder_id: feeder_id.to_owned(),
+        actuator_id: actuator.id,
+        skipped: false,
+        steps,
+    })
+}
+
+#[cfg(feature = "controller")]
+fn push_dwell_step(steps: &mut Vec<DragFeedStep>, milliseconds: i32) {
+    if milliseconds > 0 {
+        steps.push(DragFeedStep::Dwell {
+            milliseconds: milliseconds.min(5000) as u64,
+        });
+    }
+}
+
 /// Preview one saved `ReferenceAutoFeeder` feed without opening a controller.
 ///
 /// Feed and post-pick actuations resolve the same head-then-machine actuator
@@ -4080,11 +4685,16 @@ pub(crate) fn preview_drag_feed_for_node(
     );
     ensure!(feed_number >= 1, "feed number must be one-based");
     let drag = Drag::parse(node, feeder_id)?;
-    ensure!(
-        !drag.vision_enabled,
-        "drag feeder {feeder_id} vision is unsupported (template {:?})",
-        drag.vision_template_image_name
-    );
+    if drag.vision_enabled {
+        ensure!(
+            drag.vision_template_image_name.is_some(),
+            "drag feeder {feeder_id} requires a template-image-name when vision is enabled"
+        );
+        ensure!(
+            drag.vision_area_of_interest.is_some(),
+            "drag feeder {feeder_id} requires a non-empty area-of-interest when vision is enabled"
+        );
+    }
     let actuator = resolve_actuator(
         "drag",
         feeder_id,
@@ -4265,11 +4875,16 @@ pub(crate) fn preview_lever_feed_for_node(
     );
     ensure!(feed_number >= 1, "feed number must be one-based");
     let lever = Lever::parse(node, feeder_id)?;
-    ensure!(
-        !lever.vision_enabled,
-        "lever feeder {feeder_id} vision is unsupported (template {:?})",
-        lever.vision_template_image_name
-    );
+    if lever.vision_enabled {
+        ensure!(
+            lever.vision_template_image_name.is_some(),
+            "lever feeder {feeder_id} requires a template-image-name when vision is enabled"
+        );
+        ensure!(
+            lever.vision_area_of_interest.is_some(),
+            "lever feeder {feeder_id} requires a non-empty area-of-interest when vision is enabled"
+        );
+    }
     let actuator = resolve_actuator(
         "lever",
         feeder_id,
@@ -5317,7 +5932,7 @@ mod tests {
         );
         let no_z = r#"<feeder class="org.openpnp.machine.reference.feeder.ReferenceTubeFeeder" id="F"><location units="Millimeters" x="30" y="35"/></feeder>"#;
         assert!(format!("{:#}", live(no_z).unwrap_err()).contains("<location> requires z"));
-        let unsupported = r#"<feeder class="org.openpnp.machine.reference.feeder.ReferencePushPullFeeder" id="F"><location units="Millimeters" x="30" y="35" z="-3"/></feeder>"#;
+        let unsupported = r#"<feeder class="org.example.UnknownFeeder" id="F"><location units="Millimeters" x="30" y="35" z="-3"/></feeder>"#;
         assert!(
             format!("{:#}", live(unsupported).unwrap_err())
                 .contains("feeder F requires unsupported live feeder behavior")
@@ -5334,11 +5949,16 @@ mod tests {
         assert!(!result.requires_vision);
         let drag_vision = drag.replace(
             r#"<vision enabled="false"/>"#,
-            r#"<vision enabled="true"/>"#,
+            r#"<vision enabled="true" template-image-name="tmpl.png"><area-of-interest x="0" y="0" width="20" height="20"/></vision>"#,
         );
+        assert!(live(&drag_vision).unwrap().requires_vision);
+        let drag_doc = Document::parse(&drag_vision).unwrap();
         assert!(
-            format!("{:#}", live(&drag_vision).unwrap_err())
-                .contains("drag feeder F vision is unsupported in live jobs")
+            format!(
+                "{:#}",
+                parse_live_feeder(drag_doc.root_element(), "F", false).unwrap_err()
+            )
+            .contains("feeder F vision requires a camera device")
         );
         let drag_options = drag.replace(
             r#"actuator-name="Advance""#,
@@ -5360,11 +5980,16 @@ mod tests {
         assert!(!result.requires_vision);
         let lever_vision = lever.replace(
             r#"<vision enabled="false"/>"#,
-            r#"<vision enabled="true"/>"#,
+            r#"<vision enabled="true" template-image-name="tmpl.png"><area-of-interest x="0" y="0" width="20" height="20"/></vision>"#,
         );
+        assert!(live(&lever_vision).unwrap().requires_vision);
+        let lever_doc = Document::parse(&lever_vision).unwrap();
         assert!(
-            format!("{:#}", live(&lever_vision).unwrap_err())
-                .contains("lever feeder F vision is unsupported in live jobs")
+            format!(
+                "{:#}",
+                parse_live_feeder(lever_doc.root_element(), "F", false).unwrap_err()
+            )
+            .contains("feeder F vision requires a camera device")
         );
         let lever_options = lever.replace(
             r#"actuator-name="Advance""#,
@@ -5373,6 +5998,87 @@ mod tests {
         assert!(
             format!("{:#}", live(&lever_options).unwrap_err())
                 .contains("feeder F needs unsupported mutable feed state")
+        );
+    }
+
+    #[test]
+    fn live_camera_feeders_require_a_camera_device_and_are_marked_for_vision() {
+        for (class, extra) in [
+            (
+                "org.openpnp.machine.reference.feeder.ReferenceLoosePartFeeder",
+                "",
+            ),
+            (
+                "org.openpnp.machine.reference.feeder.AdvancedLoosePartFeeder",
+                "",
+            ),
+            (
+                "org.openpnp.machine.reference.feeder.ReferenceHeapFeeder",
+                "drop-box-id=\"D\"",
+            ),
+        ] {
+            let source = format!(
+                r#"<feeder class="{class}" id="F" {extra}><location units="Millimeters" x="30" y="35" z="-3"/></feeder>"#
+            );
+            let doc = Document::parse(&source).unwrap();
+            let live = parse_live_feeder(doc.root_element(), "F", true).unwrap();
+            assert!(live.requires_vision, "{class}");
+            let error = parse_live_feeder(doc.root_element(), "F", false).unwrap_err();
+            assert!(
+                format!("{error:#}").contains("requires a camera device"),
+                "{class}: {error:#}"
+            );
+        }
+    }
+
+    #[test]
+    fn live_push_pull_and_blinds_vision_accept_with_camera_and_reject_ocr_only() {
+        let push_pull = r#"<feeder class="org.openpnp.machine.reference.feeder.ReferencePushPullFeeder" id="F"><location units="Millimeters" x="30" y="35" z="-3"/><hole-1-location units="Millimeters" x="0" y="0" z="0"/><hole-2-location units="Millimeters" x="0" y="4" z="0"/><feed-start-location units="Millimeters" x="10" y="20" z="-3"/><feed-end-location units="Millimeters" x="14" y="20" z="-3"/></feeder>"#;
+        let doc = Document::parse(push_pull).unwrap();
+        assert!(
+            parse_live_feeder(doc.root_element(), "F", true)
+                .unwrap()
+                .requires_vision
+        );
+        assert!(
+            format!(
+                "{:#}",
+                parse_live_feeder(doc.root_element(), "F", false).unwrap_err()
+            )
+            .contains("requires a camera device")
+        );
+        let disabled = push_pull.replace("id=\"F\"", "id=\"F\" calibration-trigger=\"None\"");
+        let doc = Document::parse(&disabled).unwrap();
+        assert!(
+            !parse_live_feeder(doc.root_element(), "F", false)
+                .unwrap()
+                .requires_vision
+        );
+
+        let blinds = r#"<feeder class="org.openpnp.machine.reference.feeder.BlindsFeeder" id="F" vision-enabled="true" cover-type="BlindsCover" cover-actuation="CheckOpen" first-pocket="1" last-pocket="2"><location units="Millimeters" x="0" y="0" z="-3" rotation="0"/><fiducial-1-location units="Millimeters" x="0" y="0" z="0"/><fiducial-2-location units="Millimeters" x="10" y="0" z="0"/><fiducial-3-location units="Millimeters" x="0" y="10" z="0"/><tape-length value="10" units="Millimeters"/><pocket-pitch value="4" units="Millimeters"/></feeder>"#;
+        let doc = Document::parse(blinds).unwrap();
+        assert!(
+            parse_live_feeder(doc.root_element(), "F", true)
+                .unwrap()
+                .requires_vision
+        );
+        let ocr = blinds.replace("id=\"F\"", "id=\"F\" ocr-action=\"ChangePart\"");
+        let doc = Document::parse(&ocr).unwrap();
+        assert!(
+            format!(
+                "{:#}",
+                parse_live_feeder(doc.root_element(), "F", true).unwrap_err()
+            )
+            .contains("OCR action is unsupported")
+        );
+        let no_vision = blinds.replace("vision-enabled=\"true\"", "vision-enabled=\"false\"");
+        let doc = Document::parse(&no_vision).unwrap();
+        assert!(
+            format!(
+                "{:#}",
+                parse_live_feeder(doc.root_element(), "F", true).unwrap_err()
+            )
+            .contains("cover checking requires vision-enabled=true")
         );
     }
 
@@ -5421,5 +6127,113 @@ mod tests {
         assert!((first.y_mm - 13.5).abs() < 1e-8);
         assert!((second.x_mm - first.x_mm - 2.05).abs() < 1e-8);
         assert!(feeder.feed(&mut cursor).unwrap().is_none());
+    }
+
+    fn strip_fixture() -> Strip {
+        let feeder = parse(
+            r#"<feeder class="org.openpnp.machine.reference.feeder.ReferenceStripFeeder" standard-eia-481="true">
+                   <reference-hole-location units="Millimeters" x="10" y="10" z="-5"/>
+                   <last-hole-location units="Millimeters" x="18" y="10" z="-5"/>
+                   <part-pitch units="Millimeters" value="4"/>
+               </feeder>"#,
+        );
+        match feeder.geometry {
+            Geometry::Strip(strip) => strip,
+            _ => panic!("expected strip"),
+        }
+    }
+
+    fn hole_at(x_mm: f64) -> Pose {
+        Pose {
+            x_mm,
+            y_mm: 0.0,
+            z_mm: 5.1,
+            rotation_deg: 0.0,
+        }
+    }
+
+    #[test]
+    fn strip_auto_setup_skips_empty_pockets_and_tracks_linear_offset() {
+        let strip = strip_fixture();
+        let holes: Vec<_> = (0..=5)
+            .map(|index| hole_at(f64::from(index) * 4.0))
+            .collect();
+        let mut tried = Vec::new();
+        let result = strip
+            .find_occupied_pocket(&holes, 5.5, 8.0, 0.0, |pick| {
+                tried.push(pick.x_mm);
+                assert!((pick.y_mm - 5.5).abs() < 1e-4);
+                assert!((pick.z_mm - 5.1).abs() < 1e-4);
+                Ok(pick.x_mm > 13.0)
+            })
+            .unwrap();
+        assert_eq!(tried.len(), 4);
+        for (actual, expected) in tried.iter().zip([2.0, 6.0, 10.0, 14.0]) {
+            assert!((actual - expected).abs() < 1e-9, "{actual} != {expected}");
+        }
+        assert_eq!(result.reference.x_mm, 16.0);
+        assert_eq!(result.last.x_mm, 20.0);
+        assert_eq!(result.linear_offset_mm, 2.0);
+        let configured = strip.with_auto_setup(&result, 12.0, 8.0).unwrap();
+        assert!((configured.pose(1).x_mm - 14.0).abs() < 1e-4);
+        assert!((configured.pose(2).x_mm - 22.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn strip_auto_setup_detects_pocket_alongside_hole_and_rejects_empty_tape() {
+        let strip = strip_fixture();
+        let holes = vec![hole_at(12.0), hole_at(8.0), hole_at(4.0), hole_at(0.0)];
+        let result = strip
+            .find_occupied_pocket(&holes, 3.5, 2.0, 0.0, |pick| {
+                Ok((pick.x_mm - 8.0).abs() < 1e-4)
+            })
+            .unwrap();
+        assert_eq!(result.reference.x_mm, 8.0);
+        assert_eq!(result.linear_offset_mm, 0.0);
+        let error = strip
+            .find_occupied_pocket(&holes[..3], 5.5, 8.0, 0.0, |_| Ok(false))
+            .unwrap_err();
+        assert!(error.to_string().contains("No occupied pocket"));
+    }
+
+    #[test]
+    fn strip_auto_setup_orients_holes_using_saved_direction_only_for_same_strip() {
+        let mut holes = vec![hole_at(0.0), hole_at(4.0), hole_at(8.0)];
+        let other_strip = Pose {
+            x_mm: 8.0,
+            y_mm: 5.5,
+            z_mm: 5.1,
+            rotation_deg: 0.0,
+        };
+        let error =
+            strip_orient_setup_holes(&mut holes, hole_at(0.0), other_strip, hole_at(4.0), 5.5)
+                .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("Aim the camera over the pockets")
+        );
+        strip_orient_setup_holes(&mut holes, hole_at(0.0), hole_at(8.0), hole_at(4.0), 5.5)
+            .unwrap();
+        assert_eq!(holes[0].x_mm, 8.0);
+    }
+
+    #[test]
+    fn strip_scales_part_pitch_from_four_sprocket_intervals() {
+        let feeder = parse(
+            r#"<feeder class="org.openpnp.machine.reference.feeder.ReferenceStripFeeder" standard-eia-481="true">
+                   <reference-hole-location units="Millimeters" x="57.765" y="152.757" z="5.1"/>
+                   <last-hole-location units="Millimeters" x="57.969" y="136.700" z="5.1"/>
+                   <part-pitch units="Millimeters" value="8"/>
+               </feeder>"#,
+        );
+        let Geometry::Strip(strip) = &feeder.geometry else {
+            panic!("expected strip");
+        };
+        let first = strip.pose(1);
+        let second = strip.pose(2);
+        let distance = (second.x_mm - first.x_mm).hypot(second.y_mm - first.y_mm);
+        assert!((distance - 8.029148).abs() < 0.000001, "{distance}");
+        assert_eq!(strip.part_pitch, 8.0);
     }
 }

@@ -267,7 +267,7 @@ public class ReferenceNozzle extends AbstractNozzle implements HeadMountable {
                 // The old offsets were not zero, adjust some dependent head offsets.
 
                 // Where another HeadMountable, such as an Actuator, is fastened to the nozzle, it may have the same X, Y head offsets, i.e. these were very 
-                // likely copied over, like customary for the ReferencePushPullFeeder actuator. Adjust them likewise. 
+                // likely copied over, like customary for the push-pull feeder actuator. Adjust them likewise.
                 for (HeadMountable hm : head.getHeadMountables()) {
                     if (this != hm 
                             && !(hm instanceof ReferenceNozzle)) {

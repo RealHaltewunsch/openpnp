@@ -28,7 +28,7 @@ import org.openpnp.model.Configuration;
 import org.openpnp.model.Part;
 import org.openpnp.spi.Feeder;
 import org.openpnp.util.BeanUtils;
-import org.openpnp.machine.reference.ReferenceFeeder;
+import org.openpnp.spi.base.AbstractFeeder;
 
 public class FeedersTableModel extends AbstractObjectTableModel {
     final private Configuration configuration;
@@ -60,8 +60,8 @@ public class FeedersTableModel extends AbstractObjectTableModel {
     public void refresh() {
         feeders = new ArrayList<>(configuration.getMachine().getFeeders());
         for (Feeder f : feeders) {
-            if ((f instanceof ReferenceFeeder) && ((ReferenceFeeder)f).supportsFeedOptions()) {
-                ((ReferenceFeeder)f).addPropertyChangeListener("feedOptions",  event-> {
+            if ((f instanceof AbstractFeeder) && ((AbstractFeeder)f).supportsFeedOptions()) {
+                ((AbstractFeeder)f).addPropertyChangeListener("feedOptions",  event-> {
                     fireTableRowsUpdated(0, feeders.size()-1);
                 });
             }
@@ -104,11 +104,11 @@ public class FeedersTableModel extends AbstractObjectTableModel {
         boolean result = columnIndex == 0 || columnIndex == 5;
         if (!result && columnIndex == 3)  {
             Feeder feeder = feeders.get(rowIndex);
-            result = feeder instanceof ReferenceFeeder;
+            result = feeder instanceof AbstractFeeder;
         }
         if (!result && columnIndex == 6)  {
             Feeder feeder = feeders.get(rowIndex);
-            result = feeder instanceof ReferenceFeeder && ((ReferenceFeeder)feeder).supportsFeedOptions();
+            result = feeder instanceof AbstractFeeder && ((AbstractFeeder)feeder).supportsFeedOptions();
         }
         return result;
     }
@@ -127,7 +127,7 @@ public class FeedersTableModel extends AbstractObjectTableModel {
                 feeder.setEnabled((Boolean) aValue);
             }
             else if (columnIndex == 6) {
-                ((ReferenceFeeder)feeder).setFeedOptions((ReferenceFeeder.FeedOptions) aValue);
+                ((AbstractFeeder)feeder).setFeedOptions((AbstractFeeder.FeedOptions) aValue);
             }
         }
         catch (Exception e) {
@@ -144,7 +144,7 @@ public class FeedersTableModel extends AbstractObjectTableModel {
             return Boolean.class;
         }
         else if (columnIndex == 6) {
-            return ReferenceFeeder.FeedOptions.class;
+            return AbstractFeeder.FeedOptions.class;
         }
         return super.getColumnClass(columnIndex);
     }
@@ -166,8 +166,8 @@ public class FeedersTableModel extends AbstractObjectTableModel {
                 return feeders.get(row).getPriority();
             case 4: {
                 Feeder feeder = feeders.get(row);
-                if (feeder instanceof ReferenceFeeder) {
-                    return ((ReferenceFeeder)feeder).summariseJobFaults();
+                if (feeder instanceof AbstractFeeder) {
+                    return ((AbstractFeeder)feeder).summariseJobFaults();
                 } else {
                     return null;
                 }
@@ -176,8 +176,8 @@ public class FeedersTableModel extends AbstractObjectTableModel {
                 return feeders.get(row).isEnabled();
             case 6: {
                 Feeder feeder = feeders.get(row);
-                if (feeder instanceof ReferenceFeeder) {
-                    return ((ReferenceFeeder)feeder).getFeedOptions();
+                if (feeder instanceof AbstractFeeder) {
+                    return ((AbstractFeeder)feeder).getFeedOptions();
                 } else {
                     return null;
                 }

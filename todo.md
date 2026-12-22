@@ -6,7 +6,9 @@ Ziel ist ein vollständiger Windows-x64-Port von OpenPnP in Rust mit
 MSI-Auslieferung und **0 Java-Dateien im Branch**. Bestehende
 Maschinenkonfigurationen, Jobs, Bauteil- und Paketdaten müssen weiter
 funktionieren. Der Ausgangscommit hatte 795 Java-Dateien. Der aktuelle Stand
-hat 585 nach 210 Löschungen ungenutzter oder ersetzter Klassen.
+hat 562 im Arbeitsbaum: 24 Feeder-Java-Dateien wurden entfernt, eine
+gemeinsame Wizard-Basisdatei kam hinzu (234 gelöschte Dateien, 1 neue Datei;
+233 Netto-Löschungen).
 
 **Fokus:** Es geht um den allgemeinen OpenPnP-Port, nicht um Blade10, eine
 einzelne Leiterplatte oder eine bestimmte Maschine. Zuerst wird die Struktur
@@ -362,13 +364,542 @@ und dem vorhandenen eframe/egui 0.31.1 abgestimmt werden.
   Desktop-Tests; Clippy `--all-features --all-targets -- -D warnings`,
   `cargo +1.85.0 fmt --all --check`, `git diff --check` und der GNU-Build
   bestanden. Es wurden keine Java-Dateien entfernt; verbleibend: 585.
-- **Nächster Schritt:** Verlustfreie Konfigurationsbearbeitung fortsetzen:
-  Schreib-Backend und Dialoge für Vision-Settings sowie Feeder- und
-  Maschinenkonfiguration ergänzen (gleiche Validierungs-/No-op-Regeln,
-  temporäre Kopiertests); danach Phase 5 mit Kamera-/Vision-Zoom/Pan,
-  Pipeline-Vorschau, Live-Bildanzeige und Hintergrund-Threads mit Fortschritt
-  und Abbruch. Offen bleiben außerdem Pad-Bearbeitung, ID-Umbenennungen mit
-  Referenzprüfung sowie das Hinzufügen/Entfernen von Platzierungen.
+- **Stand 22. Dezember 2026 (Feeder-Cutover: Live-Verhalten, Bearbeitung und Java-Abbau, uncommittet auf `codex/rust-port`):**
+  - Live-Laufzeit: `ReferencePushPullFeeder` führt Live-Push/Pull-Bewegungen mit
+    Feed-Optionen, Mehrteile-Zyklus, Aktuator/Peel-Off, Verzögerungen und
+    Zählstand aus; `BlindsFeeder` unterstützt Abdecktypen/-aktionen,
+    Pocket-Weiterzählung, Fiduzialkalibrierung und `CheckOpen`-Prüfung per
+    Vision; LoosePart, AdvancedLoosePart und Heap nutzen die Head-Down-Kamera
+    mit Pipeline-Auswertung und Pick-Korrektur; Drag/Lever nutzen
+    Template-Matching mit AOI und Pick-Korrektur; Strip-Vision unterstützt
+    Parallaxe und Auto-Setup; neue Pipeline-Stufe `FitEllipseContours`;
+    Cursor-/Zustandspersistenz für PushPull, Blinds und Tray erweitert.
+    Ereignisse und Loopback-Tests für PushPull, Blinds, Drag/Lever, Loose/Heap
+    und Strip sind in `tests/live_feeders.rs`, `tests/drag_feeder.rs`,
+    `tests/lever_feeder.rs`, `tests/feeder_java_removal.rs` sowie den
+    Unit-Tests ergänzt.
+  - Verlustfreie Bearbeitung: `src/configuration/edit.rs` bietet typisierte
+    Feeder-Werte und `add/update/remove_feeder(_xml)` für alle 17 Klassen
+    einschließlich Drag/Lever, Strip, PushPull, Blinds, Tray/RotatedTray,
+    Photon, Heap und LoosePart/Varianten. Kommentare, unbekannte XML-Elemente,
+    Legacy-Klassennamen, Einheiten und unveränderte Attribute bleiben erhalten;
+    Slot-Platzhalter sind gegen Löschen geschützt. Das Feeders-Panel in
+    `src/desktop/shell/feeders.rs` hat Dialoge zum Hinzufügen, Bearbeiten und
+    Löschen mit klassenspezifischen Feldern, Validierung und Neuladen. 9
+    Backend-Tests und 7 Feeder-Desktop-Tests (65 Desktop-Tests gesamt) prüfen
+    Verlustfreiheit, Runden, Validierungsfehler und temporäre Kopien.
+  - Java-Abbau: genau die 24 Dateien der Rentirement-Gruppe 9 wurden gelöscht
+    (9 direkte Feeder-Klassen inklusive `StripTapeHoleDetector`, 11 Wizards,
+    `ReferenceFeeder.java`, 3 Java-Tests). Die gemeinsame Basis
+    `org.openpnp.spi.base.AbstractFeeder` wurde erweitert und die gemeinsame
+    Wizard-Basis als neue Datei
+    `src/main/java/org/openpnp/gui/support/AbstractFeederConfigurationWizard.java`
+    erhalten; Aufrufer und Registrierungen in `ReferenceMachine`,
+    `SimulationModeMachine`, `ReferenceNozzle`, `ReferencePnpJobProcessor`,
+    `CalibrationSolutions`, `FeedersPanel`, `FeedersTableModel`, Neoden4,
+    Pandaplacer und `FeederVisionHelper` sind umgestellt. Ein rigoroser
+    Java-Quellenscan findet keine Codeverweise mehr auf die entfernten Klassen.
+    `tests/feeder_java_removal.rs` prüft Dateiabwesenheit, den Scan und die
+    weitere Lesbarkeit gespeicherter XML-Klassennamen.
+  - Prüfnachweis mit Rust 1.85.0: `cargo +1.85.0 test --locked --all-features`
+    bestand mit **740 Tests (0 Fehler)**, davon **65 Desktop-Tests**;
+    `cargo +1.85.0 clippy --locked --all-features --all-targets -- -D warnings`,
+    `cargo +1.85.0 fmt --all --check` und `git diff --check` bestanden.
+    Verbleibende Java-Quellen unter `src/main/java` und `src/test/java` (555
+    Dateien) übersetzen mit `javac` gegen `target/lib/*` ohne Fehler (nur
+    Deprecation-Warnungen). Keine reale Maschinen-/Feederhardwareabnahme; die
+    neuen Dialoge wurden nicht visuell in einer laufenden Desktop-Sitzung
+    geprüft.
+  - Verbleibende bekannte Lücken: `SimpleOcr`/OCR-Aktionen (Blinds-Array-Label,
+    PushPull-OCR) bleiben im Live-Pfad eng abgelehnt; die mechanische
+    Heap-Sequenz mit Rühr-/Stocher-/Dropbox-/Vakuumlogik ist noch nicht
+    portiert (Heap-Live nutzt die Bildfindung und Pick-Korrektur); PushPull-
+    Kalibrierung korrigiert die Pick-Pose, verschiebt aber noch nicht die
+    vorberechneten Push/Pull-Feed-Koordinaten und persistiert keine
+    Kalibrierungsstatistik; Drag/Lever-Vision korrigiert die Pick-Pose, nicht
+    den Feed-Start. Reale Feeder-/Slotbänke bleiben offen.
+  - Java-Entfernung: **24 Dateien gelöscht** (1 gemeinsame Basis neu);
+    verbleibend **562 Java-Dateien im Arbeitsbaum** (517 indizierte
+    Hauptdateien + 1 neue Basis, 37 Tests, 6 Skript-Beispiele, 1 NozzleReplay).
+    `git ls-files '*.java' | wc -l` liefert vor dem Stagen/Committen noch 585,
+    weil die 24 Löschungen und die neue Datei uncommittet sind. Kein Commit,
+    kein Push.
+- **Nächster Schritt:** Java-Retirement-Karte unten: der Feeder-Cutover
+  (Rang 9) ist umgesetzt. Nächster praktischer Kandidat ist **Motion control**
+  (Rang 5, 39 Java-Dateien), danach Kameras, Vision-Pipeline,
+  Bottom-Vision/Service und Maschinen-Setup. Offene Feeder-Restpunkte sind
+  OCR-Integration, die vollständige Heap-Mechanik, PushPull-Feedkoordinaten-
+  und Statistik-Kalibrierung sowie Hardwareabnahme. Daneben bleiben Phase 5
+  (Kamera-/Vision-Zoom/Pan, Pipeline-Vorschau, Live-Bildanzeige,
+  Hintergrund-Threads mit Fortschritt und Abbruch), Pad-Bearbeitung,
+  ID-Umbenennungen mit Referenzprüfung sowie das Hinzufügen/Entfernen von
+  Platzierungen offen.
+
+### Java-Retirement-Karte (Stand 22. Dezember 2026)
+
+Grundlage der Karte ist der Stand vor dem Feeder-Cutover:
+`git ls-files '*.java' | wc -l` ergab **585** Dateien (538 unter
+`src/main/java`, 40 unter `src/test/java`, 6 Skript-Beispiele unter
+`src/test/resources/config/ScriptingTest`, 1
+`vision-service/scripts/nozzle/NozzleReplay.java`). Die 20 Cutover-Gruppen
+unten erfassen jede dieser 585 Dateien genau einmal; Java-Tests sind der
+Gruppe des geprüften Subsystems zugeordnet. Die Rangfolge sortiert nach der
+Zahl der Java-Dateien, die ein vollständiger Cutover entfernen kann
+(Gleichstand = gleicher Rang). Sie ist keine Umsetzungsreihenfolge: Gruppen
+mit vielen Dateien (Desktop, SPI, Modell) hängen von allen anderen ab und
+fallen zuletzt. Nach dem Feeder-Cutover verbleiben **562 Java-Dateien im
+Arbeitsbaum** (585 indiziert − 24 gelöscht + 1 neue gemeinsame Basisdatei;
+noch nicht gestaged/committet). Der nächste praktische Cutover-Kandidat ist
+**Motion control (Rang 5, 39 Dateien)**, danach Kameras, Vision-Pipeline,
+Bottom-Vision/Service und Maschinen-Setup.
+
+| Rang | Cutover-Gruppe | Java-Dateien | Kurzinhalt/Pfade |
+| ---: | --- | ---: | --- |
+| 1 | Desktop-UI, Shell, Panels, Dialoge und Swing-Hilfen | 141 | `Main.java`; `gui/**` (140) |
+| 2 | Vision-Pipeline-Stufenklassen | 53 | `vision/pipeline/stages/**` ohne `ScriptRun` |
+| 3 | SPI-Verträge und abstrakte Basen | 50 | `spi/**` (32) und `spi/base/**` (18) |
+| 4 | Kernmodell und Konfiguration | 45 | `model/**` (43) und 2 Modelltests |
+| 5= | Maschinen-Setup: Achsen, Heads, Düsen, Tips, Property Sheets | 39 | `machine/reference` (6), `axis` inkl. Wizards (14), `reference/wizards` (12), `psh` (7) |
+| 5= | Motion control: Treiber, Aktoren, Signaler | 39 | `driver` (18), Aktoren/Signaler inkl. `reference` (11), Aktor-Wizards (6), 4 Tests |
+| 7 | Kameras und Linsenkalibrierung | 37 | `camera/**` (30), `reference` (5), 2 Tests |
+| 8 | Hilfsfunktionen (Geometrie, Vision, Reise, UI) | 31 | `util/**` (28) und 3 Tests |
+| 9 | Feeder (Cutover umgesetzt) | 24 | `feeder/**` (20), `ReferenceFeeder`, 3 Tests |
+| 10= | Vision-Pipeline-Kern und Editor-UI | 17 | `vision/pipeline` (7), `vision/pipeline/ui` (9), `CvStageTest` |
+| 10= | Bottom-Vision, Alternativen, ONNX/Fiduzial und Vision-Dienst | 17 | `vision/alternative` (5), `vision/service` (2), 10 Tests |
+| 12 | Events, Listener, Logging, Übersetzungen und Imgur | 16 | `events` (9), `logging` (2), `imgur` (1), Root-Listener/Übersetzung (3), Test |
+| 13= | Vision-Hilfsalgorithmen, Düsenmessung und Kalibrierhilfen | 14 | `vision/*.java` (9), 5 Tests |
+| 13= | NeoDen4-Maschinen-Plugin | 14 | `machine/neoden4` (8) und Wizards (6) |
+| 15 | Java-Scripting, Beispiele, Tests und `ScriptRun` | 13 | `scripting` (3), `ScriptRun`, 6 Beispielskripte, 3 Tests |
+| 16= | Maschinen-Vision: Bottom-Vision, Fiduzial, Provider | 11 | `machine/reference/vision` (5) und Wizards (6) |
+| 16= | Maschinen-Lösungen und Kalibrierprüfungen | 11 | `solutions` (10) und `VisionSolutionsTest` |
+| 18 | Jobprozessor und Simulation | 9 | 4 Hauptklassen/Wizards und 5 Job-Tests |
+| 19 | Pandaplacer-Plugin | 3 | `machine/pandaplacer` (3) |
+| 20 | Java-Replay-Werkzeug `NozzleReplay` | 1 | `vision-service/scripts/nozzle/NozzleReplay.java` |
+
+#### Gruppen im Detail (in Rangfolge)
+
+1. **Desktop-UI, Shell, Panels, Dialoge und Swing-Hilfen — 141 Dateien.**
+   - Inhalt: `Main.java`; `gui/` direkt 22, `gui/components` 24 plus 6
+     Reticles, `gui/support` 61, `gui/tablemodel` 11, `gui/wizards` 7,
+     `gui/processes` 4, `gui/viewers` 2, `gui/panelization` 2,
+     `gui/importer` 1.
+   - Rust-Ersatz: `src/desktop/**` (`main`, `state`, `commands`, `dock`,
+     `theme`, `job`, `preview`, `playback`, `camera`, `live_run`, `setup`,
+     `shell.rs`, `shell/{boards_panels,parts_packages,feeders,machine,vision,issues_log,widgets,format}.rs`),
+     `src/import.rs`, `src/gerber.rs`, `src/kicad_mod.rs`,
+     `src/configuration/edit.rs`.
+   - Blocker: Machine Setup, Feeders und Vision sind noch lesend;
+     Pipeline-Editor/-Vorschau, Kamera-Kalibrier-, ROI-, Z-, Board-Location-
+     und Panelisierungsdialoge fehlen; Zoom/Pan und Hintergrundaufgaben mit
+     Fortschritt/Abbruch fehlen; Issues-and-Solutions-Prüfungen und
+     Dateilogging sind unvollständig; 83 Java-Wizards hängen an
+     `gui/support`; `Main`/`MainFrame` und Maven/Alt-Installer fallen erst beim
+     End-Cutover, wenn alle Bedienabläufe in Rust geprüft sind.
+2. **Vision-Pipeline-Stufenklassen — 53 Dateien.**
+   - Inhalt: alle 54 Klassen unter `vision/pipeline/stages/**` außer
+     `ScriptRun.java` (inklusive `stages/convert/ColorConverter.java`).
+   - Rust-Ersatz: `src/vision/pipeline.rs` (55 Stufenbeschreibungen mit
+     Vorgaben/Validierung), `src/vision/pipeline_exec.rs` (49 native
+     ausführbare Stufenklassen; 31 der 53 verbleibenden Stufen haben bereits
+     einen Rust-Executor), `src/vision/template_stages.rs`; Nachweise in
+     `tests/pipeline_*.rs`, `vision_feeder_pipelines.rs`, `template_stages.rs`.
+   - Blocker: 22 Stufen sind nicht ausführbar. Als `RequiresOpenCv` markiert:
+     `DetectEdgesCanny`, `DetectFixedCirclesHough`, `DrawEllipses`,
+     `HistogramEqualizeAdaptive`, `MinAreaRect`. Ohne Katalogeintrag/Executor:
+     `ActuatorWrite`, `ColorConverter`, `ConvertModelToKeyPoints`,
+     `CreateFootprintTemplateImage`, `CreateShapeTemplateImage`,
+     `DetectCircularSymmetry`, `DetectNozzleEdge`, `DetectRectangleHough`,
+     `DetectRectlinearSymmetry`, `DrawKeyPoints`, `DrawTemplateMatches`,
+     `FitEllipseContours`, `GrabCut`, `ParameterBool`, `ParameterNumeric`,
+     `SimpleBlobDetector`, `SimpleOcr`. Für GrabCut, SimpleOcr,
+     SimpleBlobDetector, Symmetrie- und Canny/Hough-Varianten ist eine
+     Pure-Rust-Umsetzung oder dokumentierte Streichung nötig; Java-
+     Standardpipelines, Wizards, `PipelineControls` und Editor verweisen noch
+     auf die Klassen.
+3. **SPI-Verträge und abstrakte Basen — 50 Dateien.**
+   - Inhalt: `spi/*.java` (32) und `spi/base/*.java` (18).
+   - Rust-Ersatz: `src/spi/mod.rs` (Traits für Machine, Head, Camera, Feeder,
+     Axis, Driver, Actuator, Nozzle, VisionProvider, PartAlignment,
+     JobProcessor), `src/spi/concrete.rs` (konfigurationsgestützte Typen),
+     `src/model/**`, `src/configuration.rs`, `src/machine.rs`, `src/runtime/**`,
+     `src/controller.rs`, `src/camera*.rs`, `src/feeder.rs`, `src/vision.rs`.
+   - Blocker: Java-Maschinen-, NeoDen4-, Pandaplacer- und GUI-/Wizard-Klassen
+     erweitern oder nutzen diese Verträge. Eigene Rust-Verträge fehlen noch
+     für `FocusProvider`, `FiducialLocator`, `MotionPlanner`, `PnpJobPlanner`,
+     `Signaler`, `CameraBatchOperation`, `VisionSettings`,
+     `PropertySheetHolder`, `WizardConfigurable`, `Locatable`/`Movable`,
+     `Definable`, `LinearInputAxis`/`TransformedAxis`. Die konfigurations-
+     gestützten SPI-Typen ersetzen noch nicht das gesamte Hardwareverhalten;
+     `MachineListener` und Event-Verdrahtung sind Java. Löschung erst nach
+     Maschinen-/UI-Aufrufern oder beim End-Cutover.
+4. **Kernmodell und Konfiguration — 45 Dateien.**
+   - Inhalt: `model/**` (43) sowie `ModelUnitsTest` und
+     `CalculateBoardLocationTests`.
+   - Rust-Ersatz: `src/model/**` (24 Module), `src/configuration.rs`,
+     `src/configuration/edit.rs`, `src/machine.rs`, `src/job.rs`,
+     `src/job/files.rs`, `src/geometry.rs`, `src/xml.rs`; Nachweise in
+     `tests/configuration*.rs`, `board_models.rs`, `job_models.rs`,
+     `*_model.rs`, `machine_structure.rs`, `vision_settings.rs`.
+   - Blocker: Java-Modell bleibt Basis für JAXB-/XML-Annotationen, Listener,
+     Bindings und alle Java-Subsysteme. Rust fehlen vollständige Entsprechungen
+     für `Volume`/`VolumeUnit`, `Motion`/`MotionProfile`/`AbstractMotionPath`/
+     `AxesLocation`, `GeometricPath2D`, `RegionOfInterest`, `VisionCompositing`,
+     `Solutions`, `PartSettingsHolder`/`PartSettingsRoot`, die allgemeine
+     `PlacementsHolder`-Hierarchie und `PseudoPlacement`. Verlustfreie
+     Schreib-Backends fehlen für Vision-Settings, Maschine, Feeder, Achsen,
+     Kameras, Treiber und Aktoren; Fußabdruck-Pads, Platzierungen,
+     Panel-Kinder und Legacy-IDs sind nicht vollständig bearbeitbar.
+     `Configuration` enthält außerdem Locale-/Dienst-Lebenszyklus, Listener,
+     Imgur- und Scripting-Nebenwirkungen.
+5. **Maschinen-Setup: Achsen, Heads, Düsen, Tips, Property Sheets — 39 Dateien.**
+   - Inhalt: `machine/reference` direkt 6 (`ContactProbeNozzle`, `ReferenceHead`,
+     `ReferenceMachine`, `ReferenceNozzle`, `ReferenceNozzleTip`,
+     `ReferenceNozzleTipCalibration`), `axis` 6 plus Wizards 8,
+     `reference/wizards` 12 (ohne Job-, Aktor- und Kamera-Wizards), `psh` 7.
+   - Rust-Ersatz: `src/model/{machine,head,nozzle,nozzle_tip,axis,job_processor}.rs`,
+     `src/machine.rs`, `src/configuration.rs`, `src/spi/**`, `src/motion.rs`,
+     `src/runtime/{setup,tip_change,live_vacuum,vacuum,live_plan,live}.rs`,
+     `src/simulation.rs`, `src/camera/homing.rs`, `src/alignment.rs`,
+     `src/desktop/setup.rs`, `src/desktop/shell/machine.rs` (lesend).
+   - Blocker: kein verlustfreies Maschinen-Schreib-Backend, Machine Setup ist
+     lesend und Komponenten-Wizards fehlen. Düsen-Tip-Kalibrierung/Rundlauf
+     (`ReferenceNozzleTipCalibration`) ist nicht portiert; nur passive
+     unkalibrierte Wechsel und gespeicherte Vision-Vorschau existieren.
+     `ContactProbeNozzle`-Antastfunktionen fehlen; Jobprozessor/Simulation sind
+     teilweise (Ein-/Zweidüsen-Live-Jobs, Single-Nozzle-Planer, kein
+     Mehrdüsen-Tip-Planer). Richtungsabhängige Backlash-Kompensation wird im
+     Live-Pfad abgelehnt. `ReferenceMachine` registriert fast alle Subsysteme
+     und hat 25 externe Java-Referenzen; 20 Setup-Wizards und 7
+     Property-Sheet-Halter brauchen Rust-UI. Später Kern-Cutover nach Treibern, Kameras, Feedern und
+     Vision.
+6. **Motion control: Treiber, Aktoren, Signaler — 39 Dateien.**
+   - Inhalt: `driver` 11 plus Wizards 7, `reference/actuator` 1 plus Wizard 1,
+     `reference/signaler` 2 plus Wizards 2, `reference` direkt 5
+     (`ActuatorInterlockMonitor`, `HttpActuator`, `ReferenceActuator`,
+     `ReferenceActuatorProfiles`, `ScriptActuator`), Aktor-Wizards 6; Tests
+     `AdvancedMotionTest`, `GcodeDriverTest`, `HttpActuatorTest`, `TestDriver`.
+   - Rust-Ersatz: `src/model/{driver,actuator}.rs`, `src/controller.rs`,
+     `src/gcode.rs`, `src/motion.rs`, `src/routes.rs`,
+     `src/runtime/actuator.rs`, `runtime/{live,live_plan,live_vacuum,auto_feed}.rs`,
+     `src/spi/{mod,concrete}.rs`, `src/desktop/shell/{machine,format}.rs`.
+   - Blocker: Live-Steuerung unterstützt nur `GcodeDriver`/`GcodeAsyncDriver`
+     über Serial/TCP; `supporting-pre-move` wird abgelehnt, Async-Bestätigung
+     ist enger als Java; `NullDriver`, simulierte Transporte und
+     `ReferenceAdvancedMotionPlanner` mit Interpolation/Junction-Handling
+     fehlen. Keine Bearbeitung von Treiber-/Aktor-Konfiguration in bestehender
+     Maschine (`configure-controller` schreibt nur eine neue Datei); G-Code-
+     Konsole/-Einstellungen/Planner-Wizards fehlen. Nur `ReferenceActuator`
+     (Boolean/Double/String) und Photon-Daten sind angebunden; `HttpActuator`,
+     `ScriptActuator`, Thermistor-Aktor samt Transformationen,
+     Interlock-Überwachung, Aktorprofile und `ActuatorSignaler`/`SoundSignaler`
+     fehlen. Scripting-Entscheidung blockiert `ScriptActuator`; vier Tests,
+     Registrierungen und Wizards umstellen; Hardwareprüfung mit realen
+     Serial-/TCP-Controllern und Aktoren offen.
+7. **Kameras und Linsenkalibrierung — 37 Dateien.**
+   - Inhalt: `machine/reference/camera` direkt 15, `camera/calibration` 4,
+     `camera/wizards` 11, `ReferenceCameraBatchOperation`, 4 Kamera-Wizards aus
+     `reference/wizards`; Tests `AdvancedCalibrationImageModeTest`,
+     `BottomCalibrationGeometryTest`.
+   - Rust-Ersatz: `src/model/camera.rs`, `src/capture.rs`,
+     `src/capture/discovery.rs` (FFmpeg/DirectShow), `src/camera.rs`,
+     `src/camera_image.rs` (virtuelle Matrix, Distortion/Rektifizierung,
+     Maßstab/Offsets), `src/camera/{fiducials,homing,fiducial_circle}.rs`,
+     `src/desktop/camera.rs`, `src/desktop/camera/**`,
+     `src/desktop/shell/machine.rs` (lesend).
+   - Blocker: Aufnahme ist nur FFmpeg (`dshow`/`avfoundation`/`v4l2`); native
+     `OpenPnpCaptureCamera`, GStreamer, OpenCV-Kamera, ONVIF, MJPEG, Webcams,
+     Bild-, Simulated-Up-, Switcher-, Broadcasting- und Settling-Kamera sind
+     nicht portiert. Für Alt-/Nischen-Provider ist eine Produktentscheidung
+     nötig (XML-Klassennamen müssen lesbar bleiben). Kalibrier-Workflows und
+     Wizards, Weißabgleich/Transformationen/Position/Autofokus/Settling/
+     Batch-Betrieb, Bottom-Calibration-Geometrie und `CameraSolutions`-
+     Integration fehlen; keine verlustfreie Kamera-Bearbeitung/UI. Zwei Tests
+     und Java-Aufrufer (`ReferenceMachine`, Property Sheets,
+     `CameraSolutions`, GUI-Prozesse/Wizards) umstellen; reale DirectShow-,
+     Licht- und Bottom-Kamera-Abnahme offen.
+8. **Hilfsfunktionen (Geometrie, Vision, Reise, UI) — 31 Dateien.**
+   - Inhalt: `util/**` (28) sowie `Utils2DTest`, `QuickHullTest`,
+     `TavellingSalesmanTest`.
+   - Rust-Ersatz: `src/geometry.rs`, `src/model/**`, `src/alignment.rs`,
+     `src/routes.rs`, `src/simulation.rs`; `src/image_tools.rs`,
+     `src/camera_image.rs`, `src/vision/{pipeline_exec,template_stages}.rs`,
+     `src/nozzle.rs`, `src/tape_vision.rs`; `src/feeder.rs`,
+     `src/controller.rs`, `runtime/{auto_feed,live_strip_camera,strip_vision,live_tray,live_plan}.rs`;
+     `src/xml.rs`, `src/configuration/edit.rs`,
+     `src/desktop/{state,commands,shell/widgets}.rs`.
+   - Blocker: keine vollständige OpenCV-/OCR-Parität (`SimpleOcr`, `GrabCut`,
+     `SimpleBlobDetector`, Symmetrie-Stufen; `OcrUtils`, `KernelUtils`,
+     `OpenCvUtils`). Travel/TSP, QuickHull, CameraWalker und Zyklen-/Graph-
+     Helfer sind nicht vollständig portiert; Mehrdüsen-Tip-Planer fehlt.
+     `GcodeServer` ist ein Java-Testhelfer (nur nötig, falls Tests bleiben).
+     Generische Helfer hängen an Java Beans/Swing/tinylog und fallen nach den
+     Aufrufern; die drei Tests brauchen Rust-Abdeckung in Geometrie/Route/
+     Simulation.
+9. **Feeder — 24 Dateien (Cutover am 22. Dezember 2026 umgesetzt).**
+   - Entfernt: `machine/reference/feeder` direkt 9, `feeder/wizards` 11,
+     `ReferenceFeeder` und die 3 Tests `BlindsFeederTest`,
+     `StripTapeAutoSetupTest`, `StripTapeHoleDetectorTest`; eine gemeinsame
+     Java-Wizard-Basis (`org.openpnp.gui.support.AbstractFeederConfigurationWizard`)
+     bleibt für andere Plugins erhalten.
+   - Rust-Ersatz: `src/feeder.rs` (Parser/Zustand für Auto, Tube, Tray/
+     RotatedTray, Strip, Drag, Lever, PushPull, Blinds, LoosePart,
+     AdvancedLoosePart, Heap, Photon, Schultz/Slot, Rapid; `Cursor`,
+     `FeedSlot`, `parse_live_feeder`, `live_pockets_with_vision`, Strip-Auto-Setup),
+     `src/runtime/{live,live_plan,auto_feed,live_tray,live_strip_camera,strip_vision,photon}.rs`,
+     `src/tape_vision.rs`, `src/simulation.rs`, `src/configuration/edit.rs` und
+     `src/desktop/shell/feeders.rs` (verlustfreie Bearbeitung für alle 17
+     Klassen). Live: PushPull-Feedsequenz, Blinds-Abdeckung/CheckOpen, Kamera-
+     Vision für Loose/Advanced/Heap, Template-Vision für Drag/Lever,
+     Strip-Parallaxe und Auto-Setup. Testersatz in `tests/live_feeders.rs`,
+     `tests/drag_feeder.rs`, `tests/lever_feeder.rs`, `tests/feeder_java_removal.rs`,
+     `tests/tape_vision.rs`, `tests/other_feeders.rs`, `tests/schultz_blinds_feeder.rs`,
+     `tests/pushpull_feeder.rs` sowie Unit-Tests; Java-Quellen kompilieren mit
+     `javac` (555 Dateien, 0 Fehler; nur Deprecation-Warnungen).
+   - Verbleibend (kein Java-Blocker): OCR-Aktionen (`SimpleOcr`, Blinds-Array-
+     Label, PushPull-OCR) sind im Live-Pfad eng abgelehnt; die komplette
+     Heap-Mechanik (Rühren/Stochern/Dropbox/Vakuumdifferenz) ist noch nicht
+     portiert; PushPull-Kalibrierung verschiebt noch keine vorberechneten
+     Feed-Koordinaten und speichert keine Statistik; Drag/Lever-Vision
+     korrigiert die Pick-Pose, nicht den Feed-Start. Reale Feeder-/Slotbank-
+     Abnahme bleibt offen.
+10. **Vision-Pipeline-Kern und Editor-UI — 17 Dateien.**
+    - Inhalt: `vision/pipeline` direkt 7 (`CvPipeline`, `CvStage`, `Stage`,
+      `Property`, Terminal-/Parameterbasen), `vision/pipeline/ui` 9,
+      `CvStageTest`.
+    - Rust-Ersatz: `src/model/vision_settings.rs` (`CvPipeline`, `CvStage`,
+      Eigenschaften/Parameter, XML-Roundtrip), `src/vision/pipeline.rs`
+      (Beschreibungen/Vorgaben/Validierung), `src/desktop/shell/vision.rs`
+      (lesende Zusammenfassung); Tests `vision_settings.rs`,
+      `pipeline_stages.rs`, Shell-Vision-Tests.
+    - Blocker: kein Rust-Pipeline-Editor, keine Stufen-Umsortierung, kein
+      Eigenschafts-Editor, Bildbetrachter oder Ergebnispanel. 15 Java-Dateien
+      nutzen `PipelineControls`/`CvPipelineEditor`/Editor-UI (6 Feeder-Wizards,
+      Kamera-/Nozzle-Tip-Kalibrier-Wizards); 28 Java-Hauptdateien nennen
+      `CvPipeline` und 10 `CvStage` außerhalb von Vision/Scripting, darunter
+      Modelleinstellungen, `ReferenceBottomVision`, Wizards und
+      `ReferenceFiducialLocator`. `CvStageTest` erst nach Abdeckung der
+      Java-Testsuite ersetzen.
+11. **Bottom-Vision, Alternativen, ONNX/Fiduzial und Vision-Dienst — 17 Dateien.**
+    - Inhalt: `vision/alternative` 5 (`BottomVisionEngine`,
+      `DatumCalibrationFiducial`, `LocalBottomVisionClient`,
+      `OnnxFiducialDetector`, `OnnxHomingFiducial`), `vision/service` 2; Tests
+      `OnnxBottomVisionSettingsTest`, `OnnxBottomVisionTest`,
+      `ReferenceBottomVisionInheritanceTest`, `ReferenceBottomVisionOffsetTest`,
+      `ReferenceBottomVisionTest`, `ReferenceFiducialLocatorTest`,
+      `VisionCompositingTest`, `LocalBottomVisionClientTest`,
+      `OnnxFiducialDetectorTest`, `VisionServiceControllerTest`.
+    - Rust-Ersatz: `src/vision.rs` (`VisionClient::health/infer/infer_rgb`,
+      `VisionTask::{BottomVision,Homing}`), `src/runtime/live_bottom_camera.rs`,
+      `src/runtime/bottom_alignment.rs` (`correct_bottom_place`),
+      `src/camera/{fiducials,homing,fiducial_circle}.rs`,
+      `src/desktop/camera/{fiducials,inference}.rs`, `src/desktop/setup.rs`,
+      `src/desktop/live_run.rs`; `vision-service/` (Python-ONNX-Dienst,
+      synthetische Modelle, HTTP-Vertrag).
+    - Blocker: kein Rust-Lebenszyklus für den Vision-Dienst (Start/Stopp/
+      Health-Überwachung, gebündelte Python-Wahl, Installationsdialog/
+      Einstellungen); `VisionServiceController` bleibt dafür nötig.
+      Windows-Start des Dienstes ist laut README ungeprüft, synthetische
+      Gewichte sind keine produktiven Teiledetektoren. Der Dienstvertrag kennt
+      nur `bottom-vision` und `homing`; Entsprechungen für
+      `OnnxFiducialDetector`, `OnnxHomingFiducial`, `DatumCalibrationFiducial`
+      und `BottomVisionEngine` fehlen. OpenCV-Bottom-Pipelines brauchen die 22
+      fehlenden Pipeline-Stufen; `OpenCvVisionProvider` fehlt. Java-Aufrufer
+      (`ReferenceBottomVision` 7, `ReferenceFiducialLocator` 5,
+      `BottomVisionSettings` 12, `FiducialVisionSettings` 9,
+      `AbstractPartAlignment` 4, `AbstractPartSettingsHolder` 3, Wizards/GUI)
+      umstellen; Modellklassen bleiben bis zum Modell-/Vision-Cutover.
+      Produktive ONNX- und Hardwareabnahme offen.
+12. **Events, Listener, Logging, Übersetzungen und Imgur — 16 Dateien.**
+    - Inhalt: `events` 9, `logging` 2, `imgur` 1, Root-Dateien
+      `ConfigurationListener`, `CameraListener`, `Translations` (3),
+      `LocalisationTest`.
+    - Rust-Ersatz: kein allgemeiner Event-Bus; direkte Callbacks sowie
+      `src/desktop/{state,commands,main}.rs` für Konfigurations-Reload und
+      Auswahlwiederherstellung; Rust-stdout/stderr und Desktop-Fehlerzustand
+      in `src/desktop/shell/issues_log.rs`; für Übersetzungen und Imgur gibt es
+      keinen Ersatz.
+    - Blocker: Java-Events/Listener werden von Swing-Panels, Tabellen,
+      Maschinenklassen und Kameras aufgerufen; Verhalten vor Löschung
+      portieren. Dateilogging/tinylog und Diagnose-Upload (Imgur) sind nicht
+      portiert; Entscheidung nötig. `translations.properties` und sechs
+      lokalisierte Bundles werden von 124 Java-Dateien genutzt; Rust muss
+      Übersetzungen übernehmen oder Java-Lokalisierung dokumentiert aufgeben.
+      `LocalisationTest` erst nach dieser Entscheidung entfernen.
+13. **Vision-Hilfsalgorithmen, Düsenmessung und Kalibrierhilfen — 14 Dateien.**
+    - Inhalt: `vision/*.java` 9 (`BottomCalibrationTrace`, `FluentCv`,
+      `LensCalibration`, `NozzleBackgroundImage`, `NozzleBoreFocus`,
+      `NozzleGeometry`, `Ransac`, `SimpleHistogram`, `TemplateImage`); Tests
+      `OpenCvTest`, `VisionUtilsTest`, `NozzleBackgroundImageTest`,
+      `NozzleBoreFocusTest`, `NozzleGeometryTest`.
+    - Rust-Ersatz: `src/camera_image.rs` (gespeicherte erweiterte
+      Linsenkalibrierung), `src/vision/pipeline_exec.rs` (teilweise `FluentCv`),
+      `src/vision/template_stages.rs` (teilweise `TemplateImage`/Matching),
+      `src/nozzle.rs` (`inspect_bore`, `inspect_file`, `BoreSearch`,
+      `BoreInspection`, `BoreMeasurement`, Fokusmessung),
+      `vision-service/scripts/nozzle/{focus,inkling_focus}.py`,
+      `src/camera/{fiducials,homing}.rs` und `src/runtime/bottom_alignment.rs`
+      (teilweise).
+    - Blocker: keine Rust-Ports von `Ransac`, `SimpleHistogram`, vollständigem
+      `FluentCv`, vollständigem `NozzleGeometry` (Außenkante, Ellipsenachsen/
+      Residuen, Replay-JSON), `NozzleBackgroundImage.maskAndBlur` und
+      `BottomCalibrationTrace`. `LensCalibration` mit Schachbrett-/Kreisgitter-
+      Erkennung und Kalibrierlösung fehlt (Rust wendet nur gespeicherte
+      Parameter an). `NozzleGeometryTest` braucht `DetectNozzleEdge`.
+      Java-Aufrufer (`FluentCv` 5, `NozzleBoreFocus` 5, `Ransac` 3,
+      `BottomCalibrationTrace` 3, `TemplateImage` 3, `LensCalibration` 1,
+      `NozzleBackgroundImage` 1, `SimpleHistogram` 1) in Kamera, Düsen-Tip,
+      Autofokus, Bottom-Kalibrierung, Solutions, Blinds/FeederVisionHelper,
+      Kalibrierprozess und `TemplateImageControl` umstellen. `OpenCvTest` prüft
+      nur Java-OpenCV-Laden, `VisionUtilsTest` Java-Utils/Swing; ohne OpenCV-
+      Linken in Rust sind Pure-Rust-Ports oder dokumentierte Streichungen
+      nötig.
+14. **NeoDen4-Maschinen-Plugin — 14 Dateien.**
+    - Inhalt: `machine/neoden4` 8 (`NeoDen4Driver`, Feeder-Aktor, Kameras,
+      Kamera-Treiber/-Handler, Feeder, Signaler, Switcher-Kamera) und 6 Wizards.
+    - Rust-Ersatz: kein eigener NeoDen4-Code; generisches `src/machine.rs` und
+      `src/model/**` lesen/speichern Klassennamen tolerant,
+      `src/spi/concrete.rs` ist nur konfigurationsgestützt,
+      `src/desktop/shell/machine.rs` zeigt Einträge lesend.
+    - Blocker: vollständiger Rust-Port von Treiber, Feeder, Kamera, Aktor und
+      Signaler inklusive optionaler nativer Kamera-DLL (`NeodenCamera.dll`/
+      `libneodencam`, JNA) und UI nötig, oder ausdrückliche Produktentscheidung,
+      das Plugin als nicht unterstützt zu streichen und XML lesbar zu halten.
+      Externe Java-Referenzen und 6 Wizards umstellen; keine eigenen Tests im
+      Paket.
+15. **Java-Scripting, Beispiele, Tests und `ScriptRun` — 13 Dateien.**
+    - Inhalt: `scripting` 3 (`ScriptEngineKeyedPooledObjectFactory`,
+      `ScriptFileWatcher`, `Scripting`), `vision/pipeline/stages/ScriptRun.java`,
+      6 Java-Beispiele unter `src/test/resources/config/ScriptingTest/**`; Tests
+      `EmptyNozzleCaptureScriptTest`, `NozzleRunoutCaptureScriptTest`,
+      `ScriptingTest`.
+    - Rust-Ersatz: keiner. `src/vision/pipeline.rs` markiert `ScriptRun` als
+      `RequiresScripting`; `pipeline_exec.rs` lehnt es mit „requires the Java
+      scripting engine, which is not ported“ ab.
+    - Blocker: Produktentscheidung nötig: Rust-Scripting-Engine/API umsetzen
+      oder Scripting dokumentiert als nicht unterstützt streichen. `ScriptRun`
+      ist nicht ausführbar; Tests nutzen Nashorn/BeanShell/JS-Capture-Skripte.
+      Java-Aufrufer `ScriptActuator`, `ScriptingSolutions`,
+      `ScriptActuatorConfigurationWizard`, `ReferenceMachine`, `MainFrame`,
+      `Configuration` und `CvPipelineEditor` umstellen/entfernen; Beispiel-
+      Java-Skripte, Event-Watcher-Ressourcen und Testfixtures erst danach löschen.
+16. **Maschinen-Vision: Bottom-Vision, Fiduzial, Provider — 11 Dateien.**
+    - Inhalt: `machine/reference/vision` direkt 5 (`AbstractPartAlignment`,
+      `AbstractPartSettingsHolder`, `OpenCvVisionProvider`, `ReferenceBottomVision`,
+      `ReferenceFiducialLocator`) und `vision/wizards` 6
+      (Bottom-/Fiduzial-/ONNX-/OpenCV-Provider-/BottomVision-/Fiduzial-Wizards).
+    - Rust-Ersatz: `src/vision.rs`, `src/vision/{pipeline,pipeline_exec,template_stages}.rs`,
+      `src/runtime/{live_bottom_camera,bottom_alignment}.rs`,
+      `src/camera/{fiducials,fiducial_circle,homing}.rs`,
+      `src/model/vision_settings.rs`, `src/desktop/camera/inference.rs`,
+      `src/desktop/shell/vision.rs` (lesend), Python-Vision-Köpfe.
+    - Blocker: nur zwei Vision-Service-Aufgaben; kein `OpenCvVisionProvider` und
+      keine OpenCV-Pipeline-Ausführung für Bottom/Fiduzial; kein vollständiger
+      ONNX-Bottom-/Fiduzial-Detektor jenseits des Python-Dienstes; der Live-Pfad
+      akzeptiert nur eine aktive Alignment-Klasse und braucht explizite Kamera-/
+      Dienstkonfiguration. Pipeline-Editor, Bottom-Settings-UI, Kalibrier- und
+      Fiduzial-Konfiguration sowie Bottom-Kalibrierprozess fehlen. Java-Aufrufer
+      (`ReferenceBottomVision` 7, `ReferenceFiducialLocator` 5,
+      `AbstractPartAlignment` 4, `AbstractPartSettingsHolder` 3, Wizards/GUI)
+      umstellen; mit Rang 2, 10, 11 und 17 koordinieren. Produktive Modelle und
+      Hardwareabnahme offen.
+17. **Maschinen-Lösungen und Kalibrierprüfungen — 11 Dateien.**
+    - Inhalt: `machine/reference/solutions` 10 (`ActuatorSolutions`,
+      `AxisSolutions`, `CalibrationSolutions`, `CameraSolutions`,
+      `GcodeDriverSolutions`, `HeadSolutions`, `KinematicSolutions`,
+      `NozzleTipSolutions`, `ScriptingSolutions`, `VisionSolutions`) und
+      `VisionSolutionsTest`.
+    - Rust-Ersatz: nur Teilbausteine: `src/desktop/shell/issues_log.rs` zeigt
+      Ladewarnungen/Fehler (vollständige Java-Issues-and-Solutions-Prüfungen
+      ausdrücklich nicht portiert), `src/runtime/setup.rs`,
+      `src/camera/homing.rs`, `src/alignment.rs`, `src/motion.rs` liefern
+      einzelne Homing-/Fiduzial-/Rebase-/Kinematik-Operationen.
+    - Blocker: kein Rust-Issues-and-Solutions-Rahmenwerk mit Prüf-/Anwenden-
+      Ablauf. Alle zehn Bereiche fehlen: Aktor-/Achsen-/Head-/Düsen-Tip-
+      Kalibrierung, G-Code-Befehlsvorschläge, Kamera-Settling/-Kalibrierung,
+      kinematische und Kalibrier-Meilensteine, Vision-Lösungen.
+      `ScriptingSolutions` hängt an der Scripting-Entscheidung;
+      `VisionSolutionsTest` braucht Ersatz. Lösungen ändern Konfigurationen,
+      daher zuerst verlustfreies Maschinen-Schreib-Backend und die Ziel-
+      Subsysteme; Java-Solutions-UI/-Modell-Aufrufer umstellen. Später Cutover.
+18. **Jobprozessor und Simulation — 9 Dateien.**
+    - Inhalt: `ReferencePnpJobProcessor`, `SimulationModeMachine`,
+      `ReferencePnpJobProcessorConfigurationWizard`,
+      `SimulationModeMachineConfigurationWizard`; Tests `BasicJobTest`,
+      `JobProcessorTest`, `ReferenceJobProcessorRetryTests`, `SampleJobTest`,
+      `SamplePanelizedJobTest`.
+    - Rust-Ersatz: `src/model/job_processor.rs`, `src/job.rs`/`src/job/**`,
+      `src/runtime/{live,live_plan,live_vacuum,vacuum,auto_feed,setup}.rs`,
+      `src/simulation.rs`, `src/desktop/{live_run,job}.rs`; Tests
+      `job_processor_{runtime,retries,settings,model}`, `job_files`, `jobs`,
+      `live_job`, `simulation`.
+    - Blocker: Live-Pfad unterstützt Ein-/Zweidüsen-Jobs; Simulation nutzt
+      einen sequenziellen Single-Nozzle-Planer und keinen Java-Mehrdüsen-Tip-
+      Planer. Jobprozessor-Einstellungen, vollständige Retry-/Sample-Abläufe
+      und `SimulationModeMachine`-Verhalten fehlen; Tests hängen an
+      `CameraListener`/MPEG-Listener und vollständigen Fehlerabläufen.
+      `ReferenceMachine`-Registrierung, Wizard und GUI-Job-Panel-Aufrufer
+      umstellen; Abnahme mit realen und synthetischen Jobs.
+19. **Pandaplacer-Plugin — 3 Dateien.**
+    - Inhalt: `machine/pandaplacer` 3 (`AbstractPandaplacerVisionFeeder`,
+      `BambooFeederAutoVision`, `BambooFeederAutoVisionConfigurationWizard`).
+    - Rust-Ersatz: kein eigener Code; nur generische XML-Klassennamen-Toleranz.
+      Java nutzt OpenCV-/Vision-Feeder-Pipelines.
+    - Blocker: Entscheidung nötig, ob Feed-Aktorik, Post-Pick-Aktorik,
+      Vision-Pipeline, Kalibrierauslöser und Wizard in Rust portiert oder als
+      nicht unterstützt dokumentiert werden (XML bleibt lesbar). Wizard und
+      externe Aufrufer bereinigen; keine eigenen Tests.
+20. **Java-Replay-Werkzeug `NozzleReplay` — 1 Datei.**
+    - Inhalt: `vision-service/scripts/nozzle/NozzleReplay.java`.
+    - Rust-Ersatz: teilweise `src/nozzle.rs` sowie
+      `vision-service/scripts/nozzle/{focus,inkling_focus}.py`; `focus.py` liest
+      noch das Java-Format `measurements.jsonl`. Kein Rust-CLI zum Wiederabspielen
+      eines Fotokatalogs mit SHA-256-Prüfung und `measurements.jsonl`/HTML-
+      Bericht.
+    - Blocker: vollständiger `NozzleGeometry`-/`DetectNozzleEdge`-Port und
+      gleiche JSON-Ausgabe; `docs/NOZZLE-INSPECTION.md` nennt noch
+      `javac`/`java`-Befehle. Ersetzen oder Werkzeug samt Dokumentation streichen.
+
+**Abdeckungsnachweis (Summe 585):**
+
+- G01 Desktop-UI 141 = `Main` 1 + `gui` direkt 22 + `components` 24 +
+  `components/reticle` 6 + `support` 61 + `tablemodel` 11 + `wizards` 7 +
+  `processes` 4 + `viewers` 2 + `panelization` 2 + `importer` 1.
+- G02 Pipeline-Stufen 53 = `stages` direkt 53 + `stages/convert` 1 −
+  `ScriptRun` 1 (in G15).
+- G03 SPI 50 = `spi` 32 + `spi/base` 18.
+- G04 Kernmodell 45 = `model` 43 + 2 Root-Tests.
+- G05 Maschinen-Setup 39 = `reference` direkt 6 + `axis` 6 + `axis/wizards` 8 +
+  `reference/wizards` 12 + `psh` 7.
+- G06 Motion control 39 = `reference` direkt 5 + `driver` 11 +
+  `driver/wizards` 7 + `actuator` 1 + `actuator/wizards` 1 + `signaler` 2 +
+  `signaler/wizards` 2 + `reference/wizards` 6 + 4 Tests.
+- G07 Kameras 37 = `camera` direkt 15 + `camera/calibration` 4 +
+  `camera/wizards` 11 + `reference` direkt 1 + `reference/wizards` 4 +
+  2 Tests.
+- G08 Hilfsfunktionen 31 = `util` 28 + 3 Root-Tests.
+- G09 Feeder 24 = `feeder` direkt 9 + `feeder/wizards` 11 + `reference`
+  direkt 1 (`ReferenceFeeder`) + 3 Tests.
+- G10 Pipeline-Kern/UI 17 = `vision/pipeline` direkt 7 + `pipeline/ui` 9 +
+  `CvStageTest` 1.
+- G11 Bottom-Vision/Service 17 = `vision/alternative` 5 + `vision/service` 2 +
+  10 Tests.
+- G12 Events/Logging/Übersetzungen 16 = `events` 9 + `logging` 2 + `imgur` 1 +
+  3 Root-Dateien (`ConfigurationListener`, `CameraListener`, `Translations`) +
+  `LocalisationTest` 1.
+- G13 Vision-Hilfen 14 = `vision/*.java` 9 + 5 Tests.
+- G14 NeoDen4 14 = `machine/neoden4` 8 + `machine/neoden4/wizards` 6.
+- G15 Scripting 13 = `scripting` 3 + `ScriptRun` 1 + 6 Beispielskripte +
+  3 Tests.
+- G16 Maschinen-Vision 11 = `machine/reference/vision` direkt 5 +
+  `vision/wizards` 6.
+- G17 Solutions 11 = `machine/reference/solutions` 10 + `VisionSolutionsTest` 1.
+- G18 Jobprozessor/Simulation 9 = 2 Hauptklassen + 2 Wizards + 5 Root-Tests.
+- G19 Pandaplacer 3 = `machine/pandaplacer` 3.
+- G20 NozzleReplay 1 = `vision-service/scripts/nozzle/NozzleReplay.java` 1.
+
+Summe der 20 Gruppen: 141 + 53 + 50 + 45 + 39 + 39 + 37 + 31 + 24 + 17 +
+17 + 16 + 14 + 14 + 13 + 11 + 11 + 9 + 3 + 1 = **585**. Darin enthalten:
+538 Hauptklassen, 40 Java-Testklassen, 6 Beispielskripte und `NozzleReplay`.
 
 ### Allgemeine Kompatibilitäts- und Abnahmearbeiten
 
@@ -385,17 +916,21 @@ und dem vorhandenen eframe/egui 0.31.1 abgestimmt werden.
   Start und Deinstallation belegen. Der Windows-PC hat derzeit keinen
   MSVC-Linker; der GNU-Lebenszyklus ist geprüft.
 
-### Java-Abbau nach Funktionsbereichen (Stand 21. Dezember 2026)
+### Java-Abbau nach Funktionsbereichen (Stand 22. Dezember 2026)
 
-`git ls-files '*.java' | wc -l` ergibt **585** Java-Dateien (538 unter
-`src/main/java`, 40 unter `src/test/java`, 6 Skript-Beispiele unter
+Ausgangsstand der Aufstellung waren **585** Java-Dateien (`git ls-files '*.java'
+| wc -l` vor dem Feeder-Cutover; 538 unter `src/main/java`, 40 unter
+`src/test/java`, 6 Skript-Beispiele unter
 `src/test/resources/config/ScriptingTest`, 1
-`vision-service/scripts/nozzle/NozzleReplay.java`). Insgesamt wurden
-210 Java-Dateien entfernt; zuletzt 2 ersetzte Pipeline-Stufen-Klassen (siehe
-Arbeitspakete unten). Die übrigen Klassen ohne direkte
-Erwähnung sind überwiegend JUnit-Testklassen sowie Pipeline- oder
-JAXB-Klassen, die per Reflection, Paket-Scan, JAXB oder XML-Klassenname geladen
-werden.
+`vision-service/scripts/nozzle/NozzleReplay.java`). Nach dem Feeder-Cutover
+enthält der Arbeitsbaum **562 Java-Dateien** (517 indizierte Hauptdateien + 1
+neue gemeinsame Wizard-Basis, 37 Testklassen, 6 Skript-Beispiele, 1
+`NozzleReplay`); `git ls-files '*.java' | wc -l` zeigt vor dem Stagen/Committen
+noch 585, da 24 Löschungen und die neue Basisdatei uncommittet sind. Entfernt
+wurden insgesamt 234 Java-Dateien, eine gemeinsame Basisdatei kam hinzu (233
+Netto-Löschungen). Die übrigen Klassen ohne direkte Erwähnung sind überwiegend
+JUnit-Testklassen sowie Pipeline- oder JAXB-Klassen, die per Reflection,
+Paket-Scan, JAXB oder XML-Klassenname geladen werden.
 
 Legacy-Klassennamen in gespeicherten XML-Dateien bleiben lesbar:
 `GcodeDriver`/`GcodeAsyncDriver` in `src/controller.rs:378`, `src/gcode.rs:55`,
@@ -481,10 +1016,12 @@ Fully-Qualified-Namen ebenfalls nach (`tests/live_job.rs:73,623,711,1334`,
   `preview --auto-feed --vacuum`, `simulate`, `run`. Rust liest die
   Slot-Zuordnung aus `ReferenceAutoFeederSlot.banks` und
   `SchultzFeederSlot.banks` (`src/feeder.rs:22-23`).
-- **Verbleibende Java-Aufrufer:** `ReferenceMachine.java:444,450`
-  (Klassenregistrierung), `feeder/wizards/ReferenceSlotAutoFeederConfigurationWizard.java`,
-  `feeder/wizards/SlotSchultzFeederConfigurationWizard.java`; für die
-  Elternklassen zusätzlich `FeedersPanel.java` und die weiteren Feeder-Wizards.
+- **Feeder-Cutover (22. Dezember 2026):** Die 24 Klassen/Wizards/Tests der
+  Feeder-Gruppe sind entfernt; `ReferenceMachine` und die übrigen Aufrufer
+  enthalten keine Codeverweise mehr. Die gemeinsamen Java-Basen
+  `org.openpnp.spi.base.AbstractFeeder` und
+  `org.openpnp.gui.support.AbstractFeederConfigurationWizard` bleiben für
+  Neoden4-, Pandaplacer- und Slot-Feeder-Wizards erhalten.
 - **Prüfnachweis:** `tests/live_job.rs` (`live_auto_feeder_defaults_omitted_values_to_boolean_off`,
   `live_numeric_auto_feeder_executes_only_qualified_outputs`,
   `live_schultz_feeder_approaches_before_feed_and_reuses_the_numeric_address_for_post_pick`,
@@ -495,12 +1032,10 @@ Fully-Qualified-Namen ebenfalls nach (`tests/live_job.rs:73,623,711,1334`,
   `tests/simulation.rs`, `tests/tape_vision.rs`. Auf Windows: Slot-`SkipNext`
   und Fehlpick im 158-Test-Lauf für `04bbf2a48`; 13 Live-Job-Tests für
   `627b38e9b`; 14 für `25abacde9`; 164 Tests für `920500200`.
-- **Blocker:** Registrierung und Wizards in Java vorhanden; die übrigen
-  Java-Feeder (Drag, Lever, PushPull, Heap, Blinds, LoosePart, Photon) sind
-  nicht portiert. Die Slot-Pfade sind nur mit Loopback und auf Windows ohne
-  reale Maschine geprüft; die Windows-Hardwareprüfung für
-  `ReferenceSlotAutoFeeder` und `SlotSchultzFeeder` mit Bankzuweisungen,
-  `Disable`/`SkipNext` steht offen.
+- **Blocker:** Kein Java-Blocker mehr für die Feeder-Gruppe. Offen bleiben
+  OCR-Aktionen, die vollständige Heap-Mechanik, PushPull-Feedkoordinaten- und
+  Statistik-Kalibrierung, Drag/Lever-Feed-Start-Korrektur sowie die reale
+  Feeder-/Slotbank-Abnahme (Loopback- und Offline-Tests sind vorhanden).
 
 #### Kamera/Vision: `OpenPnpCaptureCamera.java`, `ReferenceBottomVision.java`, `VisionServiceController.java`
 

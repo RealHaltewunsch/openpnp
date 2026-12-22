@@ -169,9 +169,15 @@ fn update_cursor(source: &str, feeder_id: &str, pocket: u64, observed: bool) -> 
     };
     let (previous, capacity) = pockets.context("feeder does not have a supported live cursor")?;
     let option = parsed.feed_options();
+    // PushPull returns immediately on SkipNext/Disable even at feed count zero.
     // A standard tray with SkipNext or Disable keeps the current pocket after
     // the first feed, matching Java ReferenceTrayFeeder.feed().
-    let hold_pocket = option != FeedOptions::Normal && previous > 0;
+    let push_pull = parsed.push_pull().is_some();
+    let hold_pocket = if push_pull {
+        option != FeedOptions::Normal
+    } else {
+        option != FeedOptions::Normal && previous > 0
+    };
     let expected = if hold_pocket {
         previous
     } else {

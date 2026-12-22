@@ -41,6 +41,7 @@ pub const EXECUTABLE_STAGE_CLASSES: &[&str] = &[
     "org.openpnp.vision.pipeline.stages.FilterContours",
     "org.openpnp.vision.pipeline.stages.FilterRects",
     "org.openpnp.vision.pipeline.stages.FindContours",
+    "org.openpnp.vision.pipeline.stages.FitEllipseContours",
     "org.openpnp.vision.pipeline.stages.HistogramEqualize",
     "org.openpnp.vision.pipeline.stages.ImageCapture",
     "org.openpnp.vision.pipeline.stages.ImageRead",
@@ -437,6 +438,7 @@ fn execute_stage(stage: &CvStage, state: &mut ExecutionState) -> Result<()> {
         "ReadModelProperty" => read_model_property(stage, state),
         "MinEnclosingCircle" => min_enclosing_circle(stage, state),
         "MinAreaRectContours" => min_area_rect_contours(stage, state),
+        "FitEllipseContours" => fit_ellipse_contours(stage, state),
         "ConvertModelToPoints" => convert_model_to_points(stage, state),
         "DilateModel" => dilate_model(stage, state),
         "SelectSingleRect" => select_single_rect(stage, state),
@@ -1862,6 +1864,30 @@ fn min_enclosing_circle(stage: &CvStage, state: &mut ExecutionState) -> Result<(
 }
 
 fn min_area_rect_contours(stage: &CvStage, state: &mut ExecutionState) -> Result<()> {
+    let Some(stage_name) =
+        stage_name_property_any(stage, &["contoursStageName", "contours-stage-name"])?
+    else {
+        return Ok(());
+    };
+    if stage_name.trim().is_empty() {
+        return Ok(());
+    }
+    let contours = contours_from_stage(stage, state, &stage_name)?;
+    let rects = contours
+        .iter()
+        .map(|contour| min_area_rect(&contour.points))
+        .collect();
+    state
+        .results
+        .insert(stage.name.clone(), PipelineStageResult::RotatedRects(rects));
+    Ok(())
+}
+
+/// Pure-Rust approximation of Java `FitEllipseContours`: fit a rotated rect
+/// (center, size and orientation) to every contour. For the circular sprocket
+/// holes and parts this preserves the center and diameter used by
+/// `FeederVisionHelper`.
+fn fit_ellipse_contours(stage: &CvStage, state: &mut ExecutionState) -> Result<()> {
     let Some(stage_name) =
         stage_name_property_any(stage, &["contoursStageName", "contours-stage-name"])?
     else {
