@@ -317,6 +317,30 @@ fn missing_reference(label: &str, id: &str, exists: bool) -> Option<String> {
     (!exists).then(|| format!("{label} {id:?} is not configured"))
 }
 
+fn filtered_component_rows<'a>(rows: &'a [ComponentRow], query: &str) -> Vec<&'a ComponentRow> {
+    rows.iter()
+        .filter(|row| matches_filter(query, &[row.search.as_str()]))
+        .collect()
+}
+
+/// Pick the saved selection only when it is visible under the current filter,
+/// otherwise fall back to the first visible row.
+fn selected_visible_key<'a>(
+    rows: &'a [ComponentRow],
+    query: &str,
+    panels: &PanelState,
+    selection_key: &'static str,
+) -> Option<&'a str> {
+    let selected = panels.selected(selection_key);
+    let filtered = filtered_component_rows(rows, query);
+    filtered
+        .iter()
+        .copied()
+        .find(|row| selected == Some(row.key.as_str()))
+        .or_else(|| filtered.first().copied())
+        .map(|row| row.key.as_str())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn show_component_section(
     ui: &mut egui::Ui,
@@ -339,19 +363,14 @@ fn show_component_section(
         ui.label(RichText::new(empty_message).color(MUTED));
         return;
     }
-    let filtered: Vec<&ComponentRow> = rows
-        .iter()
-        .filter(|row| matches_filter(query, &[row.search.as_str()]))
-        .collect();
+    let filtered = filtered_component_rows(&rows, query);
     ui.small(count_label(filtered.len(), total, noun));
     if filtered.is_empty() {
         no_matches_note(ui);
         return;
     }
-    let selected_key = panels.selected(selection_key).map(str::to_owned);
-    let mut effective = selected_key
-        .filter(|key| filtered.iter().any(|row| row.key.as_str() == key.as_str()))
-        .or_else(|| filtered.first().map(|row| row.key.clone()));
+    let mut effective =
+        selected_visible_key(&rows, query, panels, selection_key).map(str::to_owned);
     if let Some(clicked) = text_table(
         ui,
         table_id,
@@ -1262,15 +1281,44 @@ fn show_reference_actuators(
 ) {
     let saved = actuator_values_file(configuration.machine_xml_path());
     let saved_values = saved.as_ref().ok().cloned().unwrap_or_default();
-    let ids: Vec<String> = sorted_reference_actuators(configuration)
+    let rows: Vec<ComponentRow> = sorted_reference_actuators(configuration)
         .iter()
-        .map(|actuator| actuator.id.clone())
+        .map(|actuator| {
+            let name = actuator.name.as_deref().unwrap_or("-");
+            let summary = format_reference_actuator_summary(actuator);
+            ComponentRow::new(
+                actuator.id.clone(),
+                reference_cells(&actuator.id, name, &summary),
+                vec![
+                    ("ID", actuator.id.clone()),
+                    ("Name", name.to_owned()),
+                    ("Summary", summary),
+                    (
+                        "Class / head",
+                        format!(
+                            "Class: {}; head: {}",
+                            or_dash(actuator.class_name.as_deref()),
+                            or_dash(actuator.head_id.as_deref())
+                        ),
+                    ),
+                    (
+                        "Driver and values",
+                        format_reference_actuator_values(actuator),
+                    ),
+                    (
+                        "Coordination",
+                        format_reference_actuator_coordination(actuator),
+                    ),
+                    ("Interlock", format_reference_actuator_interlock(actuator)),
+                    ("Machine states", format_reference_actuator_states(actuator)),
+                    ("Axes and offsets", format_reference_actuator_axes(actuator)),
+                    ("Profiles", format_reference_actuator_profiles(actuator)),
+                ],
+            )
+        })
         .collect();
-    let selected = panels
-        .selected(MOTION_ACTUATOR_SELECTION_KEY)
-        .map(str::to_owned)
-        .filter(|id| ids.iter().any(|candidate| candidate == id))
-        .or_else(|| ids.first().cloned());
+    let selected = selected_visible_key(&rows, query, panels, MOTION_ACTUATOR_SELECTION_KEY)
+        .map(str::to_owned);
     let selected_values = selected
         .as_deref()
         .and_then(|id| saved_values.iter().find(|values| values.id == id));
@@ -1313,42 +1361,6 @@ fn show_reference_actuators(
     if let Err(error) = &saved {
         validation_warning(ui, &format!("Reading saved actuators failed: {error:#}"));
     }
-    let rows: Vec<ComponentRow> = sorted_reference_actuators(configuration)
-        .iter()
-        .map(|actuator| {
-            let name = actuator.name.as_deref().unwrap_or("-");
-            let summary = format_reference_actuator_summary(actuator);
-            ComponentRow::new(
-                actuator.id.clone(),
-                reference_cells(&actuator.id, name, &summary),
-                vec![
-                    ("ID", actuator.id.clone()),
-                    ("Name", name.to_owned()),
-                    ("Summary", summary),
-                    (
-                        "Class / head",
-                        format!(
-                            "Class: {}; head: {}",
-                            or_dash(actuator.class_name.as_deref()),
-                            or_dash(actuator.head_id.as_deref())
-                        ),
-                    ),
-                    (
-                        "Driver and values",
-                        format_reference_actuator_values(actuator),
-                    ),
-                    (
-                        "Coordination",
-                        format_reference_actuator_coordination(actuator),
-                    ),
-                    ("Interlock", format_reference_actuator_interlock(actuator)),
-                    ("Machine states", format_reference_actuator_states(actuator)),
-                    ("Axes and offsets", format_reference_actuator_axes(actuator)),
-                    ("Profiles", format_reference_actuator_profiles(actuator)),
-                ],
-            )
-        })
-        .collect();
     show_component_section(
         ui,
         "Reference actuators",
@@ -1374,15 +1386,39 @@ fn show_reference_drivers(
 ) {
     let saved = driver_values_file(configuration.machine_xml_path());
     let saved_values = saved.as_ref().ok().cloned().unwrap_or_default();
-    let ids: Vec<String> = sorted_reference_drivers(configuration)
+    let rows: Vec<ComponentRow> = sorted_reference_drivers(configuration)
         .iter()
-        .map(|driver| driver.id.clone())
+        .map(|driver| {
+            let name = driver.name.as_deref().unwrap_or("-");
+            let summary = format_reference_driver_summary(driver);
+            ComponentRow::new(
+                driver.id.clone(),
+                reference_cells(&driver.id, name, &summary),
+                vec![
+                    ("ID", driver.id.clone()),
+                    ("Name", name.to_owned()),
+                    ("Summary", summary),
+                    (
+                        "Class",
+                        format!("Class: {}", or_dash(driver.class_name.as_deref())),
+                    ),
+                    (
+                        "Communications",
+                        format_reference_driver_communications(driver),
+                    ),
+                    (
+                        "Motion and rates",
+                        format_reference_driver_motion_rates(driver),
+                    ),
+                    ("Async settings", format_reference_driver_async(driver)),
+                    ("Commands", format_reference_driver_commands(driver)),
+                    ("Axis bindings", format_reference_driver_axes(driver)),
+                ],
+            )
+        })
         .collect();
-    let selected = panels
-        .selected(MOTION_DRIVER_SELECTION_KEY)
-        .map(str::to_owned)
-        .filter(|id| ids.iter().any(|candidate| candidate == id))
-        .or_else(|| ids.first().cloned());
+    let selected =
+        selected_visible_key(&rows, query, panels, MOTION_DRIVER_SELECTION_KEY).map(str::to_owned);
     let selected_values = selected
         .as_deref()
         .and_then(|id| saved_values.iter().find(|values| values.id == id));
@@ -1422,37 +1458,6 @@ fn show_reference_drivers(
     if let Err(error) = &saved {
         validation_warning(ui, &format!("Reading saved drivers failed: {error:#}"));
     }
-    let rows: Vec<ComponentRow> = sorted_reference_drivers(configuration)
-        .iter()
-        .map(|driver| {
-            let name = driver.name.as_deref().unwrap_or("-");
-            let summary = format_reference_driver_summary(driver);
-            ComponentRow::new(
-                driver.id.clone(),
-                reference_cells(&driver.id, name, &summary),
-                vec![
-                    ("ID", driver.id.clone()),
-                    ("Name", name.to_owned()),
-                    ("Summary", summary),
-                    (
-                        "Class",
-                        format!("Class: {}", or_dash(driver.class_name.as_deref())),
-                    ),
-                    (
-                        "Communications",
-                        format_reference_driver_communications(driver),
-                    ),
-                    (
-                        "Motion and rates",
-                        format_reference_driver_motion_rates(driver),
-                    ),
-                    ("Async settings", format_reference_driver_async(driver)),
-                    ("Commands", format_reference_driver_commands(driver)),
-                    ("Axis bindings", format_reference_driver_axes(driver)),
-                ],
-            )
-        })
-        .collect();
     show_component_section(
         ui,
         "Reference drivers",
@@ -1526,6 +1531,7 @@ const MOTION_ACTUATOR_SELECTION_KEY: &str = "machine_ref_actuator";
 const MOTION_SIGNALER_SELECTION_KEY: &str = "machine_signaler";
 const MACHINE_DIALOG_KEY: &str = "machine_motion_dialog";
 const MACHINE_DIALOG_FRAME_KEY: &str = "machine_motion_dialog_frame";
+const MACHINE_DIALOG_GENERATION_KEY: &str = "machine_motion_dialog_generation";
 const DEFAULT_MOTION_DRIVER_CLASS: &str = "org.openpnp.machine.reference.driver.GcodeDriver";
 const DEFAULT_MOTION_ACTUATOR_CLASS: &str = "org.openpnp.machine.reference.ReferenceActuator";
 const DEFAULT_MOTION_SIGNALER_CLASS: &str =
@@ -2031,7 +2037,7 @@ impl MotionInterlockForm {
                 pattern: String::new(),
                 by_regex: false,
                 conditional_actuator_id: String::new(),
-                conditional_actuator_state: None,
+                conditional_actuator_state: Some("SwitchedOn".to_owned()),
                 speed_min: String::new(),
                 speed_max: String::new(),
             },
@@ -2801,6 +2807,22 @@ impl MotionDialog {
         }
     }
 
+    fn is_delete(&self) -> bool {
+        matches!(
+            self,
+            Self::DriverDelete(_) | Self::ActuatorDelete(_) | Self::SignalerDelete(_)
+        )
+    }
+
+    fn preferred_width(&self) -> f32 {
+        match self {
+            Self::DriverEdit(_) => 580.0,
+            Self::ActuatorEdit(_) | Self::SignalerEdit(_) => 560.0,
+            Self::DriverDelete(_) | Self::ActuatorDelete(_) => 520.0,
+            Self::SignalerDelete(_) => 480.0,
+        }
+    }
+
     fn submit_label(&self) -> &'static str {
         match self {
             Self::DriverEdit(state) if state.original_id.is_some() => "Save",
@@ -2842,6 +2864,17 @@ impl MotionDialog {
             Self::SignalerDelete(state) => state.error = Some(error),
         }
     }
+
+    fn clear_error(&mut self) {
+        match self {
+            Self::DriverEdit(state) => state.error = None,
+            Self::DriverDelete(state) => state.error = None,
+            Self::ActuatorEdit(state) => state.error = None,
+            Self::ActuatorDelete(state) => state.error = None,
+            Self::SignalerEdit(state) => state.error = None,
+            Self::SignalerDelete(state) => state.error = None,
+        }
+    }
 }
 
 fn machine_dialog_id() -> egui::Id {
@@ -2849,7 +2882,15 @@ fn machine_dialog_id() -> egui::Id {
 }
 
 fn set_machine_dialog(ui: &egui::Ui, dialog: MotionDialog) {
-    ui.data_mut(|data| data.insert_temp(machine_dialog_id(), dialog));
+    let generation_id = egui::Id::new(MACHINE_DIALOG_GENERATION_KEY);
+    ui.data_mut(|data| {
+        let next = data
+            .get_temp::<u64>(generation_id)
+            .unwrap_or(0)
+            .wrapping_add(1);
+        data.insert_temp(generation_id, next);
+        data.insert_temp(machine_dialog_id(), dialog);
+    });
 }
 
 fn apply_machine_motion_dialog_to_file(
@@ -2974,61 +3015,98 @@ impl Desktop {
                 (head_ids, driver_ids, actuator_ids)
             })
             .unwrap_or_default();
+        if dialog.error().is_some()
+            && ctx.input(|input| {
+                input.pointer.any_pressed()
+                    || input.events.iter().any(|event| {
+                        matches!(
+                            event,
+                            egui::Event::Text(_) | egui::Event::Key { pressed: true, .. }
+                        )
+                    })
+            })
+        {
+            dialog.clear_error();
+        }
+        let generation = ctx
+            .data(|data| data.get_temp::<u64>(egui::Id::new(MACHINE_DIALOG_GENERATION_KEY)))
+            .unwrap_or(0);
         let title = dialog.title();
         let submit_label = dialog.submit_label();
         let window_key = dialog.window_key();
+        let dialog_width = dialog.preferred_width();
+        let is_delete = dialog.is_delete();
+        let screen_height = ctx.screen_rect().height();
+        let max_scroll_height = (screen_height - 190.0).clamp(120.0, 620.0);
         let mut open = true;
         let mut submit = false;
         let mut cancel = false;
-        egui::Window::new(title)
-            .id(egui::Id::new(window_key))
+        let mut window = egui::Window::new(title)
+            .id(egui::Id::new((window_key, generation)))
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .collapsible(false)
-            .resizable(true)
-            .default_size([780.0, 800.0])
-            .open(&mut open)
-            .show(ctx, |ui| {
-                ui.set_width(760.0);
-                egui::ScrollArea::vertical()
-                    .max_height(680.0)
-                    .show(ui, |ui| match &mut dialog {
-                        MotionDialog::DriverEdit(state) => driver_dialog_form(ui, state),
-                        MotionDialog::DriverDelete(state) => motion_delete_body(
-                            ui,
-                            state,
-                            "Only the driver entry is removed. Comments, other drivers and unrelated machine.xml markup stay unchanged. Drivers referenced by axes or actuators cannot be removed.",
-                        ),
-                        MotionDialog::ActuatorEdit(state) => {
-                            actuator_dialog_form(ui, state, &head_ids, &driver_ids)
-                        }
-                        MotionDialog::ActuatorDelete(state) => motion_delete_body(
-                            ui,
-                            state,
-                            "Only the actuator entry is removed. Comments, other actuators and unrelated machine.xml markup stay unchanged. Actuators referenced by nozzles, feeders, cameras, signalers, interlocks or profiles cannot be removed.",
-                        ),
-                        MotionDialog::SignalerEdit(state) => {
-                            signaler_dialog_form(ui, state, &actuator_ids)
-                        }
-                        MotionDialog::SignalerDelete(state) => motion_delete_body(
-                            ui,
-                            state,
-                            "Only the signaler entry is removed. Comments, unknown signaler classes and other machine.xml markup stay unchanged.",
-                        ),
-                    });
-                if let Some(error) = dialog.error() {
-                    ui.add_space(6.0);
-                    ui.colored_label(AMBER, wrap_value(error));
-                }
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    if ui.button(submit_label).clicked() {
-                        submit = true;
+            .open(&mut open);
+        if is_delete {
+            window = window.resizable(false);
+        } else {
+            window = window.resizable(true).default_size([
+                dialog_width,
+                (max_scroll_height + 110.0).min(screen_height - 24.0),
+            ]);
+        }
+        window.show(ctx, |ui| {
+            ui.set_width(dialog_width);
+            egui::ScrollArea::vertical()
+                .id_salt(("machine_motion_dialog_scroll", generation))
+                .auto_shrink([false, true])
+                .max_height(max_scroll_height)
+                .show(ui, |ui| match &mut dialog {
+                    MotionDialog::DriverEdit(state) => driver_dialog_form(ui, state),
+                    MotionDialog::DriverDelete(state) => motion_delete_body(
+                        ui,
+                        state,
+                        "Only the driver entry is removed. Comments, other drivers and unrelated machine.xml markup stay unchanged. Drivers referenced by axes or actuators cannot be removed.",
+                    ),
+                    MotionDialog::ActuatorEdit(state) => {
+                        actuator_dialog_form(ui, state, &head_ids, &driver_ids)
                     }
-                    if ui.button("Cancel").clicked() {
-                        cancel = true;
+                    MotionDialog::ActuatorDelete(state) => motion_delete_body(
+                        ui,
+                        state,
+                        "Only the actuator entry is removed. Comments, other actuators and unrelated machine.xml markup stay unchanged. Actuators referenced by nozzles, feeders, cameras, signalers, interlocks or profiles cannot be removed.",
+                    ),
+                    MotionDialog::SignalerEdit(state) => {
+                        signaler_dialog_form(ui, state, &actuator_ids)
                     }
+                    MotionDialog::SignalerDelete(state) => motion_delete_body(
+                        ui,
+                        state,
+                        "Only the signaler entry is removed. Comments, unknown signaler classes and other machine.xml markup stay unchanged.",
+                    ),
                 });
+            if let Some(error) = dialog.error() {
+                ui.add_space(6.0);
+                egui::ScrollArea::vertical()
+                    .id_salt(("machine_motion_dialog_error", generation))
+                    .auto_shrink([false, true])
+                    .max_height(64.0)
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::Label::new(RichText::new(wrap_value(error)).color(AMBER))
+                                .wrap_mode(egui::TextWrapMode::Wrap),
+                        );
+                    });
+            }
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.button(submit_label).clicked() {
+                    submit = true;
+                }
+                if ui.button("Cancel").clicked() {
+                    cancel = true;
+                }
             });
+        });
         if cancel || !open {
             ctx.data_mut(|data| data.remove::<MotionDialog>(machine_dialog_id()));
             return;
@@ -3053,13 +3131,19 @@ impl Desktop {
 }
 
 fn motion_delete_body(ui: &mut egui::Ui, state: &MotionDeleteState, note: &str) {
-    ui.label(format!(
-        "Delete {} {:?} from machine.xml?",
-        state.kind.label(),
-        state.id
-    ));
+    ui.add(
+        egui::Label::new(wrap_value(&format!(
+            "Delete {} {:?} from machine.xml?",
+            state.kind.label(),
+            state.id
+        )))
+        .wrap_mode(egui::TextWrapMode::Wrap),
+    );
     ui.add_space(4.0);
-    ui.label(RichText::new(note).small().color(MUTED));
+    ui.add(
+        egui::Label::new(RichText::new(note).small().color(MUTED))
+            .wrap_mode(egui::TextWrapMode::Wrap),
+    );
 }
 
 fn motion_text_row(ui: &mut egui::Ui, label: &str, value: &mut String, hint: &str) {
@@ -3144,7 +3228,7 @@ fn motion_location_row(
     units_id: &str,
 ) {
     ui.label(label);
-    ui.checkbox(&mut value.present, "Use saved location");
+    ui.checkbox(&mut value.present, "Set");
     ui.end_row();
     if value.present {
         ui.label("");
@@ -3178,7 +3262,10 @@ fn driver_dialog_form(ui: &mut egui::Ui, state: &mut DriverDialogState) {
         .show(ui, |ui| {
             ui.label("ID");
             if let Some(id) = &state.original_id {
-                ui.label(RichText::new(id).strong());
+                ui.add(
+                    egui::Label::new(RichText::new(wrap_value(id)).strong())
+                        .wrap_mode(egui::TextWrapMode::Wrap),
+                );
             } else {
                 ui.add(
                     egui::TextEdit::singleline(&mut state.id)
@@ -3189,32 +3276,47 @@ fn driver_dialog_form(ui: &mut egui::Ui, state: &mut DriverDialogState) {
             ui.end_row();
             motion_text_row(ui, "Name", &mut state.name, "Optional display name");
             ui.label("Class");
-            let mut chosen: Option<&'static str> = None;
-            egui::ComboBox::from_id_salt("machine_driver_class_pick")
-                .selected_text(motion_short_class(&state.class_name))
-                .width(280.0)
-                .show_ui(ui, |ui| {
-                    for (label, class) in MOTION_DRIVER_CLASSES {
-                        if ui
-                            .selectable_label(state.class_name == class, label)
-                            .clicked()
-                        {
-                            chosen = Some(class);
+            if state.original_id.is_some() {
+                ui.add(
+                    egui::Label::new(wrap_value(motion_short_class(&state.class_name)))
+                        .wrap_mode(egui::TextWrapMode::Wrap),
+                );
+            } else {
+                let mut chosen: Option<&'static str> = None;
+                egui::ComboBox::from_id_salt("machine_driver_class_pick")
+                    .selected_text(motion_short_class(&state.class_name))
+                    .width(280.0)
+                    .show_ui(ui, |ui| {
+                        for (label, class) in MOTION_DRIVER_CLASSES {
+                            if ui
+                                .selectable_label(state.class_name == class, label)
+                                .clicked()
+                            {
+                                chosen = Some(class);
+                            }
                         }
+                    });
+                if let Some(class) = chosen {
+                    if class != state.class_name {
+                        state.reset_class(class);
                     }
-                });
-            if let Some(class) = chosen {
-                if class != state.class_name {
-                    state.reset_class(class);
                 }
             }
             ui.end_row();
-            motion_text_row(
-                ui,
-                "Class name",
-                &mut state.class_name,
-                "Fully-qualified driver class",
-            );
+            ui.label("Class name");
+            if state.original_id.is_some() {
+                ui.add(
+                    egui::Label::new(RichText::new(wrap_value(&state.class_name)).monospace())
+                        .wrap_mode(egui::TextWrapMode::Wrap),
+                );
+            } else {
+                ui.add(
+                    egui::TextEdit::singleline(&mut state.class_name)
+                        .desired_width(360.0)
+                        .hint_text("Fully-qualified driver class"),
+                );
+            }
+            ui.end_row();
             motion_choice_row(
                 ui,
                 "Motion control type",
@@ -3441,7 +3543,11 @@ fn driver_dialog_form(ui: &mut egui::Ui, state: &mut DriverDialogState) {
                 .firmware_configuration
                 .as_deref()
                 .unwrap_or("Not available");
-            ui.label(RichText::new(firmware).monospace());
+            ui.add(
+                egui::Label::new(RichText::new(wrap_value(firmware)).monospace())
+                    .wrap_mode(egui::TextWrapMode::Wrap),
+            )
+            .on_hover_text(firmware);
             ui.end_row();
         });
     ui.add_space(8.0);
@@ -3492,30 +3598,19 @@ fn actuator_dialog_form(
     driver_ids: &[String],
 ) {
     let short_class = state.short_class().to_owned();
-    let show_http = short_class == "HttpActuator"
-        || !state.http_on_url.is_empty()
-        || !state.http_off_url.is_empty()
-        || !state.http_param_url.is_empty()
-        || !state.http_read_url.is_empty()
-        || !state.http_regex.is_empty();
-    let show_script = short_class == "ScriptActuator" || !state.script_name.is_empty();
-    let show_thermistor = short_class == "ThermistorToLinearSensorActuator"
-        || !state.thermistor_a.is_empty()
-        || !state.thermistor_b.is_empty()
-        || !state.thermistor_c.is_empty()
-        || !state.thermistor_adc_max.is_empty()
-        || !state.thermistor_v_ref.is_empty()
-        || !state.thermistor_r1.is_empty()
-        || !state.thermistor_r2.is_empty()
-        || !state.thermistor_scale.is_empty()
-        || !state.thermistor_offset.is_empty();
+    let show_http = short_class == "HttpActuator";
+    let show_script = short_class == "ScriptActuator";
+    let show_thermistor = short_class == "ThermistorToLinearSensorActuator";
     egui::Grid::new("machine_actuator_grid")
         .num_columns(2)
         .spacing([10.0, 6.0])
         .show(ui, |ui| {
             ui.label("ID");
             if let Some(id) = &state.original_id {
-                ui.label(RichText::new(id).strong());
+                ui.add(
+                    egui::Label::new(RichText::new(wrap_value(id)).strong())
+                        .wrap_mode(egui::TextWrapMode::Wrap),
+                );
             } else {
                 ui.add(
                     egui::TextEdit::singleline(&mut state.id)
@@ -3527,10 +3622,13 @@ fn actuator_dialog_form(
             motion_text_row(ui, "Name", &mut state.name, "Optional display name");
             ui.label("Scope");
             if state.original_id.is_some() {
-                ui.label(match &state.original_head_id {
-                    Some(head_id) => head_id.as_str(),
-                    None => "Machine (no head)",
-                });
+                let scope = state
+                    .original_head_id
+                    .as_deref()
+                    .unwrap_or("Machine (no head)");
+                ui.add(
+                    egui::Label::new(wrap_value(scope)).wrap_mode(egui::TextWrapMode::Wrap),
+                );
             } else {
                 let mut chosen: Option<Option<String>> = None;
                 egui::ComboBox::from_id_salt("machine_actuator_scope")
@@ -3561,29 +3659,46 @@ fn actuator_dialog_form(
             }
             ui.end_row();
             ui.label("Class");
-            let mut chosen_class: Option<&'static str> = None;
-            egui::ComboBox::from_id_salt("machine_actuator_class_pick")
-                .selected_text(motion_short_class(&state.class_name))
-                .width(280.0)
-                .show_ui(ui, |ui| {
-                    for (label, class) in MOTION_ACTUATOR_CLASSES {
-                        if ui.selectable_label(state.class_name == class, label).clicked() {
-                            chosen_class = Some(class);
+            if state.original_id.is_some() {
+                ui.add(
+                    egui::Label::new(wrap_value(motion_short_class(&state.class_name)))
+                        .wrap_mode(egui::TextWrapMode::Wrap),
+                );
+            } else {
+                let mut chosen_class: Option<&'static str> = None;
+                egui::ComboBox::from_id_salt("machine_actuator_class_pick")
+                    .selected_text(motion_short_class(&state.class_name))
+                    .width(280.0)
+                    .show_ui(ui, |ui| {
+                        for (label, class) in MOTION_ACTUATOR_CLASSES {
+                            if ui.selectable_label(state.class_name == class, label).clicked() {
+                                chosen_class = Some(class);
+                            }
                         }
+                    });
+                if let Some(class) = chosen_class {
+                    if class != state.class_name {
+                        state.reset_class(class);
                     }
-                });
-            if let Some(class) = chosen_class {
-                if class != state.class_name {
-                    state.reset_class(class);
                 }
             }
             ui.end_row();
-            motion_text_row(
-                ui,
-                "Class name",
-                &mut state.class_name,
-                "Fully-qualified actuator class",
-            );
+            ui.label("Class name");
+            if state.original_id.is_some() {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(wrap_value(&state.class_name)).monospace(),
+                    )
+                    .wrap_mode(egui::TextWrapMode::Wrap),
+                );
+            } else {
+                ui.add(
+                    egui::TextEdit::singleline(&mut state.class_name)
+                        .desired_width(360.0)
+                        .hint_text("Fully-qualified actuator class"),
+                );
+            }
+            ui.end_row();
             motion_choice_row(
                 ui,
                 "Value type",
@@ -3742,8 +3857,7 @@ fn actuator_dialog_form(
                 motion_text_row(ui, "Scale", &mut state.thermistor_scale, "");
                 motion_text_row(ui, "Offset", &mut state.thermistor_offset, "");
             }
-            motion_grid_heading(ui, "Interlock monitor");
-            ui.label("Interlocks");
+            ui.label(RichText::new("Interlock monitor").strong());
             ui.checkbox(&mut state.interlock.present, "Configure interlock monitor");
             ui.end_row();
             if state.interlock.present {
@@ -3792,13 +3906,13 @@ fn actuator_dialog_form(
                 );
                 motion_text_row(
                     ui,
-                    "Conditional speed min",
+                    "Conditional speed min (0..1)",
                     &mut state.interlock.speed_min,
                     "Fraction 0..1 (1 = 100%)",
                 );
                 motion_text_row(
                     ui,
-                    "Conditional speed max",
+                    "Conditional speed max (0..1)",
                     &mut state.interlock.speed_max,
                     "Fraction 0..1 (1 = 100%)",
                 );
@@ -3847,12 +3961,14 @@ fn actuator_profiles_editor(ui: &mut egui::Ui, profiles: &mut MotionProfilesForm
                         for (slot, value) in profile.values.iter_mut().enumerate() {
                             ui.label(format!("Actuator {}", slot + 1));
                             ui.checkbox(&mut value.present, "Set");
-                            ui.add(
+                            ui.add_enabled(
+                                value.present,
                                 egui::TextEdit::singleline(&mut value.class_name)
                                     .desired_width(140.0)
                                     .hint_text("Java class"),
                             );
-                            ui.add(
+                            ui.add_enabled(
+                                value.present,
                                 egui::TextEdit::singleline(&mut value.value)
                                     .desired_width(140.0)
                                     .hint_text("Value"),
@@ -3883,7 +3999,10 @@ fn signaler_dialog_form(
         .show(ui, |ui| {
             ui.label("ID");
             if let Some(id) = &state.original_id {
-                ui.label(RichText::new(id).strong());
+                ui.add(
+                    egui::Label::new(RichText::new(wrap_value(id)).strong())
+                        .wrap_mode(egui::TextWrapMode::Wrap),
+                );
             } else {
                 ui.add(
                     egui::TextEdit::singleline(&mut state.id)
@@ -3894,32 +4013,47 @@ fn signaler_dialog_form(
             ui.end_row();
             motion_text_row(ui, "Name", &mut state.name, "Optional display name");
             ui.label("Class");
-            let mut chosen_class: Option<&'static str> = None;
-            egui::ComboBox::from_id_salt("machine_signaler_class_pick")
-                .selected_text(motion_short_class(&state.class_name))
-                .width(280.0)
-                .show_ui(ui, |ui| {
-                    for (label, class) in MOTION_SIGNALER_CLASSES {
-                        if ui
-                            .selectable_label(state.class_name == class, label)
-                            .clicked()
-                        {
-                            chosen_class = Some(class);
+            if state.original_id.is_some() {
+                ui.add(
+                    egui::Label::new(wrap_value(motion_short_class(&state.class_name)))
+                        .wrap_mode(egui::TextWrapMode::Wrap),
+                );
+            } else {
+                let mut chosen_class: Option<&'static str> = None;
+                egui::ComboBox::from_id_salt("machine_signaler_class_pick")
+                    .selected_text(motion_short_class(&state.class_name))
+                    .width(280.0)
+                    .show_ui(ui, |ui| {
+                        for (label, class) in MOTION_SIGNALER_CLASSES {
+                            if ui
+                                .selectable_label(state.class_name == class, label)
+                                .clicked()
+                            {
+                                chosen_class = Some(class);
+                            }
                         }
+                    });
+                if let Some(class) = chosen_class {
+                    if class != state.class_name {
+                        state.reset_class(class);
                     }
-                });
-            if let Some(class) = chosen_class {
-                if class != state.class_name {
-                    state.reset_class(class);
                 }
             }
             ui.end_row();
-            motion_text_row(
-                ui,
-                "Class name",
-                &mut state.class_name,
-                "Fully-qualified signaler class",
-            );
+            ui.label("Class name");
+            if state.original_id.is_some() {
+                ui.add(
+                    egui::Label::new(RichText::new(wrap_value(&state.class_name)).monospace())
+                        .wrap_mode(egui::TextWrapMode::Wrap),
+                );
+            } else {
+                ui.add(
+                    egui::TextEdit::singleline(&mut state.class_name)
+                        .desired_width(360.0)
+                        .hint_text("Fully-qualified signaler class"),
+                );
+            }
+            ui.end_row();
             match short_class.as_str() {
                 "ActuatorSignaler" => {
                     ui.label("Actuator ID");
@@ -3979,11 +4113,45 @@ fn show_signalers(
     let saved = signaler_values_file(configuration.machine_xml_path());
     let mut values = saved.as_ref().ok().cloned().unwrap_or_default();
     values.sort_unstable_by(|left, right| left.id.cmp(&right.id));
-    let selected = panels
-        .selected(MOTION_SIGNALER_SELECTION_KEY)
-        .map(str::to_owned)
-        .filter(|id| values.iter().any(|value| &value.id == id))
-        .or_else(|| values.first().map(|value| value.id.clone()));
+    let rows: Vec<ComponentRow> = values
+        .iter()
+        .map(|value| {
+            let name = value.name.as_deref().unwrap_or("-");
+            let summary = match motion_short_class(&value.class_name) {
+                "ActuatorSignaler" => format!(
+                    "actuator {}; job state {}",
+                    value.actuator_id.as_deref().unwrap_or("-"),
+                    value.job_state.as_deref().unwrap_or("-")
+                ),
+                "SoundSignaler" | "Neoden4Signaler" => format!(
+                    "error sound {}; finished sound {}",
+                    if value.enable_error_sound.unwrap_or(false) {
+                        "on"
+                    } else {
+                        "off"
+                    },
+                    if value.enable_finished_sound.unwrap_or(false) {
+                        "on"
+                    } else {
+                        "off"
+                    }
+                ),
+                _ => "preserved read-only".to_owned(),
+            };
+            ComponentRow::new(
+                value.id.clone(),
+                reference_cells(&value.id, name, &summary),
+                vec![
+                    ("ID", value.id.clone()),
+                    ("Name", name.to_owned()),
+                    ("Class", value.class_name.clone()),
+                    ("Settings", summary),
+                ],
+            )
+        })
+        .collect();
+    let selected = selected_visible_key(&rows, query, panels, MOTION_SIGNALER_SELECTION_KEY)
+        .map(str::to_owned);
     let selected_values = selected
         .as_deref()
         .and_then(|id| values.iter().find(|value| value.id == id));
@@ -4034,43 +4202,6 @@ fn show_signalers(
     if let Err(error) = &saved {
         validation_warning(ui, &format!("Reading saved signalers failed: {error:#}"));
     }
-    let rows: Vec<ComponentRow> = values
-        .iter()
-        .map(|value| {
-            let name = value.name.as_deref().unwrap_or("-");
-            let summary = match motion_short_class(&value.class_name) {
-                "ActuatorSignaler" => format!(
-                    "actuator {}; job state {}",
-                    value.actuator_id.as_deref().unwrap_or("-"),
-                    value.job_state.as_deref().unwrap_or("-")
-                ),
-                "SoundSignaler" | "Neoden4Signaler" => format!(
-                    "error sound {}; finished sound {}",
-                    if value.enable_error_sound.unwrap_or(false) {
-                        "on"
-                    } else {
-                        "off"
-                    },
-                    if value.enable_finished_sound.unwrap_or(false) {
-                        "on"
-                    } else {
-                        "off"
-                    }
-                ),
-                _ => "preserved read-only".to_owned(),
-            };
-            ComponentRow::new(
-                value.id.clone(),
-                reference_cells(&value.id, name, &summary),
-                vec![
-                    ("ID", value.id.clone()),
-                    ("Name", name.to_owned()),
-                    ("Class", value.class_name.clone()),
-                    ("Settings", summary),
-                ],
-            )
-        })
-        .collect();
     show_component_section(
         ui,
         "Signalers",
@@ -4122,6 +4253,47 @@ mod tests {
     fn count_label_switches_to_filtered_ratio() {
         assert_eq!(count_label(2, 2, "driver"), "2 driver(s)");
         assert_eq!(count_label(1, 3, "driver"), "1 of 3 driver(s)");
+    }
+
+    #[test]
+    fn filtered_selection_skips_hidden_rows() {
+        let rows = vec![
+            ComponentRow::new("D1", vec!["Main".to_owned()], vec![]),
+            ComponentRow::new("D2", vec!["Spare".to_owned()], vec![]),
+        ];
+        let mut panels = PanelState::default();
+        panels.select("selection", "D1");
+        assert_eq!(
+            selected_visible_key(&rows, "spare", &panels, "selection"),
+            Some("D2")
+        );
+        assert_eq!(
+            selected_visible_key(&rows, "main", &panels, "selection"),
+            Some("D1")
+        );
+        assert_eq!(
+            selected_visible_key(&rows, "missing", &panels, "selection"),
+            None
+        );
+        let empty = PanelState::default();
+        assert_eq!(
+            selected_visible_key(&rows, "spare", &empty, "selection"),
+            Some("D2")
+        );
+    }
+
+    #[test]
+    fn motion_dialog_widths_and_error_state_are_bounded() {
+        let mut driver = MotionDialog::DriverEdit(Box::new(DriverDialogState::new_add()));
+        assert_eq!(driver.preferred_width(), 580.0);
+        assert!(!driver.is_delete());
+        driver.set_error("bad value".to_owned());
+        assert_eq!(driver.error(), Some("bad value"));
+        driver.clear_error();
+        assert_eq!(driver.error(), None);
+        let delete = MotionDialog::DriverDelete(MotionDeleteState::new(MotionKind::Driver, "D1"));
+        assert!(delete.is_delete());
+        assert_eq!(delete.preferred_width(), 520.0);
     }
 
     #[test]
@@ -4378,7 +4550,21 @@ mod tests {
             Some("SwitchedOn")
         );
         let driver_form = MotionInterlockForm::from_option(None);
+        assert_eq!(
+            driver_form.conditional_actuator_state.as_deref(),
+            Some("SwitchedOn")
+        );
         assert!(driver_form.to_value(None).unwrap().is_none());
+        let mut enabled = MotionInterlockForm::from_option(None);
+        enabled.present = true;
+        assert_eq!(
+            enabled
+                .to_value(None)
+                .unwrap()
+                .unwrap()
+                .conditional_actuator_state,
+            None
+        );
     }
 
     #[test]
