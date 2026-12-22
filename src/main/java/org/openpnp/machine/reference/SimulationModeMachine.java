@@ -32,9 +32,6 @@ import org.openpnp.gui.MainFrame;
 import org.openpnp.gui.support.PropertySheetWizardAdapter;
 import org.openpnp.machine.reference.camera.ImageCamera;
 import org.openpnp.machine.reference.camera.ReferenceCamera;
-import org.openpnp.machine.reference.driver.GcodeDriver;
-import org.openpnp.machine.reference.driver.NullDriver;
-import org.openpnp.machine.reference.driver.ReferenceDriverCommunications;
 import org.openpnp.machine.reference.wizards.SimulationModeMachineConfigurationWizard;
 import org.openpnp.model.AxesLocation;
 import org.openpnp.model.BoardLocation;
@@ -535,25 +532,6 @@ public class SimulationModeMachine extends ReferenceMachine {
 
     protected static AxesLocation applyHomingOffsets(Machine machine,
             AxesLocation axesLocation, AxesLocation mappedAxes, Looking looking) throws Exception {
-        if (looking == Looking.Down) {
-            // This is a down-looking camera, apply the homing error. 
-            for (Driver driver : mappedAxes.getAxesDrivers(machine)) {
-                if (driver instanceof NullDriver) {
-                    AxesLocation homingOffsets = ((NullDriver)driver).getHomingOffsets();
-                    // Apply homing offset
-                    axesLocation = axesLocation.subtract(homingOffsets);
-                }
-                else if (driver instanceof GcodeDriver) {
-                    ReferenceDriverCommunications comms = ((GcodeDriver) driver).getCommunications();
-                    GcodeServer server = comms.getGcodeServer();
-                    if (server != null) {
-                        AxesLocation homingOffsets = server.getHomingOffsets();
-                        // Apply homing offset
-                        axesLocation = axesLocation.subtract(homingOffsets);
-                    }
-                }
-            }
-        }
         return axesLocation;
     }
 
@@ -562,21 +540,7 @@ public class SimulationModeMachine extends ReferenceMachine {
         // First take it from the motion planner.
         Motion momentary = machine.getMotionPlanner()
                 .getMomentaryMotion(cameraTime);
-        AxesLocation axesLocation = function.apply(momentary, cameraTime - momentary.getPlannedTime0());
-        // Then override this with location data from any GcodeDriver that runs in simulation. 
-        for (Driver driver : machine.getDrivers()) {
-            if (driver instanceof GcodeDriver) {
-                ReferenceDriverCommunications comms = ((GcodeDriver) driver).getCommunications();
-                GcodeServer server = comms.getGcodeServer();
-                if (server != null) {
-                    momentary = server
-                            .getMomentaryMotion(cameraTime);
-                    AxesLocation driverLocation = function.apply(momentary, cameraTime - momentary.getPlannedTime0());
-                    axesLocation = axesLocation.put(driverLocation);
-                }
-            }
-        }
-        return axesLocation;
+        return function.apply(momentary, cameraTime - momentary.getPlannedTime0());
     }
 
     @Override

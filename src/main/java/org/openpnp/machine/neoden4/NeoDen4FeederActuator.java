@@ -29,7 +29,6 @@ import org.openpnp.gui.MainFrame;
 import org.openpnp.gui.support.Icons;
 import org.openpnp.gui.support.PropertySheetWizardAdapter;
 import org.openpnp.gui.support.Wizard;
-import org.openpnp.machine.reference.ReferenceActuator;
 import org.openpnp.machine.reference.ReferenceMachine;
 import org.openpnp.machine.neoden4.wizards.NeoDen4FeederActuatorConfigurationWizard;
 import org.openpnp.model.Configuration;
@@ -46,7 +45,7 @@ import org.pmw.tinylog.Logger;
 import org.simpleframework.xml.Attribute;
 import org.simpleframework.xml.Element;
 
-public class NeoDen4FeederActuator extends ReferenceActuator{
+public class NeoDen4FeederActuator extends AbstractActuator {
 
 	@Attribute(required = true)
     private int feederId = 1;

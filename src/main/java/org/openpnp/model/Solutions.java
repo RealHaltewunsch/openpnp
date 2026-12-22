@@ -43,8 +43,6 @@ import org.openpnp.Translations;
 import org.openpnp.gui.MainFrame;
 import org.openpnp.gui.components.AutoSelectTextTable;
 import org.openpnp.gui.support.Icons;
-import org.openpnp.machine.reference.driver.NullDriver;
-import org.openpnp.machine.reference.driver.NullMotionPlanner;
 import org.openpnp.spi.Axis;
 import org.openpnp.spi.Camera;
 import org.openpnp.spi.ControllerAxis;
@@ -859,10 +857,14 @@ public class Solutions extends AbstractTableModel {
     @Deprecated
     private void migrateLevel() {
         // Migration of an older configuration, try reconstructing the level. This is only a very crude heuristic.
-        if (getMachine().getDrivers().isEmpty() || getMachine().getDrivers().get(0) instanceof NullDriver) {
+        String driverClass = getMachine().getDrivers().isEmpty() ? ""
+                : getMachine().getDrivers().get(0).getClass().getSimpleName();
+        String plannerClass = getMachine().getMotionPlanner() == null ? ""
+                : getMachine().getMotionPlanner().getClass().getSimpleName();
+        if (getMachine().getDrivers().isEmpty() || "NullDriver".equals(driverClass)) {
             targetMilestone = Milestone.Welcome;
         }
-        else if (getMachine().getMotionPlanner() instanceof NullMotionPlanner) {
+        else if ("NullMotionPlanner".equals(plannerClass)) {
             targetMilestone = Milestone.Calibration;
             try {
                 for (Camera camera : new Camera[] {

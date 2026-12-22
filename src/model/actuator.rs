@@ -170,6 +170,22 @@ impl ActuatorInterlockType {
             Self::ConfirmMatchAfterAxesMove => "ConfirmMatchAfterAxesMove",
         }
     }
+
+    /// True when the confirmation value is read as a double.
+    pub const fn is_reading_double(self) -> bool {
+        matches!(
+            self,
+            Self::ConfirmInRangeBeforeAxesMove | Self::ConfirmInRangeAfterAxesMove
+        )
+    }
+
+    /// True when the confirmation value is read as a string.
+    pub const fn is_reading_string(self) -> bool {
+        matches!(
+            self,
+            Self::ConfirmMatchBeforeAxesMove | Self::ConfirmMatchAfterAxesMove
+        )
+    }
 }
 
 /// Saved conditional actuator state.
@@ -214,6 +230,30 @@ impl ActuatorState {
             Self::SwitchedOnOrUnknown => "SwitchedOnOrUnknown",
             Self::SwitchedJustOnOrUnknown => "SwitchedJustOnOrUnknown",
         }
+    }
+
+    pub const fn may_be_on(self) -> bool {
+        matches!(
+            self,
+            Self::SwitchedOn | Self::SwitchedJustOn | Self::SwitchedOnOrUnknown
+        )
+    }
+
+    pub const fn must_be_known(self) -> bool {
+        matches!(
+            self,
+            Self::SwitchedOn | Self::SwitchedJustOn | Self::SwitchedOff | Self::SwitchedJustOff
+        )
+    }
+
+    pub const fn just_changed(self) -> bool {
+        matches!(
+            self,
+            Self::SwitchedJustOn
+                | Self::SwitchedJustOff
+                | Self::SwitchedJustOnOrUnknown
+                | Self::SwitchedJustOffOrUnknown
+        )
     }
 }
 
@@ -359,6 +399,27 @@ pub struct ReferenceActuator {
     pub disabled_actuation: MachineStateActuation,
     pub index: i32,
     pub actuator_profiles: Option<ActuatorProfiles>,
+
+    // `HttpActuator` saved URLs and read expression.
+    pub http_on_url: String,
+    pub http_off_url: String,
+    pub http_param_url: String,
+    pub http_read_url: String,
+    pub http_regex: String,
+
+    // `ScriptActuator` script name.
+    pub script_name: String,
+
+    // `ThermistorToLinearSensorActuator` inversion/scaling parameters.
+    pub thermistor_a: f64,
+    pub thermistor_b: f64,
+    pub thermistor_c: f64,
+    pub thermistor_adc_max: f64,
+    pub thermistor_v_ref: f64,
+    pub thermistor_r1: f64,
+    pub thermistor_r2: f64,
+    pub thermistor_scale: f64,
+    pub thermistor_offset: f64,
 }
 
 impl ReferenceActuator {
@@ -495,6 +556,31 @@ impl ReferenceActuator {
             .transpose()
             .context("invalid actuator-profiles")?;
 
+        // `HttpActuator` elements. SimpleXML hyphenates camel-case field names,
+        // but both spellings appear in saved configurations.
+        let http_on_url = child_string_any(entry, &["on-url", "onUrl"])?.unwrap_or_default();
+        let http_off_url = child_string_any(entry, &["off-url", "offUrl"])?.unwrap_or_default();
+        let http_param_url =
+            child_string_any(entry, &["param-url", "paramUrl"])?.unwrap_or_default();
+        let http_read_url = child_string_any(entry, &["read-url", "readUrl"])?.unwrap_or_default();
+        let http_regex = child_string_any(entry, &["regex"])?.unwrap_or_default();
+
+        // `ScriptActuator` script name. The Rust port keeps the field readable
+        // but rejects script execution because no script engine is ported.
+        let script_name =
+            child_string_any(entry, &["script-name", "scriptName"])?.unwrap_or_default();
+
+        // `ThermistorToLinearSensorActuator` defaults from the Java class.
+        let thermistor_a = number_attr_any(entry, &["a"], 0.000722378300319346)?;
+        let thermistor_b = number_attr_any(entry, &["b"], 0.000216301852054578)?;
+        let thermistor_c = number_attr_any(entry, &["c"], 9.2641025635702e-08)?;
+        let thermistor_adc_max = number_attr_any(entry, &["adc-max", "adcMax"], 4095.0)?;
+        let thermistor_v_ref = number_attr_any(entry, &["v-ref", "vRef", "vref"], 3.3)?;
+        let thermistor_r1 = number_attr_any(entry, &["r1"], 0.0)?;
+        let thermistor_r2 = number_attr_any(entry, &["r2"], 4700.0)?;
+        let thermistor_scale = number_attr_any(entry, &["scale"], 1.0)?;
+        let thermistor_offset = number_attr_any(entry, &["offset"], 0.0)?;
+
         Ok(Self {
             id,
             name,
@@ -527,7 +613,113 @@ impl ReferenceActuator {
             disabled_actuation,
             index,
             actuator_profiles,
+            http_on_url,
+            http_off_url,
+            http_param_url,
+            http_read_url,
+            http_regex,
+            script_name,
+            thermistor_a,
+            thermistor_b,
+            thermistor_c,
+            thermistor_adc_max,
+            thermistor_v_ref,
+            thermistor_r1,
+            thermistor_r2,
+            thermistor_scale,
+            thermistor_offset,
         })
+    }
+
+    /// Short Java class name of the saved actuator, if present.
+    pub fn short_class_name(&self) -> Option<&str> {
+        self.class_name
+            .as_deref()
+            .and_then(|name| name.rsplit('.').next())
+    }
+
+    pub fn is_http_actuator(&self) -> bool {
+        matches!(self.short_class_name(), Some("HttpActuator"))
+    }
+
+    pub fn is_script_actuator(&self) -> bool {
+        matches!(self.short_class_name(), Some("ScriptActuator"))
+    }
+
+    pub fn is_thermistor_actuator(&self) -> bool {
+        matches!(
+            self.short_class_name(),
+            Some("ThermistorToLinearSensorActuator")
+        )
+    }
+
+    /// Parse `<machine><signalers>` entries from a saved machine document.
+    ///
+    /// Mirrors `AbstractMachine.getSignalers()`: `ActuatorSignaler` and
+    /// `SoundSignaler` entries are decoded, unknown signaler classes remain
+    /// readable as `SignalerKind::Unknown`.
+    pub fn parse_signalers_xml(source: &str) -> Result<Vec<crate::routes::SignalerConfig>> {
+        use crate::routes::{JobProcessorState, SignalerConfig, SignalerKind};
+
+        let document = roxmltree::Document::parse(source).context("parsing machine XML")?;
+        let root = document.root_element();
+        let machine = if root.has_tag_name("openpnp-machine") {
+            root.children()
+                .find(|node| node.has_tag_name("machine"))
+                .context("missing <machine> element")?
+        } else if root.has_tag_name("machine") {
+            root
+        } else {
+            bail!("expected <openpnp-machine> or <machine>")
+        };
+        let Some(signalers) = machine
+            .children()
+            .find(|node| node.has_tag_name("signalers"))
+        else {
+            return Ok(Vec::new());
+        };
+        let mut result = Vec::new();
+        for entry in signalers.children().filter(|node| node.is_element()) {
+            let id = optional_attr(entry, &["id"]).unwrap_or_default();
+            let name = optional_attr(entry, &["name"]);
+            let class_name = optional_attr(entry, &["class"]);
+            let short = class_name
+                .as_deref()
+                .and_then(|name| name.rsplit('.').next());
+            let kind = match short {
+                Some("ActuatorSignaler") => {
+                    let job_state = attr_any(entry, &["job-state", "jobState"])
+                        .map(JobProcessorState::parse)
+                        .transpose()?;
+                    SignalerKind::Actuator {
+                        actuator_id: optional_attr(entry, &["actuator-id", "actuatorId"]),
+                        job_state,
+                    }
+                }
+                Some("SoundSignaler") => SignalerKind::Sound {
+                    enable_error_sound: bool_attr_any(
+                        entry,
+                        &["enable-error-sound", "enableErrorSound"],
+                        false,
+                    )?,
+                    enable_finished_sound: bool_attr_any(
+                        entry,
+                        &["enable-finished-sound", "enableFinishedSound"],
+                        false,
+                    )?,
+                },
+                _ => SignalerKind::Unknown {
+                    class_name: class_name.clone().unwrap_or_default(),
+                },
+            };
+            result.push(SignalerConfig {
+                id,
+                name,
+                class_name,
+                kind,
+            });
+        }
+        Ok(result)
     }
 
     /// Java's profile-based default for the ON state, if configured.

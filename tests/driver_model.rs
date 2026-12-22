@@ -229,7 +229,20 @@ fn applies_defaults_and_migrates_legacy_serial_attributes() {
     )
     .unwrap();
     assert!(!null.is_gcode_driver());
+    assert!(null.is_null_driver());
+    assert!(!legacy.is_null_driver());
     assert_eq!(null.null_driver_feed_rate_mm_per_minute, Some(20_000.0));
+    assert_eq!(null.null_driver_feed_rate_mm_per_minute(), 20_000.0);
+    assert_eq!(
+        null.motion_control_type,
+        DriverMotionControlType::Full3rdOrderControl
+    );
+    let bare = ReferenceDriver::from_xml(
+        r#"<driver class="org.openpnp.machine.reference.driver.NullDriver" id="N"/>"#,
+    )
+    .unwrap();
+    assert_eq!(bare.null_driver_feed_rate_mm_per_minute, None);
+    assert_eq!(bare.null_driver_feed_rate_mm_per_minute(), 5000.0);
 }
 
 #[test]
@@ -414,4 +427,26 @@ fn rejects_duplicate_driver_ids_in_machine_configuration() {
     write_minimal(directory.path(), &missing);
     let error = MachineConfiguration::load(directory.path()).unwrap_err();
     assert!(format!("{error:#}").contains("requires id"), "{error:#}");
+}
+
+#[test]
+fn tolerates_legacy_motion_planner_class_names_in_machine_configuration() {
+    for planner in ["NullMotionPlanner", "ReferenceAdvancedMotionPlanner"] {
+        let machine = format!(
+            r#"<openpnp-machine>
+                <machine class="org.openpnp.machine.reference.ReferenceMachine">
+                    <motion-planner class="org.openpnp.machine.reference.driver.{planner}" maximum-plan-history="60.0"/>
+                    <drivers><driver class="org.openpnp.machine.reference.driver.GcodeDriver" id="D"/></drivers>
+                </machine>
+            </openpnp-machine>"#
+        );
+        let directory = tempfile::tempdir().unwrap();
+        write_minimal(directory.path(), &machine);
+        let config = MachineConfiguration::load(directory.path()).unwrap();
+        assert_eq!(
+            config.reference_driver("D").unwrap().short_class_name(),
+            Some("GcodeDriver"),
+            "{planner}"
+        );
+    }
 }

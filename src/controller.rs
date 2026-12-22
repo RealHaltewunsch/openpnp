@@ -1,7 +1,7 @@
 //! Explicit serial or TCP connections to a configured OpenPnP G-code controller.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap, VecDeque},
     fs,
     io::{self, Read, Write},
     net::{SocketAddr, TcpStream, ToSocketAddrs},
@@ -20,12 +20,18 @@ use serialport::{DataBits, FlowControl, Parity, SerialPort, StopBits};
 use crate::{
     gcode::{CommandSession, DriverMove, GcodeConfiguration, LineEnding, ResponsePatterns},
     model::{
-        AxisKind as ModelAxisKind, AxisType as ModelAxisType, DriverCommand, DriverCommandType,
-        DriverCommunications, DriverLineEnding, Length, LengthSyntax, LengthUnit, ReferenceDriver,
-        ReferenceMachine, SerialDataBits, SerialFlowControl, SerialParity, SerialStopBits,
+        ActuatorValueType, AxisKind as ModelAxisKind, AxisType as ModelAxisType, DriverCommand,
+        DriverCommandType, DriverCommunications, DriverLineEnding, Length, LengthSyntax,
+        LengthUnit, ReferenceActuator, ReferenceDriver, ReferenceMachine, SerialDataBits,
+        SerialFlowControl, SerialParity, SerialStopBits,
     },
     motion::{AxisCoordinate, AxisType, AxisUnit},
-    routes::{BooleanActuation, NumericActuation, StringActuation},
+    routes::{
+        BooleanActuation, NumericActuation, StringActuation,
+        actuator_runtime::{
+            HttpActuatorClient, ProfileValue, require_script_support, resolve_actuator_profile,
+        },
+    },
     xml::{self, Element},
 };
 
@@ -39,6 +45,8 @@ pub struct ControllerQuery {
     position: PositionQuery,
     completion: MotionCompletion,
     live: LiveConfiguration,
+    actuators: HashMap<String, ReferenceActuator>,
+    gcode: GcodeConfiguration,
 }
 
 struct PositionQuery {
@@ -56,6 +64,10 @@ pub struct ConnectedController {
     completion: MotionCompletion,
     live: LiveConfiguration,
     live_started: bool,
+    actuators: HashMap<String, ReferenceActuator>,
+    gcode: GcodeConfiguration,
+    http: HttpActuatorClient,
+    actuator_states: HashMap<String, bool>,
 }
 
 struct LiveConfiguration {
@@ -79,64 +91,103 @@ struct HomeAxis {
     max: Option<f64>,
 }
 
-/// A preflighted parameterless read for an existing reference actuator.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ActuatorReadSource {
+    Gcode,
+    Http,
+    Thermistor,
+}
+
+/// A preflighted parameterless read for a configured actuator.
 pub struct ActuatorQuery {
     driver_id: String,
     actuator_id: String,
     commands: Vec<String>,
-    pattern: Regex,
+    pattern: Option<Regex>,
     wait_for_motion: bool,
+    source: ActuatorReadSource,
 }
 
 impl ActuatorQuery {
     pub fn load(machine_xml: &Path, actuator_id: &str) -> Result<Self> {
-        let (driver_id, name, index, wait_for_motion) = xml::read(
-            machine_xml,
-            "openpnp-machine",
-            |root| {
+        let actuator = xml::read(machine_xml, "openpnp-machine", |root| {
+            let machine = xml::child(root, "machine").context("missing <machine> element")?;
+            let mut candidates = ReferenceMachine::saved_actuators(machine)?
+                .into_iter()
+                .filter(|actuator| actuator.id == actuator_id);
+            let actuator = candidates
+                .next()
+                .with_context(|| format!("unknown actuator {actuator_id:?}"))?;
+            ensure!(
+                candidates.next().is_none(),
+                "duplicate actuator {actuator_id:?}"
+            );
+            Ok(actuator)
+        })?;
+        if actuator.is_script_actuator() {
+            bail!(
+                "unsupported actuator class for {actuator_id:?}: ScriptActuator requires the Java scripting engine, which is not ported to Rust"
+            );
+        }
+        if actuator.is_http_actuator() {
+            ensure!(
+                !actuator.http_read_url.trim().is_empty(),
+                "HttpActuator {actuator_id:?} requires read-url"
+            );
+            if !actuator.http_regex.is_empty() {
+                Regex::new(&actuator.http_regex).with_context(|| {
+                    format!("invalid HttpActuator regex {:?}", actuator.http_regex)
+                })?;
+            }
+            return Ok(Self {
+                driver_id: String::new(),
+                actuator_id: actuator_id.to_owned(),
+                commands: Vec::new(),
+                pattern: None,
+                wait_for_motion: actuator.coordinated_before_read,
+                source: ActuatorReadSource::Http,
+            });
+        }
+        let source = if actuator.is_thermistor_actuator() {
+            ActuatorReadSource::Thermistor
+        } else if actuator.short_class_name() == Some("ReferenceActuator") {
+            ActuatorReadSource::Gcode
+        } else {
+            bail!("unsupported actuator class for {actuator_id:?}");
+        };
+        let driver_id = actuator
+            .driver_id
+            .as_deref()
+            .context("<actuator> requires driver-id")?
+            .to_owned();
+        let wait_for_motion = actuator.coordinated_before_read;
+        if wait_for_motion {
+            let axes = xml::read(machine_xml, "openpnp-machine", |root| {
                 let machine = xml::child(root, "machine").context("missing <machine> element")?;
-                let mut candidates = ReferenceMachine::saved_actuators(machine)?
-                    .into_iter()
-                    .filter(|actuator| actuator.id == actuator_id);
-                let actuator = candidates
-                    .next()
-                    .with_context(|| format!("unknown actuator {actuator_id:?}"))?;
-                ensure!(
-                    candidates.next().is_none(),
-                    "duplicate actuator {actuator_id:?}"
-                );
-                ensure!(
-                    actuator.class_name.as_deref()
-                        == Some("org.openpnp.machine.reference.ReferenceActuator"),
-                    "unsupported actuator class for {actuator_id:?}"
-                );
-                let driver_id = actuator
-                    .driver_id
-                    .context("<actuator> requires driver-id")?;
-                let wait_for_motion = actuator.coordinated_before_read;
-                if wait_for_motion {
-                    let axes = ReferenceMachine::saved_axes(machine)?;
-                    ensure!(
-                        axes.iter()
-                            .filter_map(|axis| axis.driver_id.as_deref())
-                            .all(|id| id == driver_id),
-                        "actuator {actuator_id:?} requires motion coordination across multiple drivers"
-                    );
-                }
-                let name = actuator.name.unwrap_or_else(|| actuator_id.to_owned());
-                Ok((driver_id, name, actuator.index, wait_for_motion))
-            },
-        )?;
+                ReferenceMachine::saved_axes(machine)
+            })?;
+            ensure!(
+                axes.iter()
+                    .filter_map(|axis| axis.driver_id.as_deref())
+                    .all(|id| id == driver_id),
+                "actuator {actuator_id:?} requires motion coordination across multiple drivers"
+            );
+        }
+        let name = actuator
+            .name
+            .clone()
+            .unwrap_or_else(|| actuator_id.to_owned());
         let gcode = GcodeConfiguration::load(machine_xml)?;
         let (commands, pattern) = gcode
-            .actuator_read(&driver_id, actuator_id, &name, index)
+            .actuator_read(&driver_id, actuator_id, &name, actuator.index)
             .with_context(|| format!("actuator {actuator_id:?} on driver {driver_id:?}"))?;
         Ok(Self {
             driver_id,
             actuator_id: actuator_id.to_owned(),
             commands,
-            pattern,
+            pattern: Some(pattern),
             wait_for_motion,
+            source,
         })
     }
 
@@ -146,6 +197,9 @@ impl ActuatorQuery {
 
     /// Find a shared input between two preflighted live sensor queries.
     pub(crate) fn shares_live_input(&self, other: &Self) -> Result<bool> {
+        if self.source == ActuatorReadSource::Http || other.source == ActuatorReadSource::Http {
+            return Ok(self.source == other.source && self.actuator_id == other.actuator_id);
+        }
         if self.driver_id != other.driver_id {
             return Ok(false);
         }
@@ -164,6 +218,14 @@ impl ActuatorQuery {
 
     /// Validate that this sensor's command is a read on the selected live driver.
     pub fn validate_live(&self, driver_id: &str) -> Result<()> {
+        if self.source == ActuatorReadSource::Http {
+            ensure!(
+                self.driver_id.is_empty() && self.commands.is_empty(),
+                "HTTP actuator {} must not use a controller driver",
+                self.actuator_id
+            );
+            return Ok(());
+        }
         ensure!(
             self.driver_id == driver_id,
             "actuator {} belongs to driver {}, not {driver_id}",
@@ -182,11 +244,14 @@ impl ActuatorQuery {
     }
 
     fn read(&self, session: &mut CommandSession<DeadlineTransport>) -> Result<ActuatorReport> {
-        let response = exchange(session, &self.commands)?;
-        let controller_line = matching_response(session, response, &self.pattern)?
-            .context("controller returned no matching actuator response")?;
-        let value = self
+        let pattern = self
             .pattern
+            .as_ref()
+            .context("actuator query has no read pattern")?;
+        let response = exchange(session, &self.commands)?;
+        let controller_line = matching_response(session, response, pattern)?
+            .context("controller returned no matching actuator response")?;
+        let value = pattern
             .captures(&controller_line)
             .and_then(|capture| capture.name("Value"))
             .context("actuator response did not contain a Value")?
@@ -435,6 +500,7 @@ struct MotionCompletion {
 enum ConnectionSettings {
     Serial(SerialSettings),
     Tcp { host: String, port: u16 },
+    Null,
 }
 
 struct SerialSettings {
@@ -582,17 +648,7 @@ fn gcode_driver<'a, 'input>(
     root: Element<'a, 'input>,
     driver_id: &str,
 ) -> Result<(Element<'a, 'input>, Element<'a, 'input>)> {
-    ensure!(
-        root.has_tag_name("openpnp-machine"),
-        "expected <openpnp-machine>"
-    );
-    let machine = xml::child(root, "machine").context("missing <machine> element")?;
-    let mut drivers = xml::elements(machine, "drivers")
-        .filter(|driver| driver.attribute("id") == Some(driver_id));
-    let driver = drivers
-        .next()
-        .with_context(|| format!("unknown driver {driver_id:?}"))?;
-    ensure!(drivers.next().is_none(), "duplicate driver {driver_id:?}");
+    let (machine, driver) = controller_driver(root, driver_id)?;
     let class = driver
         .attribute("class")
         .and_then(|name| name.rsplit('.').next());
@@ -601,6 +657,159 @@ fn gcode_driver<'a, 'input>(
         "unsupported controller class {class:?}"
     );
     Ok((machine, driver))
+}
+
+fn controller_driver<'a, 'input>(
+    root: Element<'a, 'input>,
+    driver_id: &str,
+) -> Result<(Element<'a, 'input>, Element<'a, 'input>)> {
+    ensure!(
+        root.has_tag_name("openpnp-machine"),
+        "expected <openpnp-machine>"
+    );
+    let machine = xml::child(root, "machine").context("missing <machine> element")?;
+    let mut matches = Vec::new();
+    let mut index = 0usize;
+    for group in machine
+        .children()
+        .filter(|node| node.is_element() && node.has_tag_name("drivers"))
+    {
+        for driver in group
+            .children()
+            .filter(|node| node.is_element() && node.has_tag_name("driver"))
+        {
+            let saved_id = driver
+                .attribute("id")
+                .map(str::trim)
+                .filter(|id| !id.is_empty());
+            let effective = saved_id
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("driver-{index}"));
+            index += 1;
+            if effective == driver_id {
+                matches.push(driver);
+            }
+        }
+    }
+    for driver in machine
+        .children()
+        .filter(|node| node.is_element() && node.has_tag_name("driver"))
+    {
+        let saved_id = driver
+            .attribute("id")
+            .map(str::trim)
+            .filter(|id| !id.is_empty());
+        let effective = saved_id
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("driver-{index}"));
+        index += 1;
+        if effective == driver_id {
+            matches.push(driver);
+        }
+    }
+    let driver = matches
+        .first()
+        .copied()
+        .with_context(|| format!("unknown driver {driver_id:?}"))?;
+    ensure!(matches.len() == 1, "duplicate driver {driver_id:?}");
+    let class = driver
+        .attribute("class")
+        .and_then(|name| name.rsplit('.').next());
+    ensure!(
+        matches!(
+            class,
+            Some("GcodeDriver" | "GcodeAsyncDriver" | "NullDriver")
+        ),
+        "unsupported controller class {class:?}"
+    );
+    Ok((machine, driver))
+}
+
+fn saved_actuator_map(machine: Element<'_, '_>) -> Result<HashMap<String, ReferenceActuator>> {
+    // Ambiguous actuator IDs are rejected by `ActuatorQuery::load`; the
+    // controller map keeps the first saved entry so unrelated driver queries
+    // still load configurations with duplicate legacy entries.
+    let mut actuators = HashMap::new();
+    for actuator in ReferenceMachine::saved_actuators(machine)? {
+        actuators.entry(actuator.id.clone()).or_insert(actuator);
+    }
+    Ok(actuators)
+}
+
+fn null_controller_query(
+    machine: Element<'_, '_>,
+    driver_id: &str,
+    actuators: HashMap<String, ReferenceActuator>,
+    gcode: GcodeConfiguration,
+) -> Result<ControllerQuery> {
+    let mut axes = Vec::new();
+    for model in ReferenceMachine::saved_axes(machine)? {
+        if model.driver_id.as_deref() != Some(driver_id) {
+            continue;
+        }
+        let letter = model.letter.context("missing letter attribute")?;
+        let letter = letter.trim().to_owned();
+        ensure!(
+            letter.len() == 1 && letter.bytes().all(|byte| byte.is_ascii_alphabetic()),
+            "NullDriver axis {} needs a single-letter letter attribute",
+            model.id
+        );
+        let axis_type = model.axis_type.context("missing type attribute")?;
+        let unit = if matches!(axis_type, ModelAxisType::Rotation) {
+            AxisUnit::Degrees
+        } else {
+            AxisUnit::Millimeters
+        };
+        axes.push(ReportAxis {
+            id: model.id,
+            variable: letter.clone(),
+            letter,
+            unit,
+        });
+    }
+    ensure!(!axes.is_empty(), "driver has no configured controller axes");
+    let pattern = axes
+        .iter()
+        .map(|axis| {
+            format!(
+                "{}:(?<{}>-?\\d+(?:\\.\\d+)?)",
+                regex::escape(&axis.letter),
+                axis.variable
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\\s+");
+    let parser = Regex::new(&format!(r"\A(?:{pattern})\z"))
+        .context("invalid NullDriver position report pattern")?;
+    let standard_fault = r"(?i:(?:error|alarm)(?:[: ].*)?|!!.*)";
+    let patterns = ResponsePatterns::new("ok", Some(standard_fault))?;
+    Ok(ControllerQuery {
+        driver_id: driver_id.to_owned(),
+        connection: ConnectionSettings::Null,
+        timeout: Duration::from_millis(5000),
+        serial_startup_delay: Duration::ZERO,
+        line_ending: LineEnding::Lf,
+        patterns,
+        position: PositionQuery {
+            query: vec!["M114".to_owned()],
+            parser,
+            axes,
+            unit_mm: 1.0,
+        },
+        completion: MotionCompletion {
+            commands: vec!["M400".to_owned()],
+            pattern: None,
+        },
+        live: LiveConfiguration {
+            startup: vec!["G21".to_owned(), "G90".to_owned()],
+            ambiguous_command: None,
+            setup_home: Err(anyhow::anyhow!(
+                "NullDriver {driver_id} has no controller homing; use offline simulation or configure a G-code driver for setup homing"
+            )),
+        },
+        actuators,
+        gcode,
+    })
 }
 
 fn connection_from_driver(driver: &ReferenceDriver) -> Result<(ConnectionSettings, LineEnding)> {
@@ -683,11 +892,19 @@ fn line_ending(ending: DriverLineEnding) -> LineEnding {
 }
 
 impl ControllerQuery {
-    /// Load the saved connection and position query for a specific G-code driver.
+    /// Load the saved connection and position query for a specific controller
+    /// driver. `NullDriver` uses an in-process controller without a transport.
     pub fn load(machine_xml: impl AsRef<Path>, driver_id: &str) -> Result<Self> {
-        xml::read(machine_xml.as_ref(), "openpnp-machine", |root| {
-            let (machine, driver_element) = gcode_driver(root, driver_id)?;
-            let driver = ReferenceDriver::parse_with_duplicate_commands(driver_element, None)?;
+        let machine_xml = machine_xml.as_ref();
+        let gcode = GcodeConfiguration::load_allow_duplicate_commands(machine_xml)?;
+        xml::read(machine_xml, "openpnp-machine", |root| {
+            let (machine, driver_element) = controller_driver(root, driver_id)?;
+            let actuators = saved_actuator_map(machine)?;
+            let driver =
+                ReferenceDriver::parse_with_duplicate_commands(driver_element, Some(driver_id))?;
+            if driver.is_null_driver() {
+                return null_controller_query(machine, driver_id, actuators, gcode);
+            }
             let (settings, line_ending) = connection_from_driver(&driver)?;
             let milliseconds = if driver.timeout_milliseconds_specified {
                 u64::try_from(driver.timeout_milliseconds).context("invalid controller timeout")?
@@ -784,6 +1001,8 @@ impl ControllerQuery {
                     .map(DriverCommandType::as_str),
                     setup_home: SetupHome::load(machine, &driver, driver_id),
                 },
+                actuators,
+                gcode,
             })
         })
     }
@@ -805,7 +1024,7 @@ impl ControllerQuery {
                 let port = serial_override.unwrap_or(&settings.port);
                 ensure!(!port.trim().is_empty(), "no serial port configured");
             }
-            ConnectionSettings::Tcp { .. } => ensure!(
+            ConnectionSettings::Tcp { .. } | ConnectionSettings::Null => ensure!(
                 serial_override.is_none(),
                 "serial port override applies only to serial drivers"
             ),
@@ -857,6 +1076,7 @@ impl ControllerQuery {
                     )
                 })?)
             }
+            ConnectionSettings::Null => Wire::Null(NullController::new(&self.position.axes)),
         };
         let transport = DeadlineTransport {
             wire,
@@ -870,6 +1090,10 @@ impl ControllerQuery {
             completion: self.completion,
             live: self.live,
             live_started: false,
+            actuators: self.actuators,
+            gcode: self.gcode,
+            http: HttpActuatorClient::new(),
+            actuator_states: HashMap::new(),
         })
     }
 }
@@ -1127,14 +1351,65 @@ impl ConnectedController {
 
     /// Confirm every command in a configured Boolean output transition, then dwell.
     pub fn execute_boolean(&mut self, action: &BooleanActuation) -> Result<()> {
-        self.execute_output(action, false)
+        if action.driver_id.is_empty() {
+            ensure!(
+                action.commands.is_empty(),
+                "driverless Boolean actuator {} has unexpected output commands",
+                action.actuator_id
+            );
+            let model = self.actuator_model(&action.actuator_id)?;
+            let result = self.execute_boolean_for_model(&model, action.on, 0);
+            if result.is_ok() {
+                self.actuator_states
+                    .insert(action.actuator_id.clone(), action.on);
+            }
+            return result
+                .with_context(|| format!("executing Boolean output {}", action.actuator_id));
+        }
+        let result = self.execute_output(action, false);
+        if result.is_ok() {
+            self.actuator_states
+                .insert(action.actuator_id.clone(), action.on);
+        }
+        result
     }
 
     pub(crate) fn execute_camera_light(&mut self, action: &BooleanActuation) -> Result<()> {
-        self.execute_output(action, true)
+        if action.driver_id.is_empty() {
+            ensure!(
+                action.commands.is_empty(),
+                "driverless camera light {} has unexpected output commands",
+                action.actuator_id
+            );
+            let model = self.actuator_model(&action.actuator_id)?;
+            let result = self.execute_boolean_for_model(&model, action.on, 0);
+            if result.is_ok() {
+                self.actuator_states
+                    .insert(action.actuator_id.clone(), action.on);
+            }
+            return result
+                .with_context(|| format!("executing camera light {}", action.actuator_id));
+        }
+        let result = self.execute_output(action, true);
+        if result.is_ok() {
+            self.actuator_states
+                .insert(action.actuator_id.clone(), action.on);
+        }
+        result
     }
 
     pub(crate) fn execute_numeric(&mut self, action: &NumericActuation) -> Result<()> {
+        if action.driver_id.is_empty() {
+            ensure!(
+                action.commands.is_empty(),
+                "driverless numeric actuator {} has unexpected output commands",
+                action.actuator_id
+            );
+            let model = self.actuator_model(&action.actuator_id)?;
+            return self
+                .execute_numeric_for_model(&model, action.value, 0)
+                .with_context(|| format!("executing numeric output {}", action.actuator_id));
+        }
         let result = validate_live_numeric(action, &self.driver_id)
             .and_then(|_| self.send_live_output(&action.commands, 0));
         self.finish_live(result)
@@ -1142,10 +1417,282 @@ impl ConnectedController {
     }
 
     pub(crate) fn execute_string(&mut self, action: &StringActuation) -> Result<()> {
+        if action.driver_id.is_empty() {
+            ensure!(
+                action.commands.is_empty(),
+                "driverless String actuator {} has unexpected output commands",
+                action.actuator_id
+            );
+            let model = self.actuator_model(&action.actuator_id)?;
+            return self
+                .execute_string_for_model(&model, &action.value, 0)
+                .with_context(|| format!("executing String output {}", action.actuator_id));
+        }
         let result = validate_live_string(action, &self.driver_id)
             .and_then(|_| self.send_live_output(&action.commands, 0));
         self.finish_live(result)
             .with_context(|| format!("executing String output {}", action.actuator_id))
+    }
+
+    pub(crate) fn actuator_state(&self, actuator_id: &str) -> Option<bool> {
+        self.actuator_states.get(actuator_id).copied()
+    }
+
+    fn actuator_model(&self, actuator_id: &str) -> Result<ReferenceActuator> {
+        self.actuators
+            .get(actuator_id)
+            .cloned()
+            .with_context(|| format!("unknown actuator {actuator_id:?}"))
+    }
+
+    fn execute_boolean_for_model(
+        &mut self,
+        model: &ReferenceActuator,
+        on: bool,
+        depth: u8,
+    ) -> Result<()> {
+        if model.is_script_actuator() {
+            require_script_support(model)?;
+        }
+        if model.is_thermistor_actuator() {
+            bail!(
+                "ThermistorToLinearSensorActuator {:?} can only read, not actuate",
+                model.id
+            );
+        }
+        if model.value_type == ActuatorValueType::Profile {
+            self.execute_profile_for_model(model, None, Some(on), depth)?;
+            self.actuator_states.insert(model.id.clone(), on);
+            return Ok(());
+        }
+        if model.is_http_actuator() {
+            ensure!(
+                model.value_type == ActuatorValueType::Boolean,
+                "expected a Boolean HttpActuator for {:?}",
+                model.id
+            );
+            let result = self
+                .http
+                .actuate_boolean(model, on)
+                .with_context(|| format!("actuating HTTP actuator {:?}", model.id));
+            return self.finish_live(result);
+        }
+        ensure!(
+            model.class_name.as_deref() == Some("org.openpnp.machine.reference.ReferenceActuator")
+                && model.value_type == ActuatorValueType::Boolean,
+            "expected a Boolean ReferenceActuator for profile or signaler actuator {:?}",
+            model.id
+        );
+        let name = model.name.as_deref().context("<actuator> requires name")?;
+        let driver_id = model
+            .driver_id
+            .as_deref()
+            .context("<actuator> requires driver-id")?;
+        let [off, on_commands] =
+            self.gcode
+                .boolean_commands(driver_id, &model.id, name, model.index)?;
+        let action = BooleanActuation {
+            driver_id: driver_id.to_owned(),
+            actuator_id: model.id.clone(),
+            on,
+            commands: if on { on_commands } else { off },
+            dwell_ms: 0,
+        };
+        let result = self.execute_output(&action, false);
+        if result.is_ok() {
+            self.actuator_states.insert(model.id.clone(), on);
+        }
+        result
+    }
+
+    fn execute_numeric_for_model(
+        &mut self,
+        model: &ReferenceActuator,
+        value: f64,
+        _depth: u8,
+    ) -> Result<()> {
+        if model.is_script_actuator() {
+            require_script_support(model)?;
+        }
+        if model.is_thermistor_actuator() {
+            bail!(
+                "ThermistorToLinearSensorActuator {:?} can only read, not actuate",
+                model.id
+            );
+        }
+        ensure!(
+            model.value_type != ActuatorValueType::Profile,
+            "Profile actuator {:?} cannot be actuated with a numeric value",
+            model.id
+        );
+        if model.is_http_actuator() {
+            ensure!(
+                model.value_type == ActuatorValueType::Double,
+                "expected a Double HttpActuator for {:?}",
+                model.id
+            );
+            let result = self
+                .http
+                .actuate_double(model, value)
+                .with_context(|| format!("actuating HTTP actuator {:?}", model.id));
+            return self.finish_live(result);
+        }
+        ensure!(
+            model.class_name.as_deref() == Some("org.openpnp.machine.reference.ReferenceActuator")
+                && model.value_type == ActuatorValueType::Double,
+            "expected a Double ReferenceActuator for profile actuator {:?}",
+            model.id
+        );
+        let name = model.name.as_deref().context("<actuator> requires name")?;
+        let driver_id = model
+            .driver_id
+            .as_deref()
+            .context("<actuator> requires driver-id")?;
+        let action = NumericActuation {
+            driver_id: driver_id.to_owned(),
+            actuator_id: model.id.clone(),
+            value,
+            commands: self.gcode.numeric_actuator_commands(
+                driver_id,
+                &model.id,
+                name,
+                model.index,
+                value,
+            )?,
+        };
+        self.execute_numeric(&action)
+    }
+
+    fn execute_string_for_model(
+        &mut self,
+        model: &ReferenceActuator,
+        value: &str,
+        depth: u8,
+    ) -> Result<()> {
+        if model.is_script_actuator() {
+            require_script_support(model)?;
+        }
+        if model.is_thermistor_actuator() {
+            bail!(
+                "ThermistorToLinearSensorActuator {:?} can only read, not actuate",
+                model.id
+            );
+        }
+        if model.value_type == ActuatorValueType::Profile {
+            self.execute_profile_for_model(model, Some(value), None, depth)?;
+            return Ok(());
+        }
+        if model.is_http_actuator() {
+            ensure!(
+                model.value_type == ActuatorValueType::String,
+                "expected a String HttpActuator for {:?}",
+                model.id
+            );
+            let result = self
+                .http
+                .actuate_string(model, value)
+                .with_context(|| format!("actuating HTTP actuator {:?}", model.id));
+            return self.finish_live(result);
+        }
+        ensure!(
+            model.class_name.as_deref() == Some("org.openpnp.machine.reference.ReferenceActuator")
+                && model.value_type == ActuatorValueType::String,
+            "expected a String ReferenceActuator for profile actuator {:?}",
+            model.id
+        );
+        let name = model.name.as_deref().context("<actuator> requires name")?;
+        let driver_id = model
+            .driver_id
+            .as_deref()
+            .context("<actuator> requires driver-id")?;
+        let action = StringActuation {
+            driver_id: driver_id.to_owned(),
+            actuator_id: model.id.clone(),
+            value: value.to_owned(),
+            commands: self.gcode.string_actuator_commands(
+                driver_id,
+                &model.id,
+                name,
+                model.index,
+                value,
+            )?,
+        };
+        self.execute_string(&action)
+    }
+
+    fn execute_profile_for_model(
+        &mut self,
+        model: &ReferenceActuator,
+        profile_name: Option<&str>,
+        on: Option<bool>,
+        depth: u8,
+    ) -> Result<()> {
+        ensure!(
+            depth < 4,
+            "actuator profile nesting exceeds the supported depth for {:?}",
+            model.id
+        );
+        ensure!(
+            model.value_type == ActuatorValueType::Profile,
+            "actuator {:?} is not a Profile actuator",
+            model.id
+        );
+        let profiles = model
+            .actuator_profiles
+            .as_ref()
+            .with_context(|| format!("Profile actuator {:?} has no actuator-profiles", model.id))?;
+        let mut linked_models: Vec<ReferenceActuator> = Vec::new();
+        for number in 1..=6 {
+            let Some(id) = profiles.actuator_id(number) else {
+                continue;
+            };
+            if linked_models.iter().any(|candidate| candidate.id == id) {
+                continue;
+            }
+            let target = self.actuator_model(id).with_context(|| {
+                format!(
+                    "Profile actuator {:?} links to unknown actuator {id:?}",
+                    model.id
+                )
+            })?;
+            linked_models.push(target);
+        }
+        let linked: Vec<&ReferenceActuator> = linked_models.iter().collect();
+        let (name, activations) = resolve_actuator_profile(profiles, profile_name, on, &linked)
+            .with_context(|| format!("selecting profile for actuator {:?}", model.id))?;
+        for activation in activations {
+            let target = linked_models
+                .iter()
+                .find(|candidate| candidate.id == activation.actuator_id)
+                .cloned()
+                .with_context(|| {
+                    format!(
+                        "Profile {name:?} of actuator {:?} references unknown actuator {:?}",
+                        model.id, activation.actuator_id
+                    )
+                })?;
+            let result = match &activation.value {
+                ProfileValue::Boolean(value) => {
+                    self.execute_boolean_for_model(&target, *value, depth + 1)
+                }
+                ProfileValue::Double(value) => {
+                    self.execute_numeric_for_model(&target, *value, depth + 1)
+                }
+                ProfileValue::String(value) => {
+                    self.execute_string_for_model(&target, value, depth + 1)
+                }
+                ProfileValue::Profile(value) => {
+                    self.execute_profile_for_model(&target, Some(value), None, depth + 1)
+                }
+            };
+            result.with_context(|| {
+                format!(
+                    "executing profile {name:?} of actuator {:?} on {:?}",
+                    model.id, activation.actuator_id
+                )
+            })?;
+        }
+        Ok(())
     }
 
     fn execute_output(&mut self, action: &BooleanActuation, camera_light: bool) -> Result<()> {
@@ -1176,6 +1723,24 @@ impl ConnectedController {
     }
 
     pub fn read_actuator(&mut self, actuator: &ActuatorQuery) -> Result<ActuatorReport> {
+        if actuator.source == ActuatorReadSource::Http {
+            let result = (|| {
+                if actuator.wait_for_motion {
+                    self.wait_for_motion_completion()?;
+                }
+                let model = self.actuator_model(&actuator.actuator_id)?;
+                let value = self
+                    .http
+                    .read(&model)
+                    .with_context(|| format!("reading HTTP actuator {:?}", model.id))?;
+                Ok(ActuatorReport {
+                    actuator_id: actuator.actuator_id.clone(),
+                    value: value.clone(),
+                    controller_line: value,
+                })
+            })();
+            return self.finish_live(result);
+        }
         let result = (|| {
             ensure!(
                 self.driver_id == actuator.driver_id,
@@ -1191,7 +1756,16 @@ impl ConnectedController {
                 self.wait_for_motion_completion()?;
             }
             self.session.transport_mut().started = Instant::now();
-            actuator.read(&mut self.session)
+            let report = actuator.read(&mut self.session)?;
+            if actuator.source == ActuatorReadSource::Thermistor {
+                let model = self.actuator_model(&actuator.actuator_id)?;
+                let raw = report.value.clone();
+                let value = crate::routes::actuator_runtime::read_thermistor(&model, || {
+                    Ok::<_, anyhow::Error>(raw.clone())
+                })?;
+                return Ok(ActuatorReport { value, ..report });
+            }
+            Ok(report)
         })();
         self.finish_live(result)
     }
@@ -1736,6 +2310,14 @@ fn validate_boolean_output(
     driver_id: &str,
     camera_light: bool,
 ) -> Result<()> {
+    if action.driver_id.is_empty() {
+        ensure!(
+            action.commands.is_empty(),
+            "driverless Boolean actuator {} has unexpected output commands",
+            action.actuator_id
+        );
+        return Ok(());
+    }
     ensure!(
         action.driver_id == driver_id,
         "actuator {} belongs to driver {}, not {driver_id}",
@@ -1778,6 +2360,14 @@ fn validate_boolean_output(
 
 /// Qualify numeric feeder output as bounded, non-motion controller commands.
 pub(crate) fn validate_live_numeric(action: &NumericActuation, driver_id: &str) -> Result<()> {
+    if action.driver_id.is_empty() {
+        ensure!(
+            action.commands.is_empty(),
+            "driverless numeric actuator {} has unexpected output commands",
+            action.actuator_id
+        );
+        return Ok(());
+    }
     ensure!(
         action.driver_id == driver_id && !action.commands.is_empty(),
         "numeric feeder actuator {} has no output on driver {driver_id}",
@@ -1818,6 +2408,14 @@ pub(crate) fn validate_live_numeric(action: &NumericActuation, driver_id: &str) 
 /// their bounded arguments, and reject motion, homing, program control,
 /// queries, configuration changes, waits, and resets.
 pub(crate) fn validate_live_string(action: &StringActuation, driver_id: &str) -> Result<()> {
+    if action.driver_id.is_empty() {
+        ensure!(
+            action.commands.is_empty(),
+            "driverless String actuator {} has unexpected output commands",
+            action.actuator_id
+        );
+        return Ok(());
+    }
     ensure!(
         action.driver_id == driver_id && !action.commands.is_empty(),
         "string feeder actuator {} has no output on driver {driver_id}",
@@ -2122,6 +2720,141 @@ fn try_connect(address: &SocketAddr, timeout: Duration) -> io::Result<TcpStream>
 enum Wire {
     Tcp(TcpStream),
     Serial(Box<dyn SerialPort>),
+    Null(NullController),
+}
+
+/// In-process controller used for saved `NullDriver` configuration. It tracks
+/// logical axis positions and actuator outputs and acknowledges the synthesized
+/// G-code commands without a serial or TCP transport.
+struct NullController {
+    axes: Vec<String>,
+    positions: BTreeMap<String, f64>,
+    input: Vec<u8>,
+    output: VecDeque<u8>,
+    outputs: BTreeMap<(u16, u64), f64>,
+}
+
+impl NullController {
+    fn new(axes: &[ReportAxis]) -> Self {
+        let mut letters = Vec::new();
+        let mut positions = BTreeMap::new();
+        for axis in axes {
+            if positions.insert(axis.letter.clone(), 0.0).is_none() {
+                letters.push(axis.letter.clone());
+            }
+        }
+        Self {
+            axes: letters,
+            positions,
+            input: Vec::new(),
+            output: VecDeque::new(),
+            outputs: BTreeMap::new(),
+        }
+    }
+
+    fn respond(&mut self, text: &str) {
+        self.output.extend(text.as_bytes());
+    }
+
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let mut read = 0;
+        while read < buffer.len() {
+            let Some(byte) = self.output.pop_front() else {
+                break;
+            };
+            buffer[read] = byte;
+            read += 1;
+        }
+        Ok(read)
+    }
+
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        self.input.extend_from_slice(buffer);
+        while let Some(index) = self
+            .input
+            .iter()
+            .position(|byte| matches!(byte, b'\n' | b'\r'))
+        {
+            let line: Vec<u8> = self.input.drain(..=index).collect();
+            let line = String::from_utf8_lossy(&line[..index]).trim().to_owned();
+            if !line.is_empty() {
+                self.handle(&line);
+            }
+        }
+        Ok(buffer.len())
+    }
+
+    fn channel(words: &BTreeMap<char, f64>) -> u64 {
+        let address = words.get(&'P').copied().unwrap_or(0.0);
+        if address == 0.0 { 0 } else { address.to_bits() }
+    }
+
+    fn handle(&mut self, line: &str) {
+        let code = line.split(';').next().unwrap_or_default().trim();
+        match live_words(code) {
+            Ok((('M', 114), _)) => {
+                let report = self
+                    .axes
+                    .iter()
+                    .map(|letter| {
+                        format!(
+                            "{letter}:{:.4}",
+                            self.positions.get(letter).copied().unwrap_or(0.0)
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                self.respond(&format!("ok\n{report}\n"));
+            }
+            Ok((('G', 0 | 1), words)) => {
+                for (letter, value) in words {
+                    if letter != 'F' {
+                        if let Some(position) = self.positions.get_mut(&letter.to_string()) {
+                            *position = value;
+                        }
+                    }
+                }
+                self.respond("ok\n");
+            }
+            Ok((('M', 42), words)) => {
+                if let Some(level) = words.get(&'S').copied() {
+                    self.outputs.insert((42, Self::channel(&words)), level);
+                }
+                self.respond("ok\n");
+            }
+            Ok((('M', 106), words)) => {
+                if let Some(level) = words.get(&'S').copied() {
+                    self.outputs.insert((106, Self::channel(&words)), level);
+                }
+                self.respond("ok\n");
+            }
+            Ok((('M', 107), words)) => {
+                self.outputs.insert((106, Self::channel(&words)), 0.0);
+                self.respond("ok\n");
+            }
+            Ok((('M', 8), _)) => {
+                self.outputs.insert((8, 0), 1.0);
+                self.respond("ok\n");
+            }
+            Ok((('M', 9), _)) => {
+                self.outputs.insert((8, 0), 0.0);
+                self.respond("ok\n");
+            }
+            Ok((('M', 105), _)) => {
+                let vacuum = if self
+                    .outputs
+                    .values()
+                    .any(|level| *level > 0.0 && *level <= 1.0)
+                {
+                    50
+                } else {
+                    10
+                };
+                self.respond(&format!("ok\nvacuum: {vacuum}\n"));
+            }
+            _ => self.respond("ok\n"),
+        }
+    }
 }
 
 struct DeadlineTransport {
@@ -2156,6 +2889,7 @@ impl Read for DeadlineTransport {
                 port.set_timeout(remaining)?;
                 port.read(buffer)
             }
+            Wire::Null(controller) => controller.read(buffer),
         }
     }
 }
@@ -2172,6 +2906,7 @@ impl Write for DeadlineTransport {
                 port.set_timeout(remaining)?;
                 port.write(buffer)
             }
+            Wire::Null(controller) => controller.write(buffer),
         }
     }
 
@@ -2180,6 +2915,7 @@ impl Write for DeadlineTransport {
             Wire::Tcp(socket) => socket.flush(),
             // Write completion is timed by the serial transport; do not drain an unresponsive port.
             Wire::Serial(_) => Ok(()),
+            Wire::Null(_) => Ok(()),
         }
     }
 }

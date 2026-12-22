@@ -35,9 +35,10 @@ import org.openpnp.gui.support.IntegerConverter;
 import org.openpnp.gui.support.NamedConverter;
 import org.openpnp.machine.neoden4.NeoDen4Driver;
 import org.openpnp.machine.neoden4.NeoDen4FeederActuator;
-import org.openpnp.machine.reference.wizards.AbstractActuatorConfigurationWizard;
+import org.openpnp.gui.support.AbstractConfigurationWizard;
 import org.openpnp.model.Configuration;
 import org.openpnp.spi.Driver;
+import org.openpnp.spi.base.AbstractActuator;
 import org.openpnp.spi.base.AbstractMachine;
 import org.openpnp.util.UiUtils;
 
@@ -47,7 +48,9 @@ import com.jgoodies.forms.layout.FormSpecs;
 import com.jgoodies.forms.layout.RowSpec;
 
 @SuppressWarnings("serial")
-public class NeoDen4FeederActuatorConfigurationWizard extends AbstractActuatorConfigurationWizard {
+public class NeoDen4FeederActuatorConfigurationWizard extends AbstractConfigurationWizard {
+    protected final AbstractMachine machine;
+    protected final AbstractActuator actuator;
     private JPanel panelProperties;
     private JLabel lblName;
     private JTextField nameTf;
@@ -80,13 +83,11 @@ public class NeoDen4FeederActuatorConfigurationWizard extends AbstractActuatorCo
     private JComboBox<Integer> newId;
     
     public NeoDen4FeederActuatorConfigurationWizard(AbstractMachine machine, NeoDen4FeederActuator actuator) {
-        super(machine,  actuator);
+        this.machine = machine;
+        this.actuator = actuator;
+        createUi(machine);
     }
-        
 
-    
-    
-    @Override 
     protected void createUi(AbstractMachine machine) {
         panelProperties = new JPanel();
         panelProperties.setBorder(new TitledBorder(null, "Properties", TitledBorder.LEADING, TitledBorder.TOP, null, null));
@@ -219,14 +220,10 @@ public class NeoDen4FeederActuatorConfigurationWizard extends AbstractActuatorCo
         
 
         panelProperties.add(btnChangeFeederIdAction, "10, 18, fill, default");
-        
-        super.createUi(machine);
     }
 
     @Override
     public void createBindings() {
-        super.createBindings();
-        
         IntegerConverter intConverter = new IntegerConverter();
         AbstractMachine machine = (AbstractMachine) Configuration.get().getMachine();
         NamedConverter<Driver> driverConverter = new NamedConverter<>(machine.getDrivers()); 

@@ -18,6 +18,7 @@ pub mod kicad_mod;
 pub mod machine;
 pub mod model;
 pub mod motion;
+pub mod motion_profile;
 pub mod nozzle;
 pub mod photon;
 pub mod routes;

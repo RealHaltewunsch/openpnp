@@ -521,3 +521,133 @@ fn rejects_duplicate_and_empty_actuator_ids_in_machine_configuration() {
     assert!(message.contains("actuator A1"), "{message}");
     assert!(message.contains("invalid value-type"), "{message}");
 }
+
+#[test]
+fn parses_http_script_and_thermistor_actuator_settings() {
+    let http = ReferenceActuator::from_xml(
+        r#"<actuator class="org.openpnp.machine.reference.HttpActuator" id="H1" name="HTTP" value-type="String">
+            <onUrl>http://host/on</onUrl>
+            <off-url>http://host/off</off-url>
+            <paramUrl>http://host/set?value={Val}</paramUrl>
+            <read-url>http://host/read</read-url>
+            <regex>read:(?&lt;Value&gt;\d+)</regex>
+          </actuator>"#,
+    )
+    .unwrap();
+    assert!(http.is_http_actuator());
+    assert!(!http.is_script_actuator());
+    assert_eq!(http.http_on_url, "http://host/on");
+    assert_eq!(http.http_off_url, "http://host/off");
+    assert_eq!(http.http_param_url, "http://host/set?value={Val}");
+    assert_eq!(http.http_read_url, "http://host/read");
+    assert_eq!(http.http_regex, r"read:(?<Value>\d+)");
+
+    let short = ReferenceActuator::from_xml(
+        r#"<actuator class="HttpActuator" id="H2"><read-url>http://host/read</read-url></actuator>"#,
+    )
+    .unwrap();
+    assert!(short.is_http_actuator());
+    assert_eq!(short.http_read_url, "http://host/read");
+
+    let script = ReferenceActuator::from_xml(
+        r#"<actuator class="org.openpnp.machine.reference.ScriptActuator" id="S1">
+            <script-name>light.js</script-name>
+          </actuator>"#,
+    )
+    .unwrap();
+    assert!(script.is_script_actuator());
+    assert_eq!(script.script_name, "light.js");
+
+    let thermistor = ReferenceActuator::from_xml(
+        r#"<actuator class="org.openpnp.machine.reference.actuator.ThermistorToLinearSensorActuator" id="T1"/>"#,
+    )
+    .unwrap();
+    assert!(thermistor.is_thermistor_actuator());
+    assert_eq!(thermistor.thermistor_a, 0.000722378300319346);
+    assert_eq!(thermistor.thermistor_b, 0.000216301852054578);
+    assert_eq!(thermistor.thermistor_c, 9.2641025635702e-08);
+    assert_eq!(thermistor.thermistor_adc_max, 4095.0);
+    assert_eq!(thermistor.thermistor_v_ref, 3.3);
+    assert_eq!(thermistor.thermistor_r1, 0.0);
+    assert_eq!(thermistor.thermistor_r2, 4700.0);
+    assert_eq!(thermistor.thermistor_scale, 1.0);
+    assert_eq!(thermistor.thermistor_offset, 0.0);
+
+    let custom = ReferenceActuator::from_xml(
+        r#"<actuator class="ThermistorToLinearSensorActuator" id="T2"
+            a="0.1" b="0.2" c="0.3" adcMax="1023" v-ref="5" r1="10" r2="1000" scale="2" offset="-0.5"/>"#,
+    )
+    .unwrap();
+    assert_eq!(custom.thermistor_a, 0.1);
+    assert_eq!(custom.thermistor_b, 0.2);
+    assert_eq!(custom.thermistor_c, 0.3);
+    assert_eq!(custom.thermistor_adc_max, 1023.0);
+    assert_eq!(custom.thermistor_v_ref, 5.0);
+    assert_eq!(custom.thermistor_r1, 10.0);
+    assert_eq!(custom.thermistor_r2, 1000.0);
+    assert_eq!(custom.thermistor_scale, 2.0);
+    assert_eq!(custom.thermistor_offset, -0.5);
+
+    for (source, message) in [
+        (r#"<actuator id="A" a="abc"/>"#, "invalid a"),
+        (r#"<actuator id="A" adc-max="NaN"/>"#, "non-finite adc-max"),
+        (r#"<actuator id="A" scale="inf"/>"#, "non-finite scale"),
+    ] {
+        let error = ReferenceActuator::from_xml(source).unwrap_err();
+        assert!(
+            format!("{error:#}").contains(message),
+            "expected {message:?}, got {error:#}"
+        );
+    }
+}
+
+#[test]
+fn parses_saved_signalers_and_tolerates_unknown_classes() {
+    use openpnp::routes::{JobProcessorState, SignalerKind, parse_signalers_xml};
+
+    let source = r#"<openpnp-machine><machine>
+        <signalers>
+          <signaler class="org.openpnp.machine.reference.signaler.ActuatorSignaler" id="SIG1" name="Lamp" actuator-id="A1" job-state="FINISHED"/>
+          <signaler class="org.openpnp.machine.reference.signaler.SoundSignaler" id="SIG2" name="Sound" enable-error-sound="true" enable-finished-sound="true"/>
+          <signaler class="org.openpnp.machine.neoden4.Neoden4Signaler" id="SIG3" name="Neoden"/>
+        </signalers>
+      </machine></openpnp-machine>"#;
+    let parsed = parse_signalers_xml(source).unwrap();
+    assert_eq!(parsed.len(), 3);
+    assert_eq!(parsed[0].id, "SIG1");
+    assert_eq!(parsed[0].name.as_deref(), Some("Lamp"));
+    assert_eq!(
+        parsed[0].kind,
+        SignalerKind::Actuator {
+            actuator_id: Some("A1".into()),
+            job_state: Some(JobProcessorState::Finished),
+        }
+    );
+    assert_eq!(
+        parsed[1].kind,
+        SignalerKind::Sound {
+            enable_error_sound: true,
+            enable_finished_sound: true,
+        }
+    );
+    assert_eq!(
+        parsed[2].kind,
+        SignalerKind::Unknown {
+            class_name: "org.openpnp.machine.neoden4.Neoden4Signaler".into(),
+        }
+    );
+    assert_eq!(
+        ReferenceActuator::parse_signalers_xml(source).unwrap(),
+        parsed
+    );
+    assert!(
+        parse_signalers_xml("<openpnp-machine><machine/></openpnp-machine>")
+            .unwrap()
+            .is_empty()
+    );
+    let error = parse_signalers_xml(
+        r#"<machine><signalers><signaler id="S" class="ActuatorSignaler" job-state="BROKEN"/></signalers></machine>"#,
+    )
+    .unwrap_err();
+    assert!(format!("{error:#}").contains("invalid job-state"));
+}

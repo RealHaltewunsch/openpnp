@@ -1,13 +1,16 @@
 package org.openpnp.spi.base;
 
+import javax.swing.Action;
 import javax.swing.Icon;
 
 import org.openpnp.ConfigurationListener;
-import org.openpnp.machine.reference.ActuatorInterlockMonitor;
+import org.openpnp.gui.support.Wizard;
 import org.openpnp.machine.reference.solutions.ActuatorSolutions;
 import org.openpnp.model.Configuration;
+import org.openpnp.model.LengthUnit;
 import org.openpnp.model.Location;
 import org.openpnp.model.Solutions;
+import org.openpnp.spi.PropertySheetHolder;
 import org.openpnp.spi.Actuator;
 import org.openpnp.spi.Camera;
 import org.openpnp.spi.Driver;
@@ -19,7 +22,7 @@ import org.simpleframework.xml.Attribute;
 import org.simpleframework.xml.Element;
 import org.simpleframework.xml.core.Commit;
 
-public abstract class AbstractActuator extends AbstractHeadMountable implements Actuator {
+public class AbstractActuator extends AbstractHeadMountable implements Actuator {
     /**
      * History:
      * 
@@ -58,6 +61,11 @@ public abstract class AbstractActuator extends AbstractHeadMountable implements 
     private InterlockMonitor interlockMonitor;
 
     protected Head head;
+
+    @Element(required = false)
+    private Location headOffsets = new Location(LengthUnit.Millimeters);
+
+    protected Object lastActuationValue;
 
     private Driver driver;
 
@@ -307,9 +315,13 @@ public abstract class AbstractActuator extends AbstractHeadMountable implements 
         this.defaultOffString = defaultOffString;
     }
 
-    protected abstract String getDefaultOnProfile();
+    protected String getDefaultOnProfile() {
+        return null;
+    }
 
-    protected abstract String getDefaultOffProfile();
+    protected String getDefaultOffProfile() {
+        return null;
+    }
 
     @Override
     public Object getDefaultOnValue() {
@@ -347,6 +359,92 @@ public abstract class AbstractActuator extends AbstractHeadMountable implements 
         Object last = getLastActuationValue();
         return (defaultOff != null && last != null) ? 
                 !defaultOff.equals(last) : null;
+    }
+
+    @Override
+    public Location getHeadOffsets() {
+        return headOffsets;
+    }
+
+    @Override
+    public void setHeadOffsets(Location headOffsets) {
+        this.headOffsets = headOffsets;
+    }
+
+    protected void setLastActuationValue(Object lastActuationValue) {
+        Object oldValue = this.lastActuationValue;
+        this.lastActuationValue = lastActuationValue;
+        firePropertyChange("lastActuationValue", oldValue, lastActuationValue);
+        if (oldValue == null || !oldValue.equals(lastActuationValue)) {
+            if (Configuration.get().getMachine() != null) {
+                getMachine().fireMachineActuatorActivity(this);
+            }
+        }
+    }
+
+    @Override
+    public Object getLastActuationValue() {
+        return lastActuationValue;
+    }
+
+    @Override
+    public String[] getProfileValues() {
+        return new String[0];
+    }
+
+    protected void driveActuation(boolean on) throws Exception {
+        if (driver != null) {
+            driver.actuate(this, on);
+        }
+    }
+
+    protected void driveActuation(double value) throws Exception {
+        if (driver != null) {
+            driver.actuate(this, value);
+        }
+    }
+
+    protected void driveActuation(String value) throws Exception {
+        if (driver != null) {
+            driver.actuate(this, value);
+        }
+    }
+
+    @Override
+    public void actuate(boolean on) throws Exception {
+        coordinateWithMachineBeforeActuate();
+        Logger.debug("{}.actuate({})", getName(), on);
+        driveActuation(on);
+        setLastActuationValue(on);
+        coordinateWithMachineAfterActuate();
+    }
+
+    @Override
+    public void actuate(double value) throws Exception {
+        coordinateWithMachineBeforeActuate();
+        Logger.debug("{}.actuate({})", getName(), value);
+        driveActuation(value);
+        setLastActuationValue(value);
+        coordinateWithMachineAfterActuate();
+    }
+
+    @Override
+    public void actuate(String value) throws Exception {
+        coordinateWithMachineBeforeActuate();
+        Logger.debug("{}.actuate({})", getName(), value);
+        driveActuation(value);
+        setLastActuationValue(value);
+        coordinateWithMachineAfterActuate();
+    }
+
+    @Override
+    public void actuateProfile(String name) throws Exception {
+        setLastActuationValue(name);
+    }
+
+    @Override
+    public void actuateProfile(boolean on) throws Exception {
+        setLastActuationValue(on);
     }
 
     @Override
@@ -451,7 +549,44 @@ public abstract class AbstractActuator extends AbstractHeadMountable implements 
     @Override
     public String read() throws Exception {
         coordinateWithMachineBeforeRead();
+        return driver != null ? driver.actuatorRead(this) : null;
+    }
+
+    @Override
+    public Wizard getConfigurationWizard() {
         return null;
+    }
+
+    @Override
+    public String read(Object value) throws Exception {
+        if (driver != null) {
+            return driver.actuatorRead(this, value);
+        }
+        return null;
+    }
+
+    @Override
+    public void home() throws Exception {
+    }
+
+    @Override
+    public String getPropertySheetHolderTitle() {
+        return getClass().getSimpleName() + " " + getName();
+    }
+
+    @Override
+    public PropertySheetHolder[] getChildPropertySheetHolders() {
+        return null;
+    }
+
+    @Override
+    public PropertySheet[] getPropertySheets() {
+        return new PropertySheet[0];
+    }
+
+    @Override
+    public Action[] getPropertySheetHolderActions() {
+        return new Action[0];
     }
 
     public ActuatorCoordinationEnumType getCoordinatedBeforeActuateEnum() {
@@ -493,15 +628,8 @@ public abstract class AbstractActuator extends AbstractHeadMountable implements 
         this.interlockActuator = interlockActuator;
         firePropertyChange("interlockActuator", oldValue, interlockActuator);
         if (oldValue != interlockActuator) {
-            if (interlockActuator) {
-                if (interlockMonitor == null) {
-                    setInterlockMonitor(new ActuatorInterlockMonitor()); 
-                }
-            }
-            else {
-                if (interlockMonitor != null) {
-                    setInterlockMonitor(null);
-                }
+            if (!interlockActuator && interlockMonitor != null) {
+                setInterlockMonitor(null);
             }
         }
     }

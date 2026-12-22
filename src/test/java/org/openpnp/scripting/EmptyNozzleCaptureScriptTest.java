@@ -175,7 +175,6 @@ class EmptyNozzleCaptureScriptTest {
         second.setAxisRotation(first.getAxisRotation());
         head.addNozzle(second);
         ((SimulatedUpCamera) VisionUtils.getBottomVisionCamera()).setSettleTimeMs(0);
-        ((org.openpnp.machine.reference.driver.NullDriver) ((org.openpnp.machine.reference.ReferenceMachine) machine).getDefaultDriver()).setFeedRateMmPerMinute(0);
         for (var axis : machine.getAxes()) {
             if (axis instanceof org.openpnp.machine.reference.axis.ReferenceControllerAxis) {
                 var controller = (org.openpnp.machine.reference.axis.ReferenceControllerAxis) axis;

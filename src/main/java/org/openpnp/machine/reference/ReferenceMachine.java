@@ -40,7 +40,6 @@ import org.openpnp.machine.neoden4.Neoden4Signaler;
 import org.openpnp.machine.neoden4.Neoden4SwitcherCamera;
 import org.openpnp.machine.pandaplacer.BambooFeederAutoVision;
 import org.openpnp.machine.reference.ReferenceCameraBatchOperation;
-import org.openpnp.machine.reference.actuator.ThermistorToLinearSensorActuator;
 import org.openpnp.machine.reference.axis.ReferenceCamClockwiseAxis;
 import org.openpnp.machine.reference.axis.ReferenceCamCounterClockwiseAxis;
 import org.openpnp.machine.reference.axis.ReferenceControllerAxis;
@@ -56,19 +55,12 @@ import org.openpnp.machine.reference.camera.OpenPnpCaptureCamera;
 import org.openpnp.machine.reference.camera.SimulatedUpCamera;
 import org.openpnp.machine.reference.camera.SwitcherCamera;
 import org.openpnp.machine.reference.camera.Webcams;
-import org.openpnp.machine.reference.driver.GcodeAsyncDriver;
-import org.openpnp.machine.reference.driver.GcodeDriver;
-import org.openpnp.machine.reference.driver.NullDriver;
-import org.openpnp.machine.reference.driver.NullMotionPlanner;
-import org.openpnp.machine.reference.driver.ReferenceAdvancedMotionPlanner;
 import org.openpnp.machine.reference.psh.ActuatorsPropertySheetHolder;
 import org.openpnp.machine.reference.psh.AxesPropertySheetHolder;
 import org.openpnp.machine.reference.psh.CamerasPropertySheetHolder;
 import org.openpnp.machine.reference.psh.DriversPropertySheetHolder;
 import org.openpnp.machine.reference.psh.NozzleTipsPropertySheetHolder;
 import org.openpnp.machine.reference.psh.SignalersPropertySheetHolder;
-import org.openpnp.machine.reference.signaler.ActuatorSignaler;
-import org.openpnp.machine.reference.signaler.SoundSignaler;
 import org.openpnp.machine.reference.solutions.CalibrationSolutions;
 import org.openpnp.machine.reference.solutions.KinematicSolutions;
 import org.openpnp.machine.reference.solutions.NozzleTipSolutions;
@@ -121,7 +113,7 @@ public class ReferenceMachine extends AbstractMachine {
     protected FiducialLocator fiducialLocator = new ReferenceFiducialLocator();
 
     @Element(required = false)
-    protected MotionPlanner motionPlanner = new NullMotionPlanner();
+    protected MotionPlanner motionPlanner;
 
     @Element(required = false)
     private boolean homeAfterEnabled = false;
@@ -167,11 +159,7 @@ public class ReferenceMachine extends AbstractMachine {
     }
 
     public Driver getDefaultDriver() {
-        // If this is a brand new Machine, create a NullDriver.
-        if (drivers.isEmpty()) {
-            drivers.add(new NullDriver());
-        }
-        return drivers.get(0);
+        return drivers.isEmpty() ? null : drivers.get(0);
     }
 
     public ReferenceMachine() {
@@ -450,10 +438,6 @@ public class ReferenceMachine extends AbstractMachine {
     @Override
     public List<Class<? extends Actuator>> getCompatibleActuatorClasses() {
         List<Class<? extends Actuator>> l = new ArrayList<>();
-        l.add(ReferenceActuator.class);
-        l.add(HttpActuator.class);
-        l.add(ScriptActuator.class);
-        l.add(ThermistorToLinearSensorActuator.class);
         l.add(NeoDen4FeederActuator.class);
         return l;
     }
@@ -461,8 +445,6 @@ public class ReferenceMachine extends AbstractMachine {
     @Override
     public List<Class<? extends Signaler>> getCompatibleSignalerClasses() {
         List<Class<? extends Signaler>> l = new ArrayList<>();
-        l.add(SoundSignaler.class);
-        l.add(ActuatorSignaler.class);
         l.add(Neoden4Signaler.class);
         return l;
     }
@@ -470,19 +452,13 @@ public class ReferenceMachine extends AbstractMachine {
     @Override
     public List<Class<? extends Driver>> getCompatibleDriverClasses() {
         List<Class<? extends Driver>> l = new ArrayList<>();
-        l.add(NullDriver.class);
-        l.add(GcodeDriver.class);
-        l.add(GcodeAsyncDriver.class);
         l.add(NeoDen4Driver.class);
         return l;
     }
 
     @Override
     public List<Class<? extends MotionPlanner>> getCompatibleMotionPlannerClasses() {
-        List<Class<? extends MotionPlanner>> l = new ArrayList<>();
-        l.add(NullMotionPlanner.class);
-        l.add(ReferenceAdvancedMotionPlanner.class);
-        return l;
+        return new ArrayList<>();
     }
 
     private List<Class<? extends PartAlignment>> registeredAlignmentClasses = new ArrayList<>();
@@ -613,66 +589,6 @@ public class ReferenceMachine extends AbstractMachine {
         calibrationSolutions.setMachine(this).findIssues(solutions);
         scriptingSolutions.setMachine(this).findIssues(solutions);
 
-        if (solutions.isTargeting(Milestone.Advanced)) {
-            if (getMotionPlanner() instanceof NullMotionPlanner) {
-                solutions.add(new Solutions.Issue(
-                        this, 
-                        "Advanced Motion Planner not set. Accept or Dismiss to continue.", 
-                        "Change to ReferenceAdvancedMotionPlanner", 
-                        Solutions.Severity.Fundamental,
-                        "https://github.com/openpnp/openpnp/wiki/Motion-Planner#choosing-a-motion-planner") {
-                    final MotionPlanner oldMotionPlanner =  ReferenceMachine.this.getMotionPlanner();
-
-                    @Override
-                    public void setState(Solutions.State state) throws Exception {
-                        if ((state == Solutions.State.Solved)) {
-                            setMotionPlanner(new ReferenceAdvancedMotionPlanner());
-                        } 
-                        else {
-                            setMotionPlanner(oldMotionPlanner);
-                        }
-                        super.setState(state);
-                    }
-                });
-            }
-        }
-        else {
-            // Conservative settings.
-            if (!(getMotionPlanner() instanceof NullMotionPlanner)) {
-                solutions.add(new Solutions.Issue(
-                        this, 
-                        "Advanced motion planner set. Revert to a simpler, safer planner.", 
-                        "Change to NullMotionPlanner", 
-                        Solutions.Severity.Information,
-                        "https://github.com/openpnp/openpnp/wiki/Motion-Planner#choosing-a-motion-planner") {
-                    final MotionPlanner oldMotionPlanner =  ReferenceMachine.this.getMotionPlanner();
-
-                    @Override
-                    public boolean isUnhandled( ) {
-                        // Never handle a conservative solution as unhandled.
-                        return false;
-                    }
-
-                    @Override 
-                    public String getExtendedDescription() {
-                        return "<html><span color=\"red\">CAUTION:</span> This is a troubleshooting option, offered to remove the ReferenceAdvancedMotionPlanner "
-                                + "if it causes problems, or if you don't want it after all. Going back to the plain NullPlanner will lose you all the "
-                                + "advanced configuration.</html>";
-                    }
-
-                    @Override
-                    public void setState(Solutions.State state) throws Exception {
-                        if ((state == Solutions.State.Solved)) {
-                            setMotionPlanner(new NullMotionPlanner());
-                        } 
-                        else {
-                            setMotionPlanner(oldMotionPlanner);
-                        }
-                        super.setState(state);
-                    }
-                });
-            }
-        }
         if (solutions.isTargeting(Milestone.Basics) && ! isAutoToolSelect()) {
             solutions.add(new Solutions.Issue(
                     this, 

@@ -21,7 +21,6 @@ import org.openpnp.machine.reference.axis.ReferenceControllerAxis;
 import org.openpnp.machine.reference.axis.ReferenceMappedAxis;
 import org.openpnp.machine.reference.camera.BottomCameraCalibration;
 import org.openpnp.machine.reference.camera.SimulatedUpCamera;
-import org.openpnp.machine.reference.driver.NullDriver;
 import org.openpnp.model.Configuration;
 import org.openpnp.model.Length;
 import org.openpnp.model.LengthUnit;
@@ -43,7 +42,6 @@ class NozzleRunoutCaptureScriptTest {
         var machine = (ReferenceMachine) Configuration.get().getMachine();
         var nozzle = (ReferenceNozzle) machine.getDefaultHead().getDefaultNozzle();
 
-        ((NullDriver) machine.getDefaultDriver()).setFeedRateMmPerMinute(0);
         for (var axis : machine.getAxes()) {
             if (axis instanceof ReferenceControllerAxis) {
                 var controller = (ReferenceControllerAxis) axis;

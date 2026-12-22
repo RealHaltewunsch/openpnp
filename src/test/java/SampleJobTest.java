@@ -13,7 +13,6 @@ import org.openpnp.machine.reference.ReferencePnpJobProcessor;
 import org.openpnp.machine.reference.axis.ReferenceControllerAxis;
 import org.openpnp.machine.reference.camera.AbstractSettlingCamera;
 import org.openpnp.machine.reference.camera.SimulatedUpCamera;
-import org.openpnp.machine.reference.driver.NullDriver;
 import org.openpnp.model.Configuration;
 import org.openpnp.model.Job;
 import org.openpnp.model.Length;
@@ -165,8 +164,6 @@ public class SampleJobTest {
     public static void makeMachineFastest() throws Exception {
         // Make it faster for the test.
         ReferenceMachine machine = (ReferenceMachine)Configuration.get().getMachine();
-        NullDriver driver = (NullDriver) machine.getDefaultDriver();
-        driver.setFeedRateMmPerMinute(0);
         for (Axis axis : machine.getAxes()) {
             if (axis instanceof ReferenceControllerAxis) {
                 ((ReferenceControllerAxis) axis).setFeedratePerSecond(new Length(1000000, LengthUnit.Millimeters));

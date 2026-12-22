@@ -4078,6 +4078,4218 @@ fn read_existing_catalog(path: &Path, filename: &str) -> Result<String> {
     fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))
 }
 
+// ---------------------------------------------------------------------------
+// Motion control configuration (drivers, actuators, signalers)
+// ---------------------------------------------------------------------------
+
+/// Unit-aware location used by driver and actuator configuration edits.
+pub type MotionLocation = FeederLocation;
+
+/// One editable G-code `<command>` entry of a driver.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DriverCommandEdit {
+    pub command_type: String,
+    pub head_mountable_id: Option<String>,
+    pub lines: Vec<String>,
+}
+
+/// User-editable fields of one `<driver>` entry in `machine.xml`.
+///
+/// `None` means the attribute or child element is absent. Parsed values keep
+/// exactly what was saved so an edit that changes one field leaves unrelated
+/// attributes, comments and legacy markup byte-identical.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DriverValues {
+    pub id: String,
+    pub name: Option<String>,
+    pub class_name: String,
+    pub motion_control_type: Option<String>,
+    pub communications: Option<String>,
+    pub connection_keep_alive: Option<bool>,
+    pub sync_initial_location: Option<bool>,
+    pub allow_unhomed_motion: Option<bool>,
+    pub units: Option<LengthUnit>,
+    pub max_feed_rate: Option<f64>,
+    pub backlash_offset_x: Option<f64>,
+    pub backlash_offset_y: Option<f64>,
+    pub backlash_offset_z: Option<f64>,
+    pub backlash_offset_r: Option<f64>,
+    pub non_squareness_factor: Option<f64>,
+    pub backlash_feed_rate_factor: Option<f64>,
+    pub timeout_milliseconds: Option<i32>,
+    pub connect_wait_time_milliseconds: Option<i32>,
+    pub dollar_wait_time_milliseconds: Option<i32>,
+    pub visual_homing_enabled: Option<bool>,
+    pub backslash_escaped_characters_enabled: Option<bool>,
+    pub remove_comments: Option<bool>,
+    pub compress_gcode: Option<bool>,
+    pub compression_excludes: Option<String>,
+    pub logging_gcode: Option<bool>,
+    pub supporting_pre_move: Option<bool>,
+    pub using_letter_variables: Option<bool>,
+    pub infinity_timeout_milliseconds: Option<i32>,
+    pub homing_fiducial_location: Option<MotionLocation>,
+    pub feed_rate_mm_per_minute: Option<f64>,
+    pub send_on_change_feed_rate: Option<bool>,
+    pub send_on_change_acceleration: Option<bool>,
+    pub send_on_change_jerk: Option<bool>,
+    /// Read-only combined firmware diagnostics, matching Java
+    /// `GcodeDriver.getFirmwareConfiguration()`.
+    pub firmware_configuration: Option<String>,
+    pub serial_port_name: Option<String>,
+    pub serial_baud: Option<u32>,
+    pub serial_flow_control: Option<String>,
+    pub serial_data_bits: Option<String>,
+    pub serial_stop_bits: Option<String>,
+    pub serial_parity: Option<String>,
+    pub serial_set_dtr: Option<bool>,
+    pub serial_set_rts: Option<bool>,
+    pub serial_line_ending: Option<String>,
+    pub tcp_ip_address: Option<String>,
+    pub tcp_port: Option<u16>,
+    pub tcp_line_ending: Option<String>,
+    pub simulated_line_ending: Option<String>,
+    pub writer_polling_interval: Option<i64>,
+    pub writer_queue_timeout: Option<i64>,
+    pub max_commands_queued: Option<i32>,
+    pub confirmation_flow_control: Option<bool>,
+    pub reported_location_confirmation: Option<bool>,
+    pub interpolation_max_steps: Option<i32>,
+    pub interpolation_jerk_steps: Option<i32>,
+    pub interpolation_time_step: Option<f64>,
+    pub interpolation_min_step: Option<i32>,
+    pub junction_deviation: Option<Length>,
+    pub commands: Vec<DriverCommandEdit>,
+}
+
+impl DriverValues {
+    /// Build a new driver with sensible defaults for the selected class.
+    pub fn default_for_class(id: impl Into<String>, class_name: &str) -> Self {
+        let class_name = canonical_driver_class(class_name.trim());
+        let short = motion_short_class(&class_name).to_owned();
+        let mut values = Self {
+            id: id.into(),
+            name: None,
+            class_name,
+            motion_control_type: None,
+            communications: None,
+            connection_keep_alive: None,
+            sync_initial_location: None,
+            allow_unhomed_motion: None,
+            units: None,
+            max_feed_rate: None,
+            backlash_offset_x: None,
+            backlash_offset_y: None,
+            backlash_offset_z: None,
+            backlash_offset_r: None,
+            non_squareness_factor: None,
+            backlash_feed_rate_factor: None,
+            timeout_milliseconds: None,
+            connect_wait_time_milliseconds: None,
+            dollar_wait_time_milliseconds: None,
+            visual_homing_enabled: None,
+            backslash_escaped_characters_enabled: None,
+            remove_comments: None,
+            compress_gcode: None,
+            compression_excludes: None,
+            logging_gcode: None,
+            supporting_pre_move: None,
+            using_letter_variables: None,
+            infinity_timeout_milliseconds: None,
+            homing_fiducial_location: None,
+            feed_rate_mm_per_minute: None,
+            send_on_change_feed_rate: None,
+            send_on_change_acceleration: None,
+            send_on_change_jerk: None,
+            firmware_configuration: None,
+            serial_port_name: None,
+            serial_baud: None,
+            serial_flow_control: None,
+            serial_data_bits: None,
+            serial_stop_bits: None,
+            serial_parity: None,
+            serial_set_dtr: None,
+            serial_set_rts: None,
+            serial_line_ending: None,
+            tcp_ip_address: None,
+            tcp_port: None,
+            tcp_line_ending: None,
+            simulated_line_ending: None,
+            writer_polling_interval: None,
+            writer_queue_timeout: None,
+            max_commands_queued: None,
+            confirmation_flow_control: None,
+            reported_location_confirmation: None,
+            interpolation_max_steps: None,
+            interpolation_jerk_steps: None,
+            interpolation_time_step: None,
+            interpolation_min_step: None,
+            junction_deviation: None,
+            commands: Vec::new(),
+        };
+        match short.as_str() {
+            "GcodeDriver" | "GcodeAsyncDriver" => {
+                values.motion_control_type = Some("ToolpathFeedRate".to_owned());
+                values.communications = Some("serial".to_owned());
+                values.connection_keep_alive = Some(false);
+                values.sync_initial_location = Some(false);
+                values.allow_unhomed_motion = Some(false);
+                values.units = Some(LengthUnit::Millimeters);
+                values.max_feed_rate = Some(0.0);
+                values.timeout_milliseconds = Some(20_000);
+                values.connect_wait_time_milliseconds = Some(3_000);
+                values.dollar_wait_time_milliseconds = Some(50);
+                values.visual_homing_enabled = Some(true);
+                values.using_letter_variables = Some(true);
+                values.supporting_pre_move = Some(false);
+                values.infinity_timeout_milliseconds = Some(60_000);
+                values.serial_port_name = Some(String::new());
+                values.serial_baud = Some(115_200);
+                values.serial_flow_control = Some("Off".to_owned());
+                values.serial_data_bits = Some("Eight".to_owned());
+                values.serial_stop_bits = Some("One".to_owned());
+                values.serial_parity = Some("None".to_owned());
+                values.serial_set_dtr = Some(false);
+                values.serial_set_rts = Some(false);
+                values.serial_line_ending = Some("LF".to_owned());
+                values.tcp_ip_address = Some("127.0.0.1".to_owned());
+                values.tcp_port = Some(23);
+                values.tcp_line_ending = Some("LF".to_owned());
+                values.simulated_line_ending = Some("LF".to_owned());
+                if short == "GcodeAsyncDriver" {
+                    values.writer_polling_interval = Some(100);
+                    values.writer_queue_timeout = Some(60_000);
+                    values.max_commands_queued = Some(1_000);
+                    values.confirmation_flow_control = Some(true);
+                    values.reported_location_confirmation = Some(true);
+                    values.interpolation_max_steps = Some(32);
+                    values.interpolation_jerk_steps = Some(4);
+                    values.interpolation_time_step = Some(0.001);
+                    values.interpolation_min_step = Some(16);
+                    values.junction_deviation = Some(Length::new(0.02, LengthUnit::Millimeters));
+                }
+            }
+            "NullDriver" => values.feed_rate_mm_per_minute = Some(5000.0),
+            _ => {}
+        }
+        values
+    }
+
+    pub fn class_short_name(&self) -> &str {
+        motion_short_class(&self.class_name)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        validate_identifier("driver", &self.id)?;
+        if let Some(name) = &self.name {
+            ensure_no_control_characters("driver name", name)?;
+        }
+        validate_motion_class(
+            "driver",
+            &self.class_name,
+            &[
+                "GcodeDriver",
+                "GcodeAsyncDriver",
+                "NullDriver",
+                "NeoDen4Driver",
+            ],
+        )?;
+        validate_choice(
+            "driver motion-control-type",
+            &self.motion_control_type,
+            &[
+                "ToolpathFeedRate",
+                "EuclideanAxisLimits",
+                "ConstantAcceleration",
+                "ModeratedConstantAcceleration",
+                "SimpleSCurve",
+                "Simulated3rdOrderControl",
+                "Full3rdOrderControl",
+            ],
+        )?;
+        validate_choice(
+            "driver communications",
+            &self.communications,
+            &["serial", "tcp"],
+        )?;
+        validate_choice(
+            "driver serial flow-control",
+            &self.serial_flow_control,
+            &["Off", "RtsCts", "XonXoff"],
+        )?;
+        validate_choice(
+            "driver serial data-bits",
+            &self.serial_data_bits,
+            &["Five", "Six", "Seven", "Eight"],
+        )?;
+        validate_choice(
+            "driver serial stop-bits",
+            &self.serial_stop_bits,
+            &["One", "OnePointFive", "Two"],
+        )?;
+        validate_choice(
+            "driver serial parity",
+            &self.serial_parity,
+            &["None", "Odd", "Even", "Mark", "Space"],
+        )?;
+        for (label, value) in [
+            ("serial line-ending-type", &self.serial_line_ending),
+            ("tcp line-ending-type", &self.tcp_line_ending),
+            ("simulated line-ending-type", &self.simulated_line_ending),
+        ] {
+            validate_choice(&format!("driver {label}"), value, &["CR", "LF", "CRLF"])?;
+        }
+        if let Some(port) = &self.serial_port_name {
+            ensure_no_control_characters("driver serial port-name", port)?;
+        }
+        if let Some(excludes) = &self.compression_excludes {
+            ensure_no_control_characters("driver compression-excludes", excludes)?;
+        }
+        if let Some(baud) = self.serial_baud {
+            ensure!(baud > 0, "driver serial baud must be positive");
+        }
+        if let Some(port) = self.tcp_port {
+            ensure!(port > 0, "driver TCP port must be positive");
+        }
+        if let Some(rate) = self.max_feed_rate {
+            ensure!(
+                rate.is_finite() && rate >= 0.0,
+                "driver max-feed-rate must be finite and non-negative"
+            );
+        }
+        if let Some(rate) = self.feed_rate_mm_per_minute {
+            ensure!(
+                rate.is_finite() && rate >= 0.0,
+                "driver feed-rate-mm-per-minute must be finite and non-negative"
+            );
+        }
+        for (label, value) in [
+            ("backlash-offset-x", self.backlash_offset_x),
+            ("backlash-offset-y", self.backlash_offset_y),
+            ("backlash-offset-z", self.backlash_offset_z),
+            ("backlash-offset-r", self.backlash_offset_r),
+            ("non-squareness-factor", self.non_squareness_factor),
+            ("backlash-feed-rate-factor", self.backlash_feed_rate_factor),
+            ("interpolation-time-step", self.interpolation_time_step),
+        ] {
+            if let Some(value) = value {
+                ensure!(value.is_finite(), "driver {label} must be finite");
+            }
+        }
+        if let Some(value) = self.backlash_feed_rate_factor {
+            ensure!(
+                value >= 0.0,
+                "driver backlash-feed-rate-factor must not be negative"
+            );
+        }
+        if let Some(value) = self.interpolation_time_step {
+            ensure!(
+                value > 0.0,
+                "driver interpolation-time-step must be positive"
+            );
+        }
+        for (label, value) in [
+            ("timeout-milliseconds", self.timeout_milliseconds),
+            (
+                "infinity-timeout-milliseconds",
+                self.infinity_timeout_milliseconds,
+            ),
+            ("max-commands-queued", self.max_commands_queued),
+            ("interpolation-max-steps", self.interpolation_max_steps),
+            ("interpolation-min-step", self.interpolation_min_step),
+        ] {
+            if let Some(value) = value {
+                ensure!(value > 0, "driver {label} must be positive");
+            }
+        }
+        for (label, value) in [
+            (
+                "connect-wait-time-milliseconds",
+                self.connect_wait_time_milliseconds,
+            ),
+            (
+                "dollar-wait-time-milliseconds",
+                self.dollar_wait_time_milliseconds,
+            ),
+            ("interpolation-jerk-steps", self.interpolation_jerk_steps),
+        ] {
+            if let Some(value) = value {
+                ensure!(value >= 0, "driver {label} must not be negative");
+            }
+        }
+        for (label, value) in [
+            ("writer-polling-interval", self.writer_polling_interval),
+            ("writer-queue-timeout", self.writer_queue_timeout),
+        ] {
+            if let Some(value) = value {
+                ensure!(value > 0, "driver {label} must be positive");
+            }
+        }
+        ensure!(
+            !(self.using_letter_variables == Some(true) && self.supporting_pre_move == Some(true)),
+            "driver cannot enable both using-letter-variables and supporting-pre-move"
+        );
+        if let Some(location) = &self.homing_fiducial_location {
+            location.validate()?;
+        }
+        if let Some(deviation) = self.junction_deviation {
+            ensure!(
+                deviation.units().is_some(),
+                "driver junction-deviation requires units"
+            );
+            ensure!(
+                deviation.value().is_finite() && deviation.value() >= 0.0,
+                "driver junction-deviation must be a finite non-negative length"
+            );
+        }
+        if let Some(text) = &self.firmware_configuration {
+            let _ = escape_xml_text(text)?;
+        }
+        validate_driver_commands(&self.commands)
+    }
+
+    /// Read one saved driver from complete `machine.xml` content.
+    pub fn from_xml(source: &str, id: &str) -> Result<Self> {
+        let doc = Document::parse(source).context("parsing machine.xml")?;
+        let root = doc.root_element();
+        ensure!(
+            root.has_tag_name("openpnp-machine"),
+            "machine.xml: expected <openpnp-machine>, found <{}>",
+            root.tag_name().name()
+        );
+        let machine = xml::child(root, "machine").context("missing <machine> element")?;
+        let drivers = xml::child(machine, "drivers").context("missing <drivers> element")?;
+        let entry = find_single_motion_entry(drivers, "driver", id)?;
+        Self::from_node(entry)
+    }
+
+    fn from_node(node: Element<'_, '_>) -> Result<Self> {
+        let id = xml::required(node, "id")?.trim().to_owned();
+        let class_name = node
+            .attribute("class")
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_owned();
+        let bool_attr = |names: &[&str]| optional_alias_bool_attr(node, names);
+        let f64_attr = |names: &[&str]| optional_alias_f64_attr(node, names);
+        let i32_attr = |names: &[&str]| optional_alias_i32_attr(node, names);
+        let i64_attr = |names: &[&str]| optional_alias_i64_attr(node, names);
+        let serial = child_by_names(node, &["serial"]);
+        let tcp = child_by_names(node, &["tcp"]);
+        let simulated = child_by_names(node, &["simulated"]);
+        let unit_attr = match present_string_attr(node, &["units"]) {
+            Some(raw) => Some(
+                LengthUnit::parse(&raw).with_context(|| format!("invalid driver {id} units"))?,
+            ),
+            None => None,
+        };
+        Ok(Self {
+            id,
+            name: optional_alias_string_attr(node, &["name"]),
+            class_name,
+            motion_control_type: enum_attr(node, &["motion-control-type", "motionControlType"]),
+            communications: enum_attr(node, &["communications"]),
+            connection_keep_alive: bool_attr(&["connection-keep-alive", "connectionKeepAlive"])?,
+            sync_initial_location: bool_attr(&["sync-initial-location", "syncInitialLocation"])?,
+            allow_unhomed_motion: bool_attr(&["allow-unhomed-motion", "allowUnhomedMotion"])?,
+            units: unit_attr,
+            max_feed_rate: f64_attr(&["max-feed-rate", "maxFeedRate"])?,
+            backlash_offset_x: f64_attr(&["backlash-offset-x", "backlashOffsetX"])?,
+            backlash_offset_y: f64_attr(&["backlash-offset-y", "backlashOffsetY"])?,
+            backlash_offset_z: f64_attr(&["backlash-offset-z", "backlashOffsetZ"])?,
+            backlash_offset_r: f64_attr(&["backlash-offset-r", "backlashOffsetR"])?,
+            non_squareness_factor: f64_attr(&["non-squareness-factor", "nonSquarenessFactor"])?,
+            backlash_feed_rate_factor: f64_attr(&[
+                "backlash-feed-rate-factor",
+                "backlashFeedRateFactor",
+            ])?,
+            timeout_milliseconds: i32_attr(&["timeout-milliseconds", "timeoutMilliseconds"])?,
+            connect_wait_time_milliseconds: i32_attr(&[
+                "connect-wait-time-milliseconds",
+                "connectWaitTimeMilliseconds",
+            ])?,
+            dollar_wait_time_milliseconds: i32_attr(&[
+                "dollar-wait-time-milliseconds",
+                "dollarWaitTimeMilliseconds",
+            ])?,
+            visual_homing_enabled: bool_attr(&["visual-homing-enabled", "visualHomingEnabled"])?,
+            backslash_escaped_characters_enabled: bool_attr(&[
+                "backslash-escaped-characters-enabled",
+                "backslashEscapedCharactersEnabled",
+            ])?,
+            remove_comments: bool_attr(&["remove-comments", "removeComments"])?,
+            compress_gcode: bool_attr(&["compress-gcode", "compressGcode"])?,
+            compression_excludes: present_string_attr(
+                node,
+                &["compression-excludes", "compressionExcludes"],
+            ),
+            logging_gcode: bool_attr(&["logging-gcode", "loggingGcode"])?,
+            supporting_pre_move: bool_attr(&["supporting-pre-move", "supportingPreMove"])?,
+            using_letter_variables: bool_attr(&["using-letter-variables", "usingLetterVariables"])?,
+            infinity_timeout_milliseconds: i32_attr(&[
+                "infinity-timeout-milliseconds",
+                "infinityTimeoutMilliseconds",
+            ])?,
+            homing_fiducial_location: optional_motion_location_child(
+                node,
+                &["homing-fiducial-location", "homingFiducialLocation"],
+            )?,
+            feed_rate_mm_per_minute: f64_attr(&["feed-rate-mm-per-minute", "feedRateMmPerMinute"])?,
+            send_on_change_feed_rate: optional_bool_child_attr(
+                node,
+                &["send-on-change-feed-rate", "sendOnChangeFeedRate"],
+                &["send-on-change", "sendOnChange"],
+            )?,
+            send_on_change_acceleration: optional_bool_child_attr(
+                node,
+                &["send-on-change-acceleration", "sendOnChangeAcceleration"],
+                &["send-on-change", "sendOnChange"],
+            )?,
+            send_on_change_jerk: optional_bool_child_attr(
+                node,
+                &["send-on-change-jerk", "sendOnChangeJerk"],
+                &["send-on-change", "sendOnChange"],
+            )?,
+            firmware_configuration: driver_firmware_configuration(node),
+            serial_port_name: serial
+                .and_then(|n| present_string_attr(n, &["port-name", "portName"])),
+            serial_baud: serial
+                .map(|n| u32_attr_node(n, &["baud"]))
+                .transpose()?
+                .flatten(),
+            serial_flow_control: serial
+                .and_then(|n| enum_attr(n, &["flow-control", "flowControl"])),
+            serial_data_bits: serial.and_then(|n| enum_attr(n, &["data-bits", "dataBits"])),
+            serial_stop_bits: serial.and_then(|n| enum_attr(n, &["stop-bits", "stopBits"])),
+            serial_parity: serial.and_then(|n| enum_attr(n, &["parity"])),
+            serial_set_dtr: serial
+                .map(|n| optional_alias_bool_attr(n, &["set-dtr", "setDtr"]))
+                .transpose()?
+                .flatten(),
+            serial_set_rts: serial
+                .map(|n| optional_alias_bool_attr(n, &["set-rts", "setRts"]))
+                .transpose()?
+                .flatten(),
+            serial_line_ending: serial
+                .and_then(|n| enum_attr(n, &["line-ending-type", "lineEndingType"])),
+            tcp_ip_address: tcp.and_then(|n| present_string_attr(n, &["ip-address", "ipAddress"])),
+            tcp_port: tcp
+                .map(|n| u16_attr_node(n, &["port"]))
+                .transpose()?
+                .flatten(),
+            tcp_line_ending: tcp
+                .and_then(|n| enum_attr(n, &["line-ending-type", "lineEndingType"])),
+            simulated_line_ending: simulated
+                .and_then(|n| enum_attr(n, &["line-ending-type", "lineEndingType"])),
+            writer_polling_interval: i64_attr(&[
+                "writer-polling-interval",
+                "writerPollingInterval",
+            ])?,
+            writer_queue_timeout: i64_attr(&["writer-queue-timeout", "writerQueueTimeout"])?,
+            max_commands_queued: i32_attr(&["max-commands-queued", "maxCommandsQueued"])?,
+            confirmation_flow_control: bool_attr(&[
+                "confirmation-flow-control",
+                "confirmationFlowControl",
+            ])?,
+            reported_location_confirmation: bool_attr(&[
+                "reported-location-confirmation",
+                "reportedLocationConfirmation",
+            ])?,
+            interpolation_max_steps: i32_attr(&[
+                "interpolation-max-steps",
+                "interpolationMaxSteps",
+            ])?,
+            interpolation_jerk_steps: i32_attr(&[
+                "interpolation-jerk-steps",
+                "interpolationJerkSteps",
+            ])?,
+            interpolation_time_step: f64_attr(&[
+                "interpolation-time-step",
+                "interpolationTimeStep",
+            ])?,
+            interpolation_min_step: i32_attr(&["interpolation-min-step", "interpolationMinStep"])?,
+            junction_deviation: optional_length_child_alias(
+                node,
+                &["junction-deviation", "junctionDeviation"],
+            )?,
+            commands: parse_driver_commands(node)?,
+        })
+    }
+}
+
+fn canonical_driver_class(class_name: &str) -> String {
+    if class_name.is_empty() || class_name.contains('.') {
+        return class_name.to_owned();
+    }
+    match class_name {
+        "GcodeDriver" | "GcodeAsyncDriver" | "NullDriver" => {
+            format!("org.openpnp.machine.reference.driver.{class_name}")
+        }
+        "NeoDen4Driver" => "org.openpnp.machine.neoden4.NeoDen4Driver".to_owned(),
+        other => other.to_owned(),
+    }
+}
+
+fn canonical_actuator_class(class_name: &str) -> String {
+    if class_name.is_empty() || class_name.contains('.') {
+        return class_name.to_owned();
+    }
+    match class_name {
+        "ReferenceActuator" | "HttpActuator" | "ScriptActuator" => {
+            format!("org.openpnp.machine.reference.{class_name}")
+        }
+        "ThermistorToLinearSensorActuator" => {
+            "org.openpnp.machine.reference.actuator.ThermistorToLinearSensorActuator".to_owned()
+        }
+        "NeoDen4FeederActuator" => "org.openpnp.machine.neoden4.NeoDen4FeederActuator".to_owned(),
+        other => other.to_owned(),
+    }
+}
+
+fn canonical_signaler_class(class_name: &str) -> String {
+    if class_name.is_empty() || class_name.contains('.') {
+        return class_name.to_owned();
+    }
+    match class_name {
+        "ActuatorSignaler" | "SoundSignaler" => {
+            format!("org.openpnp.machine.reference.signaler.{class_name}")
+        }
+        "Neoden4Signaler" => "org.openpnp.machine.neoden4.Neoden4Signaler".to_owned(),
+        other => other.to_owned(),
+    }
+}
+
+fn motion_short_class(class_name: &str) -> &str {
+    class_name.rsplit('.').next().unwrap_or(class_name)
+}
+
+fn validate_motion_class(kind: &str, class_name: &str, known_short: &[&str]) -> Result<()> {
+    ensure!(
+        !class_name.trim().is_empty(),
+        "{kind} class name must not be empty"
+    );
+    ensure!(
+        class_name.trim() == class_name,
+        "{kind} class name must not have leading or trailing whitespace"
+    );
+    ensure_no_control_characters("{kind} class name", class_name)?;
+    if !class_name.contains('.') {
+        ensure!(
+            known_short.contains(&class_name),
+            "unsupported {kind} class {class_name:?}"
+        );
+    } else {
+        ensure!(
+            !class_name.trim_matches('.').is_empty()
+                && class_name.rsplit('.').next().is_some_and(|s| !s.is_empty()),
+            "invalid {kind} class name {class_name:?}"
+        );
+    }
+    Ok(())
+}
+
+fn validate_choice(label: &str, value: &Option<String>, choices: &[&str]) -> Result<()> {
+    if let Some(value) = value {
+        ensure!(
+            choices.contains(&value.as_str()),
+            "invalid {label} {value:?}"
+        );
+    }
+    Ok(())
+}
+
+fn validate_driver_commands(commands: &[DriverCommandEdit]) -> Result<()> {
+    let mut seen = HashSet::new();
+    for command in commands {
+        let kind = command.command_type.trim();
+        ensure!(!kind.is_empty(), "driver command type must not be empty");
+        ensure!(
+            kind == command.command_type,
+            "driver command type must not have leading or trailing whitespace"
+        );
+        crate::model::DriverCommandType::parse(kind)?;
+        if let Some(mount) = &command.head_mountable_id {
+            ensure!(
+                !mount.trim().is_empty(),
+                "driver command head-mountable-id must not be empty"
+            );
+            ensure!(
+                mount.trim() == mount,
+                "driver command head-mountable-id must not have leading or trailing whitespace"
+            );
+            ensure_no_control_characters("driver command head-mountable-id", mount)?;
+        }
+        ensure!(
+            seen.insert((
+                command.command_type.clone(),
+                command.head_mountable_id.clone()
+            )),
+            "duplicate driver command for {} head-mountable-id {:?}",
+            command.command_type,
+            command.head_mountable_id
+        );
+        for line in &command.lines {
+            let _ = escape_xml_text(line)?;
+        }
+    }
+    Ok(())
+}
+
+fn find_single_motion_entry<'a, 'input>(
+    container: Element<'a, 'input>,
+    tag: &str,
+    id: &str,
+) -> Result<Element<'a, 'input>> {
+    let matches = container
+        .children()
+        .filter(|node| {
+            node.is_element() && node.has_tag_name(tag) && node.attribute("id") == Some(id)
+        })
+        .collect::<Vec<_>>();
+    match matches.as_slice() {
+        [] => bail!("unknown {tag} {id:?}"),
+        [entry] => Ok(*entry),
+        _ => bail!("duplicate {tag} ID {id:?}"),
+    }
+}
+
+fn find_attr_any<'a>(node: Element<'a, '_>, names: &[&str]) -> Option<&'a str> {
+    names.iter().find_map(|name| node.attribute(*name))
+}
+
+fn present_string_attr(node: Element<'_, '_>, names: &[&str]) -> Option<String> {
+    find_attr_any(node, names).map(str::to_owned)
+}
+
+fn enum_attr(node: Element<'_, '_>, names: &[&str]) -> Option<String> {
+    find_attr_any(node, names)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+}
+
+fn child_by_names<'a, 'input>(
+    parent: Element<'a, 'input>,
+    names: &[&str],
+) -> Option<Element<'a, 'input>> {
+    parent
+        .children()
+        .find(|node| node.is_element() && names.iter().any(|name| node.has_tag_name(*name)))
+}
+
+fn optional_alias_i64_attr(node: Element<'_, '_>, names: &[&str]) -> Result<Option<i64>> {
+    find_attr_any(node, names)
+        .map(|raw| {
+            raw.trim()
+                .parse::<i64>()
+                .with_context(|| format!("invalid {} {raw:?}", names[0]))
+        })
+        .transpose()
+}
+
+fn optional_alias_u32_attr(node: Element<'_, '_>, names: &[&str]) -> Result<Option<u32>> {
+    find_attr_any(node, names)
+        .map(|raw| {
+            raw.trim()
+                .parse::<u32>()
+                .with_context(|| format!("invalid {} {raw:?}", names[0]))
+        })
+        .transpose()
+}
+
+fn optional_alias_u16_attr(node: Element<'_, '_>, names: &[&str]) -> Result<Option<u16>> {
+    find_attr_any(node, names)
+        .map(|raw| {
+            raw.trim()
+                .parse::<u16>()
+                .with_context(|| format!("invalid {} {raw:?}", names[0]))
+        })
+        .transpose()
+}
+
+fn u32_attr_node(node: Element<'_, '_>, names: &[&str]) -> Result<Option<u32>> {
+    optional_alias_u32_attr(node, names)
+}
+
+fn u16_attr_node(node: Element<'_, '_>, names: &[&str]) -> Result<Option<u16>> {
+    optional_alias_u16_attr(node, names)
+}
+
+fn optional_motion_location_child(
+    node: Element<'_, '_>,
+    names: &[&str],
+) -> Result<Option<MotionLocation>> {
+    let Some(child) = child_by_names(node, names) else {
+        return Ok(None);
+    };
+    FeederLocation::from_node(child)
+        .map(Some)
+        .with_context(|| format!("reading <{}> location", child.tag_name().name()))
+}
+
+fn optional_length_child_alias(node: Element<'_, '_>, names: &[&str]) -> Result<Option<Length>> {
+    let Some(child) = child_by_names(node, names) else {
+        return Ok(None);
+    };
+    let units_name = xml::required(child, "units")?;
+    let units = LengthUnit::parse(units_name)
+        .with_context(|| format!("invalid {} units {units_name:?}", names[0]))?;
+    let raw = xml::required(child, "value")?;
+    let value = raw
+        .trim()
+        .parse::<f64>()
+        .with_context(|| format!("invalid {} value {raw:?}", names[0]))?;
+    ensure!(value.is_finite(), "non-finite {}", names[0]);
+    Ok(Some(Length::new(value, units)))
+}
+
+fn optional_bool_child_attr(
+    parent: Element<'_, '_>,
+    child_names: &[&str],
+    attr_names: &[&str],
+) -> Result<Option<bool>> {
+    let Some(child) = child_by_names(parent, child_names) else {
+        return Ok(None);
+    };
+    optional_alias_bool_attr(child, attr_names)
+}
+
+fn driver_firmware_configuration(node: Element<'_, '_>) -> Option<String> {
+    let detected = child_by_names(node, &["detected-firmware", "detectedFirmware"]);
+    let reported = child_by_names(node, &["reported-axes", "reportedAxes"]);
+    let configured = child_by_names(node, &["configured-axes", "configuredAxes"]);
+    if detected.is_none() && reported.is_none() && configured.is_none() {
+        return None;
+    }
+    let text = |child: Option<Element<'_, '_>>| -> String {
+        child.and_then(|node| node.text()).unwrap_or("").to_owned()
+    };
+    Some(format!(
+        "{}\n\n{}\n\n{}",
+        text(detected),
+        text(reported),
+        text(configured)
+    ))
+}
+
+fn send_on_change_markup(element: &str, value: bool, variable: &str) -> String {
+    format!(
+        "<{element} send-on-change=\"{value}\" relative-deviation=\"0.001\" variable=\"{variable}\"/>"
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_send_on_change_child(
+    source: &str,
+    entry: Element<'_, '_>,
+    names: &[&str],
+    canonical: &str,
+    variable: &str,
+    existing: &Option<bool>,
+    values: &Option<bool>,
+    edits: &mut Vec<Edit>,
+    appended: &mut Vec<String>,
+) -> Result<()> {
+    if existing == values {
+        return Ok(());
+    }
+    let Some(node) = child_by_names(entry, names) else {
+        if let Some(value) = values {
+            appended.push(send_on_change_markup(canonical, *value, variable));
+        }
+        return Ok(());
+    };
+    match values {
+        Some(value) => {
+            let attribute = ["send-on-change", "sendOnChange"]
+                .iter()
+                .find(|name| node.attribute_node(**name).is_some())
+                .copied()
+                .unwrap_or("send-on-change");
+            update_attribute(
+                source,
+                node,
+                attribute,
+                Some(if *value { "true" } else { "false" }),
+                edits,
+            )
+        }
+        None => {
+            edits.push(Edit {
+                range: removable_line_range(source, node),
+                replacement: String::new(),
+            });
+            Ok(())
+        }
+    }
+}
+
+fn parse_driver_commands(node: Element<'_, '_>) -> Result<Vec<DriverCommandEdit>> {
+    let mut commands = Vec::new();
+    for command in node
+        .children()
+        .filter(|child| child.is_element() && child.has_tag_name("command"))
+    {
+        let command_type = command
+            .attribute("type")
+            .context("driver command requires type")?
+            .trim()
+            .to_owned();
+        let head_mountable_id =
+            present_string_attr(command, &["head-mountable-id", "headMountableId"])
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty());
+        let lines = command
+            .children()
+            .filter(|child| child.is_element() && child.has_tag_name("text"))
+            .map(|child| child.text().unwrap_or("").to_owned())
+            .collect::<Vec<_>>();
+        commands.push(DriverCommandEdit {
+            command_type,
+            head_mountable_id,
+            lines,
+        });
+    }
+    Ok(commands)
+}
+
+/// List all saved `<driver>` entries from complete `machine.xml` content.
+pub fn driver_values_xml(source: &str) -> Result<Vec<DriverValues>> {
+    let doc = Document::parse(source).context("parsing machine.xml")?;
+    let root = doc.root_element();
+    ensure!(
+        root.has_tag_name("openpnp-machine"),
+        "machine.xml: expected <openpnp-machine>, found <{}>",
+        root.tag_name().name()
+    );
+    let machine = xml::child(root, "machine").context("missing <machine> element")?;
+    let Some(drivers) = xml::child(machine, "drivers") else {
+        return Ok(Vec::new());
+    };
+    let mut values = Vec::new();
+    let mut ids = HashSet::new();
+    for entry in drivers
+        .children()
+        .filter(|node| node.is_element() && node.has_tag_name("driver"))
+    {
+        let id = xml::required(entry, "id")?.trim().to_owned();
+        ensure!(ids.insert(id.clone()), "duplicate driver ID {id:?}");
+        values.push(
+            DriverValues::from_node(entry).with_context(|| format!("reading driver {id:?}"))?,
+        );
+    }
+    Ok(values)
+}
+
+/// List all saved `<driver>` entries from a `machine.xml` file.
+pub fn driver_values_file(machine_xml: impl AsRef<Path>) -> Result<Vec<DriverValues>> {
+    let path = machine_xml.as_ref();
+    let source = fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    driver_values_xml(&source).with_context(|| format!("reading {}", path.display()))
+}
+
+/// Add a `<driver>` entry to `machine.xml` content without touching other markup.
+pub fn add_driver_xml(source: &str, values: &DriverValues) -> Result<String> {
+    values.validate()?;
+    ensure!(
+        values.firmware_configuration.is_none(),
+        "driver firmware-configuration is read-only and cannot be set when adding a driver"
+    );
+    let doc = Document::parse(source).context("parsing machine.xml")?;
+    let root = doc.root_element();
+    ensure!(
+        root.has_tag_name("openpnp-machine"),
+        "machine.xml: expected <openpnp-machine>, found <{}>",
+        root.tag_name().name()
+    );
+    let machine = xml::child(root, "machine").context("missing <machine> element")?;
+    if let Some(drivers) = xml::child(machine, "drivers") {
+        for entry in drivers
+            .children()
+            .filter(|node| node.is_element() && node.has_tag_name("driver"))
+        {
+            if entry.attribute("id") == Some(values.id.as_str()) {
+                bail!("duplicate driver ID {:?}", values.id);
+            }
+        }
+    }
+    let markup = driver_markup(values)?;
+    let mut edits = Vec::new();
+    match xml::child(machine, "drivers") {
+        Some(drivers) => append_children(source, drivers, vec![markup], &mut edits)?,
+        None => append_children(
+            source,
+            machine,
+            vec![format!("<drivers>{markup}</drivers>")],
+            &mut edits,
+        )?,
+    }
+    let updated = apply_edits(source, edits)?;
+    driver_values_xml(&updated)?;
+    Ok(updated)
+}
+
+/// Update an existing `<driver>` entry in `machine.xml` content losslessly.
+pub fn update_driver_xml(source: &str, values: &DriverValues) -> Result<String> {
+    values.validate()?;
+    let doc = Document::parse(source).context("parsing machine.xml")?;
+    let root = doc.root_element();
+    ensure!(
+        root.has_tag_name("openpnp-machine"),
+        "machine.xml: expected <openpnp-machine>, found <{}>",
+        root.tag_name().name()
+    );
+    let machine = xml::child(root, "machine").context("missing <machine> element")?;
+    let drivers = xml::child(machine, "drivers").context("missing <drivers> element")?;
+    let entry = find_single_motion_entry(drivers, "driver", &values.id)?;
+    let existing = DriverValues::from_node(entry)
+        .with_context(|| format!("reading driver {:?}", values.id))?;
+    ensure!(
+        existing.firmware_configuration == values.firmware_configuration,
+        "driver firmware-configuration is read-only and cannot be changed"
+    );
+    let mut edits = Vec::new();
+    let mut appended = Vec::new();
+    if existing.class_name != values.class_name {
+        update_attribute(source, entry, "class", Some(&values.class_name), &mut edits)?;
+    }
+    apply_driver_fields(source, entry, &existing, values, &mut edits)?;
+    apply_driver_children(source, entry, &existing, values, &mut edits, &mut appended)?;
+    if !appended.is_empty() {
+        append_children(source, entry, appended, &mut edits)?;
+    }
+    let updated = apply_edits(source, edits)?;
+    driver_values_xml(&updated)?;
+    Ok(updated)
+}
+
+/// Remove one `<driver>` entry from `machine.xml` content.
+pub fn remove_driver_xml(source: &str, id: &str) -> Result<String> {
+    validate_identifier("driver", id)?;
+    let doc = Document::parse(source).context("parsing machine.xml")?;
+    let root = doc.root_element();
+    ensure!(
+        root.has_tag_name("openpnp-machine"),
+        "machine.xml: expected <openpnp-machine>, found <{}>",
+        root.tag_name().name()
+    );
+    let machine = xml::child(root, "machine").context("missing <machine> element")?;
+    let drivers = xml::child(machine, "drivers").context("missing <drivers> element")?;
+    let entry = find_single_motion_entry(drivers, "driver", id)?;
+    let references = collect_driver_references(machine, id, entry.range());
+    ensure!(
+        references.is_empty(),
+        "cannot remove driver {id:?}: referenced by {}",
+        references.join(", ")
+    );
+    let edits = vec![Edit {
+        range: removable_line_range(source, entry),
+        replacement: String::new(),
+    }];
+    let updated = apply_edits(source, edits)?;
+    driver_values_xml(&updated)?;
+    Ok(updated)
+}
+
+/// Add a driver to an existing `machine.xml` file and save atomically.
+pub fn add_driver(machine_xml: impl AsRef<Path>, values: &DriverValues) -> Result<()> {
+    let path = machine_xml.as_ref();
+    let source = fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    let updated =
+        add_driver_xml(&source, values).with_context(|| format!("editing {}", path.display()))?;
+    write_configuration_xml(path, &updated)
+}
+
+/// Update an existing driver in `machine.xml` and save atomically.
+pub fn update_driver(machine_xml: impl AsRef<Path>, values: &DriverValues) -> Result<()> {
+    let path = machine_xml.as_ref();
+    let source = fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    let updated = update_driver_xml(&source, values)
+        .with_context(|| format!("editing {}", path.display()))?;
+    write_configuration_xml(path, &updated)
+}
+
+/// Remove an existing driver from `machine.xml` and save atomically.
+pub fn remove_driver(machine_xml: impl AsRef<Path>, id: &str) -> Result<()> {
+    let path = machine_xml.as_ref();
+    let source = fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    let updated =
+        remove_driver_xml(&source, id).with_context(|| format!("editing {}", path.display()))?;
+    write_configuration_xml(path, &updated)
+}
+
+fn apply_optional_alias_i64_attr(
+    source: &str,
+    entry: Element<'_, '_>,
+    names: &[&str],
+    canonical: &str,
+    existing: &Option<i64>,
+    values: &Option<i64>,
+    edits: &mut Vec<Edit>,
+) -> Result<()> {
+    if existing == values {
+        return Ok(());
+    }
+    let attribute = names
+        .iter()
+        .find(|name| entry.attribute_node(**name).is_some())
+        .copied()
+        .unwrap_or(canonical);
+    let value = values.map(|value| value.to_string());
+    update_attribute(source, entry, attribute, value.as_deref(), edits)
+}
+
+fn apply_optional_alias_u32_attr(
+    source: &str,
+    entry: Element<'_, '_>,
+    names: &[&str],
+    canonical: &str,
+    existing: &Option<u32>,
+    values: &Option<u32>,
+    edits: &mut Vec<Edit>,
+) -> Result<()> {
+    if existing == values {
+        return Ok(());
+    }
+    let attribute = names
+        .iter()
+        .find(|name| entry.attribute_node(**name).is_some())
+        .copied()
+        .unwrap_or(canonical);
+    let value = values.map(|value| value.to_string());
+    update_attribute(source, entry, attribute, value.as_deref(), edits)
+}
+
+fn apply_optional_alias_u16_attr(
+    source: &str,
+    entry: Element<'_, '_>,
+    names: &[&str],
+    canonical: &str,
+    existing: &Option<u16>,
+    values: &Option<u16>,
+    edits: &mut Vec<Edit>,
+) -> Result<()> {
+    if existing == values {
+        return Ok(());
+    }
+    let attribute = names
+        .iter()
+        .find(|name| entry.attribute_node(**name).is_some())
+        .copied()
+        .unwrap_or(canonical);
+    let value = values.map(|value| value.to_string());
+    update_attribute(source, entry, attribute, value.as_deref(), edits)
+}
+
+fn apply_driver_fields(
+    source: &str,
+    entry: Element<'_, '_>,
+    existing: &DriverValues,
+    values: &DriverValues,
+    edits: &mut Vec<Edit>,
+) -> Result<()> {
+    if existing.name != values.name {
+        apply_optional_alias_string_attr(
+            source,
+            entry,
+            &["name"],
+            "name",
+            &existing.name,
+            &values.name,
+            edits,
+        )?;
+    }
+    apply_optional_alias_string_attr(
+        source,
+        entry,
+        &["motion-control-type", "motionControlType"],
+        "motion-control-type",
+        &existing.motion_control_type,
+        &values.motion_control_type,
+        edits,
+    )?;
+    apply_optional_alias_string_attr(
+        source,
+        entry,
+        &["communications"],
+        "communications",
+        &existing.communications,
+        &values.communications,
+        edits,
+    )?;
+    for (names, existing_value, values_value) in [
+        (
+            &["connection-keep-alive", "connectionKeepAlive"][..],
+            &existing.connection_keep_alive,
+            &values.connection_keep_alive,
+        ),
+        (
+            &["sync-initial-location", "syncInitialLocation"][..],
+            &existing.sync_initial_location,
+            &values.sync_initial_location,
+        ),
+        (
+            &["allow-unhomed-motion", "allowUnhomedMotion"][..],
+            &existing.allow_unhomed_motion,
+            &values.allow_unhomed_motion,
+        ),
+        (
+            &["visual-homing-enabled", "visualHomingEnabled"][..],
+            &existing.visual_homing_enabled,
+            &values.visual_homing_enabled,
+        ),
+        (
+            &[
+                "backslash-escaped-characters-enabled",
+                "backslashEscapedCharactersEnabled",
+            ][..],
+            &existing.backslash_escaped_characters_enabled,
+            &values.backslash_escaped_characters_enabled,
+        ),
+        (
+            &["remove-comments", "removeComments"][..],
+            &existing.remove_comments,
+            &values.remove_comments,
+        ),
+        (
+            &["compress-gcode", "compressGcode"][..],
+            &existing.compress_gcode,
+            &values.compress_gcode,
+        ),
+        (
+            &["logging-gcode", "loggingGcode"][..],
+            &existing.logging_gcode,
+            &values.logging_gcode,
+        ),
+        (
+            &["supporting-pre-move", "supportingPreMove"][..],
+            &existing.supporting_pre_move,
+            &values.supporting_pre_move,
+        ),
+        (
+            &["using-letter-variables", "usingLetterVariables"][..],
+            &existing.using_letter_variables,
+            &values.using_letter_variables,
+        ),
+        (
+            &["confirmation-flow-control", "confirmationFlowControl"][..],
+            &existing.confirmation_flow_control,
+            &values.confirmation_flow_control,
+        ),
+        (
+            &[
+                "reported-location-confirmation",
+                "reportedLocationConfirmation",
+            ][..],
+            &existing.reported_location_confirmation,
+            &values.reported_location_confirmation,
+        ),
+    ] {
+        apply_optional_alias_bool_attr(
+            source,
+            entry,
+            names,
+            names[0],
+            existing_value,
+            values_value,
+            edits,
+        )?;
+    }
+    if existing.units != values.units {
+        let value = values.units.map(units_name);
+        update_attribute(source, entry, "units", value, edits)?;
+    }
+    for (names, existing_value, values_value) in [
+        (
+            &["max-feed-rate", "maxFeedRate"][..],
+            &existing.max_feed_rate,
+            &values.max_feed_rate,
+        ),
+        (
+            &["backlash-offset-x", "backlashOffsetX"][..],
+            &existing.backlash_offset_x,
+            &values.backlash_offset_x,
+        ),
+        (
+            &["backlash-offset-y", "backlashOffsetY"][..],
+            &existing.backlash_offset_y,
+            &values.backlash_offset_y,
+        ),
+        (
+            &["backlash-offset-z", "backlashOffsetZ"][..],
+            &existing.backlash_offset_z,
+            &values.backlash_offset_z,
+        ),
+        (
+            &["backlash-offset-r", "backlashOffsetR"][..],
+            &existing.backlash_offset_r,
+            &values.backlash_offset_r,
+        ),
+        (
+            &["non-squareness-factor", "nonSquarenessFactor"][..],
+            &existing.non_squareness_factor,
+            &values.non_squareness_factor,
+        ),
+        (
+            &["backlash-feed-rate-factor", "backlashFeedRateFactor"][..],
+            &existing.backlash_feed_rate_factor,
+            &values.backlash_feed_rate_factor,
+        ),
+        (
+            &["interpolation-time-step", "interpolationTimeStep"][..],
+            &existing.interpolation_time_step,
+            &values.interpolation_time_step,
+        ),
+        (
+            &["feed-rate-mm-per-minute", "feedRateMmPerMinute"][..],
+            &existing.feed_rate_mm_per_minute,
+            &values.feed_rate_mm_per_minute,
+        ),
+    ] {
+        apply_optional_alias_f64_attr(
+            source,
+            entry,
+            names,
+            names[0],
+            existing_value,
+            values_value,
+            edits,
+        )?;
+    }
+    for (names, existing_value, values_value) in [
+        (
+            &["timeout-milliseconds", "timeoutMilliseconds"][..],
+            &existing.timeout_milliseconds,
+            &values.timeout_milliseconds,
+        ),
+        (
+            &[
+                "connect-wait-time-milliseconds",
+                "connectWaitTimeMilliseconds",
+            ][..],
+            &existing.connect_wait_time_milliseconds,
+            &values.connect_wait_time_milliseconds,
+        ),
+        (
+            &[
+                "dollar-wait-time-milliseconds",
+                "dollarWaitTimeMilliseconds",
+            ][..],
+            &existing.dollar_wait_time_milliseconds,
+            &values.dollar_wait_time_milliseconds,
+        ),
+        (
+            &[
+                "infinity-timeout-milliseconds",
+                "infinityTimeoutMilliseconds",
+            ][..],
+            &existing.infinity_timeout_milliseconds,
+            &values.infinity_timeout_milliseconds,
+        ),
+        (
+            &["max-commands-queued", "maxCommandsQueued"][..],
+            &existing.max_commands_queued,
+            &values.max_commands_queued,
+        ),
+        (
+            &["interpolation-max-steps", "interpolationMaxSteps"][..],
+            &existing.interpolation_max_steps,
+            &values.interpolation_max_steps,
+        ),
+        (
+            &["interpolation-jerk-steps", "interpolationJerkSteps"][..],
+            &existing.interpolation_jerk_steps,
+            &values.interpolation_jerk_steps,
+        ),
+        (
+            &["interpolation-min-step", "interpolationMinStep"][..],
+            &existing.interpolation_min_step,
+            &values.interpolation_min_step,
+        ),
+    ] {
+        apply_optional_alias_i32_attr(
+            source,
+            entry,
+            names,
+            names[0],
+            existing_value,
+            values_value,
+            edits,
+        )?;
+    }
+    apply_optional_alias_i64_attr(
+        source,
+        entry,
+        &["writer-polling-interval", "writerPollingInterval"],
+        "writer-polling-interval",
+        &existing.writer_polling_interval,
+        &values.writer_polling_interval,
+        edits,
+    )?;
+    apply_optional_alias_i64_attr(
+        source,
+        entry,
+        &["writer-queue-timeout", "writerQueueTimeout"],
+        "writer-queue-timeout",
+        &existing.writer_queue_timeout,
+        &values.writer_queue_timeout,
+        edits,
+    )?;
+    apply_optional_alias_string_attr(
+        source,
+        entry,
+        &["compression-excludes", "compressionExcludes"],
+        "compression-excludes",
+        &existing.compression_excludes,
+        &values.compression_excludes,
+        edits,
+    )?;
+    Ok(())
+}
+
+fn apply_driver_children(
+    source: &str,
+    entry: Element<'_, '_>,
+    existing: &DriverValues,
+    values: &DriverValues,
+    edits: &mut Vec<Edit>,
+    appended: &mut Vec<String>,
+) -> Result<()> {
+    apply_motion_location_child(
+        source,
+        entry,
+        &["homing-fiducial-location", "homingFiducialLocation"],
+        "homing-fiducial-location",
+        &existing.homing_fiducial_location,
+        values.homing_fiducial_location.as_ref(),
+        edits,
+        appended,
+    )?;
+    apply_optional_length_child_alias(
+        source,
+        entry,
+        &["junction-deviation", "junctionDeviation"],
+        "junction-deviation",
+        &existing.junction_deviation,
+        &values.junction_deviation,
+        edits,
+        appended,
+    )?;
+    apply_driver_serial(source, entry, existing, values, edits, appended)?;
+    apply_driver_tcp(source, entry, existing, values, edits, appended)?;
+    apply_driver_simulated(source, entry, existing, values, edits, appended)?;
+    apply_send_on_change_child(
+        source,
+        entry,
+        &["send-on-change-feed-rate", "sendOnChangeFeedRate"],
+        "send-on-change-feed-rate",
+        "FeedRate",
+        &existing.send_on_change_feed_rate,
+        &values.send_on_change_feed_rate,
+        edits,
+        appended,
+    )?;
+    apply_send_on_change_child(
+        source,
+        entry,
+        &["send-on-change-acceleration", "sendOnChangeAcceleration"],
+        "send-on-change-acceleration",
+        "Acceleration",
+        &existing.send_on_change_acceleration,
+        &values.send_on_change_acceleration,
+        edits,
+        appended,
+    )?;
+    apply_send_on_change_child(
+        source,
+        entry,
+        &["send-on-change-jerk", "sendOnChangeJerk"],
+        "send-on-change-jerk",
+        "Jerk",
+        &existing.send_on_change_jerk,
+        &values.send_on_change_jerk,
+        edits,
+        appended,
+    )?;
+    apply_driver_commands(
+        source,
+        entry,
+        &existing.commands,
+        &values.commands,
+        edits,
+        appended,
+    )?;
+    Ok(())
+}
+
+fn apply_driver_serial(
+    source: &str,
+    entry: Element<'_, '_>,
+    existing: &DriverValues,
+    values: &DriverValues,
+    edits: &mut Vec<Edit>,
+    appended: &mut Vec<String>,
+) -> Result<()> {
+    let changed = existing.serial_port_name != values.serial_port_name
+        || existing.serial_baud != values.serial_baud
+        || existing.serial_flow_control != values.serial_flow_control
+        || existing.serial_data_bits != values.serial_data_bits
+        || existing.serial_stop_bits != values.serial_stop_bits
+        || existing.serial_parity != values.serial_parity
+        || existing.serial_set_dtr != values.serial_set_dtr
+        || existing.serial_set_rts != values.serial_set_rts
+        || existing.serial_line_ending != values.serial_line_ending;
+    if !changed {
+        return Ok(());
+    }
+    let any_new = values.serial_port_name.is_some()
+        || values.serial_baud.is_some()
+        || values.serial_flow_control.is_some()
+        || values.serial_data_bits.is_some()
+        || values.serial_stop_bits.is_some()
+        || values.serial_parity.is_some()
+        || values.serial_set_dtr.is_some()
+        || values.serial_set_rts.is_some()
+        || values.serial_line_ending.is_some();
+    let node = child_by_names(entry, &["serial"]);
+    if !any_new {
+        if let Some(node) = node {
+            edits.push(Edit {
+                range: removable_line_range(source, node),
+                replacement: String::new(),
+            });
+        }
+        return Ok(());
+    }
+    match node {
+        Some(node) => {
+            apply_optional_alias_string_attr(
+                source,
+                node,
+                &["line-ending-type", "lineEndingType"],
+                "line-ending-type",
+                &existing.serial_line_ending,
+                &values.serial_line_ending,
+                edits,
+            )?;
+            apply_optional_alias_string_attr(
+                source,
+                node,
+                &["port-name", "portName"],
+                "port-name",
+                &existing.serial_port_name,
+                &values.serial_port_name,
+                edits,
+            )?;
+            apply_optional_alias_u32_attr(
+                source,
+                node,
+                &["baud"],
+                "baud",
+                &existing.serial_baud,
+                &values.serial_baud,
+                edits,
+            )?;
+            apply_optional_alias_string_attr(
+                source,
+                node,
+                &["flow-control", "flowControl"],
+                "flow-control",
+                &existing.serial_flow_control,
+                &values.serial_flow_control,
+                edits,
+            )?;
+            apply_optional_alias_string_attr(
+                source,
+                node,
+                &["data-bits", "dataBits"],
+                "data-bits",
+                &existing.serial_data_bits,
+                &values.serial_data_bits,
+                edits,
+            )?;
+            apply_optional_alias_string_attr(
+                source,
+                node,
+                &["stop-bits", "stopBits"],
+                "stop-bits",
+                &existing.serial_stop_bits,
+                &values.serial_stop_bits,
+                edits,
+            )?;
+            apply_optional_alias_string_attr(
+                source,
+                node,
+                &["parity"],
+                "parity",
+                &existing.serial_parity,
+                &values.serial_parity,
+                edits,
+            )?;
+            apply_optional_alias_bool_attr(
+                source,
+                node,
+                &["set-dtr", "setDtr"],
+                "set-dtr",
+                &existing.serial_set_dtr,
+                &values.serial_set_dtr,
+                edits,
+            )?;
+            apply_optional_alias_bool_attr(
+                source,
+                node,
+                &["set-rts", "setRts"],
+                "set-rts",
+                &existing.serial_set_rts,
+                &values.serial_set_rts,
+                edits,
+            )?;
+        }
+        None => {
+            let mut markup = String::from("<serial");
+            push_string_attr(
+                &mut markup,
+                "line-ending-type",
+                values.serial_line_ending.as_deref(),
+            )?;
+            push_string_attr(&mut markup, "port-name", values.serial_port_name.as_deref())?;
+            push_num_attr(&mut markup, "baud", values.serial_baud);
+            push_string_attr(
+                &mut markup,
+                "flow-control",
+                values.serial_flow_control.as_deref(),
+            )?;
+            push_string_attr(&mut markup, "data-bits", values.serial_data_bits.as_deref())?;
+            push_string_attr(&mut markup, "stop-bits", values.serial_stop_bits.as_deref())?;
+            push_string_attr(&mut markup, "parity", values.serial_parity.as_deref())?;
+            push_bool_attr(&mut markup, "set-dtr", values.serial_set_dtr);
+            push_bool_attr(&mut markup, "set-rts", values.serial_set_rts);
+            markup.push_str("/>");
+            appended.push(markup);
+        }
+    }
+    Ok(())
+}
+
+fn apply_driver_tcp(
+    source: &str,
+    entry: Element<'_, '_>,
+    existing: &DriverValues,
+    values: &DriverValues,
+    edits: &mut Vec<Edit>,
+    appended: &mut Vec<String>,
+) -> Result<()> {
+    let changed = existing.tcp_ip_address != values.tcp_ip_address
+        || existing.tcp_port != values.tcp_port
+        || existing.tcp_line_ending != values.tcp_line_ending;
+    if !changed {
+        return Ok(());
+    }
+    let any_new = values.tcp_ip_address.is_some()
+        || values.tcp_port.is_some()
+        || values.tcp_line_ending.is_some();
+    let node = child_by_names(entry, &["tcp"]);
+    if !any_new {
+        if let Some(node) = node {
+            edits.push(Edit {
+                range: removable_line_range(source, node),
+                replacement: String::new(),
+            });
+        }
+        return Ok(());
+    }
+    match node {
+        Some(node) => {
+            apply_optional_alias_string_attr(
+                source,
+                node,
+                &["line-ending-type", "lineEndingType"],
+                "line-ending-type",
+                &existing.tcp_line_ending,
+                &values.tcp_line_ending,
+                edits,
+            )?;
+            apply_optional_alias_string_attr(
+                source,
+                node,
+                &["ip-address", "ipAddress"],
+                "ip-address",
+                &existing.tcp_ip_address,
+                &values.tcp_ip_address,
+                edits,
+            )?;
+            apply_optional_alias_u16_attr(
+                source,
+                node,
+                &["port"],
+                "port",
+                &existing.tcp_port,
+                &values.tcp_port,
+                edits,
+            )?;
+        }
+        None => {
+            let mut markup = String::from("<tcp");
+            push_string_attr(
+                &mut markup,
+                "line-ending-type",
+                values.tcp_line_ending.as_deref(),
+            )?;
+            push_string_attr(&mut markup, "ip-address", values.tcp_ip_address.as_deref())?;
+            push_num_attr(&mut markup, "port", values.tcp_port);
+            markup.push_str("/>");
+            appended.push(markup);
+        }
+    }
+    Ok(())
+}
+
+fn apply_driver_simulated(
+    source: &str,
+    entry: Element<'_, '_>,
+    existing: &DriverValues,
+    values: &DriverValues,
+    edits: &mut Vec<Edit>,
+    appended: &mut Vec<String>,
+) -> Result<()> {
+    if existing.simulated_line_ending == values.simulated_line_ending {
+        return Ok(());
+    }
+    let node = child_by_names(entry, &["simulated"]);
+    match (node, &values.simulated_line_ending) {
+        (Some(node), Some(value)) => {
+            apply_optional_alias_string_attr(
+                source,
+                node,
+                &["line-ending-type", "lineEndingType"],
+                "line-ending-type",
+                &existing.simulated_line_ending,
+                &Some(value.clone()),
+                edits,
+            )?;
+        }
+        (Some(node), None) => edits.push(Edit {
+            range: removable_line_range(source, node),
+            replacement: String::new(),
+        }),
+        (None, Some(value)) => {
+            let mut markup = String::from("<simulated");
+            push_string_attr(&mut markup, "line-ending-type", Some(value.as_str()))?;
+            markup.push_str("/>");
+            appended.push(markup);
+        }
+        (None, None) => {}
+    }
+    Ok(())
+}
+
+fn apply_driver_commands(
+    source: &str,
+    entry: Element<'_, '_>,
+    existing: &[DriverCommandEdit],
+    values: &[DriverCommandEdit],
+    edits: &mut Vec<Edit>,
+    appended: &mut Vec<String>,
+) -> Result<()> {
+    if existing == values {
+        return Ok(());
+    }
+    let nodes = entry
+        .children()
+        .filter(|node| node.is_element() && node.has_tag_name("command"))
+        .collect::<Vec<_>>();
+    for node in nodes {
+        edits.push(Edit {
+            range: removable_line_range(source, node),
+            replacement: String::new(),
+        });
+    }
+    for command in values {
+        appended.push(driver_command_markup(command)?);
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_motion_location_child(
+    source: &str,
+    entry: Element<'_, '_>,
+    names: &[&str],
+    canonical: &str,
+    existing: &Option<MotionLocation>,
+    values: Option<&MotionLocation>,
+    edits: &mut Vec<Edit>,
+    appended: &mut Vec<String>,
+) -> Result<()> {
+    if existing == &values.copied() {
+        return Ok(());
+    }
+    if let Some(location) = values {
+        location.validate()?;
+    }
+    let node = child_by_names(entry, names);
+    match (node, existing, values) {
+        (Some(node), Some(old), Some(new)) => {
+            if old.units != new.units {
+                update_attribute(source, node, "units", Some(units_name(new.units)), edits)?;
+            }
+            for (attribute, old_value, new_value) in [
+                ("x", old.x, new.x),
+                ("y", old.y, new.y),
+                ("z", old.z, new.z),
+                ("rotation", old.rotation, new.rotation),
+            ] {
+                if old_value != new_value {
+                    update_attribute(
+                        source,
+                        node,
+                        attribute,
+                        Some(&format_number(new_value)),
+                        edits,
+                    )?;
+                }
+            }
+        }
+        (Some(node), _, Some(new)) => replace_range(
+            node.range(),
+            feeder_location_markup(node.tag_name().name(), new)?,
+            edits,
+        ),
+        (Some(node), _, None) => edits.push(Edit {
+            range: removable_line_range(source, node),
+            replacement: String::new(),
+        }),
+        (None, _, Some(new)) => appended.push(feeder_location_markup(canonical, new)?),
+        (None, _, None) => {}
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_optional_length_child_alias(
+    source: &str,
+    entry: Element<'_, '_>,
+    names: &[&str],
+    canonical: &str,
+    existing: &Option<Length>,
+    values: &Option<Length>,
+    edits: &mut Vec<Edit>,
+    appended: &mut Vec<String>,
+) -> Result<()> {
+    if existing == values {
+        return Ok(());
+    }
+    if let Some(length) = values {
+        ensure!(length.units().is_some(), "{canonical} requires units");
+        ensure!(
+            length.value().is_finite() && length.value() >= 0.0,
+            "{canonical} must be a finite non-negative length"
+        );
+    }
+    let node = child_by_names(entry, names);
+    match (node, values) {
+        (Some(node), None) => edits.push(Edit {
+            range: removable_line_range(source, node),
+            replacement: String::new(),
+        }),
+        (Some(node), Some(length)) => {
+            replace_range(
+                node.range(),
+                length_markup(node.tag_name().name(), *length)?,
+                edits,
+            );
+        }
+        (None, Some(length)) => appended.push(length_markup(canonical, *length)?),
+        (None, None) => {}
+    }
+    Ok(())
+}
+
+fn push_string_attr(markup: &mut String, name: &str, value: Option<&str>) -> Result<()> {
+    if let Some(value) = value {
+        markup.push_str(&format!(" {name}=\"{}\"", escape_xml_attribute(value)?));
+    }
+    Ok(())
+}
+
+fn push_bool_attr(markup: &mut String, name: &str, value: Option<bool>) {
+    if let Some(value) = value {
+        markup.push_str(&format!(" {name}=\"{value}\""));
+    }
+}
+
+fn push_num_attr<T: ToString>(markup: &mut String, name: &str, value: Option<T>) {
+    if let Some(value) = value {
+        markup.push_str(&format!(" {name}=\"{}\"", value.to_string()));
+    }
+}
+
+fn push_f64_attr(markup: &mut String, name: &str, value: Option<f64>) {
+    if let Some(value) = value {
+        markup.push_str(&format!(" {name}=\"{}\"", format_number(value)));
+    }
+}
+
+fn driver_command_markup(command: &DriverCommandEdit) -> Result<String> {
+    let mut markup = format!(
+        "<command type=\"{}\"",
+        escape_xml_attribute(&command.command_type)?
+    );
+    if let Some(mount) = &command.head_mountable_id {
+        push_string_attr(&mut markup, "head-mountable-id", Some(mount))?;
+    }
+    if command.lines.is_empty() {
+        markup.push_str("/>");
+    } else {
+        markup.push('>');
+        for line in &command.lines {
+            if line.is_empty() {
+                markup.push_str("<text/>");
+            } else {
+                markup.push_str(&format!("<text>{}</text>", escape_xml_text(line)?));
+            }
+        }
+        markup.push_str("</command>");
+    }
+    Ok(markup)
+}
+
+fn driver_markup(values: &DriverValues) -> Result<String> {
+    let mut markup = format!(
+        "<driver class=\"{}\" id=\"{}\"",
+        escape_xml_attribute(&values.class_name)?,
+        escape_xml_attribute(&values.id)?
+    );
+    push_string_attr(&mut markup, "name", values.name.as_deref())?;
+    push_string_attr(
+        &mut markup,
+        "motion-control-type",
+        values.motion_control_type.as_deref(),
+    )?;
+    push_string_attr(
+        &mut markup,
+        "communications",
+        values.communications.as_deref(),
+    )?;
+    push_bool_attr(
+        &mut markup,
+        "connection-keep-alive",
+        values.connection_keep_alive,
+    );
+    push_bool_attr(
+        &mut markup,
+        "sync-initial-location",
+        values.sync_initial_location,
+    );
+    push_bool_attr(
+        &mut markup,
+        "allow-unhomed-motion",
+        values.allow_unhomed_motion,
+    );
+    if let Some(units) = values.units {
+        push_string_attr(&mut markup, "units", Some(units_name(units)))?;
+    }
+    push_f64_attr(&mut markup, "max-feed-rate", values.max_feed_rate);
+    push_f64_attr(&mut markup, "backlash-offset-x", values.backlash_offset_x);
+    push_f64_attr(&mut markup, "backlash-offset-y", values.backlash_offset_y);
+    push_f64_attr(&mut markup, "backlash-offset-z", values.backlash_offset_z);
+    push_f64_attr(&mut markup, "backlash-offset-r", values.backlash_offset_r);
+    push_f64_attr(
+        &mut markup,
+        "non-squareness-factor",
+        values.non_squareness_factor,
+    );
+    push_f64_attr(
+        &mut markup,
+        "backlash-feed-rate-factor",
+        values.backlash_feed_rate_factor,
+    );
+    push_num_attr(
+        &mut markup,
+        "timeout-milliseconds",
+        values.timeout_milliseconds,
+    );
+    push_num_attr(
+        &mut markup,
+        "connect-wait-time-milliseconds",
+        values.connect_wait_time_milliseconds,
+    );
+    push_num_attr(
+        &mut markup,
+        "dollar-wait-time-milliseconds",
+        values.dollar_wait_time_milliseconds,
+    );
+    push_bool_attr(
+        &mut markup,
+        "visual-homing-enabled",
+        values.visual_homing_enabled,
+    );
+    push_bool_attr(
+        &mut markup,
+        "backslash-escaped-characters-enabled",
+        values.backslash_escaped_characters_enabled,
+    );
+    push_bool_attr(&mut markup, "remove-comments", values.remove_comments);
+    push_bool_attr(&mut markup, "compress-gcode", values.compress_gcode);
+    push_string_attr(
+        &mut markup,
+        "compression-excludes",
+        values.compression_excludes.as_deref(),
+    )?;
+    push_bool_attr(&mut markup, "logging-gcode", values.logging_gcode);
+    push_bool_attr(
+        &mut markup,
+        "supporting-pre-move",
+        values.supporting_pre_move,
+    );
+    push_bool_attr(
+        &mut markup,
+        "using-letter-variables",
+        values.using_letter_variables,
+    );
+    push_num_attr(
+        &mut markup,
+        "infinity-timeout-milliseconds",
+        values.infinity_timeout_milliseconds,
+    );
+    push_f64_attr(
+        &mut markup,
+        "feed-rate-mm-per-minute",
+        values.feed_rate_mm_per_minute,
+    );
+    push_num_attr(
+        &mut markup,
+        "writer-polling-interval",
+        values.writer_polling_interval,
+    );
+    push_num_attr(
+        &mut markup,
+        "writer-queue-timeout",
+        values.writer_queue_timeout,
+    );
+    push_num_attr(
+        &mut markup,
+        "max-commands-queued",
+        values.max_commands_queued,
+    );
+    push_bool_attr(
+        &mut markup,
+        "confirmation-flow-control",
+        values.confirmation_flow_control,
+    );
+    push_bool_attr(
+        &mut markup,
+        "reported-location-confirmation",
+        values.reported_location_confirmation,
+    );
+    push_num_attr(
+        &mut markup,
+        "interpolation-max-steps",
+        values.interpolation_max_steps,
+    );
+    push_num_attr(
+        &mut markup,
+        "interpolation-jerk-steps",
+        values.interpolation_jerk_steps,
+    );
+    push_f64_attr(
+        &mut markup,
+        "interpolation-time-step",
+        values.interpolation_time_step,
+    );
+    push_num_attr(
+        &mut markup,
+        "interpolation-min-step",
+        values.interpolation_min_step,
+    );
+    let mut children = Vec::new();
+    let has_serial = values.serial_port_name.is_some()
+        || values.serial_baud.is_some()
+        || values.serial_flow_control.is_some()
+        || values.serial_data_bits.is_some()
+        || values.serial_stop_bits.is_some()
+        || values.serial_parity.is_some()
+        || values.serial_set_dtr.is_some()
+        || values.serial_set_rts.is_some()
+        || values.serial_line_ending.is_some();
+    if has_serial {
+        let mut serial = String::from("<serial");
+        push_string_attr(
+            &mut serial,
+            "line-ending-type",
+            values.serial_line_ending.as_deref(),
+        )?;
+        push_string_attr(&mut serial, "port-name", values.serial_port_name.as_deref())?;
+        push_num_attr(&mut serial, "baud", values.serial_baud);
+        push_string_attr(
+            &mut serial,
+            "flow-control",
+            values.serial_flow_control.as_deref(),
+        )?;
+        push_string_attr(&mut serial, "data-bits", values.serial_data_bits.as_deref())?;
+        push_string_attr(&mut serial, "stop-bits", values.serial_stop_bits.as_deref())?;
+        push_string_attr(&mut serial, "parity", values.serial_parity.as_deref())?;
+        push_bool_attr(&mut serial, "set-dtr", values.serial_set_dtr);
+        push_bool_attr(&mut serial, "set-rts", values.serial_set_rts);
+        serial.push_str("/>");
+        children.push(serial);
+    }
+    if values.tcp_ip_address.is_some()
+        || values.tcp_port.is_some()
+        || values.tcp_line_ending.is_some()
+    {
+        let mut tcp = String::from("<tcp");
+        push_string_attr(
+            &mut tcp,
+            "line-ending-type",
+            values.tcp_line_ending.as_deref(),
+        )?;
+        push_string_attr(&mut tcp, "ip-address", values.tcp_ip_address.as_deref())?;
+        push_num_attr(&mut tcp, "port", values.tcp_port);
+        tcp.push_str("/>");
+        children.push(tcp);
+    }
+    if let Some(ending) = &values.simulated_line_ending {
+        children.push(format!(
+            "<simulated line-ending-type=\"{}\"/>",
+            escape_xml_attribute(ending)?
+        ));
+    }
+    if let Some(location) = &values.homing_fiducial_location {
+        children.push(feeder_location_markup(
+            "homing-fiducial-location",
+            location,
+        )?);
+    }
+    if let Some(deviation) = values.junction_deviation {
+        children.push(length_markup("junction-deviation", deviation)?);
+    }
+    for (value, element, variable) in [
+        (
+            values.send_on_change_feed_rate,
+            "send-on-change-feed-rate",
+            "FeedRate",
+        ),
+        (
+            values.send_on_change_acceleration,
+            "send-on-change-acceleration",
+            "Acceleration",
+        ),
+        (values.send_on_change_jerk, "send-on-change-jerk", "Jerk"),
+    ] {
+        if let Some(value) = value {
+            children.push(send_on_change_markup(element, value, variable));
+        }
+    }
+    for command in &values.commands {
+        children.push(driver_command_markup(command)?);
+    }
+    if children.is_empty() {
+        markup.push_str("/>");
+    } else {
+        markup.push('>');
+        markup.push_str(&children.concat());
+        markup.push_str("</driver>");
+    }
+    Ok(markup)
+}
+
+fn collect_driver_references(
+    machine: Element<'_, '_>,
+    driver_id: &str,
+    skip: Range<usize>,
+) -> Vec<String> {
+    let mut refs = Vec::new();
+    let mut stack = vec![machine];
+    while let Some(node) = stack.pop() {
+        let range = node.range();
+        if range.start >= skip.start && range.end <= skip.end {
+            continue;
+        }
+        let tag = node.tag_name().name();
+        let normalized_tag: String = tag
+            .chars()
+            .filter(|c| *c != '-' && *c != '_')
+            .flat_map(char::to_lowercase)
+            .collect();
+        if normalized_tag == "driverid" && node.text().map(str::trim) == Some(driver_id) {
+            refs.push(format!("<{tag}>"));
+        }
+        for attr in node.attributes() {
+            let normalized: String = attr
+                .name()
+                .chars()
+                .filter(|c| *c != '-' && *c != '_')
+                .flat_map(char::to_lowercase)
+                .collect();
+            if normalized == "driverid" && attr.value().trim() == driver_id {
+                refs.push(format!("<{tag} {}> ", attr.name()));
+            }
+        }
+        for child in node.children().filter(|child| child.is_element()) {
+            stack.push(child);
+        }
+    }
+    refs
+}
+
+/// One value cell of an actuator profile.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActuatorProfileValueEdit {
+    pub class_name: Option<String>,
+    pub value: String,
+}
+
+/// One named profile of a `Profile` actuator.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActuatorProfileEdit {
+    pub name: String,
+    pub default_on: bool,
+    pub default_off: bool,
+    pub value1: Option<ActuatorProfileValueEdit>,
+    pub value2: Option<ActuatorProfileValueEdit>,
+    pub value3: Option<ActuatorProfileValueEdit>,
+    pub value4: Option<ActuatorProfileValueEdit>,
+    pub value5: Option<ActuatorProfileValueEdit>,
+    pub value6: Option<ActuatorProfileValueEdit>,
+}
+
+impl ActuatorProfileEdit {
+    pub fn value(&self, actuator_number: usize) -> Option<&ActuatorProfileValueEdit> {
+        match actuator_number {
+            1 => self.value1.as_ref(),
+            2 => self.value2.as_ref(),
+            3 => self.value3.as_ref(),
+            4 => self.value4.as_ref(),
+            5 => self.value5.as_ref(),
+            6 => self.value6.as_ref(),
+            _ => None,
+        }
+    }
+
+    pub fn set_value(&mut self, actuator_number: usize, value: Option<ActuatorProfileValueEdit>) {
+        match actuator_number {
+            1 => self.value1 = value,
+            2 => self.value2 = value,
+            3 => self.value3 = value,
+            4 => self.value4 = value,
+            5 => self.value5 = value,
+            6 => self.value6 = value,
+            _ => {}
+        }
+    }
+}
+
+/// Saved `ReferenceActuatorProfiles` with up to six linked actuators.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ActuatorProfilesEdit {
+    pub actuator_ids: [Option<String>; 6],
+    pub profiles: Vec<ActuatorProfileEdit>,
+}
+
+/// Saved `ActuatorInterlockMonitor` settings.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct InterlockMonitorValues {
+    pub interlock_type: Option<String>,
+    pub interlock_axis1_id: Option<String>,
+    pub interlock_axis2_id: Option<String>,
+    pub interlock_axis3_id: Option<String>,
+    pub interlock_axis4_id: Option<String>,
+    pub confirmation_good_min: Option<f64>,
+    pub confirmation_good_max: Option<f64>,
+    pub confirmation_pattern: Option<String>,
+    pub confirmation_by_regex: Option<bool>,
+    pub conditional_actuator_id: Option<String>,
+    pub conditional_actuator_state: Option<String>,
+    pub conditional_speed_min: Option<f64>,
+    pub conditional_speed_max: Option<f64>,
+}
+
+/// Class-specific actuator settings edited without touching other XML.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ActuatorSettings {
+    pub http_on_url: Option<String>,
+    pub http_off_url: Option<String>,
+    pub http_param_url: Option<String>,
+    pub http_read_url: Option<String>,
+    pub http_regex: Option<String>,
+    pub script_name: Option<String>,
+    pub thermistor_a: Option<f64>,
+    pub thermistor_b: Option<f64>,
+    pub thermistor_c: Option<f64>,
+    pub thermistor_adc_max: Option<f64>,
+    pub thermistor_v_ref: Option<f64>,
+    pub thermistor_r1: Option<f64>,
+    pub thermistor_r2: Option<f64>,
+    pub thermistor_scale: Option<f64>,
+    pub thermistor_offset: Option<f64>,
+    pub interlock_monitor: Option<InterlockMonitorValues>,
+    pub actuator_profiles: Option<ActuatorProfilesEdit>,
+}
+
+/// User-editable fields of one `<actuator>` entry in `machine.xml` or a head.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ActuatorValues {
+    pub id: String,
+    pub name: Option<String>,
+    pub class_name: String,
+    /// `None` for a machine-level actuator, otherwise the owning head ID.
+    pub head_id: Option<String>,
+    pub value_type: Option<String>,
+    pub value_type_confirmed: Option<bool>,
+    pub default_on_double: Option<f64>,
+    pub default_on_string: Option<String>,
+    pub default_off_double: Option<f64>,
+    pub default_off_string: Option<String>,
+    pub interlock_actuator: Option<bool>,
+    pub driver_id: Option<String>,
+    pub index: Option<i32>,
+    pub coordinated_before_actuate: Option<bool>,
+    pub coordinated_after_actuate: Option<bool>,
+    pub coordinated_before_read: Option<bool>,
+    pub coordinated_before_actuate_enum: Option<String>,
+    pub coordinated_after_actuate_enum: Option<String>,
+    pub coordinated_before_read_enum: Option<String>,
+    pub axis_x_id: Option<String>,
+    pub axis_y_id: Option<String>,
+    pub axis_z_id: Option<String>,
+    pub axis_rotation_id: Option<String>,
+    pub head_offsets: Option<MotionLocation>,
+    pub safe_z: Option<Length>,
+    pub enabled_actuation: Option<String>,
+    pub homed_actuation: Option<String>,
+    pub disabled_actuation: Option<String>,
+    pub settings: ActuatorSettings,
+}
+
+impl ActuatorValues {
+    /// Build a new actuator with sensible defaults for the selected class.
+    pub fn default_for_class(id: impl Into<String>, class_name: &str) -> Self {
+        let class_name = canonical_actuator_class(class_name.trim());
+        let short = motion_short_class(&class_name);
+        let mut settings = ActuatorSettings::default();
+        let value_type = match short {
+            "ThermistorToLinearSensorActuator" => {
+                settings.thermistor_a = Some(0.000722378300319346);
+                settings.thermistor_b = Some(0.000216301852054578);
+                settings.thermistor_c = Some(9.2641025635702e-08);
+                settings.thermistor_adc_max = Some(4095.0);
+                settings.thermistor_v_ref = Some(3.3);
+                settings.thermistor_r1 = Some(0.0);
+                settings.thermistor_r2 = Some(4700.0);
+                settings.thermistor_scale = Some(1.0);
+                settings.thermistor_offset = Some(0.0);
+                Some("Double".to_owned())
+            }
+            _ => Some("Boolean".to_owned()),
+        };
+        Self {
+            id: id.into(),
+            name: None,
+            class_name,
+            head_id: None,
+            value_type,
+            value_type_confirmed: None,
+            default_on_double: None,
+            default_on_string: None,
+            default_off_double: None,
+            default_off_string: None,
+            interlock_actuator: None,
+            driver_id: None,
+            index: Some(0),
+            coordinated_before_actuate: None,
+            coordinated_after_actuate: None,
+            coordinated_before_read: None,
+            coordinated_before_actuate_enum: None,
+            coordinated_after_actuate_enum: None,
+            coordinated_before_read_enum: None,
+            axis_x_id: None,
+            axis_y_id: None,
+            axis_z_id: None,
+            axis_rotation_id: None,
+            head_offsets: Some(FeederLocation {
+                units: LengthUnit::Millimeters,
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
+                rotation: 0.0,
+            }),
+            safe_z: None,
+            enabled_actuation: None,
+            homed_actuation: None,
+            disabled_actuation: None,
+            settings,
+        }
+    }
+
+    pub fn class_short_name(&self) -> &str {
+        motion_short_class(&self.class_name)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        validate_identifier("actuator", &self.id)?;
+        if let Some(head_id) = &self.head_id {
+            validate_identifier("head", head_id)?;
+        }
+        if let Some(name) = &self.name {
+            ensure_no_control_characters("actuator name", name)?;
+        }
+        validate_motion_class(
+            "actuator",
+            &self.class_name,
+            &[
+                "ReferenceActuator",
+                "HttpActuator",
+                "ScriptActuator",
+                "ThermistorToLinearSensorActuator",
+                "NeoDen4FeederActuator",
+            ],
+        )?;
+        validate_choice(
+            "actuator value-type",
+            &self.value_type,
+            &["Double", "Boolean", "String", "Profile"],
+        )?;
+        validate_choice(
+            "actuator coordinated-before-actuate-enum",
+            &self.coordinated_before_actuate_enum,
+            &[
+                "None",
+                "CommandStillstand",
+                "WaitForStillstand",
+                "WaitForUnconditionalCoordination",
+            ],
+        )?;
+        validate_choice(
+            "actuator coordinated-after-actuate-enum",
+            &self.coordinated_after_actuate_enum,
+            &[
+                "None",
+                "CommandStillstand",
+                "WaitForStillstand",
+                "WaitForUnconditionalCoordination",
+            ],
+        )?;
+        validate_choice(
+            "actuator coordinated-before-read-enum",
+            &self.coordinated_before_read_enum,
+            &[
+                "None",
+                "CommandStillstand",
+                "WaitForStillstand",
+                "WaitForUnconditionalCoordination",
+            ],
+        )?;
+        for (label, value) in [
+            ("enabled-actuation", &self.enabled_actuation),
+            ("homed-actuation", &self.homed_actuation),
+            ("disabled-actuation", &self.disabled_actuation),
+        ] {
+            validate_choice(
+                &format!("actuator {label}"),
+                value,
+                &[
+                    "LeaveAsIs",
+                    "AssumeUnknown",
+                    "AssumeActuatedOff",
+                    "AssumeActuatedOn",
+                    "ActuateOff",
+                    "ActuateOn",
+                ],
+            )?;
+        }
+        for (label, value) in [
+            ("driver ID", &self.driver_id),
+            ("axis X ID", &self.axis_x_id),
+            ("axis Y ID", &self.axis_y_id),
+            ("axis Z ID", &self.axis_z_id),
+            ("axis rotation ID", &self.axis_rotation_id),
+        ] {
+            if let Some(value) = value {
+                ensure!(
+                    !value.trim().is_empty() && value.trim() == value,
+                    "actuator {label} must be non-empty without surrounding whitespace"
+                );
+                ensure_no_control_characters(&format!("actuator {label}"), value)?;
+            }
+        }
+        for (label, value) in [
+            ("default-on-double", self.default_on_double),
+            ("default-off-double", self.default_off_double),
+        ] {
+            if let Some(value) = value {
+                ensure!(value.is_finite(), "actuator {label} must be finite");
+            }
+        }
+        for (label, value) in [
+            ("default-on-string", &self.default_on_string),
+            ("default-off-string", &self.default_off_string),
+        ] {
+            if let Some(value) = value {
+                let _ = escape_xml_attribute(value)?;
+                ensure_no_control_characters(&format!("actuator {label}"), value)?;
+            }
+        }
+        if let Some(location) = &self.head_offsets {
+            location.validate()?;
+        }
+        if let Some(safe_z) = self.safe_z {
+            ensure!(safe_z.units().is_some(), "actuator safe-z requires units");
+            ensure!(safe_z.value().is_finite(), "actuator safe-z must be finite");
+        }
+        let settings = &self.settings;
+        for (label, value) in [
+            ("HTTP on URL", &settings.http_on_url),
+            ("HTTP off URL", &settings.http_off_url),
+            ("HTTP parameter URL", &settings.http_param_url),
+            ("HTTP read URL", &settings.http_read_url),
+            ("HTTP regex", &settings.http_regex),
+            ("script name", &settings.script_name),
+        ] {
+            if let Some(value) = value {
+                let _ = escape_xml_text(value)?;
+                ensure_no_control_characters(&format!("actuator {label}"), value)?;
+            }
+        }
+        for (label, value) in [
+            ("thermistor a", settings.thermistor_a),
+            ("thermistor b", settings.thermistor_b),
+            ("thermistor c", settings.thermistor_c),
+            ("thermistor adc-max", settings.thermistor_adc_max),
+            ("thermistor v-ref", settings.thermistor_v_ref),
+            ("thermistor r1", settings.thermistor_r1),
+            ("thermistor r2", settings.thermistor_r2),
+            ("thermistor scale", settings.thermistor_scale),
+            ("thermistor offset", settings.thermistor_offset),
+        ] {
+            if let Some(value) = value {
+                ensure!(value.is_finite(), "actuator {label} must be finite");
+            }
+        }
+        if let Some(adc_max) = settings.thermistor_adc_max {
+            ensure!(
+                adc_max > 0.0,
+                "actuator thermistor adc-max must be positive"
+            );
+        }
+        if let Some(interlock) = &settings.interlock_monitor {
+            interlock.validate()?;
+        }
+        if let Some(profiles) = &settings.actuator_profiles {
+            profiles.validate()?;
+        }
+        Ok(())
+    }
+
+    /// Read one saved actuator from complete `machine.xml` content.
+    pub fn from_xml(source: &str, id: &str) -> Result<Self> {
+        let doc = Document::parse(source).context("parsing machine.xml")?;
+        let root = doc.root_element();
+        ensure!(
+            root.has_tag_name("openpnp-machine"),
+            "machine.xml: expected <openpnp-machine>, found <{}>",
+            root.tag_name().name()
+        );
+        let machine = xml::child(root, "machine").context("missing <machine> element")?;
+        let entries = collect_actuator_entries(machine);
+        let matches = entries
+            .into_iter()
+            .filter(|(entry, _)| entry.attribute("id") == Some(id))
+            .collect::<Vec<_>>();
+        match matches.as_slice() {
+            [] => bail!("unknown actuator {id:?}"),
+            [(entry, head_id)] => Self::from_node(*entry, head_id.clone()),
+            _ => bail!("duplicate actuator ID {id:?}"),
+        }
+    }
+
+    fn from_node(node: Element<'_, '_>, head_id: Option<String>) -> Result<Self> {
+        let id = xml::required(node, "id")?.trim().to_owned();
+        let class_name = node
+            .attribute("class")
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_owned();
+        let bool_attr = |names: &[&str]| optional_alias_bool_attr(node, names);
+        let f64_attr = |names: &[&str]| optional_alias_f64_attr(node, names);
+        let i32_attr = |names: &[&str]| optional_alias_i32_attr(node, names);
+        let interlock_monitor = child_by_names(node, &["interlock-monitor", "interlockMonitor"])
+            .map(parse_interlock_values)
+            .transpose()
+            .with_context(|| format!("reading actuator {id} interlock-monitor"))?;
+        let actuator_profiles = child_by_names(node, &["actuator-profiles", "actuatorProfiles"])
+            .map(parse_actuator_profiles_values)
+            .transpose()
+            .with_context(|| format!("reading actuator {id} actuator-profiles"))?;
+        let settings = ActuatorSettings {
+            http_on_url: child_text_value(node, &["on-url", "onUrl"]),
+            http_off_url: child_text_value(node, &["off-url", "offUrl"]),
+            http_param_url: child_text_value(node, &["param-url", "paramUrl"]),
+            http_read_url: child_text_value(node, &["read-url", "readUrl"]),
+            http_regex: child_text_value(node, &["regex"]),
+            script_name: child_text_value(node, &["script-name", "scriptName"]),
+            thermistor_a: f64_attr(&["a"])?,
+            thermistor_b: f64_attr(&["b"])?,
+            thermistor_c: f64_attr(&["c"])?,
+            thermistor_adc_max: f64_attr(&["adc-max", "adcMax"])?,
+            thermistor_v_ref: f64_attr(&["v-ref", "vRef"])?,
+            thermistor_r1: f64_attr(&["r1"])?,
+            thermistor_r2: f64_attr(&["r2"])?,
+            thermistor_scale: f64_attr(&["scale"])?,
+            thermistor_offset: f64_attr(&["offset"])?,
+            interlock_monitor,
+            actuator_profiles,
+        };
+        Ok(Self {
+            id,
+            name: optional_alias_string_attr(node, &["name"]),
+            class_name,
+            head_id,
+            value_type: enum_attr(node, &["value-type", "valueType"]),
+            value_type_confirmed: bool_attr(&["value-type-confirmed", "valueTypeConfirmed"])?,
+            default_on_double: f64_attr(&["default-on-double", "defaultOnDouble"])?,
+            default_on_string: present_string_attr(node, &["default-on-string", "defaultOnString"]),
+            default_off_double: f64_attr(&["default-off-double", "defaultOffDouble"])?,
+            default_off_string: present_string_attr(
+                node,
+                &["default-off-string", "defaultOffString"],
+            ),
+            interlock_actuator: bool_attr(&["interlock-actuator", "interlockActuator"])?,
+            driver_id: optional_alias_string_attr(node, &["driver-id", "driverId"]),
+            index: i32_attr(&["index"])?,
+            coordinated_before_actuate: bool_attr(&[
+                "coordinated-before-actuate",
+                "coordinatedBeforeActuate",
+            ])?,
+            coordinated_after_actuate: bool_attr(&[
+                "coordinated-after-actuate",
+                "coordinatedAfterActuate",
+            ])?,
+            coordinated_before_read: bool_attr(&[
+                "coordinated-before-read",
+                "coordinatedBeforeRead",
+            ])?,
+            coordinated_before_actuate_enum: enum_attr(
+                node,
+                &[
+                    "coordinated-before-actuate-enum",
+                    "coordinatedBeforeActuateEnum",
+                ],
+            ),
+            coordinated_after_actuate_enum: enum_attr(
+                node,
+                &[
+                    "coordinated-after-actuate-enum",
+                    "coordinatedAfterActuateEnum",
+                ],
+            ),
+            coordinated_before_read_enum: enum_attr(
+                node,
+                &["coordinated-before-read-enum", "coordinatedBeforeReadEnum"],
+            ),
+            axis_x_id: optional_alias_string_attr(node, &["axis-X-id", "axis-x-id", "axisXId"]),
+            axis_y_id: optional_alias_string_attr(node, &["axis-Y-id", "axis-y-id", "axisYId"]),
+            axis_z_id: optional_alias_string_attr(node, &["axis-Z-id", "axis-z-id", "axisZId"]),
+            axis_rotation_id: optional_alias_string_attr(
+                node,
+                &["axis-rotation-id", "axis-Rotation-id", "axisRotationId"],
+            ),
+            head_offsets: optional_motion_location_child(node, &["head-offsets", "headOffsets"])?,
+            safe_z: optional_length_child_alias(node, &["safe-z", "safeZ"])?,
+            enabled_actuation: enum_attr(node, &["enabled-actuation", "enabledActuation"]),
+            homed_actuation: enum_attr(node, &["homed-actuation", "homedActuation"]),
+            disabled_actuation: enum_attr(node, &["disabled-actuation", "disabledActuation"]),
+            settings,
+        })
+    }
+}
+
+impl InterlockMonitorValues {
+    fn validate(&self) -> Result<()> {
+        validate_choice(
+            "interlock-monitor interlock-type",
+            &self.interlock_type,
+            &[
+                "None",
+                "SignalAxesMoving",
+                "SignalAxesStandingStill",
+                "SignalAxesInsideSafeZone",
+                "SignalAxesOutsideSafeZone",
+                "SignalAxesParked",
+                "SignalAxesUnparked",
+                "ConfirmInRangeBeforeAxesMove",
+                "ConfirmInRangeAfterAxesMove",
+                "ConfirmMatchBeforeAxesMove",
+                "ConfirmMatchAfterAxesMove",
+            ],
+        )?;
+        validate_choice(
+            "interlock-monitor conditional-actuator-state",
+            &self.conditional_actuator_state,
+            &[
+                "SwitchedOff",
+                "SwitchedJustOff",
+                "SwitchedOn",
+                "SwitchedJustOn",
+                "SwitchedOffOrUnknown",
+                "SwitchedJustOffOrUnknown",
+                "SwitchedOnOrUnknown",
+                "SwitchedJustOnOrUnknown",
+            ],
+        )?;
+        for (label, value) in [
+            ("interlock axis 1 ID", &self.interlock_axis1_id),
+            ("interlock axis 2 ID", &self.interlock_axis2_id),
+            ("interlock axis 3 ID", &self.interlock_axis3_id),
+            ("interlock axis 4 ID", &self.interlock_axis4_id),
+            ("conditional actuator ID", &self.conditional_actuator_id),
+        ] {
+            if let Some(value) = value {
+                ensure!(
+                    !value.trim().is_empty(),
+                    "interlock-monitor {label} must not be empty"
+                );
+                ensure_no_control_characters(&format!("interlock-monitor {label}"), value)?;
+            }
+        }
+        for (label, value) in [
+            ("confirmation-good-min", self.confirmation_good_min),
+            ("confirmation-good-max", self.confirmation_good_max),
+            ("conditional-speed-min", self.conditional_speed_min),
+            ("conditional-speed-max", self.conditional_speed_max),
+        ] {
+            if let Some(value) = value {
+                ensure!(
+                    value.is_finite(),
+                    "interlock-monitor {label} must be finite"
+                );
+            }
+        }
+        if let Some(pattern) = &self.confirmation_pattern {
+            let _ = escape_xml_text(pattern)?;
+        }
+        Ok(())
+    }
+}
+
+impl ActuatorProfilesEdit {
+    fn validate(&self) -> Result<()> {
+        for id in self.actuator_ids.iter().flatten() {
+            ensure!(
+                !id.trim().is_empty(),
+                "actuator-profiles linked actuator ID must not be empty"
+            );
+            ensure!(
+                id.trim() == id,
+                "actuator-profiles linked actuator ID must not have leading or trailing whitespace"
+            );
+            ensure_no_control_characters("actuator-profiles linked actuator ID", id)?;
+        }
+        let mut names = HashSet::new();
+        for profile in &self.profiles {
+            ensure!(
+                !profile.name.trim().is_empty(),
+                "actuator profile name must not be empty"
+            );
+            ensure!(
+                profile.name.trim() == profile.name,
+                "actuator profile name must not have leading or trailing whitespace"
+            );
+            ensure_no_control_characters("actuator profile name", &profile.name)?;
+            ensure!(
+                names.insert(profile.name.clone()),
+                "duplicate actuator profile name {:?}",
+                profile.name
+            );
+            ensure!(
+                !(profile.default_on && profile.default_off),
+                "actuator profile {:?} cannot be default-on and default-off",
+                profile.name
+            );
+            for number in 1..=6 {
+                if let Some(value) = profile.value(number) {
+                    if let Some(class_name) = &value.class_name {
+                        validate_motion_class_fragment("actuator profile value class", class_name)?;
+                    }
+                    let _ = escape_xml_text(&value.value)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn validate_motion_class_fragment(label: &str, class_name: &str) -> Result<()> {
+    ensure!(!class_name.trim().is_empty(), "{label} must not be empty");
+    ensure!(
+        class_name.trim() == class_name,
+        "{label} must not have leading or trailing whitespace"
+    );
+    ensure_no_control_characters(label, class_name)
+}
+
+fn head_id_of(head: Element<'_, '_>) -> String {
+    head.attribute("id")
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .unwrap_or("head-0")
+        .to_owned()
+}
+
+fn collect_actuator_entries<'a, 'input>(
+    machine: Element<'a, 'input>,
+) -> Vec<(Element<'a, 'input>, Option<String>)> {
+    let mut entries = Vec::new();
+    for child in machine.children().filter(|node| node.is_element()) {
+        if child.has_tag_name("actuators") {
+            for entry in child
+                .children()
+                .filter(|node| node.is_element() && node.has_tag_name("actuator"))
+            {
+                entries.push((entry, None));
+            }
+        } else if child.has_tag_name("heads") {
+            for head in child
+                .children()
+                .filter(|node| node.is_element() && node.has_tag_name("head"))
+            {
+                let head_id = head_id_of(head);
+                for container in head
+                    .children()
+                    .filter(|node| node.is_element() && node.has_tag_name("actuators"))
+                {
+                    for entry in container
+                        .children()
+                        .filter(|node| node.is_element() && node.has_tag_name("actuator"))
+                    {
+                        entries.push((entry, Some(head_id.clone())));
+                    }
+                }
+            }
+        }
+    }
+    entries
+}
+
+fn child_text_value(parent: Element<'_, '_>, names: &[&str]) -> Option<String> {
+    child_by_names(parent, names).map(|node| node.text().unwrap_or("").trim().to_owned())
+}
+
+fn parse_interlock_values(node: Element<'_, '_>) -> Result<InterlockMonitorValues> {
+    Ok(InterlockMonitorValues {
+        interlock_type: enum_attr(node, &["interlock-type", "interlockType"]),
+        interlock_axis1_id: optional_alias_string_attr(
+            node,
+            &[
+                "interlock-axis1-id",
+                "interlock-axis-1-id",
+                "interlockAxis1Id",
+            ],
+        ),
+        interlock_axis2_id: optional_alias_string_attr(
+            node,
+            &[
+                "interlock-axis2-id",
+                "interlock-axis-2-id",
+                "interlockAxis2Id",
+            ],
+        ),
+        interlock_axis3_id: optional_alias_string_attr(
+            node,
+            &[
+                "interlock-axis3-id",
+                "interlock-axis-3-id",
+                "interlockAxis3Id",
+            ],
+        ),
+        interlock_axis4_id: optional_alias_string_attr(
+            node,
+            &[
+                "interlock-axis4-id",
+                "interlock-axis-4-id",
+                "interlockAxis4Id",
+            ],
+        ),
+        confirmation_good_min: optional_alias_f64_attr(
+            node,
+            &["confirmation-good-min", "confirmationGoodMin"],
+        )?,
+        confirmation_good_max: optional_alias_f64_attr(
+            node,
+            &["confirmation-good-max", "confirmationGoodMax"],
+        )?,
+        confirmation_pattern: child_text_value(
+            node,
+            &["confirmation-pattern", "confirmationPattern"],
+        )
+        .or_else(|| enum_attr(node, &["confirmation-pattern", "confirmationPattern"])),
+        confirmation_by_regex: optional_alias_bool_attr(
+            node,
+            &["confirmation-by-regex", "confirmationByRegex"],
+        )?,
+        conditional_actuator_id: optional_alias_string_attr(
+            node,
+            &["conditional-actuator-id", "conditionalActuatorId"],
+        ),
+        conditional_actuator_state: enum_attr(
+            node,
+            &["conditional-actuator-state", "conditionalActuatorState"],
+        ),
+        conditional_speed_min: optional_alias_f64_attr(
+            node,
+            &["conditional-speed-min", "conditionalSpeedMin"],
+        )?,
+        conditional_speed_max: optional_alias_f64_attr(
+            node,
+            &["conditional-speed-max", "conditionalSpeedMax"],
+        )?,
+    })
+}
+
+fn parse_actuator_profile_values(node: Element<'_, '_>) -> Result<ActuatorProfileEdit> {
+    let value = |names: &[&str]| -> Result<Option<ActuatorProfileValueEdit>> {
+        let Some(child) = child_by_names(node, names) else {
+            return Ok(None);
+        };
+        Ok(Some(ActuatorProfileValueEdit {
+            class_name: present_string_attr(child, &["class", "class-name"])
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty()),
+            value: child.text().unwrap_or("").to_owned(),
+        }))
+    };
+    Ok(ActuatorProfileEdit {
+        name: node
+            .attribute("name")
+            .map(str::trim)
+            .unwrap_or("")
+            .to_owned(),
+        default_on: optional_alias_bool_attr(node, &["default-on", "defaultOn"])?.unwrap_or(false),
+        default_off: optional_alias_bool_attr(node, &["default-off", "defaultOff"])?
+            .unwrap_or(false),
+        value1: value(&["value1", "value-1"])?,
+        value2: value(&["value2", "value-2"])?,
+        value3: value(&["value3", "value-3"])?,
+        value4: value(&["value4", "value-4"])?,
+        value5: value(&["value5", "value-5"])?,
+        value6: value(&["value6", "value-6"])?,
+    })
+}
+
+fn parse_actuator_profiles_values(node: Element<'_, '_>) -> Result<ActuatorProfilesEdit> {
+    let aliases: [[&str; 3]; 6] = [
+        ["actuator1-id", "actuator-1-id", "actuator1Id"],
+        ["actuator2-id", "actuator-2-id", "actuator2Id"],
+        ["actuator3-id", "actuator-3-id", "actuator3Id"],
+        ["actuator4-id", "actuator-4-id", "actuator4Id"],
+        ["actuator5-id", "actuator-5-id", "actuator5Id"],
+        ["actuator6-id", "actuator-6-id", "actuator6Id"],
+    ];
+    let mut actuator_ids: [Option<String>; 6] = Default::default();
+    for (index, names) in aliases.iter().enumerate() {
+        actuator_ids[index] = optional_alias_string_attr(node, names);
+    }
+    let mut profiles = Vec::new();
+    for child in node.children().filter(|child| child.is_element()) {
+        if child.has_tag_name("profiles") {
+            for profile in child
+                .children()
+                .filter(|node| node.is_element() && node.has_tag_name("profile"))
+            {
+                profiles.push(parse_actuator_profile_values(profile)?);
+            }
+        } else if child.has_tag_name("profile") {
+            profiles.push(parse_actuator_profile_values(child)?);
+        }
+    }
+    Ok(ActuatorProfilesEdit {
+        actuator_ids,
+        profiles,
+    })
+}
+
+/// List all saved `<actuator>` entries from complete `machine.xml` content.
+pub fn actuator_values_xml(source: &str) -> Result<Vec<ActuatorValues>> {
+    let doc = Document::parse(source).context("parsing machine.xml")?;
+    let root = doc.root_element();
+    ensure!(
+        root.has_tag_name("openpnp-machine"),
+        "machine.xml: expected <openpnp-machine>, found <{}>",
+        root.tag_name().name()
+    );
+    let machine = xml::child(root, "machine").context("missing <machine> element")?;
+    let mut values = Vec::new();
+    let mut ids = HashSet::new();
+    for (entry, head_id) in collect_actuator_entries(machine) {
+        let id = xml::required(entry, "id")?.trim().to_owned();
+        ensure!(ids.insert(id.clone()), "duplicate actuator ID {id:?}");
+        values.push(
+            ActuatorValues::from_node(entry, head_id)
+                .with_context(|| format!("reading actuator {id:?}"))?,
+        );
+    }
+    Ok(values)
+}
+
+/// List all saved `<actuator>` entries from a `machine.xml` file.
+pub fn actuator_values_file(machine_xml: impl AsRef<Path>) -> Result<Vec<ActuatorValues>> {
+    let path = machine_xml.as_ref();
+    let source = fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    actuator_values_xml(&source).with_context(|| format!("reading {}", path.display()))
+}
+
+/// Add an `<actuator>` entry to `machine.xml` content without touching other markup.
+pub fn add_actuator_xml(source: &str, values: &ActuatorValues) -> Result<String> {
+    values.validate()?;
+    let doc = Document::parse(source).context("parsing machine.xml")?;
+    let root = doc.root_element();
+    ensure!(
+        root.has_tag_name("openpnp-machine"),
+        "machine.xml: expected <openpnp-machine>, found <{}>",
+        root.tag_name().name()
+    );
+    let machine = xml::child(root, "machine").context("missing <machine> element")?;
+    if collect_actuator_entries(machine)
+        .iter()
+        .any(|(entry, _)| entry.attribute("id") == Some(values.id.as_str()))
+    {
+        bail!("duplicate actuator ID {:?}", values.id);
+    }
+    let markup = actuator_markup(values)?;
+    let mut edits = Vec::new();
+    if let Some(head_id) = &values.head_id {
+        let heads = xml::child(machine, "heads").context("missing <heads> element")?;
+        let matching = heads
+            .children()
+            .filter(|node| node.is_element() && node.has_tag_name("head"))
+            .filter(|head| head_id_of(*head) == *head_id)
+            .collect::<Vec<_>>();
+        let head = match matching.as_slice() {
+            [head] => *head,
+            [] => bail!("unknown head {head_id:?}"),
+            _ => bail!("duplicate head ID {head_id:?}"),
+        };
+        match head
+            .children()
+            .find(|node| node.is_element() && node.has_tag_name("actuators"))
+        {
+            Some(actuators) => append_children(source, actuators, vec![markup], &mut edits)?,
+            None => append_children(
+                source,
+                head,
+                vec![format!("<actuators>{markup}</actuators>")],
+                &mut edits,
+            )?,
+        }
+    } else {
+        match machine
+            .children()
+            .find(|node| node.is_element() && node.has_tag_name("actuators"))
+        {
+            Some(actuators) => append_children(source, actuators, vec![markup], &mut edits)?,
+            None => append_children(
+                source,
+                machine,
+                vec![format!("<actuators>{markup}</actuators>")],
+                &mut edits,
+            )?,
+        }
+    }
+    let updated = apply_edits(source, edits)?;
+    actuator_values_xml(&updated)?;
+    Ok(updated)
+}
+
+/// Update an existing `<actuator>` entry in `machine.xml` content losslessly.
+pub fn update_actuator_xml(source: &str, values: &ActuatorValues) -> Result<String> {
+    values.validate()?;
+    let doc = Document::parse(source).context("parsing machine.xml")?;
+    let root = doc.root_element();
+    ensure!(
+        root.has_tag_name("openpnp-machine"),
+        "machine.xml: expected <openpnp-machine>, found <{}>",
+        root.tag_name().name()
+    );
+    let machine = xml::child(root, "machine").context("missing <machine> element")?;
+    let matches = collect_actuator_entries(machine)
+        .into_iter()
+        .filter(|(entry, _)| entry.attribute("id") == Some(values.id.as_str()))
+        .collect::<Vec<_>>();
+    let (entry, head_id) = match matches.as_slice() {
+        [] => bail!("unknown actuator {:?}", values.id),
+        [entry] => entry.clone(),
+        _ => bail!("duplicate actuator ID {:?}", values.id),
+    };
+    let existing = ActuatorValues::from_node(entry, head_id)
+        .with_context(|| format!("reading actuator {:?}", values.id))?;
+    ensure!(
+        existing.head_id == values.head_id,
+        "cannot move actuator {:?} between machine and head; remove and add it instead",
+        values.id
+    );
+    let mut edits = Vec::new();
+    let mut appended = Vec::new();
+    if existing.class_name != values.class_name {
+        update_attribute(source, entry, "class", Some(&values.class_name), &mut edits)?;
+    }
+    apply_actuator_fields(source, entry, &existing, values, &mut edits)?;
+    apply_actuator_children(source, entry, &existing, values, &mut edits, &mut appended)?;
+    if !appended.is_empty() {
+        append_children(source, entry, appended, &mut edits)?;
+    }
+    let updated = apply_edits(source, edits)?;
+    actuator_values_xml(&updated)?;
+    Ok(updated)
+}
+
+/// Remove one `<actuator>` entry from `machine.xml` content.
+pub fn remove_actuator_xml(source: &str, id: &str) -> Result<String> {
+    validate_identifier("actuator", id)?;
+    let doc = Document::parse(source).context("parsing machine.xml")?;
+    let root = doc.root_element();
+    ensure!(
+        root.has_tag_name("openpnp-machine"),
+        "machine.xml: expected <openpnp-machine>, found <{}>",
+        root.tag_name().name()
+    );
+    let machine = xml::child(root, "machine").context("missing <machine> element")?;
+    let matches = collect_actuator_entries(machine)
+        .into_iter()
+        .filter(|(entry, _)| entry.attribute("id") == Some(id))
+        .collect::<Vec<_>>();
+    let (entry, head_id) = match matches.as_slice() {
+        [] => bail!("unknown actuator {id:?}"),
+        [entry] => entry.clone(),
+        _ => bail!("duplicate actuator ID {id:?}"),
+    };
+    let existing = ActuatorValues::from_node(entry, head_id)
+        .with_context(|| format!("reading actuator {id:?}"))?;
+    let references =
+        collect_actuator_references(machine, id, existing.name.as_deref(), entry.range());
+    ensure!(
+        references.is_empty(),
+        "cannot remove actuator {id:?}: referenced by {}",
+        references.join(", ")
+    );
+    let edits = vec![Edit {
+        range: removable_line_range(source, entry),
+        replacement: String::new(),
+    }];
+    let updated = apply_edits(source, edits)?;
+    actuator_values_xml(&updated)?;
+    Ok(updated)
+}
+
+/// Add an actuator to an existing `machine.xml` file and save atomically.
+pub fn add_actuator(machine_xml: impl AsRef<Path>, values: &ActuatorValues) -> Result<()> {
+    let path = machine_xml.as_ref();
+    let source = fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    let updated =
+        add_actuator_xml(&source, values).with_context(|| format!("editing {}", path.display()))?;
+    write_configuration_xml(path, &updated)
+}
+
+/// Update an existing actuator in `machine.xml` and save atomically.
+pub fn update_actuator(machine_xml: impl AsRef<Path>, values: &ActuatorValues) -> Result<()> {
+    let path = machine_xml.as_ref();
+    let source = fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    let updated = update_actuator_xml(&source, values)
+        .with_context(|| format!("editing {}", path.display()))?;
+    write_configuration_xml(path, &updated)
+}
+
+/// Remove an existing actuator from `machine.xml` and save atomically.
+pub fn remove_actuator(machine_xml: impl AsRef<Path>, id: &str) -> Result<()> {
+    let path = machine_xml.as_ref();
+    let source = fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    let updated =
+        remove_actuator_xml(&source, id).with_context(|| format!("editing {}", path.display()))?;
+    write_configuration_xml(path, &updated)
+}
+
+fn apply_optional_alias_f64_attr_existing(
+    source: &str,
+    entry: Element<'_, '_>,
+    names: &[&str],
+    canonical: &str,
+    existing: &Option<f64>,
+    values: &Option<f64>,
+    edits: &mut Vec<Edit>,
+) -> Result<()> {
+    if existing == values {
+        return Ok(());
+    }
+    let attribute = names
+        .iter()
+        .find(|name| entry.attribute_node(**name).is_some())
+        .copied()
+        .unwrap_or(canonical);
+    let value = values.map(format_number);
+    update_attribute(source, entry, attribute, value.as_deref(), edits)
+}
+
+fn apply_actuator_fields(
+    source: &str,
+    entry: Element<'_, '_>,
+    existing: &ActuatorValues,
+    values: &ActuatorValues,
+    edits: &mut Vec<Edit>,
+) -> Result<()> {
+    apply_optional_alias_string_attr(
+        source,
+        entry,
+        &["name"],
+        "name",
+        &existing.name,
+        &values.name,
+        edits,
+    )?;
+    apply_optional_alias_string_attr(
+        source,
+        entry,
+        &["value-type", "valueType"],
+        "value-type",
+        &existing.value_type,
+        &values.value_type,
+        edits,
+    )?;
+    for (names, existing_value, values_value) in [
+        (
+            &["value-type-confirmed", "valueTypeConfirmed"][..],
+            &existing.value_type_confirmed,
+            &values.value_type_confirmed,
+        ),
+        (
+            &["interlock-actuator", "interlockActuator"][..],
+            &existing.interlock_actuator,
+            &values.interlock_actuator,
+        ),
+        (
+            &["coordinated-before-actuate", "coordinatedBeforeActuate"][..],
+            &existing.coordinated_before_actuate,
+            &values.coordinated_before_actuate,
+        ),
+        (
+            &["coordinated-after-actuate", "coordinatedAfterActuate"][..],
+            &existing.coordinated_after_actuate,
+            &values.coordinated_after_actuate,
+        ),
+        (
+            &["coordinated-before-read", "coordinatedBeforeRead"][..],
+            &existing.coordinated_before_read,
+            &values.coordinated_before_read,
+        ),
+    ] {
+        apply_optional_alias_bool_attr(
+            source,
+            entry,
+            names,
+            names[0],
+            existing_value,
+            values_value,
+            edits,
+        )?;
+    }
+    apply_optional_alias_string_attr(
+        source,
+        entry,
+        &["driver-id", "driverId"],
+        "driver-id",
+        &existing.driver_id,
+        &values.driver_id,
+        edits,
+    )?;
+    apply_optional_alias_i32_attr(
+        source,
+        entry,
+        &["index"],
+        "index",
+        &existing.index,
+        &values.index,
+        edits,
+    )?;
+    apply_optional_alias_f64_attr_existing(
+        source,
+        entry,
+        &["default-on-double", "defaultOnDouble"],
+        "default-on-double",
+        &existing.default_on_double,
+        &values.default_on_double,
+        edits,
+    )?;
+    apply_optional_alias_string_attr(
+        source,
+        entry,
+        &["default-on-string", "defaultOnString"],
+        "default-on-string",
+        &existing.default_on_string,
+        &values.default_on_string,
+        edits,
+    )?;
+    apply_optional_alias_f64_attr_existing(
+        source,
+        entry,
+        &["default-off-double", "defaultOffDouble"],
+        "default-off-double",
+        &existing.default_off_double,
+        &values.default_off_double,
+        edits,
+    )?;
+    apply_optional_alias_string_attr(
+        source,
+        entry,
+        &["default-off-string", "defaultOffString"],
+        "default-off-string",
+        &existing.default_off_string,
+        &values.default_off_string,
+        edits,
+    )?;
+    for (names, canonical, existing_value, values_value) in [
+        (
+            &[
+                "coordinated-before-actuate-enum",
+                "coordinatedBeforeActuateEnum",
+            ][..],
+            "coordinated-before-actuate-enum",
+            &existing.coordinated_before_actuate_enum,
+            &values.coordinated_before_actuate_enum,
+        ),
+        (
+            &[
+                "coordinated-after-actuate-enum",
+                "coordinatedAfterActuateEnum",
+            ][..],
+            "coordinated-after-actuate-enum",
+            &existing.coordinated_after_actuate_enum,
+            &values.coordinated_after_actuate_enum,
+        ),
+        (
+            &["coordinated-before-read-enum", "coordinatedBeforeReadEnum"][..],
+            "coordinated-before-read-enum",
+            &existing.coordinated_before_read_enum,
+            &values.coordinated_before_read_enum,
+        ),
+        (
+            &["axis-X-id", "axis-x-id", "axisXId"][..],
+            "axis-X-id",
+            &existing.axis_x_id,
+            &values.axis_x_id,
+        ),
+        (
+            &["axis-Y-id", "axis-y-id", "axisYId"][..],
+            "axis-Y-id",
+            &existing.axis_y_id,
+            &values.axis_y_id,
+        ),
+        (
+            &["axis-Z-id", "axis-z-id", "axisZId"][..],
+            "axis-Z-id",
+            &existing.axis_z_id,
+            &values.axis_z_id,
+        ),
+        (
+            &["axis-rotation-id", "axis-Rotation-id", "axisRotationId"][..],
+            "axis-rotation-id",
+            &existing.axis_rotation_id,
+            &values.axis_rotation_id,
+        ),
+        (
+            &["enabled-actuation", "enabledActuation"][..],
+            "enabled-actuation",
+            &existing.enabled_actuation,
+            &values.enabled_actuation,
+        ),
+        (
+            &["homed-actuation", "homedActuation"][..],
+            "homed-actuation",
+            &existing.homed_actuation,
+            &values.homed_actuation,
+        ),
+        (
+            &["disabled-actuation", "disabledActuation"][..],
+            "disabled-actuation",
+            &existing.disabled_actuation,
+            &values.disabled_actuation,
+        ),
+    ] {
+        apply_optional_alias_string_attr(
+            source,
+            entry,
+            names,
+            canonical,
+            existing_value,
+            values_value,
+            edits,
+        )?;
+    }
+    let settings = &values.settings;
+    for (names, canonical, existing_value, values_value) in [
+        (
+            &["a"][..],
+            "a",
+            &existing.settings.thermistor_a,
+            &settings.thermistor_a,
+        ),
+        (
+            &["b"][..],
+            "b",
+            &existing.settings.thermistor_b,
+            &settings.thermistor_b,
+        ),
+        (
+            &["c"][..],
+            "c",
+            &existing.settings.thermistor_c,
+            &settings.thermistor_c,
+        ),
+        (
+            &["adc-max", "adcMax"][..],
+            "adc-max",
+            &existing.settings.thermistor_adc_max,
+            &settings.thermistor_adc_max,
+        ),
+        (
+            &["v-ref", "vRef"][..],
+            "v-ref",
+            &existing.settings.thermistor_v_ref,
+            &settings.thermistor_v_ref,
+        ),
+        (
+            &["r1"][..],
+            "r1",
+            &existing.settings.thermistor_r1,
+            &settings.thermistor_r1,
+        ),
+        (
+            &["r2"][..],
+            "r2",
+            &existing.settings.thermistor_r2,
+            &settings.thermistor_r2,
+        ),
+        (
+            &["scale"][..],
+            "scale",
+            &existing.settings.thermistor_scale,
+            &settings.thermistor_scale,
+        ),
+        (
+            &["offset"][..],
+            "offset",
+            &existing.settings.thermistor_offset,
+            &settings.thermistor_offset,
+        ),
+    ] {
+        apply_optional_alias_f64_attr_existing(
+            source,
+            entry,
+            names,
+            canonical,
+            existing_value,
+            values_value,
+            edits,
+        )?;
+    }
+    Ok(())
+}
+
+fn apply_actuator_children(
+    source: &str,
+    entry: Element<'_, '_>,
+    existing: &ActuatorValues,
+    values: &ActuatorValues,
+    edits: &mut Vec<Edit>,
+    appended: &mut Vec<String>,
+) -> Result<()> {
+    apply_motion_location_child(
+        source,
+        entry,
+        &["head-offsets", "headOffsets"],
+        "head-offsets",
+        &existing.head_offsets,
+        values.head_offsets.as_ref(),
+        edits,
+        appended,
+    )?;
+    apply_optional_length_child_alias(
+        source,
+        entry,
+        &["safe-z", "safeZ"],
+        "safe-z",
+        &existing.safe_z,
+        &values.safe_z,
+        edits,
+        appended,
+    )?;
+    for (names, canonical, existing_value, values_value) in [
+        (
+            &["on-url", "onUrl"][..],
+            "on-url",
+            &existing.settings.http_on_url,
+            &values.settings.http_on_url,
+        ),
+        (
+            &["off-url", "offUrl"][..],
+            "off-url",
+            &existing.settings.http_off_url,
+            &values.settings.http_off_url,
+        ),
+        (
+            &["param-url", "paramUrl"][..],
+            "param-url",
+            &existing.settings.http_param_url,
+            &values.settings.http_param_url,
+        ),
+        (
+            &["read-url", "readUrl"][..],
+            "read-url",
+            &existing.settings.http_read_url,
+            &values.settings.http_read_url,
+        ),
+        (
+            &["regex"][..],
+            "regex",
+            &existing.settings.http_regex,
+            &values.settings.http_regex,
+        ),
+        (
+            &["script-name", "scriptName"][..],
+            "script-name",
+            &existing.settings.script_name,
+            &values.settings.script_name,
+        ),
+    ] {
+        apply_text_child(
+            source,
+            entry,
+            names,
+            canonical,
+            existing_value,
+            values_value,
+            edits,
+            appended,
+        )?;
+    }
+    if existing.settings.interlock_monitor != values.settings.interlock_monitor {
+        let markup = values
+            .settings
+            .interlock_monitor
+            .as_ref()
+            .map(interlock_monitor_markup)
+            .transpose()?;
+        apply_child_markup(
+            source,
+            entry,
+            &["interlock-monitor", "interlockMonitor"],
+            "interlock-monitor",
+            markup,
+            edits,
+            appended,
+        );
+    }
+    if existing.settings.actuator_profiles != values.settings.actuator_profiles {
+        let markup = values
+            .settings
+            .actuator_profiles
+            .as_ref()
+            .map(actuator_profiles_markup)
+            .transpose()?;
+        apply_child_markup(
+            source,
+            entry,
+            &["actuator-profiles", "actuatorProfiles"],
+            "actuator-profiles",
+            markup,
+            edits,
+            appended,
+        );
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_text_child(
+    source: &str,
+    entry: Element<'_, '_>,
+    names: &[&str],
+    canonical: &str,
+    existing: &Option<String>,
+    values: &Option<String>,
+    edits: &mut Vec<Edit>,
+    appended: &mut Vec<String>,
+) -> Result<()> {
+    if existing == values {
+        return Ok(());
+    }
+    let node = child_by_names(entry, names);
+    if let Some(node) = node {
+        match values {
+            Some(value) => {
+                let tag = node.tag_name().name();
+                let markup = if value.is_empty() {
+                    format!("<{tag}/>")
+                } else {
+                    format!("<{tag}>{}</{tag}>", escape_xml_text(value)?)
+                };
+                replace_range(node.range(), markup, edits);
+            }
+            None => edits.push(Edit {
+                range: removable_line_range(source, node),
+                replacement: String::new(),
+            }),
+        }
+    } else if let Some(value) = values {
+        if value.is_empty() {
+            appended.push(format!("<{canonical}/>"));
+        } else {
+            appended.push(format!(
+                "<{canonical}>{}</{canonical}>",
+                escape_xml_text(value)?
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn apply_child_markup(
+    source: &str,
+    entry: Element<'_, '_>,
+    names: &[&str],
+    _canonical: &str,
+    markup: Option<String>,
+    edits: &mut Vec<Edit>,
+    appended: &mut Vec<String>,
+) {
+    match (child_by_names(entry, names), markup) {
+        (Some(node), Some(markup)) => replace_range(node.range(), markup, edits),
+        (Some(node), None) => edits.push(Edit {
+            range: removable_line_range(source, node),
+            replacement: String::new(),
+        }),
+        (None, Some(markup)) => appended.push(markup),
+        (None, None) => {}
+    }
+}
+
+fn normalize_xml_name(name: &str) -> String {
+    name.chars()
+        .filter(|c| *c != '-' && *c != '_')
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+fn collect_actuator_references(
+    machine: Element<'_, '_>,
+    id: &str,
+    name: Option<&str>,
+    skip: Range<usize>,
+) -> Vec<String> {
+    let matches = |value: &str, wants_id: bool| -> bool {
+        let value = value.trim();
+        if wants_id {
+            value == id
+        } else {
+            value == id || name == Some(value)
+        }
+    };
+    let mut refs = Vec::new();
+    let mut stack = vec![machine];
+    while let Some(node) = stack.pop() {
+        let range = node.range();
+        if range.start >= skip.start && range.end <= skip.end {
+            continue;
+        }
+        let tag = node.tag_name().name();
+        let normalized_tag = normalize_xml_name(tag);
+        let id_match = normalized_tag.contains("actuator")
+            && normalized_tag.ends_with("id")
+            && node.text().is_some_and(|value| matches(value, true));
+        let name_match = normalized_tag.contains("actuator")
+            && normalized_tag.ends_with("name")
+            && node.text().is_some_and(|value| matches(value, false));
+        if id_match || name_match {
+            refs.push(format!("<{tag}>"));
+        }
+        for attr in node.attributes() {
+            let normalized = normalize_xml_name(attr.name());
+            if !normalized.contains("actuator") {
+                continue;
+            }
+            let id_match = normalized.ends_with("id") && matches(attr.value(), true);
+            let name_match = normalized.ends_with("name") && matches(attr.value(), false);
+            if id_match || name_match {
+                refs.push(format!("<{tag} {}={:?}>", attr.name(), attr.value()));
+            }
+        }
+        for child in node.children().filter(|child| child.is_element()) {
+            stack.push(child);
+        }
+    }
+    refs
+}
+
+fn text_child_markup(tag: &str, value: &str) -> Result<String> {
+    if value.is_empty() {
+        Ok(format!("<{tag}/>"))
+    } else {
+        Ok(format!("<{tag}>{}</{tag}>", escape_xml_text(value)?))
+    }
+}
+
+fn interlock_monitor_markup(values: &InterlockMonitorValues) -> Result<String> {
+    let mut markup = String::from("<interlock-monitor");
+    push_string_attr(
+        &mut markup,
+        "interlock-type",
+        values.interlock_type.as_deref(),
+    )?;
+    push_string_attr(
+        &mut markup,
+        "interlock-axis1-id",
+        values.interlock_axis1_id.as_deref(),
+    )?;
+    push_string_attr(
+        &mut markup,
+        "interlock-axis2-id",
+        values.interlock_axis2_id.as_deref(),
+    )?;
+    push_string_attr(
+        &mut markup,
+        "interlock-axis3-id",
+        values.interlock_axis3_id.as_deref(),
+    )?;
+    push_string_attr(
+        &mut markup,
+        "interlock-axis4-id",
+        values.interlock_axis4_id.as_deref(),
+    )?;
+    push_f64_attr(
+        &mut markup,
+        "confirmation-good-min",
+        values.confirmation_good_min,
+    );
+    push_f64_attr(
+        &mut markup,
+        "confirmation-good-max",
+        values.confirmation_good_max,
+    );
+    push_bool_attr(
+        &mut markup,
+        "confirmation-by-regex",
+        values.confirmation_by_regex,
+    );
+    push_string_attr(
+        &mut markup,
+        "conditional-actuator-id",
+        values.conditional_actuator_id.as_deref(),
+    )?;
+    push_string_attr(
+        &mut markup,
+        "conditional-actuator-state",
+        values.conditional_actuator_state.as_deref(),
+    )?;
+    push_f64_attr(
+        &mut markup,
+        "conditional-speed-min",
+        values.conditional_speed_min,
+    );
+    push_f64_attr(
+        &mut markup,
+        "conditional-speed-max",
+        values.conditional_speed_max,
+    );
+    if let Some(pattern) = &values.confirmation_pattern {
+        markup.push('>');
+        markup.push_str(&text_child_markup("confirmation-pattern", pattern)?);
+        markup.push_str("</interlock-monitor>");
+    } else {
+        markup.push_str("/>");
+    }
+    Ok(markup)
+}
+
+fn actuator_profiles_markup(values: &ActuatorProfilesEdit) -> Result<String> {
+    let mut markup = String::from("<actuator-profiles");
+    for (index, id) in values.actuator_ids.iter().enumerate() {
+        if let Some(id) = id {
+            push_string_attr(&mut markup, &format!("actuator{}-id", index + 1), Some(id))?;
+        }
+    }
+    if values.profiles.is_empty() {
+        markup.push_str("/>");
+        return Ok(markup);
+    }
+    markup.push_str("><profiles>");
+    for profile in &values.profiles {
+        let mut profile_markup =
+            format!("<profile name=\"{}\"", escape_xml_attribute(&profile.name)?);
+        if profile.default_on {
+            profile_markup.push_str(" default-on=\"true\"");
+        }
+        if profile.default_off {
+            profile_markup.push_str(" default-off=\"true\"");
+        }
+        let profile_values = (1..=6)
+            .filter_map(|number| profile.value(number).map(|value| (number, value)))
+            .collect::<Vec<_>>();
+        if profile_values.is_empty() {
+            profile_markup.push_str("/>");
+        } else {
+            profile_markup.push('>');
+            for (number, value) in profile_values {
+                let tag = format!("value{number}");
+                let mut value_markup = format!("<{tag}");
+                if let Some(class_name) = &value.class_name {
+                    push_string_attr(&mut value_markup, "class", Some(class_name))?;
+                }
+                if value.value.is_empty() {
+                    value_markup.push_str("/>");
+                } else {
+                    value_markup.push('>');
+                    value_markup.push_str(&escape_xml_text(&value.value)?);
+                    value_markup.push_str(&format!("</{tag}>"));
+                }
+                profile_markup.push_str(&value_markup);
+            }
+            profile_markup.push_str("</profile>");
+        }
+        markup.push_str(&profile_markup);
+    }
+    markup.push_str("</profiles></actuator-profiles>");
+    Ok(markup)
+}
+
+fn actuator_markup(values: &ActuatorValues) -> Result<String> {
+    let mut markup = format!(
+        "<actuator class=\"{}\" id=\"{}\"",
+        escape_xml_attribute(&values.class_name)?,
+        escape_xml_attribute(&values.id)?
+    );
+    push_string_attr(&mut markup, "name", values.name.as_deref())?;
+    push_string_attr(&mut markup, "value-type", values.value_type.as_deref())?;
+    push_bool_attr(
+        &mut markup,
+        "value-type-confirmed",
+        values.value_type_confirmed,
+    );
+    push_f64_attr(&mut markup, "default-on-double", values.default_on_double);
+    push_string_attr(
+        &mut markup,
+        "default-on-string",
+        values.default_on_string.as_deref(),
+    )?;
+    push_f64_attr(&mut markup, "default-off-double", values.default_off_double);
+    push_string_attr(
+        &mut markup,
+        "default-off-string",
+        values.default_off_string.as_deref(),
+    )?;
+    push_bool_attr(&mut markup, "interlock-actuator", values.interlock_actuator);
+    push_string_attr(&mut markup, "driver-id", values.driver_id.as_deref())?;
+    push_num_attr(&mut markup, "index", values.index);
+    push_bool_attr(
+        &mut markup,
+        "coordinated-before-actuate",
+        values.coordinated_before_actuate,
+    );
+    push_bool_attr(
+        &mut markup,
+        "coordinated-after-actuate",
+        values.coordinated_after_actuate,
+    );
+    push_bool_attr(
+        &mut markup,
+        "coordinated-before-read",
+        values.coordinated_before_read,
+    );
+    push_string_attr(
+        &mut markup,
+        "coordinated-before-actuate-enum",
+        values.coordinated_before_actuate_enum.as_deref(),
+    )?;
+    push_string_attr(
+        &mut markup,
+        "coordinated-after-actuate-enum",
+        values.coordinated_after_actuate_enum.as_deref(),
+    )?;
+    push_string_attr(
+        &mut markup,
+        "coordinated-before-read-enum",
+        values.coordinated_before_read_enum.as_deref(),
+    )?;
+    push_string_attr(&mut markup, "axis-X-id", values.axis_x_id.as_deref())?;
+    push_string_attr(&mut markup, "axis-Y-id", values.axis_y_id.as_deref())?;
+    push_string_attr(&mut markup, "axis-Z-id", values.axis_z_id.as_deref())?;
+    push_string_attr(
+        &mut markup,
+        "axis-rotation-id",
+        values.axis_rotation_id.as_deref(),
+    )?;
+    push_string_attr(
+        &mut markup,
+        "enabled-actuation",
+        values.enabled_actuation.as_deref(),
+    )?;
+    push_string_attr(
+        &mut markup,
+        "homed-actuation",
+        values.homed_actuation.as_deref(),
+    )?;
+    push_string_attr(
+        &mut markup,
+        "disabled-actuation",
+        values.disabled_actuation.as_deref(),
+    )?;
+    let settings = &values.settings;
+    push_f64_attr(&mut markup, "a", settings.thermistor_a);
+    push_f64_attr(&mut markup, "b", settings.thermistor_b);
+    push_f64_attr(&mut markup, "c", settings.thermistor_c);
+    push_f64_attr(&mut markup, "adc-max", settings.thermistor_adc_max);
+    push_f64_attr(&mut markup, "v-ref", settings.thermistor_v_ref);
+    push_f64_attr(&mut markup, "r1", settings.thermistor_r1);
+    push_f64_attr(&mut markup, "r2", settings.thermistor_r2);
+    push_f64_attr(&mut markup, "scale", settings.thermistor_scale);
+    push_f64_attr(&mut markup, "offset", settings.thermistor_offset);
+    let mut children = Vec::new();
+    if let Some(location) = &values.head_offsets {
+        children.push(feeder_location_markup("head-offsets", location)?);
+    }
+    if let Some(safe_z) = values.safe_z {
+        children.push(length_markup("safe-z", safe_z)?);
+    }
+    for (tag, value) in [
+        ("on-url", &settings.http_on_url),
+        ("off-url", &settings.http_off_url),
+        ("param-url", &settings.http_param_url),
+        ("read-url", &settings.http_read_url),
+        ("regex", &settings.http_regex),
+        ("script-name", &settings.script_name),
+    ] {
+        if let Some(value) = value {
+            children.push(text_child_markup(tag, value)?);
+        }
+    }
+    if let Some(interlock) = &settings.interlock_monitor {
+        children.push(interlock_monitor_markup(interlock)?);
+    }
+    if let Some(profiles) = &settings.actuator_profiles {
+        children.push(actuator_profiles_markup(profiles)?);
+    }
+    if children.is_empty() {
+        markup.push_str("/>");
+    } else {
+        markup.push('>');
+        markup.push_str(&children.concat());
+        markup.push_str("</actuator>");
+    }
+    Ok(markup)
+}
+
+/// User-editable fields of one `<signaler>` entry in `machine.xml`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SignalerValues {
+    pub id: String,
+    pub name: Option<String>,
+    pub class_name: String,
+    pub actuator_id: Option<String>,
+    pub job_state: Option<String>,
+    pub enable_error_sound: Option<bool>,
+    pub enable_finished_sound: Option<bool>,
+}
+
+impl SignalerValues {
+    pub fn default_for_class(id: impl Into<String>, class_name: &str) -> Self {
+        let class_name = canonical_signaler_class(class_name.trim());
+        let mut values = Self {
+            id: id.into(),
+            name: None,
+            class_name,
+            actuator_id: None,
+            job_state: None,
+            enable_error_sound: None,
+            enable_finished_sound: None,
+        };
+        if motion_short_class(&values.class_name) == "SoundSignaler" {
+            values.enable_error_sound = Some(false);
+            values.enable_finished_sound = Some(false);
+        }
+        values
+    }
+
+    pub fn class_short_name(&self) -> &str {
+        motion_short_class(&self.class_name)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        validate_identifier("signaler", &self.id)?;
+        if let Some(name) = &self.name {
+            ensure_no_control_characters("signaler name", name)?;
+        }
+        validate_motion_class(
+            "signaler",
+            &self.class_name,
+            &["ActuatorSignaler", "SoundSignaler", "Neoden4Signaler"],
+        )?;
+        if let Some(actuator_id) = &self.actuator_id {
+            ensure!(
+                !actuator_id.trim().is_empty() && actuator_id.trim() == actuator_id,
+                "signaler actuator-id must be non-empty without surrounding whitespace"
+            );
+            ensure_no_control_characters("signaler actuator-id", actuator_id)?;
+        }
+        validate_choice(
+            "signaler job-state",
+            &self.job_state,
+            &["STOPPED", "RUNNING", "ERROR", "FINISHED"],
+        )?;
+        Ok(())
+    }
+
+    pub fn from_xml(source: &str, id: &str) -> Result<Self> {
+        let doc = Document::parse(source).context("parsing machine.xml")?;
+        let root = doc.root_element();
+        ensure!(
+            root.has_tag_name("openpnp-machine"),
+            "machine.xml: expected <openpnp-machine>, found <{}>",
+            root.tag_name().name()
+        );
+        let machine = xml::child(root, "machine").context("missing <machine> element")?;
+        let signalers = xml::child(machine, "signalers").context("missing <signalers> element")?;
+        let entry = find_single_motion_entry(signalers, "signaler", id)?;
+        Self::from_node(entry)
+    }
+
+    fn from_node(node: Element<'_, '_>) -> Result<Self> {
+        Ok(Self {
+            id: xml::required(node, "id")?.trim().to_owned(),
+            name: optional_alias_string_attr(node, &["name"]),
+            class_name: node
+                .attribute("class")
+                .map(str::trim)
+                .unwrap_or_default()
+                .to_owned(),
+            actuator_id: optional_alias_string_attr(node, &["actuator-id", "actuatorId"]),
+            job_state: enum_attr(node, &["job-state", "jobState"]),
+            enable_error_sound: optional_alias_bool_attr(
+                node,
+                &["enable-error-sound", "enableErrorSound"],
+            )?,
+            enable_finished_sound: optional_alias_bool_attr(
+                node,
+                &["enable-finished-sound", "enableFinishedSound"],
+            )?,
+        })
+    }
+}
+
+/// List all saved `<signaler>` entries from complete `machine.xml` content.
+pub fn signaler_values_xml(source: &str) -> Result<Vec<SignalerValues>> {
+    let doc = Document::parse(source).context("parsing machine.xml")?;
+    let root = doc.root_element();
+    ensure!(
+        root.has_tag_name("openpnp-machine"),
+        "machine.xml: expected <openpnp-machine>, found <{}>",
+        root.tag_name().name()
+    );
+    let machine = xml::child(root, "machine").context("missing <machine> element")?;
+    let Some(signalers) = xml::child(machine, "signalers") else {
+        return Ok(Vec::new());
+    };
+    let mut values = Vec::new();
+    let mut ids = HashSet::new();
+    for entry in signalers
+        .children()
+        .filter(|node| node.is_element() && node.has_tag_name("signaler"))
+    {
+        let id = xml::required(entry, "id")?.trim().to_owned();
+        ensure!(ids.insert(id.clone()), "duplicate signaler ID {id:?}");
+        values.push(
+            SignalerValues::from_node(entry).with_context(|| format!("reading signaler {id:?}"))?,
+        );
+    }
+    Ok(values)
+}
+
+/// List all saved `<signaler>` entries from a `machine.xml` file.
+pub fn signaler_values_file(machine_xml: impl AsRef<Path>) -> Result<Vec<SignalerValues>> {
+    let path = machine_xml.as_ref();
+    let source = fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    signaler_values_xml(&source).with_context(|| format!("reading {}", path.display()))
+}
+
+/// Add a `<signaler>` entry to `machine.xml` content without touching other markup.
+pub fn add_signaler_xml(source: &str, values: &SignalerValues) -> Result<String> {
+    values.validate()?;
+    let doc = Document::parse(source).context("parsing machine.xml")?;
+    let root = doc.root_element();
+    ensure!(
+        root.has_tag_name("openpnp-machine"),
+        "machine.xml: expected <openpnp-machine>, found <{}>",
+        root.tag_name().name()
+    );
+    let machine = xml::child(root, "machine").context("missing <machine> element")?;
+    if let Some(signalers) = xml::child(machine, "signalers") {
+        for entry in signalers
+            .children()
+            .filter(|node| node.is_element() && node.has_tag_name("signaler"))
+        {
+            if entry.attribute("id") == Some(values.id.as_str()) {
+                bail!("duplicate signaler ID {:?}", values.id);
+            }
+        }
+    }
+    let markup = signaler_markup(values)?;
+    let mut edits = Vec::new();
+    match xml::child(machine, "signalers") {
+        Some(signalers) => append_children(source, signalers, vec![markup], &mut edits)?,
+        None => append_children(
+            source,
+            machine,
+            vec![format!("<signalers>{markup}</signalers>")],
+            &mut edits,
+        )?,
+    }
+    let updated = apply_edits(source, edits)?;
+    signaler_values_xml(&updated)?;
+    Ok(updated)
+}
+
+/// Update an existing `<signaler>` entry in `machine.xml` content losslessly.
+pub fn update_signaler_xml(source: &str, values: &SignalerValues) -> Result<String> {
+    values.validate()?;
+    let doc = Document::parse(source).context("parsing machine.xml")?;
+    let root = doc.root_element();
+    ensure!(
+        root.has_tag_name("openpnp-machine"),
+        "machine.xml: expected <openpnp-machine>, found <{}>",
+        root.tag_name().name()
+    );
+    let machine = xml::child(root, "machine").context("missing <machine> element")?;
+    let signalers = xml::child(machine, "signalers").context("missing <signalers> element")?;
+    let entry = find_single_motion_entry(signalers, "signaler", &values.id)?;
+    let existing = SignalerValues::from_node(entry)
+        .with_context(|| format!("reading signaler {:?}", values.id))?;
+    let mut edits = Vec::new();
+    if existing.class_name != values.class_name {
+        update_attribute(source, entry, "class", Some(&values.class_name), &mut edits)?;
+    }
+    apply_optional_alias_string_attr(
+        source,
+        entry,
+        &["name"],
+        "name",
+        &existing.name,
+        &values.name,
+        &mut edits,
+    )?;
+    apply_optional_alias_string_attr(
+        source,
+        entry,
+        &["actuator-id", "actuatorId"],
+        "actuator-id",
+        &existing.actuator_id,
+        &values.actuator_id,
+        &mut edits,
+    )?;
+    apply_optional_alias_string_attr(
+        source,
+        entry,
+        &["job-state", "jobState"],
+        "job-state",
+        &existing.job_state,
+        &values.job_state,
+        &mut edits,
+    )?;
+    apply_optional_alias_bool_attr(
+        source,
+        entry,
+        &["enable-error-sound", "enableErrorSound"],
+        "enable-error-sound",
+        &existing.enable_error_sound,
+        &values.enable_error_sound,
+        &mut edits,
+    )?;
+    apply_optional_alias_bool_attr(
+        source,
+        entry,
+        &["enable-finished-sound", "enableFinishedSound"],
+        "enable-finished-sound",
+        &existing.enable_finished_sound,
+        &values.enable_finished_sound,
+        &mut edits,
+    )?;
+    let updated = apply_edits(source, edits)?;
+    signaler_values_xml(&updated)?;
+    Ok(updated)
+}
+
+/// Remove one `<signaler>` entry from `machine.xml` content.
+pub fn remove_signaler_xml(source: &str, id: &str) -> Result<String> {
+    validate_identifier("signaler", id)?;
+    let doc = Document::parse(source).context("parsing machine.xml")?;
+    let root = doc.root_element();
+    ensure!(
+        root.has_tag_name("openpnp-machine"),
+        "machine.xml: expected <openpnp-machine>, found <{}>",
+        root.tag_name().name()
+    );
+    let machine = xml::child(root, "machine").context("missing <machine> element")?;
+    let signalers = xml::child(machine, "signalers").context("missing <signalers> element")?;
+    let entry = find_single_motion_entry(signalers, "signaler", id)?;
+    let edits = vec![Edit {
+        range: removable_line_range(source, entry),
+        replacement: String::new(),
+    }];
+    let updated = apply_edits(source, edits)?;
+    signaler_values_xml(&updated)?;
+    Ok(updated)
+}
+
+fn signaler_markup(values: &SignalerValues) -> Result<String> {
+    let mut markup = format!(
+        "<signaler class=\"{}\" id=\"{}\"",
+        escape_xml_attribute(&values.class_name)?,
+        escape_xml_attribute(&values.id)?
+    );
+    push_string_attr(&mut markup, "name", values.name.as_deref())?;
+    push_string_attr(&mut markup, "actuator-id", values.actuator_id.as_deref())?;
+    push_string_attr(&mut markup, "job-state", values.job_state.as_deref())?;
+    push_bool_attr(&mut markup, "enable-error-sound", values.enable_error_sound);
+    push_bool_attr(
+        &mut markup,
+        "enable-finished-sound",
+        values.enable_finished_sound,
+    );
+    markup.push_str("/>");
+    Ok(markup)
+}
+
+/// Add a signaler to an existing `machine.xml` file and save atomically.
+pub fn add_signaler(machine_xml: impl AsRef<Path>, values: &SignalerValues) -> Result<()> {
+    let path = machine_xml.as_ref();
+    let source = fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    let updated =
+        add_signaler_xml(&source, values).with_context(|| format!("editing {}", path.display()))?;
+    write_configuration_xml(path, &updated)
+}
+
+/// Update an existing signaler in `machine.xml` and save atomically.
+pub fn update_signaler(machine_xml: impl AsRef<Path>, values: &SignalerValues) -> Result<()> {
+    let path = machine_xml.as_ref();
+    let source = fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    let updated = update_signaler_xml(&source, values)
+        .with_context(|| format!("editing {}", path.display()))?;
+    write_configuration_xml(path, &updated)
+}
+
+/// Remove an existing signaler from `machine.xml` and save atomically.
+pub fn remove_signaler(machine_xml: impl AsRef<Path>, id: &str) -> Result<()> {
+    let path = machine_xml.as_ref();
+    let source = fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    let updated =
+        remove_signaler_xml(&source, id).with_context(|| format!("editing {}", path.display()))?;
+    write_configuration_xml(path, &updated)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -22,7 +22,7 @@ use crate::{
     machine::MachineConfiguration,
     model::{
         AxisKind, AxisType as ModelAxisType, BacklashCompensationMethod, Length, LengthUnit,
-        ReferenceAxis, ReferenceNozzle,
+        ReferenceAxis, ReferenceMachine, ReferenceNozzle,
     },
     motion::{AxisCoordinate, AxisType, Kinematics},
     routes::{
@@ -37,6 +37,7 @@ pub enum LiveAction {
     Move {
         movement: DriverMove,
         axes: Vec<AxisCoordinate>,
+        nominal_speed: f64,
     },
     Actuate(BooleanActuation),
     OpenPickVacuum {
@@ -72,6 +73,7 @@ pub struct LivePlan {
     gcode: GcodeConfiguration,
     position_confirmation: Option<PositionConfirmation>,
     feed_mm_per_min: f64,
+    machine_speed: f64,
     driver_feed_limit: f64,
     backlash: HashMap<String, DirectionalSneakUp>,
     /// Saved starting pocket and capacity of every feeder that advances pockets.
@@ -181,6 +183,11 @@ impl LivePlan {
         )?;
         let machine_config = MachineConfiguration::load(directory)?;
         let machine_class = machine_config.structure().class_name.clone();
+        let machine_speed = xml::read(&path, "openpnp-machine", |root| {
+            let machine = xml::child(root, "machine").context("missing <machine> element")?;
+            ReferenceMachine::parse(machine)
+        })?
+        .speed;
         // Legacy fixtures have no job processor element and keep the blended
         // rotation moves. A saved pre-rotation setting adds a separate
         // rotation-only move before the pick or place traverse.
@@ -242,30 +249,35 @@ impl LivePlan {
             "live job driver does not match the configured driver"
         );
         let position_confirmation = match driver.class_name.as_deref() {
-            Some("org.openpnp.machine.reference.driver.GcodeDriver") => None,
+            Some("org.openpnp.machine.reference.driver.GcodeDriver")
+            | Some("org.openpnp.machine.reference.driver.NullDriver") => None,
             Some("org.openpnp.machine.reference.driver.GcodeAsyncDriver") => {
-                ensure!(
-                    driver.reported_location_confirmation,
-                    "live GcodeAsyncDriver requires reported-location-confirmation"
-                );
-                let z = axes
-                    .iter()
-                    .find(|axis| {
-                        axis.driver_id.as_deref() == Some(driver_id)
-                            && axis.axis_type == Some(ModelAxisType::Z)
+                if driver.reported_location_confirmation {
+                    let z = axes
+                        .iter()
+                        .find(|axis| {
+                            axis.driver_id.as_deref() == Some(driver_id)
+                                && axis.axis_type == Some(ModelAxisType::Z)
+                        })
+                        .context("missing live controller Z axis")?;
+                    let bound = |enabled: bool, value: Length| -> Result<Option<f64>> {
+                        if enabled {
+                            Ok(Some(length_mm(value)?))
+                        } else {
+                            Ok(None)
+                        }
+                    };
+                    Some(PositionConfirmation {
+                        z_safe_low: bound(z.safe_zone_low_enabled, z.safe_zone_low)?,
+                        z_safe_high: bound(z.safe_zone_high_enabled, z.safe_zone_high)?,
                     })
-                    .context("missing live controller Z axis")?;
-                let bound = |enabled: bool, value: Length| -> Result<Option<f64>> {
-                    if enabled {
-                        Ok(Some(length_mm(value)?))
-                    } else {
-                        Ok(None)
-                    }
-                };
-                Some(PositionConfirmation {
-                    z_safe_low: bound(z.safe_zone_low_enabled, z.safe_zone_low)?,
-                    z_safe_high: bound(z.safe_zone_high_enabled, z.safe_zone_high)?,
-                })
+                } else {
+                    ensure!(
+                        driver.confirmation_flow_control,
+                        "live GcodeAsyncDriver requires reported-location-confirmation or confirmation-flow-control"
+                    );
+                    None
+                }
             }
             class => bail!("unsupported live controller driver {class:?}"),
         };
@@ -441,6 +453,7 @@ impl LivePlan {
                 _ => {}
             }
         }
+        super::actuator::load_interlocks(&path, driver_id)?;
         let plan = Self {
             run,
             nozzle_ids,
@@ -449,6 +462,7 @@ impl LivePlan {
             kinematics: Kinematics::load(&path)?,
             gcode: GcodeConfiguration::load(&path)?,
             feed_mm_per_min,
+            machine_speed,
             driver_feed_limit,
             backlash,
             pockets,
@@ -722,11 +736,13 @@ impl LivePlan {
                 );
                 validate_live_move_axes(movement, &point.axes)
                     .with_context(|| format!("live tip change waypoint {}", point.waypoint))?;
+                let changer_factor = point.requested_feed_mm_per_min / self.feed_mm_per_min;
                 self.emit_move(
                     nozzle_id,
                     current,
                     point.axes.clone(),
                     point.requested_feed_mm_per_min,
+                    self.machine_speed * changer_factor,
                     1e-8,
                     &mut actions,
                 )
@@ -921,25 +937,16 @@ impl LivePlan {
                 }
                 PreviewEvent::Feed(FeederActuation::Numeric(action))
                 | PreviewEvent::PostPick(FeederActuation::Numeric(action)) => {
-                    ensure!(
-                        action.driver_id == self.driver_id,
-                        "live actuation uses another controller"
-                    );
+                    ensure_live_controller(&action.driver_id, &self.driver_id, &action.commands)?;
                     actions.push(LiveAction::ActuateNumeric(action.clone()));
                 }
                 PreviewEvent::Feed(FeederActuation::String(action))
                 | PreviewEvent::PostPick(FeederActuation::String(action)) => {
-                    ensure!(
-                        action.driver_id == self.driver_id,
-                        "live actuation uses another controller"
-                    );
+                    ensure_live_controller(&action.driver_id, &self.driver_id, &action.commands)?;
                     actions.push(LiveAction::ActuateString(action.clone()));
                 }
                 PreviewEvent::Vacuum(action) if action.on => {
-                    ensure!(
-                        action.driver_id == self.driver_id,
-                        "live actuation uses another controller"
-                    );
+                    ensure_live_controller(&action.driver_id, &self.driver_id, &action.commands)?;
                     actions.push(LiveAction::OpenPickVacuum {
                         nozzle_id: nozzle.to_owned(),
                         action: action.clone(),
@@ -949,10 +956,7 @@ impl LivePlan {
                 | PreviewEvent::PostPick(FeederActuation::Boolean(action))
                 | PreviewEvent::Pump(action)
                 | PreviewEvent::Vacuum(action) => {
-                    ensure!(
-                        action.driver_id == self.driver_id,
-                        "live actuation uses another controller"
-                    );
+                    ensure_live_controller(&action.driver_id, &self.driver_id, &action.commands)?;
                     actions.push(LiveAction::Actuate(action.clone()));
                 }
                 // Only fixed auto-feeders may skip. The executor consumes a
@@ -1009,12 +1013,21 @@ impl LivePlan {
                     current,
                     raw.clone(),
                     cover.feed_mm_per_min,
+                    self.machine_speed,
                     1e-8,
                     actions,
                 )?;
                 raw = self.kinematics.raw_from_nozzle(nozzle, *pose)?;
             }
-            self.emit_move(nozzle, current, raw, cover.feed_mm_per_min, 1e-8, actions)?;
+            self.emit_move(
+                nozzle,
+                current,
+                raw,
+                cover.feed_mm_per_min,
+                self.machine_speed,
+                1e-8,
+                actions,
+            )?;
         }
         self.move_to_clearance(nozzle, current, safe_z, false, actions)
     }
@@ -1146,6 +1159,7 @@ impl LivePlan {
                     actions.push(LiveAction::Move {
                         movement,
                         axes: requested,
+                        nominal_speed: self.machine_speed,
                     });
                 }
                 DragFeedStep::Dwell { milliseconds } => {
@@ -1162,11 +1176,15 @@ impl LivePlan {
                     commands,
                 } => {
                     ensure!(
-                        driver_id == &self.driver_id,
+                        driver_id == &self.driver_id || driver_id.is_empty(),
                         "feeder {feeder} {role} actuator uses another controller"
                     );
                     ensure!(
-                        !commands.is_empty(),
+                        !driver_id.is_empty() || commands.is_empty(),
+                        "feeder {feeder} {role} driverless actuator has controller commands"
+                    );
+                    ensure!(
+                        driver_id.is_empty() || !commands.is_empty(),
                         "feeder {feeder} {role} actuator has no command"
                     );
                     if let Some(value) = value {
@@ -1424,6 +1442,7 @@ impl LivePlan {
                 current,
                 vec![clearance],
                 self.feed_mm_per_min,
+                self.machine_speed,
                 1e-8,
                 actions,
             )?;
@@ -1468,6 +1487,7 @@ impl LivePlan {
             current,
             rotation,
             self.feed_mm_per_min,
+            self.machine_speed,
             1e-8,
             actions,
         )
@@ -1512,17 +1532,20 @@ impl LivePlan {
             current,
             requested,
             self.feed_mm_per_min,
+            self.machine_speed,
             tolerance,
             actions,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn emit_move(
         &self,
         nozzle: &str,
         current: &mut [AxisCoordinate],
         mut requested: Vec<AxisCoordinate>,
         feed_mm_per_min: f64,
+        nominal_speed: f64,
         tolerance: f64,
         actions: &mut Vec<LiveAction>,
     ) -> Result<()> {
@@ -1573,6 +1596,7 @@ impl LivePlan {
         actions.push(LiveAction::Move {
             movement,
             axes: requested,
+            nominal_speed,
         });
         Ok(())
     }
@@ -1646,6 +1670,7 @@ impl LivePlan {
                 current,
                 preposition,
                 self.feed_mm_per_min,
+                self.machine_speed,
                 HORIZONTAL_ROUNDING,
                 actions,
             )
@@ -1698,16 +1723,18 @@ impl LivePlan {
         }
         let feed = (segment_length * proportional_limit).min(self.driver_feed_limit) * speed_factor;
         let feed = (feed.min(self.feed_mm_per_min) * 100.0).floor() / 100.0;
+        let nominal_speed = self.machine_speed.min(speed_factor);
         self.emit_move(
             nozzle,
             current,
             corrected_axes,
             feed,
+            nominal_speed,
             HORIZONTAL_ROUNDING,
             actions,
         )
         .context("backlash corrected target")?;
-        let Some(LiveAction::Move { movement, axes }) = actions.last() else {
+        let Some(LiveAction::Move { movement, axes, .. }) = actions.last() else {
             bail!("missing rendered backlash move");
         };
         validate_live_sneak_up(movement, feed)?;
@@ -1727,6 +1754,18 @@ impl DirectionalSneakUp {
         // Java Math.round compares controller coordinates at the configured axis resolution.
         (first / self.resolution + 0.5).floor() == (second / self.resolution + 0.5).floor()
     }
+}
+
+fn ensure_live_controller(driver_id: &str, expected: &str, commands: &[String]) -> Result<()> {
+    ensure!(
+        driver_id == expected || driver_id.is_empty(),
+        "live actuation uses another controller"
+    );
+    ensure!(
+        !driver_id.is_empty() || commands.is_empty(),
+        "driverless live actuation must not carry controller commands"
+    );
+    Ok(())
 }
 
 fn nearest_equivalent_angle(angle: f64, anchor: f64) -> f64 {
@@ -2243,7 +2282,7 @@ mod tests {
     }
 
     fn check_move(action: &LiveAction, expected: &[(&str, f64)]) {
-        let LiveAction::Move { movement, axes } = action else {
+        let LiveAction::Move { movement, axes, .. } = action else {
             panic!("expected motion, found {action:?}");
         };
         assert_eq!(movement.driver_id, "D");

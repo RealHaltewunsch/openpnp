@@ -6,7 +6,7 @@ import javax.swing.Action;
 
 import org.junit.jupiter.api.Test;
 import org.openpnp.gui.support.Wizard;
-import org.openpnp.machine.reference.ReferenceActuator;
+import org.openpnp.spi.base.AbstractActuator;
 import org.openpnp.spi.base.AbstractFeeder;
 import org.openpnp.machine.reference.ReferenceHead;
 import org.openpnp.machine.reference.ReferenceMachine;
@@ -445,7 +445,7 @@ public class ReferenceJobProcessorRetryTests {
         }
     }
     
-    public static class TestActuator extends ReferenceActuator {
+    public static class TestActuator extends AbstractActuator {
         String readValue = "0.5";
         
         public void setReadValue(String readValue) {

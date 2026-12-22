@@ -1,11 +1,14 @@
 //! Shared strict actuator resolution for offline previews.
+#[cfg(feature = "controller")]
+use std::path::Path;
+
 use crate::{
     gcode::GcodeConfiguration,
-    model::{ReferenceActuator, ReferenceCamera},
+    model::{ActuatorValueType, ReferenceActuator, ReferenceCamera, ReferenceMachine},
     routes::{BooleanActuation, FeederActuation, NumericActuation, StringActuation},
     xml::{self, Element},
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 
 pub(super) fn unique<'a, 'b>(
     parent: Element<'a, 'b>,
@@ -55,11 +58,27 @@ pub(super) fn checked_actuator(
 
 /// Validate a parsed actuator model as one Boolean ReferenceActuator and
 /// render its configured G-code commands.
+fn driverless_boolean(model: &ReferenceActuator, on: bool) -> BooleanActuation {
+    BooleanActuation {
+        driver_id: String::new(),
+        actuator_id: model.id.clone(),
+        on,
+        commands: Vec::new(),
+        dwell_ms: 0,
+    }
+}
+
 pub(super) fn boolean_actuation(
     model: &ReferenceActuator,
     gcode: &GcodeConfiguration,
 ) -> Result<[BooleanActuation; 2]> {
     validate_actuator(model, "Boolean")?;
+    if model.value_type == ActuatorValueType::Profile || model.is_http_actuator() {
+        return Ok([
+            driverless_boolean(model, false),
+            driverless_boolean(model, true),
+        ]);
+    }
     let name = model.name.as_deref().context("<actuator> requires name")?;
     let driver_id = model
         .driver_id
@@ -84,6 +103,14 @@ pub(super) fn numeric_actuation(
     gcode: &GcodeConfiguration,
 ) -> Result<NumericActuation> {
     validate_actuator(model, "Double")?;
+    if model.is_http_actuator() {
+        return Ok(NumericActuation {
+            driver_id: String::new(),
+            actuator_id: model.id.clone(),
+            value,
+            commands: Vec::new(),
+        });
+    }
     let name = model.name.as_deref().context("<actuator> requires name")?;
     let driver_id = model
         .driver_id
@@ -111,6 +138,26 @@ pub(super) fn string_actuation(
     gcode: &GcodeConfiguration,
 ) -> Result<StringActuation> {
     validate_actuator(model, "String")?;
+    if model.value_type == ActuatorValueType::Profile {
+        let profiles = model.actuator_profiles.as_ref().with_context(|| {
+            format!("Profile actuator {:?} requires actuator-profiles", model.id)
+        })?;
+        crate::routes::actuator_runtime::select_actuator_profile(profiles, Some(value), None)?;
+        return Ok(StringActuation {
+            driver_id: String::new(),
+            actuator_id: model.id.clone(),
+            value: value.to_owned(),
+            commands: Vec::new(),
+        });
+    }
+    if model.is_http_actuator() {
+        return Ok(StringActuation {
+            driver_id: String::new(),
+            actuator_id: model.id.clone(),
+            value: value.to_owned(),
+            commands: Vec::new(),
+        });
+    }
     let name = model.name.as_deref().context("<actuator> requires name")?;
     let driver_id = model
         .driver_id
@@ -125,6 +172,42 @@ pub(super) fn string_actuation(
 }
 
 fn validate_actuator(model: &ReferenceActuator, value_type: &str) -> Result<()> {
+    if model.is_script_actuator() {
+        crate::routes::actuator_runtime::require_script_support(model)?;
+    }
+    if model.is_thermistor_actuator() {
+        bail!(
+            "ThermistorToLinearSensorActuator {:?} can only read, not actuate",
+            model.id
+        );
+    }
+    if model.value_type == ActuatorValueType::Profile {
+        ensure!(
+            model.actuator_profiles.is_some(),
+            "Profile actuator {:?} requires actuator-profiles",
+            model.id
+        );
+        ensure!(
+            matches!(
+                model.short_class_name(),
+                Some("ReferenceActuator" | "HttpActuator")
+            ) && !model.interlock_actuator,
+            "expected a Profile ReferenceActuator without interlocks"
+        );
+        ensure!(
+            value_type != "Double",
+            "Profile actuator {:?} cannot be actuated with a Double value",
+            model.id
+        );
+        return Ok(());
+    }
+    if model.is_http_actuator() {
+        ensure!(
+            model.value_type.as_str() == value_type && !model.interlock_actuator,
+            "expected a {value_type} HttpActuator without interlocks"
+        );
+        return Ok(());
+    }
     ensure!(
         model.class_name.as_deref() == Some("org.openpnp.machine.reference.ReferenceActuator")
             && model.value_type.as_str() == value_type
@@ -132,6 +215,179 @@ fn validate_actuator(model: &ReferenceActuator, value_type: &str) -> Result<()> 
         "expected a {value_type} ReferenceActuator without interlocks"
     );
     Ok(())
+}
+
+/// Build the Boolean output pair for an interlock actuator. Unlike normal
+/// role outputs, interlock actuators are explicitly marked `interlock-actuator`.
+pub(super) fn interlock_boolean_actuation(
+    model: &ReferenceActuator,
+    gcode: &GcodeConfiguration,
+) -> Result<[BooleanActuation; 2]> {
+    if model.is_script_actuator() {
+        crate::routes::actuator_runtime::require_script_support(model)?;
+    }
+    if model.is_thermistor_actuator() {
+        bail!(
+            "ThermistorToLinearSensorActuator {:?} can only read, not actuate",
+            model.id
+        );
+    }
+    if model.value_type == ActuatorValueType::Profile {
+        ensure!(
+            model.actuator_profiles.is_some(),
+            "Profile actuator {:?} requires actuator-profiles",
+            model.id
+        );
+        return Ok([
+            driverless_boolean(model, false),
+            driverless_boolean(model, true),
+        ]);
+    }
+    if model.is_http_actuator() {
+        ensure!(
+            model.value_type == ActuatorValueType::Boolean,
+            "expected a Boolean HttpActuator for interlock actuator {:?}",
+            model.id
+        );
+        return Ok([
+            driverless_boolean(model, false),
+            driverless_boolean(model, true),
+        ]);
+    }
+    ensure!(
+        model.class_name.as_deref() == Some("org.openpnp.machine.reference.ReferenceActuator")
+            && model.value_type == ActuatorValueType::Boolean,
+        "expected a Boolean ReferenceActuator for interlock actuator {:?}",
+        model.id
+    );
+    let name = model.name.as_deref().context("<actuator> requires name")?;
+    let driver_id = model
+        .driver_id
+        .as_deref()
+        .context("<actuator> requires driver-id")?;
+    let [off, on] = gcode.boolean_commands(driver_id, &model.id, name, model.index)?;
+    Ok([
+        BooleanActuation {
+            driver_id: driver_id.into(),
+            actuator_id: model.id.clone(),
+            on: false,
+            commands: off,
+            dwell_ms: 0,
+        },
+        BooleanActuation {
+            driver_id: driver_id.into(),
+            actuator_id: model.id.clone(),
+            on: true,
+            commands: on,
+            dwell_ms: 0,
+        },
+    ])
+}
+
+#[cfg(feature = "controller")]
+pub(super) struct InterlockBinding {
+    pub(super) actuator_id: String,
+    pub(super) actuator_name: String,
+    pub(super) monitor: crate::model::ActuatorInterlockMonitor,
+    pub(super) axis_ids: Vec<String>,
+    pub(super) conditional_actuator_id: Option<String>,
+    pub(super) confirm_query: Option<crate::controller::ActuatorQuery>,
+    pub(super) signal_actions: Option<[BooleanActuation; 2]>,
+}
+
+/// Load all configured axis interlock monitors and preflight their
+/// confirmation reads or signal actuations.
+#[cfg(feature = "controller")]
+pub(super) fn load_interlocks(
+    machine_xml: &Path,
+    driver_id: &str,
+) -> Result<Vec<InterlockBinding>> {
+    use crate::model::ActuatorInterlockType;
+    use std::collections::HashSet;
+
+    let gcode = GcodeConfiguration::load(machine_xml)?;
+    let (models, axes) = xml::read(machine_xml, "openpnp-machine", |root| {
+        let machine = xml::child(root, "machine").context("missing <machine> element")?;
+        Ok((
+            ReferenceMachine::saved_actuators(machine)?,
+            ReferenceMachine::saved_axes(machine)?,
+        ))
+    })?;
+    let known_ids: HashSet<String> = models.iter().map(|model| model.id.clone()).collect();
+    let known_axes: HashSet<String> = axes.iter().map(|axis| axis.id.clone()).collect();
+    let mut bindings = Vec::new();
+    for model in &models {
+        let Some(monitor) = model.interlock_monitor.clone() else {
+            continue;
+        };
+        let Some(kind) = monitor.interlock_type else {
+            continue;
+        };
+        if kind == ActuatorInterlockType::None {
+            continue;
+        }
+        let axis_ids: Vec<String> = [
+            monitor.interlock_axis1_id.as_deref(),
+            monitor.interlock_axis2_id.as_deref(),
+            monitor.interlock_axis3_id.as_deref(),
+            monitor.interlock_axis4_id.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned)
+        .collect();
+        for id in &axis_ids {
+            ensure!(
+                known_axes.contains(id),
+                "interlock actuator {:?} references unknown axis {id:?}",
+                model.id
+            );
+        }
+        let conditional_actuator_id = monitor
+            .conditional_actuator_id
+            .clone()
+            .filter(|id| !id.trim().is_empty());
+        if let Some(id) = &conditional_actuator_id {
+            ensure!(
+                known_ids.contains(id),
+                "interlock actuator {:?} references unknown conditional actuator {id:?}",
+                model.id
+            );
+        }
+        let (confirm_query, signal_actions) = match kind {
+            ActuatorInterlockType::ConfirmInRangeBeforeAxesMove
+            | ActuatorInterlockType::ConfirmInRangeAfterAxesMove
+            | ActuatorInterlockType::ConfirmMatchBeforeAxesMove
+            | ActuatorInterlockType::ConfirmMatchAfterAxesMove => {
+                if monitor.confirmation_by_regex && kind.is_reading_string() {
+                    let pattern = monitor.confirmation_pattern.as_deref().unwrap_or("");
+                    regex::Regex::new(&format!("^(?:{pattern})$")).with_context(|| {
+                        format!("invalid interlock confirmation pattern {pattern:?}")
+                    })?;
+                }
+                let query = crate::controller::ActuatorQuery::load(machine_xml, &model.id)?;
+                query.validate_live(driver_id)?;
+                (Some(query), None)
+            }
+            ActuatorInterlockType::SignalAxesMoving
+            | ActuatorInterlockType::SignalAxesStandingStill => {
+                (None, Some(interlock_boolean_actuation(model, &gcode)?))
+            }
+            _ => (None, None),
+        };
+        bindings.push(InterlockBinding {
+            actuator_id: model.id.clone(),
+            actuator_name: model.name.clone().unwrap_or_else(|| model.id.clone()),
+            monitor,
+            axis_ids,
+            conditional_actuator_id,
+            confirm_query,
+            signal_actions,
+        });
+    }
+    Ok(bindings)
 }
 
 fn actuator_models(owner: Element<'_, '_>) -> Result<Vec<ReferenceActuator>> {
@@ -211,6 +467,13 @@ pub(super) fn check_roles(run: &super::JobRun) -> Result<()> {
                 *previous == role,
                 "actuator {id} assigned to both {previous} and {role}"
             );
+            ensure!(
+                driver.is_empty() == output.is_empty(),
+                "actuator {id} has an incomplete driverless output"
+            );
+            if driver.is_empty() {
+                continue;
+            }
             let key = (driver.as_str(), output.as_slice());
             let (previous, previous_id) = commands.entry(key).or_insert((role, id));
             ensure!(

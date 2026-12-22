@@ -30,9 +30,6 @@ import org.openpnp.gui.support.PropertySheetWizardAdapter;
 import org.openpnp.machine.reference.ReferenceNozzleTip.VacuumMeasurementMethod;
 import org.openpnp.machine.reference.ReferenceNozzleTip.ZCalibrationTrigger;
 import org.openpnp.machine.reference.axis.ReferenceControllerAxis;
-import org.openpnp.machine.reference.driver.GcodeAsyncDriver;
-import org.openpnp.machine.reference.driver.GcodeDriver;
-import org.openpnp.machine.reference.solutions.GcodeDriverSolutions;
 import org.openpnp.machine.reference.vision.AbstractPartAlignment;
 import org.openpnp.machine.reference.wizards.ContactProbeNozzleWizard;
 import org.openpnp.model.Configuration;
@@ -855,95 +852,6 @@ public class ContactProbeNozzle extends ReferenceNozzle {
                                     super.setState(state);
                                 }
                             });
-                        }
-                        if (driver instanceof GcodeAsyncDriver) {
-                            if (!((GcodeAsyncDriver) driver).isReportedLocationConfirmation()) { 
-                                solutions.add(new Solutions.Issue(
-                                        this, 
-                                        "Z driver "+driver.getName()+" must use Location Confirmation for the probe actuator to work.", 
-                                        "Enable Location Confirmation.", 
-                                        Severity.Error,
-                                        "https://github.com/openpnp/openpnp/wiki/GcodeAsyncDriver#advanced-settings") {
-
-                                    @Override
-                                    public void setState(Solutions.State state) throws Exception {
-                                        ((GcodeAsyncDriver) driver).setReportedLocationConfirmation((state == Solutions.State.Solved));
-                                        super.setState(state);
-                                    }
-                                });
-                            }
-                        }
-                        else {
-                            solutions.add(new Solutions.PlainIssue(
-                                    this, 
-                                    "Z driver "+driver.getName()+" must support Location Confirmation for the Z probe actuator to work.", 
-                                    "Only the GcodeAsyncDriver currently supports it. Advanced milestone required.", 
-                                    Severity.Error,
-                                    "https://github.com/openpnp/openpnp/wiki/GcodeAsyncDriver#advanced-settings"));
-                        }
-                    }
-                    if (contactProbeActuator.getDriver() instanceof GcodeDriver) {
-                        GcodeDriver gcodeDriver = (GcodeDriver) contactProbeActuator.getDriver();
-                        String suggestedCommand = null;
-                        String letter = "Z";
-                        boolean negatedAxis = false;
-                        double relativeProbe = -42;
-                        double absoluteProbe = -42;
-                        double feedRate = 800;
-                        if (getCoordinateAxisZ() instanceof ReferenceControllerAxis) {
-                            ReferenceControllerAxis axis = (ReferenceControllerAxis) getCoordinateAxisZ();
-                            if (!axis.getLetter().isEmpty()) {
-                                letter = axis.getLetter();
-                            }
-                            if (axis.isSoftLimitLowEnabled()) {
-                                Length overshoot = contactProbeDepthZ.subtract(contactProbeStartOffsetZ);
-                                if (axis.isSoftLimitHighEnabled()) {
-                                    negatedAxis = (0 < rawToHeadMountableZ(axis, axis.getSoftLimitLow()).compareTo(
-                                            rawToHeadMountableZ(axis, axis.getSoftLimitHigh())));
-                                    relativeProbe = axis.getSoftLimitLow().subtract(axis.getSoftLimitHigh())
-                                            .subtract(overshoot).convertToUnits(axis.getUnits()).getValue();
-                                }
-                                if (negatedAxis) {
-                                    relativeProbe = -relativeProbe;
-                                    absoluteProbe = axis.getSoftLimitHigh()
-                                            .add(overshoot).convertToUnits(axis.getUnits()).getValue();
-                                }
-                                else {
-                                    absoluteProbe = axis.getSoftLimitLow()
-                                            .subtract(overshoot).convertToUnits(axis.getUnits()).getValue();
-                                }
-                            }
-                            if (axis.getMotionLimit(1) > 0) {
-                                feedRate = Math.ceil(axis.getMotionLimit(1)*contactProbeSpeed)*60;
-                            }
-                        }
-
-                        if (gcodeDriver.getFirmwareProperty("FIRMWARE_NAME", "").contains("Smoothieware")) {
-                            suggestedCommand = 
-                                    "{True:G38.2 "+letter+relativeProbe+" F"+feedRate+" ; probe down in relative coordinates until limit switch is hit}\n"
-                                            + "{True:M400            ; wait until machine has stopped}";
-                        }
-                        else if (gcodeDriver.getFirmwareProperty("FIRMWARE_NAME", "").contains("TinyG")
-                                || gcodeDriver.getFirmwareProperty("FIRMWARE_NAME", "").contains("GcodeServer")) {
-                            suggestedCommand = 
-                                    "{True:G38.2 "+letter+absoluteProbe+" F"+feedRate+" ; probe down in absolute coordinates until limit switch is hit}\n" 
-                                            + "{True:M400            ; wait until machine has stopped}";
-                        }
-                        if (suggestedCommand != null) {
-                            GcodeDriverSolutions.suggestGcodeCommand(gcodeDriver, contactProbeActuator, solutions, 
-                                    GcodeDriver.CommandType.ACTUATE_BOOLEAN_COMMAND, suggestedCommand, false, false, null);
-                        }
-                        else {
-                            String currentCommand = gcodeDriver.getCommand(contactProbeActuator, GcodeDriver.CommandType.ACTUATE_BOOLEAN_COMMAND);
-                            if (currentCommand == null || currentCommand.isEmpty()) {
-                                solutions.add(new Solutions.PlainIssue(
-                                        this, 
-                                        "Missing ACTUATE_BOOLEAN_COMMAND for actuator "+contactProbeActuator.getName()+" on driver "+gcodeDriver.getName()
-                                        +" (no suggestion available for detected firmware).", 
-                                        "Please add the command manually.",
-                                        Severity.Error,
-                                        "https://github.com/openpnp/openpnp/wiki/Contact-Probing-Nozzle#setting-up-the-g-code"));
-                            }
                         }
                     }
                 }

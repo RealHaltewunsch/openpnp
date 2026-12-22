@@ -4,11 +4,14 @@ import java.util.Queue;
 
 import org.apache.commons.io.FileUtils;
 import org.junit.jupiter.api.Test;
-import org.openpnp.spi.base.AbstractFeeder;
+import org.openpnp.gui.support.Wizard;
 import org.openpnp.machine.reference.ReferenceMachine;
 import org.openpnp.machine.reference.ReferencePnpJobProcessor;
-import org.openpnp.machine.reference.driver.test.TestDriver;
-import org.openpnp.machine.reference.driver.test.TestDriver.TestDriverDelegate;
+import org.openpnp.spi.Actuator;
+import org.openpnp.spi.Driver;
+import org.openpnp.spi.MotionPlanner.CompletionType;
+import org.openpnp.spi.base.AbstractDriver;
+import org.openpnp.spi.base.AbstractFeeder;
 import org.openpnp.model.Abstract2DLocatable.Side;
 import org.openpnp.model.AxesLocation;
 import org.openpnp.model.Board;
@@ -19,7 +22,6 @@ import org.openpnp.model.LengthUnit;
 import org.openpnp.model.Location;
 import org.openpnp.model.Motion.MoveToCommand;
 import org.openpnp.model.Placement;
-import org.openpnp.spi.Actuator;
 import org.openpnp.spi.Camera;
 import org.openpnp.spi.Head;
 import org.openpnp.spi.HeadMountable;
@@ -62,9 +64,11 @@ public class BasicJobTest {
 
         Machine machine = Configuration.get().getMachine();
         ReferenceMachine referenceMachine = (ReferenceMachine) machine;
-        TestDriver testDriver = (TestDriver) referenceMachine.getDefaultDriver();
+        Driver testDriver = referenceMachine.getDefaultDriver();
         BasicJobTestDriverDelegate delegate = new BasicJobTestDriverDelegate();
-        testDriver.setDelegate(delegate);
+        if (testDriver instanceof RecordingDriver) {
+            ((RecordingDriver) testDriver).setDelegate(delegate);
+        }
         
         // Set feeder to Z-10 
         AbstractFeeder feeder = (AbstractFeeder) machine.getFeeder("F1");
@@ -162,7 +166,7 @@ public class BasicJobTest {
     /**
      * TODO: Allow passing of null for the expect methods to ignore a particular field.
      */
-    public static class BasicJobTestDriverDelegate extends TestDriverDelegate {
+    public static class BasicJobTestDriverDelegate {
         private Queue<ExpectedOp> expectedOps = new LinkedList<>();
 
         public void expectMove(String description, HeadMountable hm, Location location,
@@ -175,7 +179,6 @@ public class BasicJobTest {
             expectedOps.add(new ExpectedActuate());
         }
 
-        @Override
         public void moveTo(HeadMountable hm, MoveToCommand move)
                 throws Exception {
             AxesLocation location = move.getLocation1();
@@ -199,7 +202,6 @@ public class BasicJobTest {
             }
         }
 
-        @Override
         public void actuate(Actuator actuator, boolean on) throws Exception {
             if (expectedOps.isEmpty()) {
                 throw new Exception("Unexpected Actuate");
@@ -212,12 +214,9 @@ public class BasicJobTest {
                 }
 
             }
-            super.actuate(actuator, on);
         }
 
-        @Override
         public void actuate(Actuator actuator, double value) throws Exception {
-            super.actuate(actuator, value);
         }
 
         class ExpectedOp {
@@ -253,6 +252,96 @@ public class BasicJobTest {
             public String toString() {
                 return "Move (" + description + ") " + headMountable + " " + location.toString();
             }
+        }
+    }
+
+    public static class RecordingDriver extends AbstractDriver {
+        private BasicJobTestDriverDelegate delegate;
+
+        public void setDelegate(BasicJobTestDriverDelegate delegate) {
+            this.delegate = delegate;
+        }
+
+        @Override
+        public LengthUnit getUnits() {
+            return LengthUnit.Millimeters;
+        }
+
+        @Override
+        public void home(Machine machine) throws Exception {
+        }
+
+        @Override
+        public void setGlobalOffsets(Machine machine, AxesLocation location) throws Exception {
+        }
+
+        @Override
+        public void moveTo(HeadMountable hm, MoveToCommand move) throws Exception {
+            if (delegate != null) {
+                delegate.moveTo(hm, move);
+            }
+            move.getLocation1().setToDriverCoordinates(this);
+        }
+
+        @Override
+        public AxesLocation getReportedLocation(long timeout) throws Exception {
+            return null;
+        }
+
+        @Override
+        public boolean isSyncInitialLocation() {
+            return false;
+        }
+
+        @Override
+        public boolean isMotionPending() {
+            return false;
+        }
+
+        @Override
+        public void waitForCompletion(HeadMountable hm, CompletionType completionType) throws Exception {
+        }
+
+        @Override
+        public void actuate(Actuator actuator, boolean on) throws Exception {
+            if (delegate != null) {
+                delegate.actuate(actuator, on);
+            }
+        }
+
+        @Override
+        public void actuate(Actuator actuator, double value) throws Exception {
+            if (delegate != null) {
+                delegate.actuate(actuator, value);
+            }
+        }
+
+        @Override
+        public void setEnabled(boolean enabled) throws Exception {
+        }
+
+        @Override
+        public boolean isUsingLetterVariables() {
+            return false;
+        }
+
+        @Override
+        public Driver.MotionControlType getMotionControlType() {
+            return Driver.MotionControlType.Full3rdOrderControl;
+        }
+
+        @Override
+        public String actuatorRead(Actuator actuator) throws Exception {
+            return "0";
+        }
+
+        @Override
+        public void close() throws java.io.IOException {
+        }
+
+        @Override
+        public Wizard getConfigurationWizard() {
+            return null;
         }
     }
 }

@@ -5,13 +5,12 @@ import java.io.IOException;
 import java.util.concurrent.TimeoutException;
 
 import org.openpnp.gui.support.PropertySheetWizardAdapter;
+import org.openpnp.gui.support.Wizard;
 // import org.openpnp.logging.CalibrationLogger;
 import org.openpnp.machine.neoden4.wizards.Neoden4DriverConfigurationWizard;
-import org.openpnp.machine.reference.ReferenceActuator;
 import org.openpnp.machine.reference.ReferenceHead;
 import org.openpnp.machine.reference.ReferenceMachine;
 import org.openpnp.machine.reference.ReferenceNozzle;
-import org.openpnp.machine.reference.driver.AbstractReferenceDriver;
 import org.openpnp.model.AxesLocation;
 import org.openpnp.model.Configuration;
 import org.openpnp.model.Length;
@@ -20,17 +19,22 @@ import org.openpnp.model.Motion.MoveToCommand;
 import org.openpnp.spi.Actuator;
 import org.openpnp.spi.Axis;
 import org.openpnp.spi.ControllerAxis;
+import org.openpnp.spi.Driver;
 import org.openpnp.spi.HeadMountable;
 import org.openpnp.spi.Machine;
 import org.openpnp.spi.MotionPlanner.CompletionType;
+import org.openpnp.spi.base.AbstractActuator;
+import org.openpnp.spi.base.AbstractDriver;
 import org.pmw.tinylog.Logger;
 import org.simpleframework.xml.Attribute;
 import org.simpleframework.xml.Root;
 
 import org.openpnp.util.Utils2D;
 
+import com.fazecast.jSerialComm.SerialPort;
+
 @Root
-public class NeoDen4Driver extends AbstractReferenceDriver {
+public class NeoDen4Driver extends AbstractDriver {
     // So, turns out it's just CRC16-CCITT
     // https://www.embeddedrelated.com/showthread/msp430/29689-1.php
     static short checksumLookupTable[] = {0, (short) 0x1021, (short) 0x2042, (short) 0x3063, (short) 0x4084,
@@ -105,6 +109,12 @@ public class NeoDen4Driver extends AbstractReferenceDriver {
     @Attribute(required = false)
     protected int connectWaitTimeMilliseconds = 3000;
 
+    @Attribute(required = false)
+    protected String portName = "";
+
+    @Attribute(required = false)
+    protected int baud = 115200;
+
     protected boolean isAlreadyHomed = false;
 
     //    @Deprecated
@@ -136,13 +146,14 @@ public class NeoDen4Driver extends AbstractReferenceDriver {
 
     private boolean motionPending;
 
-    private ReferenceActuator getOrCreateActuatorInHead(ReferenceHead head, String actuatorName) throws Exception {
-        ReferenceActuator a = (ReferenceActuator) head.getActuatorByName(actuatorName);
-        if (a == null) {
-            a = new ReferenceActuator();
-            a.setName(actuatorName);
-            head.addActuator(a);
+    private AbstractActuator getOrCreateActuatorInHead(ReferenceHead head, String actuatorName) throws Exception {
+        Actuator existing = head.getActuatorByName(actuatorName);
+        if (existing instanceof AbstractActuator) {
+            return (AbstractActuator) existing;
         }
+        AbstractActuator a = new AbstractActuator();
+        a.setName(actuatorName);
+        head.addActuator(a);
         return a;
     }
 
@@ -151,7 +162,7 @@ public class NeoDen4Driver extends AbstractReferenceDriver {
         ReferenceMachine machine = ((ReferenceMachine) Configuration.get().getMachine());
 
         ReferenceNozzle n;
-        ReferenceActuator a;
+        AbstractActuator a;
         ReferenceHead head = (ReferenceHead) machine.getDefaultHead();
         n = (ReferenceNozzle) head.getNozzle("N1");
         if (n == null) {
@@ -189,41 +200,84 @@ public class NeoDen4Driver extends AbstractReferenceDriver {
             n.setBlowOffActuator(getOrCreateActuatorInHead(head, ACT_N4_BLOW));
         }
 
-        a = (ReferenceActuator) machine.getActuatorByName("Lights-Down");
+        a = (AbstractActuator) machine.getActuatorByName("Lights-Down");
         if (a == null) {
-            a = new ReferenceActuator();
+            a = new AbstractActuator();
             a.setName("Lights-Down");
             machine.addActuator(a);
         }
 
-        a = (ReferenceActuator) machine.getActuatorByName("Lights-Up");
+        a = (AbstractActuator) machine.getActuatorByName("Lights-Up");
         if (a == null) {
-            a = new ReferenceActuator();
+            a = new AbstractActuator();
             a.setName("Lights-Up");
             machine.addActuator(a);
         }
 
-        a = (ReferenceActuator) machine.getActuatorByName("Rails");
+        a = (AbstractActuator) machine.getActuatorByName("Rails");
         if (a == null) {
-            a = new ReferenceActuator();
+            a = new AbstractActuator();
             a.setName("Rails");
             machine.addActuator(a);
         }
 
-        a = (ReferenceActuator) machine.getActuatorByName("ReleaseC");
+        a = (AbstractActuator) machine.getActuatorByName("ReleaseC");
         if (a == null) {
-            a = new ReferenceActuator();
+            a = new AbstractActuator();
             a.setName("ReleaseC");
             machine.addActuator(a);
         }
         
     }
 
+    private SerialPort serialPort;
+
+    private synchronized void connectSerial() throws Exception {
+        disconnectSerial();
+        serialPort = SerialPort.getCommPort(portName);
+        serialPort.setComPortParameters(baud, 8, SerialPort.ONE_STOP_BIT, SerialPort.NO_PARITY);
+        serialPort.setFlowControl(SerialPort.FLOW_CONTROL_DISABLED);
+        serialPort.setComPortTimeouts(
+                SerialPort.TIMEOUT_READ_SEMI_BLOCKING | SerialPort.TIMEOUT_WRITE_BLOCKING, 0, 0);
+        if (!serialPort.openPort(0)) {
+            serialPort = null;
+            throw new IOException("Unable to open NeoDen4 serial port " + portName);
+        }
+    }
+
+    private synchronized void disconnectSerial() {
+        if (serialPort != null && serialPort.isOpen()) {
+            serialPort.closePort();
+        }
+        serialPort = null;
+    }
+
+    private int readSerial() throws Exception {
+        SerialPort port = serialPort;
+        if (port == null || !port.isOpen()) {
+            throw new IOException("Trying to read from an unconnected serial port.");
+        }
+        byte[] buffer = new byte[1];
+        int count = port.readBytes(buffer, 1);
+        if (count <= 0) {
+            throw new TimeoutException("Serial read timeout");
+        }
+        return buffer[0] & 0xff;
+    }
+
+    private void writeSerial(int value) throws IOException {
+        SerialPort port = serialPort;
+        if (port == null || !port.isOpen()) {
+            throw new IOException("Trying to write to an unconnected serial port.");
+        }
+        byte[] buffer = new byte[] { (byte) value };
+        port.writeBytes(buffer, 1);
+    }
+
     public synchronized void connect() throws Exception {
         createMachineObjects();
 
-        getCommunications().setDriverName(getName());
-        getCommunications().connect();
+        connectSerial();
 
         connected = false;
 
@@ -255,7 +309,7 @@ public class NeoDen4Driver extends AbstractReferenceDriver {
     int read(boolean log) throws Exception {
         while (true) {
 //            try {
-            int d = getCommunications().read();
+            int d = readSerial();
             if (log) {
                 Logger.trace(String.format("< %02x", d & 0xff));
             }
@@ -286,7 +340,12 @@ public class NeoDen4Driver extends AbstractReferenceDriver {
         if (log) {
             Logger.trace(String.format("> %02x", d));
         }
-        getCommunications().write(d);
+        try {
+            writeSerial(d);
+        }
+        catch (IOException e) {
+            throw new Exception(e);
+        }
     }
 
     void writeWithChecksum(byte[] b) throws Exception {
@@ -299,7 +358,7 @@ public class NeoDen4Driver extends AbstractReferenceDriver {
         for (int i = 0; i < b.length; i++) {
             write(b[i], false);
         }
-        getCommunications().write(checksum(b) & 0xff);
+        writeSerial(checksum(b) & 0xff);
     }
 
     byte[] readWithChecksum(int length) throws Exception {
@@ -1238,7 +1297,7 @@ public class NeoDen4Driver extends AbstractReferenceDriver {
         connected = false;
 
         try {
-            getCommunications().disconnect();
+            disconnectSerial();
         }
         catch (Exception e) {
             Logger.error("disconnect()", e);
@@ -1246,11 +1305,31 @@ public class NeoDen4Driver extends AbstractReferenceDriver {
     }
 
     @Override
+    public void close() throws IOException {
+        disconnect();
+    }
+
+    @Override
+    public Wizard getConfigurationWizard() {
+        return new Neoden4DriverConfigurationWizard(this);
+    }
+
+    @Override
     public PropertySheet[] getPropertySheets() {
         return new PropertySheet[] {
-            new PropertySheetWizardAdapter(super.getConfigurationWizard()),
+            new PropertySheetWizardAdapter(getConfigurationWizard()),
             new PropertySheetWizardAdapter(new Neoden4DriverConfigurationWizard(this), "Machine")
         };
+    }
+
+    @Override
+    public org.openpnp.spi.Driver.MotionControlType getMotionControlType() {
+        return org.openpnp.spi.Driver.MotionControlType.ToolpathFeedRate;
+    }
+
+    @Override
+    public boolean isSyncInitialLocation() {
+        return false;
     }
 
     public AxesLocation getHomingOffsets() {

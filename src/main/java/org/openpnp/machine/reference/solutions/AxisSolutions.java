@@ -27,7 +27,6 @@ import java.util.List;
 import java.util.stream.Collectors;
 
 import org.openpnp.machine.reference.axis.ReferenceControllerAxis;
-import org.openpnp.machine.reference.driver.GcodeDriver;
 import org.openpnp.machine.reference.vision.ReferenceBottomVision;
 import org.openpnp.machine.reference.vision.ReferenceBottomVision.PreRotateUsage;
 import org.openpnp.model.AbstractVisionSettings;
@@ -365,12 +364,6 @@ public class AxisSolutions implements Solutions.Subject {
     }
 
     protected List<String> getReportedAxisLetters() {
-        if (axis.getDriver() instanceof GcodeDriver)  { 
-            List<String> letters = ((GcodeDriver)axis.getDriver()).getReportedAxesLetters();
-            if (letters.size() > 0) {
-                return letters;
-            }
-        }
         return null;
     }
 

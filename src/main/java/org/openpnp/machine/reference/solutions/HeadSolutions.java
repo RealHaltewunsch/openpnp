@@ -26,7 +26,7 @@ import java.util.LinkedHashSet;
 
 import org.openpnp.Translations;
 import org.openpnp.gui.support.Icons;
-import org.openpnp.machine.reference.ReferenceActuator;
+import org.openpnp.spi.base.AbstractActuator;
 import org.openpnp.machine.reference.ReferenceHead;
 import org.openpnp.machine.reference.ReferenceHead.NozzleSolution;
 import org.openpnp.machine.reference.ReferenceMachine;
@@ -36,8 +36,6 @@ import org.openpnp.machine.reference.axis.ReferenceCamCounterClockwiseAxis;
 import org.openpnp.machine.reference.axis.ReferenceControllerAxis;
 import org.openpnp.machine.reference.axis.ReferenceMappedAxis;
 import org.openpnp.machine.reference.axis.ReferenceVirtualAxis;
-import org.openpnp.machine.reference.driver.GcodeDriver;
-import org.openpnp.machine.reference.driver.GcodeDriver.CommandType;
 import org.openpnp.model.AxesLocation;
 import org.openpnp.model.Configuration;
 import org.openpnp.model.Length;
@@ -511,17 +509,6 @@ public class HeadSolutions implements Solutions.Subject {
             ReferenceNozzle nozzle = (ReferenceNozzle) n;
             nozzle.setVacuumActuator(reuseOrCreateActuator(valveActuators, "VAC"+suffix));
             nozzle.setVacuumSenseActuator(reuseOrCreateActuator(senseActuators, "VACS"+suffix));
-            Actuator vacuumSenseActuator = nozzle.getVacuumSenseActuator();
-            Actuator vacuumValveActuator = nozzle.getVacuumActuator();
-            if (vacuumSenseActuator.getDriver() instanceof GcodeDriver) {
-                // Sensing and valve actuator were sometimes shared, so when regenerating these as separate Actuators,
-                // the command would be lost. Instead, reuse the valve ACTUATE_BOOLEAN_COMMAND command. 
-                GcodeDriver driver = (GcodeDriver) vacuumSenseActuator.getDriver();
-                if (driver.getCommand(vacuumSenseActuator, CommandType.ACTUATE_BOOLEAN_COMMAND) != null
-                        && driver.getCommand(vacuumValveActuator, CommandType.ACTUATE_BOOLEAN_COMMAND) == null) {
-                    driver.setCommand(vacuumValveActuator, CommandType.ACTUATE_BOOLEAN_COMMAND, driver.getCommand(vacuumSenseActuator, CommandType.ACTUATE_BOOLEAN_COMMAND));
-                }
-            }
         }
     }
 
@@ -604,7 +591,7 @@ public class HeadSolutions implements Solutions.Subject {
             break;
         }
         if (actuator == null) {
-            actuator = new ReferenceActuator();
+            actuator = new AbstractActuator();
             head.addActuator(actuator);
         }
         else {

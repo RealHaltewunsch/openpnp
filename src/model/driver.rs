@@ -560,6 +560,11 @@ impl ReferenceDriver {
         let motion_control_type =
             match attr_any(entry, &["motion-control-type", "motionControlType"]) {
                 Some(value) => DriverMotionControlType::parse(value)?,
+                // Java NullDriver always reports Full3rdOrderControl regardless
+                // of any saved motion-control-type attribute.
+                None if short_class == Some("NullDriver") => {
+                    DriverMotionControlType::Full3rdOrderControl
+                }
                 None => DriverMotionControlType::default(),
             };
         let communications_specified = attr_any(entry, &["communications"]).is_some();
@@ -875,6 +880,15 @@ impl ReferenceDriver {
 
     pub fn is_async_gcode_driver(&self) -> bool {
         self.short_class_name() == Some("GcodeAsyncDriver")
+    }
+
+    pub fn is_null_driver(&self) -> bool {
+        self.short_class_name() == Some("NullDriver")
+    }
+
+    /// Java `NullDriver.feedRateMmPerMinute` with its 5000 mm/min default.
+    pub fn null_driver_feed_rate_mm_per_minute(&self) -> f64 {
+        self.null_driver_feed_rate_mm_per_minute.unwrap_or(5000.0)
     }
 
     /// Look up a command for a head-mountable, falling back to a wildcard or

@@ -24,12 +24,14 @@ use super::{
 use crate::{
     configuration::Configuration,
     controller::{ConnectedController, ControllerQuery},
+    gcode::GcodeConfiguration,
     geometry::Pose,
     job::{
         JobPlan, PlacementStateChange, check_job_dependencies, update_placement_snapshot,
         write_new_job,
     },
-    model::{ID_SEPARATOR, ReferenceDriver},
+    machine::MachineConfiguration,
+    model::{ID_SEPARATOR, ReferenceActuator, ReferenceDriver},
     simulation::OwnedOperation,
     xml,
 };
@@ -413,6 +415,7 @@ fn run_live_job(
     );
     check_job_dependencies(&snapshot.dependencies)?;
     let mut motion = plan.start(&initial)?;
+    let mut interlocks = LiveInterlocks::load(&machine, &initial, options.driver_id)?;
     let mut journal = Journal::new(&journal_path)?;
     journal.write(&Record::Run {
         source: source.clone(),
@@ -422,6 +425,12 @@ fn run_live_job(
     })?;
     sync_directory(&journal_path)?;
     plan.run_mut().start()?;
+    let mut signalers = LiveSignalers::load(&machine, options.configuration);
+    signalers.emit(
+        crate::routes::JobProcessorState::Running,
+        &mut controller,
+        options.configuration,
+    );
     let mut confirmed = 0;
     for index in 0..plan.run().total_operations() {
         ensure!(!cancelled(), "job cancelled before operation {}", index + 1);
@@ -551,6 +560,7 @@ fn run_live_job(
                         &vacuum,
                         &current_tips,
                         &mut photon,
+                        &mut interlocks,
                         position_confirmation,
                         &cancelled,
                     )?;
@@ -565,6 +575,7 @@ fn run_live_job(
                     &vacuum,
                     &current_tips,
                     &mut photon,
+                    &mut interlocks,
                     position_confirmation,
                     &cancelled,
                 )?;
@@ -591,6 +602,7 @@ fn run_live_job(
                         &vacuum,
                         &current_tips,
                         &mut photon,
+                        &mut interlocks,
                         position_confirmation,
                         &cancelled,
                     )?;
@@ -614,6 +626,7 @@ fn run_live_job(
                                 &vacuum,
                                 &current_tips,
                                 &mut photon,
+                                &mut interlocks,
                                 action,
                                 position_confirmation,
                             )?;
@@ -649,6 +662,7 @@ fn run_live_job(
                         &vacuum,
                         &current_tips,
                         &mut photon,
+                        &mut interlocks,
                         position_confirmation,
                         &cancelled,
                     )?;
@@ -675,6 +689,7 @@ fn run_live_job(
                         &vacuum,
                         &current_tips,
                         &mut photon,
+                        &mut interlocks,
                         action,
                         position_confirmation,
                     )?;
@@ -703,6 +718,7 @@ fn run_live_job(
                         &vacuum,
                         &current_tips,
                         &mut photon,
+                        &mut interlocks,
                         action,
                         position_confirmation,
                     )?;
@@ -752,6 +768,7 @@ fn run_live_job(
                         &vacuum,
                         &current_tips,
                         &mut photon,
+                        &mut interlocks,
                         action,
                         position_confirmation,
                     )?;
@@ -819,6 +836,11 @@ fn run_live_job(
             })
         })();
         if let Err(error) = result {
+            signalers.emit(
+                crate::routes::JobProcessorState::Error,
+                &mut controller,
+                options.configuration,
+            );
             plan.run_mut().require_reconciliation();
             let deferred = plan.run().deferred_retry_snapshot();
             let failed = Record::Failed {
@@ -880,9 +902,236 @@ fn run_live_job(
     })?;
     write_new_job(&output, completed_xml.as_bytes())?;
     journal.write(&Record::Finished)?;
+    signalers.emit(
+        crate::routes::JobProcessorState::Finished,
+        &mut controller,
+        options.configuration,
+    );
     drop(controller);
     reservation.release()?;
     Ok(placements.len())
+}
+
+struct LiveInterlocks {
+    bindings: Vec<super::actuator::InterlockBinding>,
+    positions: HashMap<String, f64>,
+    conditional_last: HashMap<String, Option<bool>>,
+}
+
+impl LiveInterlocks {
+    fn load(
+        machine: &Path,
+        initial: &crate::controller::PositionReport,
+        driver_id: &str,
+    ) -> Result<Self> {
+        let bindings = super::actuator::load_interlocks(machine, driver_id)?;
+        let positions = initial
+            .axes
+            .iter()
+            .map(|axis| (axis.axis_id.clone(), axis.coordinate))
+            .collect();
+        Ok(Self {
+            bindings,
+            positions,
+            conditional_last: HashMap::new(),
+        })
+    }
+
+    fn moved_axes(
+        &self,
+        axes: &[crate::motion::AxisCoordinate],
+    ) -> Vec<crate::motion::AxisCoordinate> {
+        axes.iter()
+            .filter(|axis| {
+                self.bindings
+                    .iter()
+                    .any(|binding| binding.axis_ids.iter().any(|id| id == &axis.id))
+                    && self
+                        .positions
+                        .get(&axis.id)
+                        .is_none_or(|previous| (previous - axis.coordinate).abs() > 1e-9)
+            })
+            .cloned()
+            .collect()
+    }
+
+    fn update_positions(&mut self, axes: &[crate::motion::AxisCoordinate]) {
+        for axis in axes {
+            self.positions.insert(axis.id.clone(), axis.coordinate);
+        }
+    }
+
+    fn before_move(
+        &mut self,
+        controller: &mut ConnectedController,
+        moved: &[crate::motion::AxisCoordinate],
+        nominal_speed: f64,
+    ) -> Result<()> {
+        self.evaluate(controller, moved, true, nominal_speed)
+    }
+
+    fn after_move(
+        &mut self,
+        controller: &mut ConnectedController,
+        moved: &[crate::motion::AxisCoordinate],
+        nominal_speed: f64,
+    ) -> Result<()> {
+        self.evaluate(controller, moved, false, nominal_speed)
+    }
+
+    fn evaluate(
+        &mut self,
+        controller: &mut ConnectedController,
+        moved: &[crate::motion::AxisCoordinate],
+        before_move: bool,
+        nominal_speed: f64,
+    ) -> Result<()> {
+        if moved.is_empty() {
+            return Ok(());
+        }
+        use crate::model::ActuatorInterlockType::{
+            ConfirmInRangeAfterAxesMove, ConfirmInRangeBeforeAxesMove, ConfirmMatchAfterAxesMove,
+            ConfirmMatchBeforeAxesMove, SignalAxesMoving, SignalAxesStandingStill,
+        };
+        let Self {
+            bindings,
+            conditional_last,
+            ..
+        } = self;
+        for binding in bindings {
+            let Some(kind) = binding.monitor.interlock_type else {
+                continue;
+            };
+            let supported = matches!(
+                kind,
+                ConfirmInRangeBeforeAxesMove
+                    | ConfirmInRangeAfterAxesMove
+                    | ConfirmMatchBeforeAxesMove
+                    | ConfirmMatchAfterAxesMove
+                    | SignalAxesMoving
+                    | SignalAxesStandingStill
+            );
+            if !supported {
+                continue;
+            }
+            if !moved
+                .iter()
+                .any(|axis| binding.axis_ids.iter().any(|id| id == &axis.id))
+            {
+                continue;
+            }
+            let conditional = binding
+                .conditional_actuator_id
+                .as_deref()
+                .and_then(|id| controller.actuator_state(id));
+            let last = conditional_last
+                .entry(binding.actuator_id.clone())
+                .or_insert(None);
+            let action = {
+                let mut read = || -> Result<String> {
+                    let query = binding
+                        .confirm_query
+                        .as_ref()
+                        .context("missing interlock confirmation query")?;
+                    Ok(controller.read_actuator(query)?.value)
+                };
+                crate::routes::actuator_runtime::evaluate_interlock(
+                    &binding.monitor,
+                    &binding.actuator_name,
+                    true,
+                    before_move,
+                    nominal_speed,
+                    conditional,
+                    last,
+                    false,
+                    false,
+                    &mut read,
+                )
+                .with_context(|| {
+                    format!(
+                        "evaluating interlock for actuator {:?}",
+                        binding.actuator_id
+                    )
+                })?
+            };
+            if let Some(on) = action {
+                let actions = binding
+                    .signal_actions
+                    .as_ref()
+                    .context("missing interlock signal actuation")?;
+                controller.execute_boolean(if on { &actions[1] } else { &actions[0] })?;
+            }
+        }
+        Ok(())
+    }
+}
+
+struct LiveSignalers {
+    configs: Vec<crate::routes::SignalerConfig>,
+    known: HashMap<String, bool>,
+    gcode: Option<GcodeConfiguration>,
+    actuators: HashMap<String, ReferenceActuator>,
+}
+
+impl LiveSignalers {
+    fn load(machine_xml: &Path, configuration: &Path) -> Self {
+        let configs = fs::read_to_string(machine_xml)
+            .ok()
+            .and_then(|source| crate::routes::parse_signalers_xml(&source).ok())
+            .unwrap_or_default();
+        let has_actuators = configs
+            .iter()
+            .any(|signaler| matches!(signaler.kind, crate::routes::SignalerKind::Actuator { .. }));
+        let (gcode, actuators) = if has_actuators {
+            match (
+                GcodeConfiguration::load(machine_xml),
+                MachineConfiguration::load(configuration),
+            ) {
+                (Ok(gcode), Ok(machine)) => (Some(gcode), machine.reference_actuators().clone()),
+                _ => (None, HashMap::new()),
+            }
+        } else {
+            (None, HashMap::new())
+        };
+        Self {
+            configs,
+            known: HashMap::new(),
+            gcode,
+            actuators,
+        }
+    }
+
+    fn emit(
+        &mut self,
+        state: crate::routes::JobProcessorState,
+        controller: &mut ConnectedController,
+        configuration: &Path,
+    ) {
+        if self.configs.is_empty() {
+            return;
+        }
+        let actions = crate::routes::actuator_runtime::signaler_actions(
+            &self.configs,
+            state,
+            &mut self.known,
+        );
+        if let Some(gcode) = &self.gcode {
+            for (actuator_id, on) in actions {
+                let Some(actuator) = self.actuators.get(&actuator_id) else {
+                    continue;
+                };
+                let Ok([off, on_action]) = super::actuator::boolean_actuation(actuator, gcode)
+                else {
+                    continue;
+                };
+                let action = if on { &on_action } else { &off };
+                let _ = controller.execute_boolean(action);
+            }
+        }
+        for sound in crate::routes::actuator_runtime::signaler_sounds(&self.configs, state) {
+            crate::routes::actuator_runtime::play_sound(configuration, sound);
+        }
+    }
 }
 
 fn mounted_vacuum<'a>(
@@ -911,6 +1160,7 @@ fn capture_vision_frame(
     vacuum: &HashMap<(String, String), LiveVacuum>,
     current_tips: &HashMap<String, String>,
     photon: &mut LivePhoton,
+    interlocks: &mut LiveInterlocks,
     position_confirmation: Option<PositionConfirmation>,
     cancelled: &impl Fn() -> bool,
 ) -> Result<(image::RgbImage, Pose)> {
@@ -925,6 +1175,7 @@ fn capture_vision_frame(
             vacuum,
             current_tips,
             photon,
+            interlocks,
             action,
             position_confirmation,
         )?;
@@ -943,6 +1194,7 @@ fn calibrate_blinds_vision(
     vacuum: &HashMap<(String, String), LiveVacuum>,
     current_tips: &HashMap<String, String>,
     photon: &mut LivePhoton,
+    interlocks: &mut LiveInterlocks,
     position_confirmation: Option<PositionConfirmation>,
     cancelled: &impl Fn() -> bool,
 ) -> Result<()> {
@@ -963,6 +1215,7 @@ fn calibrate_blinds_vision(
             vacuum,
             current_tips,
             photon,
+            interlocks,
             position_confirmation,
             cancelled,
         )?;
@@ -979,12 +1232,20 @@ fn dispatch(
     vacuum: &HashMap<(String, String), LiveVacuum>,
     current_tips: &HashMap<String, String>,
     photon: &mut LivePhoton,
+    interlocks: &mut LiveInterlocks,
     action: &LiveAction,
     position_confirmation: Option<PositionConfirmation>,
 ) -> Result<()> {
     match action {
-        LiveAction::Move { movement, axes } => {
+        LiveAction::Move {
+            movement,
+            axes,
+            nominal_speed,
+        } => {
+            let moved = interlocks.moved_axes(axes);
+            interlocks.before_move(controller, &moved, *nominal_speed)?;
             controller.execute_move(movement)?;
+            interlocks.update_positions(axes);
             if let Some(confirmation) = position_confirmation {
                 let report = controller
                     .read_position()
@@ -1019,6 +1280,7 @@ fn dispatch(
                     );
                 }
             }
+            interlocks.after_move(controller, &moved, *nominal_speed)?;
             Ok(())
         }
         LiveAction::Actuate(action) => controller.execute_boolean(action),

@@ -11,7 +11,10 @@ use regex::Regex;
 use serde::Serialize;
 
 use crate::{
-    model::{AxisKind as ModelAxisKind, ReferenceAxis, ReferenceDriver, ReferenceNozzle},
+    model::{
+        ActuatorValueType, AxisKind as ModelAxisKind, ReferenceActuator, ReferenceAxis,
+        ReferenceDriver, ReferenceNozzle,
+    },
     motion::{AxisCoordinate, AxisType, AxisUnit},
     xml::{self, Element},
 };
@@ -63,23 +66,53 @@ pub struct DriverMove {
 
 impl GcodeConfiguration {
     pub fn load(machine_xml: impl AsRef<Path>) -> Result<Self> {
+        Self::load_inner(machine_xml, true)
+    }
+
+    /// Load G-code configuration while keeping duplicate commands for callers
+    /// that validate live command ambiguity themselves.
+    pub fn load_allow_duplicate_commands(machine_xml: impl AsRef<Path>) -> Result<Self> {
+        Self::load_inner(machine_xml, false)
+    }
+
+    fn load_inner(machine_xml: impl AsRef<Path>, reject_duplicate_commands: bool) -> Result<Self> {
         xml::read(machine_xml.as_ref(), "openpnp-machine", |root| {
             let machine = xml::child(root, "machine").context("missing <machine> element")?;
             let mut drivers = BTreeMap::new();
-            for node in xml::elements(machine, "drivers") {
+            for (index, node) in xml::elements(machine, "drivers").enumerate() {
                 let class = node
                     .attribute("class")
                     .and_then(|name| name.rsplit('.').next());
-                if !matches!(class, Some("GcodeDriver" | "GcodeAsyncDriver")) {
-                    continue;
+                match class {
+                    Some("GcodeDriver" | "GcodeAsyncDriver") => {
+                        let id = xml::required(node, "id")?;
+                        let driver = if reject_duplicate_commands {
+                            Driver::parse(node)
+                        } else {
+                            Driver::parse_allow_duplicate_commands(node)
+                        }
+                        .with_context(|| format!("reading G-code driver {id}"))?;
+                        ensure!(
+                            drivers.insert(id.into(), driver).is_none(),
+                            "duplicate driver {id}"
+                        );
+                    }
+                    Some("NullDriver") => {
+                        let id = node
+                            .attribute("id")
+                            .map(str::trim)
+                            .filter(|id| !id.is_empty())
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| format!("driver-{index}"));
+                        let driver = Driver::null_driver(&id, machine)
+                            .with_context(|| format!("reading NullDriver {id}"))?;
+                        ensure!(
+                            drivers.insert(id.clone(), driver).is_none(),
+                            "duplicate driver {id}"
+                        );
+                    }
+                    _ => {}
                 }
-                let id = xml::required(node, "id")?;
-                let driver =
-                    Driver::parse(node).with_context(|| format!("reading G-code driver {id}"))?;
-                ensure!(
-                    drivers.insert(id.into(), driver).is_none(),
-                    "duplicate driver {id}"
-                );
             }
             for axis_node in xml::elements(machine, "axes") {
                 let axis = ReferenceAxis::parse(axis_node)?;
@@ -575,8 +608,150 @@ impl GcodeConfiguration {
 }
 
 impl Driver {
+    /// Synthesize the equivalent G-code surface for Java's `NullDriver`.
+    ///
+    /// The Java driver has no configured G-code commands: it tracks logical
+    /// axis positions and actuation states in memory. The live planner and
+    /// actuator preflights are written against G-code templates, so a
+    /// NullDriver receives deterministic in-memory templates that the
+    /// `Wire::Null` controller in `crate::controller` executes without a
+    /// transport. Explicit saved commands are never added to NullDriver.
+    fn null_driver(id: &str, machine: Element<'_, '_>) -> Result<Self> {
+        let mut letters = Vec::new();
+        for axis_node in xml::elements(machine, "axes") {
+            let axis = ReferenceAxis::parse(axis_node)?;
+            if axis.kind != ModelAxisKind::Controller || axis.driver_id.as_deref() != Some(id) {
+                continue;
+            }
+            let letter = axis
+                .letter
+                .as_deref()
+                .map(str::trim)
+                .filter(|letter| {
+                    letter.len() == 1 && letter.bytes().all(|byte| byte.is_ascii_alphabetic())
+                })
+                .with_context(|| {
+                    format!(
+                        "NullDriver {id} controller axis {} needs a single-letter axis letter",
+                        axis.id
+                    )
+                })?
+                .to_owned();
+            if !letters.contains(&letter) {
+                letters.push(letter);
+            }
+        }
+        let mut move_template = String::from("G1");
+        for letter in &letters {
+            move_template.push_str(&format!(" {{{letter}:{letter}%.4f}}"));
+        }
+        move_template.push_str(" {FeedRate:F%.2f}");
+        let position_pattern = if letters.is_empty() {
+            ".+".to_owned()
+        } else {
+            letters
+                .iter()
+                .map(|letter| format!("{letter}:(?<{letter}>-?\\d+(?:\\.\\d+)?)"))
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let mut commands = Vec::new();
+        let mut add = |kind: &str, mount: Option<&str>, lines: Vec<String>| {
+            commands.push(Command {
+                kind: kind.to_owned(),
+                mount_id: mount.map(str::to_owned),
+                lines,
+            });
+        };
+        add("COMMAND_CONFIRM_REGEX", None, vec!["ok".to_owned()]);
+        add(
+            "CONNECT_COMMAND",
+            None,
+            vec!["G21".to_owned(), "G90".to_owned()],
+        );
+        add("GET_POSITION_COMMAND", None, vec!["M114".to_owned()]);
+        add("POSITION_REPORT_REGEX", None, vec![position_pattern]);
+        add("MOVE_TO_COMPLETE_COMMAND", None, vec!["M400".to_owned()]);
+        add("MOVE_TO_COMMAND", None, vec![move_template]);
+
+        let mut actuators = Vec::new();
+        for actuator_node in xml::elements(machine, "actuators") {
+            if let Ok(actuator) = ReferenceActuator::parse_with_head(actuator_node, None) {
+                actuators.push(actuator);
+            }
+        }
+        for head in xml::elements(machine, "heads") {
+            let head_id = head
+                .attribute("id")
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned);
+            for actuator_node in xml::elements(head, "actuators") {
+                if let Ok(actuator) =
+                    ReferenceActuator::parse_with_head(actuator_node, head_id.clone())
+                {
+                    actuators.push(actuator);
+                }
+            }
+        }
+        for actuator in actuators {
+            let mount = Some(actuator.id.as_str());
+            let index = actuator.index;
+            match actuator.value_type {
+                ActuatorValueType::Boolean => add(
+                    "ACTUATE_BOOLEAN_COMMAND",
+                    mount,
+                    vec![format!("{{True:M42 P{index} S1}}{{False:M42 P{index} S0}}")],
+                ),
+                ActuatorValueType::Double => add(
+                    "ACTUATE_DOUBLE_COMMAND",
+                    mount,
+                    vec![format!("M42 P{index} S{{IntegerValue}}")],
+                ),
+                ActuatorValueType::String => add(
+                    "ACTUATE_STRING_COMMAND",
+                    mount,
+                    vec![format!("M603 A{index} {{StringValue}}")],
+                ),
+                ActuatorValueType::Profile => {}
+            }
+            add(
+                "ACTUATOR_READ_COMMAND",
+                mount,
+                vec![format!("M105 P{index}")],
+            );
+            add(
+                "ACTUATOR_READ_REGEX",
+                mount,
+                vec!["vacuum: (?<Value>-?\\d+(?:\\.\\d+)?)".to_owned()],
+            );
+        }
+        Ok(Self {
+            unit_mm: 1.0,
+            using_letter_variables: true,
+            supporting_pre_move: false,
+            pre_move_commands: HashMap::new(),
+            max_feed_rate: 0.0,
+            remove_comments: true,
+            commands,
+        })
+    }
+
     fn parse(node: Element<'_, '_>) -> Result<Self> {
-        match ReferenceDriver::parse(node, None) {
+        Self::parse_inner(node, true)
+    }
+
+    fn parse_allow_duplicate_commands(node: Element<'_, '_>) -> Result<Self> {
+        Self::parse_inner(node, false)
+    }
+
+    fn parse_inner(node: Element<'_, '_>, reject_duplicate_commands: bool) -> Result<Self> {
+        let parsed = if reject_duplicate_commands {
+            ReferenceDriver::parse(node, None)
+        } else {
+            ReferenceDriver::parse_with_duplicate_commands(node, None)
+        };
+        match parsed {
             Ok(model) => Ok(Self::from_reference_driver(&model, node)),
             Err(error)
                 if format!("{error:#}").contains(
@@ -585,7 +760,7 @@ impl Driver {
             {
                 // GcodeConfiguration keeps the legacy behavior of loading a
                 // conflicting driver and rejecting it when a move is rendered.
-                Self::parse_pre_move_conflict(node)
+                Self::parse_pre_move_conflict(node, reject_duplicate_commands)
             }
             Err(error) => Err(error),
         }
@@ -624,7 +799,10 @@ impl Driver {
     /// Legacy path for drivers saved with both letter variables and pre-move.
     /// The model rejects this combination during load; the G-code renderer
     /// reports the same error when a move is previewed.
-    fn parse_pre_move_conflict(node: Element<'_, '_>) -> Result<Self> {
+    fn parse_pre_move_conflict(
+        node: Element<'_, '_>,
+        reject_duplicate_commands: bool,
+    ) -> Result<Self> {
         let bool_attr = |hyphen: &str, camel: &str, default: bool| -> Result<bool> {
             let value = node.attribute(hyphen).or_else(|| node.attribute(camel));
             value
@@ -661,10 +839,12 @@ impl Driver {
             let mount_id = command
                 .attribute("head-mountable-id")
                 .or_else(|| command.attribute("headMountableId"));
-            ensure!(
-                seen.insert((kind, mount_id)),
-                "duplicate {kind} for {mount_id:?}"
-            );
+            if reject_duplicate_commands {
+                ensure!(
+                    seen.insert((kind, mount_id)),
+                    "duplicate {kind} for {mount_id:?}"
+                );
+            }
             let lines = command
                 .children()
                 .filter(|node| node.has_tag_name("text"))
@@ -1190,5 +1370,104 @@ fn read_line(reader: &mut impl BufRead) -> Result<String> {
         if ending.is_some() {
             return String::from_utf8(line).context("controller response is not UTF-8");
         }
+    }
+}
+
+#[cfg(test)]
+mod null_driver_tests {
+    use super::*;
+
+    const MACHINE: &str = r#"<openpnp-machine>
+      <machine>
+        <drivers>
+          <driver class="org.openpnp.machine.reference.driver.NullDriver" id="D"/>
+        </drivers>
+        <axes>
+          <axis class="org.openpnp.machine.reference.axis.ReferenceControllerAxis" id="x" type="X" driver-id="D" letter="X"/>
+          <axis class="org.openpnp.machine.reference.axis.ReferenceControllerAxis" id="y" type="Y" driver-id="D" letter="Y"/>
+          <axis class="org.openpnp.machine.reference.axis.ReferenceControllerAxis" id="z" type="Z" driver-id="D" letter="Z"/>
+          <axis class="org.openpnp.machine.reference.axis.ReferenceControllerAxis" id="c" type="Rotation" driver-id="D" letter="C"/>
+        </axes>
+        <heads><head id="H"><nozzles><nozzle id="N1" name="Nozzle"/></nozzles>
+          <actuators>
+            <actuator class="org.openpnp.machine.reference.ReferenceActuator" id="A1" name="Valve" driver-id="D" value-type="Boolean"/>
+            <actuator class="org.openpnp.machine.reference.ReferenceActuator" id="A2" name="Sensor" driver-id="D" value-type="Double"/>
+          </actuators>
+        </head></heads>
+      </machine>
+    </openpnp-machine>"#;
+
+    fn load() -> GcodeConfiguration {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("machine.xml");
+        std::fs::write(&path, MACHINE).unwrap();
+        GcodeConfiguration::load(&path).unwrap()
+    }
+
+    fn axis(id: &str, letter: &str, axis_type: AxisType, coordinate: f64) -> AxisCoordinate {
+        AxisCoordinate {
+            id: id.to_owned(),
+            name: id.to_owned(),
+            driver_id: Some("D".to_owned()),
+            letter: Some(letter.to_owned()),
+            unit: if matches!(axis_type, AxisType::Rotation) {
+                AxisUnit::Degrees
+            } else {
+                AxisUnit::Millimeters
+            },
+            axis_type,
+            coordinate,
+        }
+    }
+
+    #[test]
+    fn synthesizes_move_actuation_and_read_commands_for_null_driver() {
+        let gcode = load();
+        let coordinates = vec![
+            axis("x", "X", AxisType::X, 10.0),
+            axis("y", "Y", AxisType::Y, 20.0),
+            axis("z", "Z", AxisType::Z, -3.0),
+            axis("c", "C", AxisType::Rotation, 45.0),
+        ];
+        let moves = gcode
+            .preview_absolute_move("N1", &coordinates, 600.0)
+            .unwrap();
+        assert_eq!(
+            moves[0].commands,
+            ["G1 X10.0000 Y20.0000 Z-3.0000 C45.0000 F600.00"]
+        );
+        let [off, on] = gcode.boolean_commands("D", "A1", "Valve", 0).unwrap();
+        assert_eq!(off, ["M42 P0 S0"]);
+        assert_eq!(on, ["M42 P0 S1"]);
+        let (commands, pattern) = gcode.actuator_read("D", "A2", "Sensor", 0).unwrap();
+        assert_eq!(commands, ["M105 P0"]);
+        assert!(pattern.is_match("vacuum: 50"));
+        let numeric = gcode
+            .numeric_actuator_commands("D", "A2", "Sensor", 0, 3.5)
+            .unwrap();
+        assert_eq!(numeric, ["M42 P0 S3"]);
+    }
+
+    #[test]
+    fn null_driver_uses_fallback_id_for_id_less_driver_configuration() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("machine.xml");
+        std::fs::write(
+            &path,
+            r#"<openpnp-machine><machine>
+                <drivers><driver class="org.openpnp.machine.reference.driver.NullDriver"/></drivers>
+                <axes><axis class="org.openpnp.machine.reference.axis.ReferenceControllerAxis" id="x" type="X" driver-id="driver-0" letter="X"/></axes>
+                <heads><head><nozzles><nozzle id="N1"/></nozzles></head></heads>
+            </machine></openpnp-machine>"#,
+        )
+        .unwrap();
+        let gcode = GcodeConfiguration::load(&path).unwrap();
+        let mut coordinate = axis("x", "X", AxisType::X, 5.0);
+        coordinate.driver_id = Some("driver-0".to_owned());
+        let moves = gcode
+            .preview_absolute_move("N1", &[coordinate], 600.0)
+            .unwrap();
+        assert_eq!(moves[0].driver_id, "driver-0");
+        assert_eq!(moves[0].commands, ["G1 X5.0000 F600.00"]);
     }
 }

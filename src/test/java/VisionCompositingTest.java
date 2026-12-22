@@ -27,7 +27,6 @@ import org.junit.jupiter.api.Test;
 import org.openpnp.machine.reference.ReferenceMachine;
 import org.openpnp.machine.reference.ReferenceNozzleTip;
 import org.openpnp.machine.reference.camera.SimulatedUpCamera;
-import org.openpnp.machine.reference.driver.NullDriver;
 import org.openpnp.machine.reference.vision.ReferenceBottomVision;
 import org.openpnp.machine.reference.vision.ReferenceBottomVision.PartSizeCheckMethod;
 import org.openpnp.model.Configuration;
@@ -79,8 +78,6 @@ public class VisionCompositingTest {
         SimulatedUpCamera camera = (SimulatedUpCamera) VisionUtils.getBottomVisionCamera();
         camera.setRoamingRadius(new Length(30, LengthUnit.Millimeters));
         ReferenceBottomVision bottomVision = ReferenceBottomVision.getDefault();
-        NullDriver driver = (NullDriver) ((ReferenceMachine) machine).getDefaultDriver();
-        driver.setFeedRateMmPerMinute(0);
 
         // Set nozzle tip pick tolerances for large offsets.
         for (NozzleTip tip : Configuration.get().getMachine().getNozzleTips()) {

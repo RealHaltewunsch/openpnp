@@ -1,5 +1,7 @@
 //! Formatting and label helpers shared by desktop shell panels.
 
+use openpnp::motion_profile::{MotionPlannerConfig, MotionPlannerKind, PlannerLocation};
+
 use super::*;
 
 /// Configured nozzle tips sorted by tip ID.
@@ -965,4 +967,84 @@ pub(super) fn holder_kind_label(kind: HolderKind) -> &'static str {
         HolderKind::Board => "Board",
         HolderKind::Panel => "Panel",
     }
+}
+
+fn format_planner_location(location: &PlannerLocation) -> String {
+    format!(
+        "x {} y {} z {} rotation {} ({})",
+        location.x,
+        location.y,
+        location.z,
+        location.rotation,
+        location.units.short_name()
+    )
+}
+
+pub(super) fn format_motion_planner_fields(
+    config: &MotionPlannerConfig,
+) -> Vec<(&'static str, String)> {
+    let flag = |value: bool| if value { "on" } else { "off" };
+    vec![
+        ("Class", config.class_name.clone()),
+        ("Summary", config.summary()),
+        ("Plan history", format!("{} s", config.maximum_plan_history)),
+        (
+            "Motion options",
+            format!(
+                "continuous motion {}; uncoordinated {}; diagnostics {}; interpolation retiming {}; show approximation {}",
+                flag(config.allow_continuous_motion),
+                flag(config.allow_uncoordinated),
+                flag(config.diagnostics_enabled),
+                flag(config.interpolation_retiming),
+                flag(config.show_approximation),
+            ),
+        ),
+        (
+            "Speeds",
+            format!(
+                "minimum {}; to mid 1 {}; to mid 2 {}; to end {}",
+                config.minimum_speed,
+                config.to_mid_1_speed,
+                config.to_mid_2_speed,
+                config.to_end_speed,
+            ),
+        ),
+        (
+            "Waypoint features",
+            format!(
+                "start {}; mid 1 {}; mid 2 {}; end {}; safe-Z: to mid 1 {}; to mid 2 {}; to end {}",
+                flag(config.start_location_enabled),
+                flag(config.mid_1_location_enabled),
+                flag(config.mid_2_location_enabled),
+                flag(config.end_location_enabled),
+                flag(config.to_mid_1_safe_z),
+                flag(config.to_mid_2_safe_z),
+                flag(config.to_end_safe_z),
+            ),
+        ),
+        (
+            "Locations",
+            format!(
+                "start {}; mid 1 {}; mid 2 {}; end {}",
+                format_planner_location(&config.start_location),
+                format_planner_location(&config.mid_location_1),
+                format_planner_location(&config.mid_location_2),
+                format_planner_location(&config.end_location),
+            ),
+        ),
+    ]
+}
+
+pub(super) fn motion_planner_warnings(config: &MotionPlannerConfig) -> Vec<String> {
+    let mut warnings = Vec::new();
+    if let Err(error) = config.validate() {
+        warnings.push(format!("{error:#}"));
+    }
+    if config.kind == MotionPlannerKind::Unknown {
+        warnings.push(format!(
+            "Motion planner class {} is preserved read-only.",
+            config.class_name
+        ));
+    }
+    warnings
 }

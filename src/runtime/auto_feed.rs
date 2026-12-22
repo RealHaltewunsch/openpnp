@@ -227,6 +227,14 @@ impl Feeder {
                 "Double" => Ok(FeederActuation::Numeric(numeric_actuation(
                     &actuator, value, gcode,
                 )?)),
+                "Profile" => {
+                    let [off, on] = boolean_actuation(&actuator, gcode)?;
+                    Ok(FeederActuation::Boolean(if value != 0.0 {
+                        on
+                    } else {
+                        off
+                    }))
+                }
                 _ => anyhow::bail!("unsupported feeder actuator value type {value_type}"),
             }
         };
