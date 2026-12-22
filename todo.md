@@ -6,9 +6,9 @@ Ziel ist ein vollständiger Windows-x64-Port von OpenPnP in Rust mit
 MSI-Auslieferung und **0 Java-Dateien im Branch**. Bestehende
 Maschinenkonfigurationen, Jobs, Bauteil- und Paketdaten müssen weiter
 funktionieren. Der Ausgangscommit hatte 795 Java-Dateien. Der aktuelle Stand
-hat 562 im Arbeitsbaum: 24 Feeder-Java-Dateien wurden entfernt, eine
-gemeinsame Wizard-Basisdatei kam hinzu (234 gelöschte Dateien, 1 neue Datei;
-233 Netto-Löschungen).
+hat 522 im Arbeitsbaum: 274 Java-Dateien wurden entfernt, eine gemeinsame
+Wizard-Basisdatei kam hinzu (273 Netto-Löschungen); zuletzt entfielen 40
+Motion-Java-Dateien.
 
 **Fokus:** Es geht um den allgemeinen OpenPnP-Port, nicht um Blade10, eine
 einzelne Leiterplatte oder eine bestimmte Maschine. Zuerst wird die Struktur
@@ -422,10 +422,69 @@ und dem vorhandenen eframe/egui 0.31.1 abgestimmt werden.
     verbleibend **562 Java-Dateien im Arbeitsbaum** (517 indizierte
     Hauptdateien + 1 neue Basis, 37 Tests, 6 Skript-Beispiele, 1 NozzleReplay).
     `git ls-files '*.java' | wc -l` liefert nach dem Commit 562. Kein Push.
-- **Nächster Schritt:** Java-Retirement-Karte unten: der Feeder-Cutover
-  (Rang 9) ist umgesetzt. Nächster praktischer Kandidat ist **Motion control**
-  (Rang 5, 39 Java-Dateien), danach Kameras, Vision-Pipeline,
-  Bottom-Vision/Service und Maschinen-Setup. Offene Feeder-Restpunkte sind
+**Stand 22. Dezember 2026 (Motion-Cutover: Live-Verhalten, Bearbeitung und Java-Abbau, Commit `604f4244` auf `codex/rust-port`):**
+- Live-Laufzeit und Bewegung: `src/model/{driver,actuator}.rs`, `src/controller.rs`,
+  `src/gcode.rs`, `src/motion.rs`, `src/motion_profile.rs`, `src/routes.rs` und
+  `src/runtime/{actuator,live,live_plan,auto_feed}.rs` ersetzen Treiber-,
+  Aktor- und Signaler-Logik. Live-Plan und Interlocks nutzen die
+  Maschinengeschwindigkeit als nominelle Geschwindigkeit; Tip-Wechsel- und
+  Backlash-Faktoren sowie Geschwindigkeitsbereiche sind angebunden.
+  `motion_profile.rs` liest Motion-Profile und gespeicherte
+  `<motion-planner>`-Konfiguration typisiert. `ControllerQuery` lädt doppelte
+  `CONNECT_COMMAND`-Einträge tolerant und lehnt sie erst beim Start mit der
+  erwarteten Meldung ab.
+- Verlustfreie Bearbeitung und Desktop-Dialoge: `src/configuration/edit.rs`
+  liest und schreibt Treiberwerte einschließlich
+  `send-on-change-feed-rate`, `send-on-change-acceleration`,
+  `send-on-change-jerk` und `firmware-configuration` verlustfrei. Die
+  Maschinen-Dialoge in `src/desktop/shell/machine.rs` behalten beim
+  Klassenwechsel die ursprüngliche ID, beim Aktor `original_head_id` und beim
+  Treiber die Firmware-Konfiguration; Async-Schalter sind standardmäßig an;
+  `Neoden4Signaler` ist bearbeitbar; der Interlock-Zustand zeigt ohne Angabe
+  `SwitchedOn` und erhält unveränderte Auslassungen; der Geschwindigkeitshinweis
+  nennt „Fraction 0..1 (1 = 100%)“; leere `DriverCommandForm`-Zeilen bleiben
+  erhalten. Checkboxen für die Sende-über-Änderung-Optionen und eine
+  schreibgeschützte Firmware-Konfigurationsanzeige sind ergänzt.
+- Java-Abbau: genau **40 Dateien** gelöscht, davon die 39 Dateien der
+  Rentirement-Gruppe G06 (5 Aktoren/Signaler direkt in `reference`, 11
+  Treiber-Hauptklassen, 7 Treiber-Wizards, 1 Aktor samt Wizard, 2 Signaler
+  samt Wizards, 6 Aktor-Wizards in `reference/wizards`, 4 Tests) und
+  zusätzlich `GcodeDriverSolutions.java`. Aufrufer und Registrierungen in
+  `NeoDen4Driver`, `NeoDen4FeederActuator`,
+  `NeoDen4FeederActuatorConfigurationWizard`, `ContactProbeNozzle`,
+  `ReferenceMachine`, `SimulationModeMachine`, `ActuatorSolutions`,
+  `AxisSolutions`, `HeadSolutions`, `Solutions`, `AbstractActuator` und den
+  Java-Tests sind umgestellt. `tests/motion_java_removal.rs` prüft
+  Dateiabwesenheit, Quellenscan und weitere Lesbarkeit gespeicherter
+  XML-Klassennamen.
+- Prüfnachweis mit Rust 1.85.0 auf `x86_64-pc-windows-gnu`:
+  `cargo test --locked --all-features` bestand mit **796 Tests (0 Fehler)**,
+  davon **71 Desktop-Tests**; `cargo clippy --locked --all-features
+  --all-targets -- -D warnings`, `cargo fmt --all --check` und
+  `git diff --check` bestanden. Die 515 Java-Quellen unter `src/main/java` und
+  `src/test/java` übersetzen mit `javac` gegen `target/lib/*` ohne Fehler
+  (6 Warnungen). Der MSVC-Linker fehlt weiterhin, daher nur GNU-Build; reale
+  Serial-/TCP-Controller und Aktoren wurden nicht getestet, die Dialoge nicht
+  visuell in einer laufenden Desktop-Sitzung geprüft.
+- Verbleibende bekannte Lücken: Der Live-Planer führt Bewegungen sequenziell
+  ohne Lookahead/Interpolation aus; G-Code-Konsole, Treiber-/Planner-Wizards
+  und Plannerschnittstellen fehlen in der Desktop-Oberfläche; `ScriptActuator`
+  bleibt ohne Scripting-Engine abgelehnt; simulierte Transporte, Neoden4- und
+  Sound-Signaler-Wiedergabe sowie Interlock-Geschwindigkeitsbegrenzungen je
+  Düse außerhalb der Tip-Wechsel-Faktoren sind nicht live abgenommen.
+- Java-Entfernung: **40 Dateien gelöscht**; verbleibend **522 Java-Dateien im
+  Arbeitsbaum** (515 unter `src/main/java` und `src/test/java`, 6
+  Skript-Beispiele, 1 `NozzleReplay`). `git ls-files '*.java' | wc -l` liefert
+  nach dem Commit 522. Push auf `codex/rust-port`.
+- **Nächster Schritt:** Java-Retirement-Karte unten: Feeder-Cutover (Rang 9)
+  und Motion-Cutover (Rang 5, 39 Dateien plus `GcodeDriverSolutions.java`) sind
+  umgesetzt. Nächster praktischer Kandidat sind **Kameras und
+  Linsenkalibrierung** (Rang 7, 37 Java-Dateien); zuvor sind für die
+  Vision-Feeder die fehlenden Stufen `SimpleOcr` und `DetectCircularSymmetry`
+  zu portieren. Danach folgen Vision-Pipeline, Bottom-Vision/Service und
+  Maschinen-Setup. Offene Motion-Restpunkte sind Lookahead/Interpolation,
+  G-Code-Konsole und Planner-/Treiber-Wizards, Scripting-Engine und
+  Hardwareabnahme. Offene Feeder-Restpunkte sind
   OCR-Integration, die vollständige Heap-Mechanik, PushPull-Feedkoordinaten-
   und Statistik-Kalibrierung sowie Hardwareabnahme. Daneben bleiben Phase 5
   (Kamera-/Vision-Zoom/Pan, Pipeline-Vorschau, Live-Bildanzeige,
@@ -445,11 +504,13 @@ Gruppe des geprüften Subsystems zugeordnet. Die Rangfolge sortiert nach der
 Zahl der Java-Dateien, die ein vollständiger Cutover entfernen kann
 (Gleichstand = gleicher Rang). Sie ist keine Umsetzungsreihenfolge: Gruppen
 mit vielen Dateien (Desktop, SPI, Modell) hängen von allen anderen ab und
-fallen zuletzt. Nach dem Feeder-Cutover (Commit `e107ab59`) verbleiben **562 Java-Dateien**
-(585 − 24 gelöscht + 1 neue gemeinsame Basisdatei). Der nächste praktische
-Cutover-Kandidat ist
-**Motion control (Rang 5, 39 Dateien)**, danach Kameras, Vision-Pipeline,
-Bottom-Vision/Service und Maschinen-Setup.
+fallen zuletzt. Nach dem Motion-Cutover (Commit `604f4244`) verbleiben **522 Java-Dateien**
+(585 − 24 gelöschte Feeder-Dateien + 1 neue gemeinsame Basisdatei − 40
+gelöschte Motion-Dateien, davon 39 aus G06 und `GcodeDriverSolutions.java`).
+Der nächste praktische Cutover-Kandidat sind **Kameras und
+Linsenkalibrierung (Rang 7, 37 Dateien)**; danach Vision-Pipeline,
+Bottom-Vision/Service und Maschinen-Setup. Für die Vision-Feeder sind zuerst
+`SimpleOcr` und `DetectCircularSymmetry` zu portieren.
 
 | Rang | Cutover-Gruppe | Java-Dateien | Kurzinhalt/Pfade |
 | ---: | --- | ---: | --- |
@@ -458,7 +519,7 @@ Bottom-Vision/Service und Maschinen-Setup.
 | 3 | SPI-Verträge und abstrakte Basen | 50 | `spi/**` (32) und `spi/base/**` (18) |
 | 4 | Kernmodell und Konfiguration | 45 | `model/**` (43) und 2 Modelltests |
 | 5= | Maschinen-Setup: Achsen, Heads, Düsen, Tips, Property Sheets | 39 | `machine/reference` (6), `axis` inkl. Wizards (14), `reference/wizards` (12), `psh` (7) |
-| 5= | Motion control: Treiber, Aktoren, Signaler | 39 | `driver` (18), Aktoren/Signaler inkl. `reference` (11), Aktor-Wizards (6), 4 Tests |
+| 5= | Motion control: Treiber, Aktoren, Signaler (Cutover umgesetzt) | 39 | `driver` (18), Aktoren/Signaler inkl. `reference` (11), Aktor-Wizards (6), 4 Tests |
 | 7 | Kameras und Linsenkalibrierung | 37 | `camera/**` (30), `reference` (5), 2 Tests |
 | 8 | Hilfsfunktionen (Geometrie, Vision, Reise, UI) | 31 | `util/**` (28) und 3 Tests |
 | 9 | Feeder (Cutover umgesetzt) | 24 | `feeder/**` (20), `ReferenceFeeder`, 3 Tests |
@@ -570,29 +631,25 @@ Bottom-Vision/Service und Maschinen-Setup.
      und hat 25 externe Java-Referenzen; 20 Setup-Wizards und 7
      Property-Sheet-Halter brauchen Rust-UI. Später Kern-Cutover nach Treibern, Kameras, Feedern und
      Vision.
-6. **Motion control: Treiber, Aktoren, Signaler — 39 Dateien.**
+6. **Motion control: Treiber, Aktoren, Signaler — 39 Dateien (Cutover umgesetzt, Commit `604f4244`).**
    - Inhalt: `driver` 11 plus Wizards 7, `reference/actuator` 1 plus Wizard 1,
      `reference/signaler` 2 plus Wizards 2, `reference` direkt 5
      (`ActuatorInterlockMonitor`, `HttpActuator`, `ReferenceActuator`,
      `ReferenceActuatorProfiles`, `ScriptActuator`), Aktor-Wizards 6; Tests
      `AdvancedMotionTest`, `GcodeDriverTest`, `HttpActuatorTest`, `TestDriver`.
+     Zusätzlich wurde `GcodeDriverSolutions.java` entfernt.
    - Rust-Ersatz: `src/model/{driver,actuator}.rs`, `src/controller.rs`,
-     `src/gcode.rs`, `src/motion.rs`, `src/routes.rs`,
-     `src/runtime/actuator.rs`, `runtime/{live,live_plan,live_vacuum,auto_feed}.rs`,
-     `src/spi/{mod,concrete}.rs`, `src/desktop/shell/{machine,format}.rs`.
-   - Blocker: Live-Steuerung unterstützt nur `GcodeDriver`/`GcodeAsyncDriver`
-     über Serial/TCP; `supporting-pre-move` wird abgelehnt, Async-Bestätigung
-     ist enger als Java; `NullDriver`, simulierte Transporte und
-     `ReferenceAdvancedMotionPlanner` mit Interpolation/Junction-Handling
-     fehlen. Keine Bearbeitung von Treiber-/Aktor-Konfiguration in bestehender
-     Maschine (`configure-controller` schreibt nur eine neue Datei); G-Code-
-     Konsole/-Einstellungen/Planner-Wizards fehlen. Nur `ReferenceActuator`
-     (Boolean/Double/String) und Photon-Daten sind angebunden; `HttpActuator`,
-     `ScriptActuator`, Thermistor-Aktor samt Transformationen,
-     Interlock-Überwachung, Aktorprofile und `ActuatorSignaler`/`SoundSignaler`
-     fehlen. Scripting-Entscheidung blockiert `ScriptActuator`; vier Tests,
-     Registrierungen und Wizards umstellen; Hardwareprüfung mit realen
-     Serial-/TCP-Controllern und Aktoren offen.
+     `src/gcode.rs`, `src/motion.rs`, `src/motion_profile.rs`, `src/routes.rs`,
+     `src/runtime/{actuator,live,live_plan,live_vacuum,auto_feed}.rs`,
+     `src/spi/{mod,concrete}.rs`, `src/configuration/edit.rs`,
+     `src/desktop/shell/{machine,format}.rs` sowie `tests/motion_*.rs`,
+     `tests/actuator_model.rs` und `tests/driver_model.rs`.
+   - Verbleibende Lücken: Der Live-Planer führt Bewegungen sequenziell ohne
+     Lookahead/Interpolation aus; G-Code-Konsole, Treiber-/Planner-Wizards und
+     Plannerschnittstellen fehlen in der Desktop-Oberfläche; `ScriptActuator`
+     bleibt ohne Scripting-Engine abgelehnt; simulierte Transporte, Neoden4-
+     und Sound-Signaler-Wiedergabe sowie Hardwareprüfung mit realen
+     Serial-/TCP-Controllern und Aktoren stehen aus.
 7. **Kameras und Linsenkalibrierung — 37 Dateien.**
    - Inhalt: `machine/reference/camera` direkt 15, `camera/calibration` 4,
      `camera/wizards` 11, `ReferenceCameraBatchOperation`, 4 Kamera-Wizards aus
