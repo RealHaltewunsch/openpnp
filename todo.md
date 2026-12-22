@@ -609,6 +609,75 @@ und dem vorhandenen eframe/egui 0.31.1 abgestimmt werden.
   geändert; verbleibend **522 Java-Dateien im Arbeitsbaum**. Kein Java-Abbau in
   diesem Schritt. Push auf `codex/rust-port`.
 
+**Stand 22. Dezember 2026 (Markierung geänderter Motion-Dialoge und Bestätigung vor dem Verwerfen, Commit `3c318a74` auf `codex/rust-port`):**
+- Geänderte Felder in den Bearbeiten-Dialogen für Treiber, Aktor und Signaler
+  werden jetzt erkannt und sichtbar markiert:
+  - Jeder Dialog merkt sich beim Öffnen einen normalisierten Schnappschuss des
+    Formulars (ohne Fehlermeldung, Bestätigungsstatus und Schnappschuss
+    selbst). Die verschachtelten Formularstrukturen und Dialogzustände leiten
+    `PartialEq` ab; `is_modified` vergleicht den aktuellen Zustand mit dem
+    Schnappschuss. Fehlermeldungen allein markieren nicht als geändert, und
+    das Zurücksetzen eines Felds auf den Ausgangswert entfernt die Markierung
+    wieder. Bei „Klasse ändern“ in Hinzufügen-Dialogen bleibt der ursprüngliche
+    Schnappschuss erhalten, sodass ein Klassenwechsel als Änderung gilt und
+    ein Zurückwechseln die Markierung aufhebt.
+  - Alle bearbeitbaren Felder zählen, einschließlich G-Code-Befehlen
+    (Hinzufügen, Entfernen, Bearbeiten), Interlock-Feldern, Profil-Aktivierung,
+    Profilwerten und verknüpften Aktoren sowie Lage-, Längen- und
+    Basiswerten. Löschen-Dialoge haben keine Felder und gelten nie als
+    geändert.
+  - Im Kopf des Dialogs erscheint bei Änderungen die amberfarbene Markierung
+    `Modified` mit dem Tooltip „Unsaved changes. Save to keep them, or confirm
+    before discarding.“.
+- Bestätigung vor dem Verwerfen:
+  - „Cancel“, „Close“, Escape oder ein Klick auf den Hintergrund schließen
+    einen geänderten Dialog nicht mehr sofort. Beim ersten Auslösen erscheint
+    im Fußbereich die amberfarbene Frage `Discard unsaved changes?` mit den
+    Schaltflächen `Discard changes` (schließt ohne Speichern) und
+    `Keep editing` (setzt die Bestätigung zurück und behält alle Eingaben).
+    Die Schaltflächen „Save“/„Cancel“ weichen währenddessen der Rückfrage; das
+    Formular ist gesperrt, damit sich die Felder unter der Rückfrage nicht
+    ändern, und „Close“ sowie die Rückfrage bleiben bedienbar.
+  - Ein weiteres „Cancel“, „Close“, Escape oder Hintergrund-Klick während der
+    Rückfrage verwirft nichts, sondern schließt nur die Rückfrage und kehrt
+    zum Bearbeiten zurück. Nur `Discard changes` schließt ohne Speichern.
+    Unveränderte Dialoge und Löschen-Dialoge schließen weiterhin sofort;
+    „Save“ speichert unverändert und schließt bei Erfolg, bei einem
+    Validierungsfehler bleibt der Dialog samt Markierung offen.
+- Neue Tests: `motion_dialog_tracks_modified_fields_and_reverts`
+  (Hinzufügen/Bearbeiten/Zurücksetzen für Treiber, Aktor und Signaler,
+  Befehle, Klassenwechsel, Lage/Länge, Interlock, Profile, Fehlermeldungen,
+  Löschen nie geändert) und
+  `motion_dialog_dismiss_requires_confirmation_for_modified_edits`
+  (sofortiges Schließen ohne Änderung, Rückfrage beim ersten Verwerfen,
+  Zurücksetzen der Rückfrage beim zweiten, `Keep editing`, wiederholtes
+  Verwerfen verwirft nie, Zurücksetzen aller Felder schließt sofort,
+  Löschen schließt sofort).
+- Sichtprüfung mit kopierter Konfiguration: Die Desktop-App wurde mit einer
+  Kopie von `%USERPROFILE%\.openpnp2` unter Mesa/llvmpipe maximiert
+  (2560×1392) gestartet. Geprüft im Treiber-Bearbeiten-Dialog: ohne Änderung
+  keine Markierung und Escape schließt sofort; nach Ändern des Namens
+  erscheint `Modified` in Amber; „Cancel“ zeigt die Rückfrage mit gesperrtem
+  Formular; „Keep editing“ stellt „Save“/„Cancel“ wieder her, Name und
+  Markierung bleiben; Zurücksetzen des Namens entfernt die Markierung;
+  Escape mit Änderung zeigt die Rückfrage; ein Klick auf den Hintergrund
+  schließt die Rückfrage und kehrt zum Bearbeiten zurück; „Close“ zeigt die
+  Rückfrage erneut; „Discard changes“ schließt den Dialog, der gespeicherte
+  Name bleibt unverändert. Die sechs kopierten und die sechs echten
+  Konfigurationsdateien sind per SHA-256 unverändert, und in der Kopie gibt es
+  keine Job-, Journal- oder Sperrdateien.
+- Prüfnachweis mit Rust 1.85.0 auf `x86_64-pc-windows-gnu`:
+  `cargo test --locked --all-features` bestand mit **803 Tests (0 Fehler)**;
+  `cargo clippy --locked --all-features --all-targets -- -D warnings`,
+  `cargo fmt --all --check` und `git diff --check` bestanden. Java wurde nicht
+  geändert; verbleibend **522 Java-Dateien im Arbeitsbaum**. Kein Java-Abbau in
+  diesem Schritt. Kein Push (nicht beauftragt).
+- **Nächster Schritt:** unverändert Kameras und Linsenkalibrierung (Rang 7,
+  37 Java-Dateien); zuvor für die Vision-Feeder `SimpleOcr` und
+  `DetectCircularSymmetry` portieren. Offene Motion-Restpunkte bleiben
+  Lookahead/Interpolation, G-Code-Konsole, Planner-/Treiber-Wizards,
+  Scripting-Engine und Hardwareabnahme.
+
 ### Java-Retirement-Karte (Stand 22. Dezember 2026)
 
 Grundlage der Karte ist der Stand vor dem Feeder-Cutover:
