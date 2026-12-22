@@ -1776,7 +1776,7 @@ fn motion_parse_opt_i64(label: &str, text: &str) -> Result<Option<i64>, String> 
         .map_err(|_| format!("{label} must be a whole number."))
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 struct MotionLocationForm {
     present: bool,
     units: usize,
@@ -1826,7 +1826,7 @@ impl MotionLocationForm {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 struct MotionLengthForm {
     present: bool,
     value: String,
@@ -1862,7 +1862,7 @@ impl MotionLengthForm {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 struct MotionProfileValueForm {
     present: bool,
     class_name: String,
@@ -1896,7 +1896,7 @@ impl MotionProfileValueForm {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 struct MotionProfileForm {
     name: String,
     default_on: bool,
@@ -1948,7 +1948,7 @@ impl MotionProfileForm {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 struct MotionProfilesForm {
     linked: [String; 6],
     profiles: Vec<MotionProfileForm>,
@@ -1986,7 +1986,7 @@ impl MotionProfilesForm {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 struct MotionInterlockForm {
     present: bool,
     interlock_type: Option<String>,
@@ -2097,7 +2097,7 @@ impl MotionInterlockForm {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 struct DriverCommandForm {
     command_type: String,
     mount_id: String,
@@ -2105,7 +2105,7 @@ struct DriverCommandForm {
     original_lines: Option<Vec<String>>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 struct DriverDialogState {
     original_id: Option<String>,
     id: String,
@@ -2167,6 +2167,8 @@ struct DriverDialogState {
     commands: Vec<DriverCommandForm>,
     base: DriverValues,
     error: Option<String>,
+    baseline: Option<Box<DriverDialogState>>,
+    confirm_discard: bool,
 }
 
 impl DriverDialogState {
@@ -2186,7 +2188,7 @@ impl DriverDialogState {
     fn from_parts(original_id: Option<String>, base: DriverValues) -> Self {
         let serial_port_name = base.serial_port_name.clone().unwrap_or_default();
         let tcp_ip_address = base.tcp_ip_address.clone().unwrap_or_default();
-        Self {
+        let mut state = Self {
             original_id,
             id: base.id.clone(),
             name: base.name.clone().unwrap_or_default(),
@@ -2296,15 +2298,44 @@ impl DriverDialogState {
                 .collect(),
             base,
             error: None,
-        }
+            baseline: None,
+            confirm_discard: false,
+        };
+        state.baseline = Some(Box::new(state.normalized()));
+        state
+    }
+
+    fn normalized(&self) -> Self {
+        let mut state = self.clone();
+        state.error = None;
+        state.confirm_discard = false;
+        state.baseline = None;
+        state
+    }
+
+    fn is_modified(&self) -> bool {
+        let current = self.normalized();
+        self.baseline
+            .as_deref()
+            .is_some_and(|baseline| baseline != &current)
+    }
+
+    fn is_confirming_discard(&self) -> bool {
+        self.confirm_discard
+    }
+
+    fn set_confirming_discard(&mut self, confirming: bool) {
+        self.confirm_discard = confirming;
     }
 
     fn reset_class(&mut self, class_name: &str) {
+        let baseline = self.baseline.take();
         let mut next = Self::new_add_for_class(class_name);
         next.original_id = self.original_id.clone();
         next.base.firmware_configuration = self.base.firmware_configuration.clone();
         next.id = std::mem::take(&mut self.id);
         next.name = std::mem::take(&mut self.name);
+        next.baseline = baseline;
         *self = next;
     }
 
@@ -2457,7 +2488,7 @@ fn parse_driver_dialog(state: &DriverDialogState) -> Result<DriverValues, String
     Ok(values)
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 struct ActuatorDialogState {
     original_id: Option<String>,
     original_head_id: Option<String>,
@@ -2506,6 +2537,8 @@ struct ActuatorDialogState {
     profiles: MotionProfilesForm,
     base: ActuatorValues,
     error: Option<String>,
+    baseline: Option<Box<ActuatorDialogState>>,
+    confirm_discard: bool,
 }
 
 impl ActuatorDialogState {
@@ -2532,7 +2565,7 @@ impl ActuatorDialogState {
         base: ActuatorValues,
     ) -> Self {
         let settings = &base.settings;
-        Self {
+        let mut state = Self {
             original_id,
             original_head_id,
             id: base.id.clone(),
@@ -2583,10 +2616,38 @@ impl ActuatorDialogState {
             profiles: MotionProfilesForm::from_option(settings.actuator_profiles.as_ref()),
             base,
             error: None,
-        }
+            baseline: None,
+            confirm_discard: false,
+        };
+        state.baseline = Some(Box::new(state.normalized()));
+        state
+    }
+
+    fn normalized(&self) -> Self {
+        let mut state = self.clone();
+        state.error = None;
+        state.confirm_discard = false;
+        state.baseline = None;
+        state
+    }
+
+    fn is_modified(&self) -> bool {
+        let current = self.normalized();
+        self.baseline
+            .as_deref()
+            .is_some_and(|baseline| baseline != &current)
+    }
+
+    fn is_confirming_discard(&self) -> bool {
+        self.confirm_discard
+    }
+
+    fn set_confirming_discard(&mut self, confirming: bool) {
+        self.confirm_discard = confirming;
     }
 
     fn reset_class(&mut self, class_name: &str) {
+        let baseline = self.baseline.take();
         let mut next = Self::new_add_for_class(class_name);
         next.original_id = self.original_id.clone();
         next.original_head_id = self.original_head_id.clone();
@@ -2595,6 +2656,7 @@ impl ActuatorDialogState {
         next.head_id = self.head_id.clone();
         next.driver_id = std::mem::take(&mut self.driver_id);
         next.index = std::mem::take(&mut self.index);
+        next.baseline = baseline;
         *self = next;
     }
 
@@ -2682,7 +2744,7 @@ fn parse_actuator_dialog(state: &ActuatorDialogState) -> Result<ActuatorValues, 
     Ok(values)
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 struct SignalerDialogState {
     original_id: Option<String>,
     id: String,
@@ -2694,6 +2756,8 @@ struct SignalerDialogState {
     enable_finished_sound: bool,
     base: SignalerValues,
     error: Option<String>,
+    baseline: Option<Box<SignalerDialogState>>,
+    confirm_discard: bool,
 }
 
 impl SignalerDialogState {
@@ -2711,7 +2775,7 @@ impl SignalerDialogState {
     }
 
     fn from_parts(original_id: Option<String>, base: SignalerValues) -> Self {
-        Self {
+        let mut state = Self {
             original_id,
             id: base.id.clone(),
             name: base.name.clone().unwrap_or_default(),
@@ -2722,14 +2786,43 @@ impl SignalerDialogState {
             enable_finished_sound: base.enable_finished_sound.unwrap_or(false),
             base,
             error: None,
-        }
+            baseline: None,
+            confirm_discard: false,
+        };
+        state.baseline = Some(Box::new(state.normalized()));
+        state
+    }
+
+    fn normalized(&self) -> Self {
+        let mut state = self.clone();
+        state.error = None;
+        state.confirm_discard = false;
+        state.baseline = None;
+        state
+    }
+
+    fn is_modified(&self) -> bool {
+        let current = self.normalized();
+        self.baseline
+            .as_deref()
+            .is_some_and(|baseline| baseline != &current)
+    }
+
+    fn is_confirming_discard(&self) -> bool {
+        self.confirm_discard
+    }
+
+    fn set_confirming_discard(&mut self, confirming: bool) {
+        self.confirm_discard = confirming;
     }
 
     fn reset_class(&mut self, class_name: &str) {
+        let baseline = self.baseline.take();
         let mut next = Self::new_add_for_class(class_name);
         next.original_id = self.original_id.clone();
         next.id = std::mem::take(&mut self.id);
         next.name = std::mem::take(&mut self.name);
+        next.baseline = baseline;
         *self = next;
     }
 
@@ -2882,6 +2975,50 @@ impl MotionDialog {
         matches!(self, Self::DriverEdit(state) if state.original_id.is_none())
             || matches!(self, Self::ActuatorEdit(state) if state.original_id.is_none())
             || matches!(self, Self::SignalerEdit(state) if state.original_id.is_none())
+    }
+
+    fn is_modified(&self) -> bool {
+        match self {
+            Self::DriverEdit(state) => state.is_modified(),
+            Self::ActuatorEdit(state) => state.is_modified(),
+            Self::SignalerEdit(state) => state.is_modified(),
+            Self::DriverDelete(_) | Self::ActuatorDelete(_) | Self::SignalerDelete(_) => false,
+        }
+    }
+
+    fn is_confirming_discard(&self) -> bool {
+        match self {
+            Self::DriverEdit(state) => state.is_confirming_discard(),
+            Self::ActuatorEdit(state) => state.is_confirming_discard(),
+            Self::SignalerEdit(state) => state.is_confirming_discard(),
+            Self::DriverDelete(_) | Self::ActuatorDelete(_) | Self::SignalerDelete(_) => false,
+        }
+    }
+
+    fn set_confirming_discard(&mut self, confirming: bool) {
+        match self {
+            Self::DriverEdit(state) => state.set_confirming_discard(confirming),
+            Self::ActuatorEdit(state) => state.set_confirming_discard(confirming),
+            Self::SignalerEdit(state) => state.set_confirming_discard(confirming),
+            Self::DriverDelete(_) | Self::ActuatorDelete(_) | Self::SignalerDelete(_) => {}
+        }
+    }
+
+    /// Handle Cancel, Close, Escape or a backdrop click.
+    ///
+    /// Returns true when the dialog must close immediately. A modified edit
+    /// dialog first opens the discard prompt; another dismiss request only
+    /// clears the prompt and keeps the edits.
+    fn request_dismiss(&mut self) -> bool {
+        if !self.is_modified() {
+            return true;
+        }
+        if self.is_confirming_discard() {
+            self.set_confirming_discard(false);
+            return false;
+        }
+        self.set_confirming_discard(true);
+        false
     }
 
     fn error(&self) -> Option<&str> {
@@ -3099,6 +3236,10 @@ impl Desktop {
         let mut submit = false;
         let mut cancel = false;
         let mut close = false;
+        let mut discard = false;
+        let mut keep_editing = false;
+        let modified = dialog.is_modified();
+        let confirming = dialog.is_confirming_discard();
         let style = ctx.style();
         // Edit dialogs keep their area and Grid state across openings, so reopening
         // does not replay egui's first-pass sizing (which clips wrapped rows for a frame).
@@ -3119,6 +3260,18 @@ impl Desktop {
                 ui.set_width(dialog_width);
                 ui.horizontal(|ui| {
                     ui.heading(title);
+                    if modified {
+                        ui.add_space(6.0);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new("Modified").small().strong().color(AMBER),
+                            )
+                            .sense(egui::Sense::hover()),
+                        )
+                        .on_hover_text(
+                            "Unsaved changes. Save to keep them, or confirm before discarding.",
+                        );
+                    }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
                             .button("Close")
@@ -3130,34 +3283,36 @@ impl Desktop {
                     });
                 });
                 ui.separator();
-                egui::ScrollArea::vertical()
-                    .id_salt(("machine_motion_dialog_scroll", generation))
-                    .auto_shrink([false, true])
-                    .max_height(max_scroll_height)
-                    .show(ui, |ui| match &mut dialog {
-                        MotionDialog::DriverEdit(state) => driver_dialog_form(ui, state),
-                        MotionDialog::DriverDelete(state) => motion_delete_body(
-                            ui,
-                            state,
-                            "Only the driver entry is removed. Comments, other drivers and unrelated machine.xml markup stay unchanged. Drivers referenced by axes or actuators cannot be removed.",
-                        ),
-                        MotionDialog::ActuatorEdit(state) => {
-                            actuator_dialog_form(ui, state, &head_ids, &driver_ids)
-                        }
-                        MotionDialog::ActuatorDelete(state) => motion_delete_body(
-                            ui,
-                            state,
-                            "Only the actuator entry is removed. Comments, other actuators and unrelated machine.xml markup stay unchanged. Actuators referenced by nozzles, feeders, cameras, signalers, interlocks or profiles cannot be removed.",
-                        ),
-                        MotionDialog::SignalerEdit(state) => {
-                            signaler_dialog_form(ui, state, &actuator_ids)
-                        }
-                        MotionDialog::SignalerDelete(state) => motion_delete_body(
-                            ui,
-                            state,
-                            "Only the signaler entry is removed. Comments, unknown signaler classes and other machine.xml markup stay unchanged.",
-                        ),
-                    });
+                ui.add_enabled_ui(!confirming, |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt(("machine_motion_dialog_scroll", generation))
+                        .auto_shrink([false, true])
+                        .max_height(max_scroll_height)
+                        .show(ui, |ui| match &mut dialog {
+                            MotionDialog::DriverEdit(state) => driver_dialog_form(ui, state),
+                            MotionDialog::DriverDelete(state) => motion_delete_body(
+                                ui,
+                                state,
+                                "Only the driver entry is removed. Comments, other drivers and unrelated machine.xml markup stay unchanged. Drivers referenced by axes or actuators cannot be removed.",
+                            ),
+                            MotionDialog::ActuatorEdit(state) => {
+                                actuator_dialog_form(ui, state, &head_ids, &driver_ids)
+                            }
+                            MotionDialog::ActuatorDelete(state) => motion_delete_body(
+                                ui,
+                                state,
+                                "Only the actuator entry is removed. Comments, other actuators and unrelated machine.xml markup stay unchanged. Actuators referenced by nozzles, feeders, cameras, signalers, interlocks or profiles cannot be removed.",
+                            ),
+                            MotionDialog::SignalerEdit(state) => {
+                                signaler_dialog_form(ui, state, &actuator_ids)
+                            }
+                            MotionDialog::SignalerDelete(state) => motion_delete_body(
+                                ui,
+                                state,
+                                "Only the signaler entry is removed. Comments, unknown signaler classes and other machine.xml markup stay unchanged.",
+                            ),
+                        });
+                });
                 if let Some(error) = dialog.error() {
                     ui.add_space(6.0);
                     egui::ScrollArea::vertical()
@@ -3172,17 +3327,46 @@ impl Desktop {
                         });
                 }
                 ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    if ui.button(submit_label).clicked() {
-                        submit = true;
-                    }
-                    if ui.button("Cancel").clicked() {
-                        cancel = true;
-                    }
-                });
+                if confirming {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new("Discard unsaved changes?").color(AMBER));
+                        if ui
+                            .button("Discard changes")
+                            .on_hover_text("Close without saving")
+                            .clicked()
+                        {
+                            discard = true;
+                        }
+                        if ui.button("Keep editing").clicked() {
+                            keep_editing = true;
+                        }
+                    });
+                } else {
+                    ui.horizontal(|ui| {
+                        if ui.button(submit_label).clicked() {
+                            submit = true;
+                        }
+                        if ui.button("Cancel").clicked() {
+                            cancel = true;
+                        }
+                    });
+                }
             });
-        if cancel || close || modal.should_close() {
+        if discard {
             close_machine_motion_dialog(ctx);
+            return;
+        }
+        if keep_editing {
+            dialog.set_confirming_discard(false);
+            ctx.data_mut(|data| data.insert_temp(machine_dialog_id(), dialog));
+            return;
+        }
+        if cancel || close || modal.should_close() {
+            if dialog.request_dismiss() {
+                close_machine_motion_dialog(ctx);
+            } else {
+                ctx.data_mut(|data| data.insert_temp(machine_dialog_id(), dialog));
+            }
             return;
         }
         if submit {
@@ -5047,6 +5231,185 @@ mod tests {
         let mut invalid = SignalerDialogState::new_add();
         invalid.id.clear();
         assert!(parse_signaler_dialog(&invalid).unwrap_err().contains("ID"));
+    }
+
+    #[test]
+    fn motion_dialog_tracks_modified_fields_and_reverts() {
+        let mut driver = DriverDialogState::new_add();
+        assert!(!driver.is_modified());
+        driver.name = "Changed".to_owned();
+        assert!(driver.is_modified());
+        driver.name.clear();
+        assert!(!driver.is_modified());
+
+        let mut driver_dialog = MotionDialog::DriverEdit(Box::new(driver));
+        driver_dialog.set_error("Invalid timeout".to_owned());
+        assert!(!driver_dialog.is_modified());
+        driver_dialog.clear_error();
+        assert!(!driver_dialog.is_modified());
+
+        let MotionDialog::DriverEdit(driver) = &mut driver_dialog else {
+            unreachable!();
+        };
+        driver.commands.push(DriverCommandForm {
+            command_type: "HOME_COMMAND".to_owned(),
+            mount_id: String::new(),
+            lines: String::new(),
+            original_lines: None,
+        });
+        assert!(driver.is_modified());
+        driver.commands[0].lines = "G28".to_owned();
+        assert!(driver.is_modified());
+        driver.commands.clear();
+        assert!(!driver.is_modified());
+
+        driver.reset_class("org.openpnp.machine.reference.driver.NullDriver");
+        assert!(driver.is_modified());
+        driver.reset_class(DEFAULT_MOTION_DRIVER_CLASS);
+        assert!(!driver.is_modified());
+
+        let values = DriverValues::default_for_class("D1", DEFAULT_MOTION_DRIVER_CLASS);
+        let mut driver_edit = DriverDialogState::new_edit(&values);
+        assert!(!driver_edit.is_modified());
+        let original_backlash = driver_edit.backlash_offset_x.clone();
+        driver_edit.backlash_offset_x = "-0.5".to_owned();
+        assert!(driver_edit.is_modified());
+        driver_edit.backlash_offset_x = original_backlash;
+        assert!(!driver_edit.is_modified());
+        driver_edit.error = Some("bad".to_owned());
+        assert!(!driver_edit.is_modified());
+        driver_edit.error = None;
+        assert!(!driver_edit.is_modified());
+
+        let mut actuator = ActuatorDialogState::new_add();
+        assert!(!actuator.is_modified());
+        let original_head_offsets = actuator.head_offsets.clone();
+        actuator.head_offsets.x = "1.5".to_owned();
+        assert!(actuator.is_modified());
+        actuator.head_offsets = original_head_offsets;
+        assert!(!actuator.is_modified());
+        let original_safe_z = actuator.safe_z.clone();
+        actuator.safe_z.present = !original_safe_z.present;
+        assert!(actuator.is_modified());
+        actuator.safe_z = original_safe_z;
+        assert!(!actuator.is_modified());
+        let original_interlock = actuator.interlock.clone();
+        actuator.interlock.pattern = "OK".to_owned();
+        assert!(actuator.is_modified());
+        actuator.interlock = original_interlock;
+        assert!(!actuator.is_modified());
+        let original_profiles_present = actuator.profiles_present;
+        let original_profiles = actuator.profiles.clone();
+        actuator.profiles_present = !original_profiles_present;
+        assert!(actuator.is_modified());
+        actuator.profiles_present = original_profiles_present;
+        actuator.profiles.linked[0] = "ACT2".to_owned();
+        assert!(actuator.is_modified());
+        actuator.profiles = original_profiles.clone();
+        assert!(!actuator.is_modified());
+        actuator.profiles.profiles.push(MotionProfileForm::new());
+        assert!(actuator.is_modified());
+        actuator.profiles.profiles[0].values[0].present = true;
+        assert!(actuator.is_modified());
+        actuator.profiles = original_profiles;
+        assert!(!actuator.is_modified());
+        actuator.error = Some("bad".to_owned());
+        assert!(!actuator.is_modified());
+        actuator.error = None;
+
+        let values = ActuatorValues::default_for_class("A1", DEFAULT_MOTION_ACTUATOR_CLASS);
+        let mut actuator_edit = ActuatorDialogState::new_edit(&values);
+        assert!(!actuator_edit.is_modified());
+        let original_driver = actuator_edit.driver_id.clone();
+        actuator_edit.driver_id = "D2".to_owned();
+        assert!(actuator_edit.is_modified());
+        actuator_edit.driver_id = original_driver;
+        assert!(!actuator_edit.is_modified());
+
+        let mut signaler = SignalerDialogState::new_add();
+        assert!(!signaler.is_modified());
+        let original_state = signaler.job_state.clone();
+        signaler.job_state = Some("__changed__".to_owned());
+        assert!(signaler.is_modified());
+        signaler.job_state = original_state;
+        assert!(!signaler.is_modified());
+        signaler.reset_class("org.openpnp.machine.reference.signaler.SoundSignaler");
+        assert!(signaler.is_modified());
+        signaler.reset_class(DEFAULT_MOTION_SIGNALER_CLASS);
+        assert!(!signaler.is_modified());
+        signaler.error = Some("bad".to_owned());
+        assert!(!signaler.is_modified());
+        signaler.error = None;
+
+        let values = SignalerValues::default_for_class("S1", DEFAULT_MOTION_SIGNALER_CLASS);
+        let mut signaler_edit = SignalerDialogState::new_edit(&values);
+        assert!(!signaler_edit.is_modified());
+        signaler_edit.enable_error_sound = !signaler_edit.enable_error_sound;
+        assert!(signaler_edit.is_modified());
+        signaler_edit.enable_error_sound = !signaler_edit.enable_error_sound;
+        assert!(!signaler_edit.is_modified());
+    }
+
+    #[test]
+    fn motion_dialog_dismiss_requires_confirmation_for_modified_edits() {
+        let mut unmodified = MotionDialog::DriverEdit(Box::new(DriverDialogState::new_add()));
+        assert!(!unmodified.is_modified());
+        assert!(unmodified.request_dismiss());
+        assert!(!unmodified.is_confirming_discard());
+
+        let mut edits = SignalerDialogState::new_add();
+        edits.name = "Alarm".to_owned();
+        let mut dialog = MotionDialog::SignalerEdit(Box::new(edits));
+        assert!(dialog.is_modified());
+        dialog.set_error("Invalid timeout".to_owned());
+        assert!(dialog.is_modified());
+        assert!(!dialog.request_dismiss());
+        assert!(dialog.is_confirming_discard());
+        assert!(dialog.is_modified());
+        assert_eq!(dialog.error(), Some("Invalid timeout"));
+
+        // A second dismiss request clears only the prompt and keeps the edits.
+        assert!(!dialog.request_dismiss());
+        assert!(!dialog.is_confirming_discard());
+        assert!(dialog.is_modified());
+        let MotionDialog::SignalerEdit(state) = &dialog else {
+            unreachable!();
+        };
+        assert_eq!(state.name, "Alarm");
+
+        // Explicit "Keep editing" has the same effect as clearing the prompt.
+        assert!(!dialog.request_dismiss());
+        assert!(dialog.is_confirming_discard());
+        dialog.set_confirming_discard(false);
+        assert!(!dialog.is_confirming_discard());
+        assert!(dialog.is_modified());
+
+        // Repeated dismiss requests never discard modified fields on their own.
+        for _ in 0..3 {
+            assert!(!dialog.request_dismiss());
+        }
+        assert!(dialog.is_modified());
+        dialog.clear_error();
+
+        // Reverting every field closes immediately again.
+        let MotionDialog::SignalerEdit(state) = &mut dialog else {
+            unreachable!();
+        };
+        state.name.clear();
+        assert!(!dialog.is_modified());
+        assert!(dialog.request_dismiss());
+
+        for mut delete in [
+            MotionDialog::DriverDelete(MotionDeleteState::new(MotionKind::Driver, "D1")),
+            MotionDialog::ActuatorDelete(MotionDeleteState::new(MotionKind::Actuator, "A1")),
+            MotionDialog::SignalerDelete(MotionDeleteState::new(MotionKind::Signaler, "S1")),
+        ] {
+            assert!(!delete.is_modified());
+            assert!(!delete.is_confirming_discard());
+            delete.set_confirming_discard(true);
+            assert!(!delete.is_confirming_discard());
+            assert!(delete.request_dismiss());
+        }
     }
 
     #[test]
