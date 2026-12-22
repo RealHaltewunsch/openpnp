@@ -678,6 +678,42 @@ und dem vorhandenen eframe/egui 0.31.1 abgestimmt werden.
   Lookahead/Interpolation, G-Code-Konsole, Planner-/Treiber-Wizards,
   Scripting-Engine und Hardwareabnahme.
 
+**Stand 22. Dezember 2026 (Stabile erste Frame-Geometrie der Motion-Dialoge, Commit `1ce8e2c3` auf `codex/rust-port`):**
+- Ursache: egui misst die letzte Spalte eines `Grid` im ersten Pass mit der
+  minimalen Zellbreite. Weil der verborgene Sizing-Pass des modalen Dialogs
+  diesen ersten Grid-Pass enthält, brachen lange umbrochene Labels (ID, Klasse,
+  Klassenname, Scope, Firmware) zunächst auf sehr schmaler Breite um. Die
+  gespeicherten Zeilenhöhen wichen dadurch im ersten sichtbaren Frame von den
+  Folge-Frames ab: Beim Treiber und Aktor verschoben sich die Class- und
+  Class-name-Zeilen, beim Signaler zusätzlich Dialogfläche und Mittelpunkt.
+- Korrektur: Der neue Helfer `motion_wrapped_cell` reserviert für umbrochene
+  Labels in der Feldspalte der Treiber-, Aktor- und Signalerformulare die
+  endgültige Spaltenbreite `MOTION_FORM_FIELD_COLUMN_WIDTH = 368.0` px (360 px
+  Textfeld plus 2×4 px TextEdit-Rand). Damit messen der verborgene
+  Sizing-Pass und die sichtbaren Frames dieselben Zeilenhöhen und
+  Spaltenbreiten; die erste sichtbare Frame entspricht den Folge-Frames.
+- Neuer Regressionstest
+  `motion_edit_dialogs_keep_stable_first_frame_geometry`: rendert Bearbeiten und
+  Hinzufügen für Treiber, Aktor und Signaler headless bei 1280×900 über vier
+  egui-Frames. Er prüft, dass Frame 0 (Sizing-Pass) nichts malt, der Dialog
+  mittig sitzt, die Überschrift vorhanden ist und die Frames 1–3 in
+  Dialogfläche, Textgeometrie und Widget-Geometrie mit dem eingeschwungenen
+  Frame 3 übereinstimmen. Vor der Korrektur wich Frame 1 bei Treiber und Aktor
+  (Class-/Class-name-Zeilen) sowie beim Signaler (Fläche und Mittelpunkt) ab.
+- Prüfnachweis mit Rust 1.85.0 auf `x86_64-pc-windows-gnu`:
+  `cargo test --locked --all-features` bestand mit **804 Tests (0 Fehler)**;
+  `cargo clippy --locked --all-features --all-targets -- -D warnings`,
+  `cargo fmt --all --check` und `git diff --check` bestanden. Java wurde nicht
+  geändert; verbleibend **522 Java-Dateien im Arbeitsbaum**. Kein Java-Abbau in
+  diesem Schritt. In diesem Durchgang keine visuelle Desktop-Sitzung; die erste
+  sichtbare Frame-Geometrie wurde per Headless-Test geprüft. Kein Push (nicht
+  beauftragt).
+- **Nächster Schritt:** unverändert Kameras und Linsenkalibrierung (Rang 7,
+  37 Java-Dateien); zuvor für die Vision-Feeder `SimpleOcr` und
+  `DetectCircularSymmetry` portieren. Offene Motion-Restpunkte bleiben
+  Lookahead/Interpolation, G-Code-Konsole, Planner-/Treiber-Wizards,
+  Scripting-Engine und Hardwareabnahme.
+
 ### Java-Retirement-Karte (Stand 22. Dezember 2026)
 
 Grundlage der Karte ist der Stand vor dem Feeder-Cutover:
