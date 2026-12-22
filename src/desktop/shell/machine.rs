@@ -2848,7 +2848,6 @@ impl MotionDialog {
         }
     }
 
-    #[cfg(test)]
     fn is_delete(&self) -> bool {
         matches!(
             self,
@@ -3101,7 +3100,20 @@ impl Desktop {
         let mut cancel = false;
         let mut close = false;
         let style = ctx.style();
-        let modal = egui::Modal::new(egui::Id::new((window_key, generation)))
+        // Edit dialogs keep their area and Grid state across openings, so reopening
+        // does not replay egui's first-pass sizing (which clips wrapped rows for a frame).
+        // The generation still resets scroll offsets below.
+        let modal_id = if dialog.is_delete() {
+            egui::Id::new((window_key, "delete", generation))
+        } else {
+            egui::Id::new((window_key, "edit"))
+        };
+        // egui's default area size (600x400) clips the scroll area during the first
+        // sizing pass, which makes the Grid open with a visibly compressed layout.
+        let modal_area = egui::Modal::default_area(modal_id)
+            .default_size([dialog_width + 64.0, max_scroll_height + 160.0]);
+        let modal = egui::Modal::new(modal_id)
+            .area(modal_area)
             .frame(egui::Frame::popup(style.as_ref()))
             .show(ctx, |ui| {
                 ui.set_width(dialog_width);
@@ -3295,14 +3307,16 @@ fn motion_location_row(
     if value.present {
         ui.label("");
         ui.horizontal(|ui| {
+            // Keep X/Y/Z/R on one line inside the 360 px field column.
+            ui.spacing_mut().item_spacing.x = 6.0;
             ui.label("X");
-            ui.add(egui::TextEdit::singleline(&mut value.x).desired_width(72.0));
+            ui.add(egui::TextEdit::singleline(&mut value.x).desired_width(64.0));
             ui.label("Y");
-            ui.add(egui::TextEdit::singleline(&mut value.y).desired_width(72.0));
+            ui.add(egui::TextEdit::singleline(&mut value.y).desired_width(64.0));
             ui.label("Z");
-            ui.add(egui::TextEdit::singleline(&mut value.z).desired_width(72.0));
+            ui.add(egui::TextEdit::singleline(&mut value.z).desired_width(64.0));
             ui.label("R");
-            ui.add(egui::TextEdit::singleline(&mut value.rotation).desired_width(72.0));
+            ui.add(egui::TextEdit::singleline(&mut value.rotation).desired_width(64.0));
         });
         ui.end_row();
         ui.label("Units");
