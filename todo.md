@@ -364,7 +364,7 @@ und dem vorhandenen eframe/egui 0.31.1 abgestimmt werden.
   Desktop-Tests; Clippy `--all-features --all-targets -- -D warnings`,
   `cargo +1.85.0 fmt --all --check`, `git diff --check` und der GNU-Build
   bestanden. Es wurden keine Java-Dateien entfernt; verbleibend: 585.
-- **Stand 22. Dezember 2026 (Feeder-Cutover: Live-Verhalten, Bearbeitung und Java-Abbau, uncommittet auf `codex/rust-port`):**
+- **Stand 22. Dezember 2026 (Feeder-Cutover: Live-Verhalten, Bearbeitung und Java-Abbau, Commit `e107ab59` auf `codex/rust-port`):**
   - Live-Laufzeit: `ReferencePushPullFeeder` führt Live-Push/Pull-Bewegungen mit
     Feed-Optionen, Mehrteile-Zyklus, Aktuator/Peel-Off, Verzögerungen und
     Zählstand aus; `BlindsFeeder` unterstützt Abdecktypen/-aktionen,
@@ -421,9 +421,7 @@ und dem vorhandenen eframe/egui 0.31.1 abgestimmt werden.
   - Java-Entfernung: **24 Dateien gelöscht** (1 gemeinsame Basis neu);
     verbleibend **562 Java-Dateien im Arbeitsbaum** (517 indizierte
     Hauptdateien + 1 neue Basis, 37 Tests, 6 Skript-Beispiele, 1 NozzleReplay).
-    `git ls-files '*.java' | wc -l` liefert vor dem Stagen/Committen noch 585,
-    weil die 24 Löschungen und die neue Datei uncommittet sind. Kein Commit,
-    kein Push.
+    `git ls-files '*.java' | wc -l` liefert nach dem Commit 562. Kein Push.
 - **Nächster Schritt:** Java-Retirement-Karte unten: der Feeder-Cutover
   (Rang 9) ist umgesetzt. Nächster praktischer Kandidat ist **Motion control**
   (Rang 5, 39 Java-Dateien), danach Kameras, Vision-Pipeline,
@@ -447,9 +445,9 @@ Gruppe des geprüften Subsystems zugeordnet. Die Rangfolge sortiert nach der
 Zahl der Java-Dateien, die ein vollständiger Cutover entfernen kann
 (Gleichstand = gleicher Rang). Sie ist keine Umsetzungsreihenfolge: Gruppen
 mit vielen Dateien (Desktop, SPI, Modell) hängen von allen anderen ab und
-fallen zuletzt. Nach dem Feeder-Cutover verbleiben **562 Java-Dateien im
-Arbeitsbaum** (585 indiziert − 24 gelöscht + 1 neue gemeinsame Basisdatei;
-noch nicht gestaged/committet). Der nächste praktische Cutover-Kandidat ist
+fallen zuletzt. Nach dem Feeder-Cutover (Commit `e107ab59`) verbleiben **562 Java-Dateien**
+(585 − 24 gelöscht + 1 neue gemeinsame Basisdatei). Der nächste praktische
+Cutover-Kandidat ist
 **Motion control (Rang 5, 39 Dateien)**, danach Kameras, Vision-Pipeline,
 Bottom-Vision/Service und Maschinen-Setup.
 
@@ -923,10 +921,9 @@ Ausgangsstand der Aufstellung waren **585** Java-Dateien (`git ls-files '*.java'
 `src/test/java`, 6 Skript-Beispiele unter
 `src/test/resources/config/ScriptingTest`, 1
 `vision-service/scripts/nozzle/NozzleReplay.java`). Nach dem Feeder-Cutover
-enthält der Arbeitsbaum **562 Java-Dateien** (517 indizierte Hauptdateien + 1
-neue gemeinsame Wizard-Basis, 37 Testklassen, 6 Skript-Beispiele, 1
-`NozzleReplay`); `git ls-files '*.java' | wc -l` zeigt vor dem Stagen/Committen
-noch 585, da 24 Löschungen und die neue Basisdatei uncommittet sind. Entfernt
+(Commit `e107ab59`) enthält der Branch **562 Java-Dateien** (517 Hauptdateien
++ 1 gemeinsame Wizard-Basis, 37 Testklassen, 6 Skript-Beispiele, 1
+`NozzleReplay`); `git ls-files '*.java' | wc -l` liefert 562. Entfernt
 wurden insgesamt 234 Java-Dateien, eine gemeinsame Basisdatei kam hinzu (233
 Netto-Löschungen). Die übrigen Klassen ohne direkte Erwähnung sind überwiegend
 JUnit-Testklassen sowie Pipeline- oder JAXB-Klassen, die per Reflection,
