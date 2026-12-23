@@ -3,7 +3,7 @@
 
 use image::{Rgb, RgbImage};
 
-fn luminance([r, g, b]: [u8; 3]) -> u8 {
+pub(crate) fn luminance([r, g, b]: [u8; 3]) -> u8 {
     // OpenCV 4.5.5 COLOR_BGR2GRAY coefficients at 15-bit precision.
     ((i32::from(r) * 9798 + i32::from(g) * 19235 + i32::from(b) * 3735 + 16384) >> 15).clamp(0, 255)
         as u8
@@ -17,7 +17,7 @@ fn border_index(value: i64, limit: usize) -> usize {
     }
 }
 
-fn reflect101_index(value: i64, limit: usize) -> usize {
+pub(crate) fn reflect101_index(value: i64, limit: usize) -> usize {
     if limit <= 1 {
         return 0;
     }
@@ -176,13 +176,9 @@ fn clahe_tile_lut(
     tile_y: usize,
     tile_width: usize,
     tile_height: usize,
-    right_pad: usize,
-    bottom_pad: usize,
     clip_limit: f64,
 ) -> [u8; 256] {
     let (width, height) = image.dimensions();
-    let padded_width = width as usize + right_pad;
-    let padded_height = height as usize + bottom_pad;
     let x0 = tile_x * tile_width;
     let y0 = tile_y * tile_height;
     let mut histogram = [0i32; 256];
@@ -198,7 +194,6 @@ fn clahe_tile_lut(
             } else {
                 reflect101_index(x as i64, width as usize)
             };
-            let _ = (padded_width, padded_height);
             histogram[usize::from(image.get_pixel(px as u32, py as u32).0[channel])] += 1;
         }
     }
@@ -289,8 +284,6 @@ pub fn clahe(
                     ty,
                     tile_width,
                     tile_height,
-                    right_pad,
-                    bottom_pad,
                     clip_limit,
                 ));
             }

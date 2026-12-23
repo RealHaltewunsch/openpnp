@@ -208,9 +208,11 @@ fn detects_edges_with_roberts_cross_and_laplacian() {
         .unwrap();
     let output = run(&roberts, edge_image());
     for y in 0..4 {
+        // OpenCV filter2D uses anchor (1, 1) for the 2x2 kernels, so the
+        // step between columns 1 and 2 is reported in column 2.
         assert_eq!(output.get_pixel(0, y).0, [0, 0, 0]);
-        assert_eq!(output.get_pixel(1, y).0, [255, 255, 255]);
-        assert_eq!(output.get_pixel(2, y).0, [0, 0, 0]);
+        assert_eq!(output.get_pixel(1, y).0, [0, 0, 0]);
+        assert_eq!(output.get_pixel(2, y).0, [255, 255, 255]);
         assert_eq!(output.get_pixel(3, y).0, [0, 0, 0]);
     }
 
@@ -221,8 +223,8 @@ fn detects_edges_with_roberts_cross_and_laplacian() {
     let output = run(&laplacian, edge_image());
     for y in 0..4 {
         assert_eq!(output.get_pixel(0, y).0, [0, 0, 0]);
-        assert_eq!(output.get_pixel(1, y).0, [0, 0, 0]);
-        assert_eq!(output.get_pixel(2, y).0, [255, 255, 255]);
+        assert_eq!(output.get_pixel(1, y).0, [255, 255, 255]);
+        assert_eq!(output.get_pixel(2, y).0, [0, 0, 0]);
         assert_eq!(output.get_pixel(3, y).0, [0, 0, 0]);
     }
 
@@ -373,5 +375,46 @@ fn skips_disabled_new_stages_and_reports_invalid_properties() {
             message.contains(expected),
             "expected {expected:?}, got {message}"
         );
+    }
+}
+
+#[test]
+fn min_area_rect_uses_opencv_raw_angle_representation() {
+    let cases = [
+        ("square", 2, 2, 9, 9, 7.0, 7.0, 90.0),
+        ("wide", 2, 2, 15, 6, 13.0, 4.0, 0.0),
+        ("tall", 2, 2, 6, 15, 13.0, 4.0, 90.0),
+    ];
+    for (label, x0, y0, x1, y1, expected_width, expected_height, expected_angle) in cases {
+        let mut source = solid(20, 20, [0, 0, 0]);
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                source.put_pixel(x, y, Rgb([255, 255, 255]));
+            }
+        }
+        let mut pipeline = CvPipeline::new();
+        pipeline
+            .add_stage(stage("FindContours", "contours"))
+            .unwrap();
+        let mut rects = stage("MinAreaRectContours", "rects");
+        rects
+            .set_string_property("contoursStageName", "contours")
+            .unwrap();
+        pipeline.add_stage(rects).unwrap();
+        let mut keypoints = stage("ConvertModelToKeyPoints", "keypoints");
+        keypoints
+            .set_string_property("modelStageName", "rects")
+            .unwrap();
+        pipeline.add_stage(keypoints).unwrap();
+
+        let output = execute_pipeline(&pipeline, source).unwrap();
+        let rect = &output.result("rects").unwrap().rotated_rects().unwrap()[0];
+        assert_eq!(
+            (rect.width, rect.height, rect.angle),
+            (expected_width, expected_height, expected_angle),
+            "{label}: {rect:?}"
+        );
+        let keypoint = &output.result("keypoints").unwrap().key_points().unwrap()[0];
+        assert_eq!(keypoint.angle, expected_angle, "{label}: {keypoint:?}");
     }
 }

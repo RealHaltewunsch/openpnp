@@ -573,8 +573,10 @@ fn bounding_rect(rect: &DetectedRotatedRect) -> (i32, i32, u32, u32) {
         .map(|point| point.y)
         .fold(f64::NEG_INFINITY, f64::max)
         .ceil();
-    let width = (max_x - min_x).max(1.0) as u32;
-    let height = (max_y - min_y).max(1.0) as u32;
+    // OpenCV 4.5.5 RotatedRect::boundingRect returns the inclusive union-pixel
+    // extent from floor(min) through ceil(max).
+    let width = (max_x - min_x + 1.0).max(1.0) as u32;
+    let height = (max_y - min_y + 1.0).max(1.0) as u32;
     (min_x as i32, min_y as i32, width, height)
 }
 

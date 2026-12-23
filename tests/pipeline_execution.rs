@@ -133,18 +133,42 @@ fn gaussian_and_median_blur_handle_edges_and_impulses() {
 
     let mut impulse = solid(3, 3, [0, 0, 0]);
     impulse.put_pixel(1, 1, Rgb([255, 0, 0]));
-    let output = run(&pipeline, impulse.clone());
-    let center = output.get_pixel(1, 1).0[0];
-    let corner = output.get_pixel(0, 0).0[0];
-    assert!((60..=75).contains(&center), "center {center}");
-    // OpenCV's fixed [1, 2, 1] / 4 kernel gives 16 at the corner after two passes.
-    assert!((5..=20).contains(&corner), "corner {corner}");
+    // OpenCV's fixed [1, 2, 1] / 4 kernel with Reflect101 gives 64 in every
+    // channel-0 pixel after the two separated passes.
+    assert_eq!(run(&pipeline, impulse.clone()), solid(3, 3, [64, 0, 0]));
 
     let mut median = CvPipeline::new();
     let mut blur = stage("BlurMedian", "median");
     blur.set_integer_property("kernelSize", 3).unwrap();
     median.add_stage(blur).unwrap();
     assert_eq!(run(&median, impulse), solid(3, 3, [0, 0, 0]));
+}
+
+#[test]
+fn gaussian_blur_reflects_borders_like_opencv() {
+    let values = [10u8, 30, 70, 130, 210];
+    let row = RgbImage::from_fn(5, 1, |x, _| {
+        let value = values[x as usize];
+        Rgb([value, value, value])
+    });
+    let column = RgbImage::from_fn(1, 5, |_, y| {
+        let value = values[y as usize];
+        Rgb([value, value, value])
+    });
+    let mut pipeline = CvPipeline::new();
+    let mut gaussian = stage("BlurGaussian", "blur");
+    gaussian.set_integer_property("kernelSize", 5).unwrap();
+    pipeline.add_stage(gaussian).unwrap();
+
+    // OpenCV 4.5.5 GaussianBlur(kernelSize=5, sigma=0) with BORDER_REFLECT_101.
+    let expected = [28u8, 41, 80, 129, 153];
+    let row_output = run(&pipeline, row);
+    let column_output = run(&pipeline, column);
+    for (index, &value) in expected.iter().enumerate() {
+        let index = index as u32;
+        assert_eq!(row_output.get_pixel(index, 0).0, [value; 3]);
+        assert_eq!(column_output.get_pixel(0, index).0, [value; 3]);
+    }
 }
 
 #[test]

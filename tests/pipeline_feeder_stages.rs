@@ -86,7 +86,13 @@ fn image_capture_image_recall_and_add_match_feeder_pipeline_semantics() {
         .unwrap();
     add.set_number_property("secondScalar", -1.0).unwrap();
     let output = execute_pipeline(&subtract, source).unwrap();
-    assert!(output.image.pixels().all(|pixel| pixel.0 == [0, 0, 0]));
+    // Java's Add scales with `new Scalar(abs(value))`, which only scales the
+    // OpenCV channel 0 (blue) and zeroes the other channel factors. Subtract
+    // therefore only clears the blue channel.
+    assert_eq!(output.image.get_pixel(0, 0).0, [150, 150, 0]);
+    assert_eq!(output.image.get_pixel(1, 0).0, [80, 80, 0]);
+    assert_eq!(output.image.get_pixel(3, 0).0, [255, 255, 0]);
+    assert!(output.image.pixels().all(|pixel| pixel.0[2] == 0));
 
     let mut duplicate = CvPipeline::new();
     let capture = push(&mut duplicate, "ImageCapture", "capture");

@@ -200,14 +200,6 @@ struct SearchConfig {
     grayscale: bool,
 }
 
-#[derive(Clone, Copy)]
-struct InternalCircle {
-    x: f64,
-    y: f64,
-    diameter: f64,
-    score: f64,
-}
-
 struct Sample {
     dx: i32,
     dy: i32,
@@ -332,7 +324,7 @@ fn find_impl(
     image: &mut RgbImage,
     config: &SearchConfig,
     score_range: &mut ScoreRange,
-) -> Vec<InternalCircle> {
+) -> Vec<CircularSymmetryMatch> {
     let (width_u32, height_u32) = image.dimensions();
     if width_u32 == 0 || height_u32 == 0 {
         return Vec::new();
@@ -648,7 +640,7 @@ fn find_impl(
     }
 
     // Process the search results.
-    let mut circles: Vec<InternalCircle> = Vec::new();
+    let mut circles: Vec<CircularSymmetryMatch> = Vec::new();
     if config.max_target_count > 1 {
         let min_symmetry_eff = if sub_sampling_eff == 1 {
             config.min_symmetry
@@ -656,7 +648,7 @@ fn find_impl(
             ABSOLUTE_MIN_SYMMETRY
         };
         if score_best > min_symmetry_eff {
-            let mut maxima: Vec<InternalCircle> = Vec::new();
+            let mut maxima: Vec<CircularSymmetryMatch> = Vec::new();
             if w_map >= 3 && h_map >= 3 {
                 for yis in 1..h_map - 1 {
                     for xis in 1..w_map - 1 {
@@ -672,7 +664,7 @@ fn find_impl(
                             && score_map[map_index + w_map] < score
                             && score_map[map_index + w_map + 1] < score
                         {
-                            maxima.push(InternalCircle {
+                            maxima.push(CircularSymmetryMatch {
                                 x: xis as f64 * f64::from(sub_sampling_eff)
                                     + f64::from(x0i + r)
                                     + 0.5
@@ -691,7 +683,7 @@ fn find_impl(
             if maxima.is_empty() {
                 // Perfectly uniform synthetic images can have no strict local
                 // maximum; keep the single best result as the Java code does.
-                maxima.push(InternalCircle {
+                maxima.push(CircularSymmetryMatch {
                     x: x_best,
                     y: y_best,
                     diameter: f64::from(r_contrast_best * 2),
@@ -699,7 +691,7 @@ fn find_impl(
                 });
             }
             let sq_min_distance = f64::from(max_diameter) * f64::from(max_diameter);
-            let maxima_filtered: Vec<InternalCircle> = maxima
+            let maxima_filtered: Vec<CircularSymmetryMatch> = maxima
                 .iter()
                 .copied()
                 .filter(|candidate| {
@@ -719,7 +711,7 @@ fn find_impl(
                     .saturating_mul(ITERATION_TARGETS_FACTOR),
                 config.corr_symmetry,
             );
-            let sampling_filtered: Vec<InternalCircle> = if final_sampling_pass {
+            let sampling_filtered: Vec<CircularSymmetryMatch> = if final_sampling_pass {
                 maxima_filtered
             } else {
                 let mut filtered = Vec::new();
@@ -750,7 +742,7 @@ fn find_impl(
         }
     } else if final_sampling_pass {
         if score_best > config.min_symmetry {
-            circles.push(InternalCircle {
+            circles.push(CircularSymmetryMatch {
                 x: x_best,
                 y: y_best,
                 diameter: f64::from(r_contrast_best * 2),
@@ -814,7 +806,7 @@ fn paint_diagnostics(
     score_map: &[f64],
     x_best: f64,
     y_best: f64,
-    ret: &[InternalCircle],
+    ret: &[CircularSymmetryMatch],
 ) {
     let heat_max = score_range.score_heat(score_range.max_score);
     let heat_min = score_range.score_heat(score_range.min_score);
@@ -957,10 +949,10 @@ fn paint_diagnostics(
 }
 
 fn sort_and_limit(
-    mut circles: Vec<InternalCircle>,
+    mut circles: Vec<CircularSymmetryMatch>,
     max_target_count: i32,
     corr_symmetry: f64,
-) -> Vec<InternalCircle> {
+) -> Vec<CircularSymmetryMatch> {
     circles.sort_by(|a, b| b.score.total_cmp(&a.score));
     let mut result = Vec::new();
     if let Some(first) = circles.first() {

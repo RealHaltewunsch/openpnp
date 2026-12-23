@@ -145,7 +145,7 @@ fn filter_contours_keeps_area_matches_and_draw_contours_draws_closed_outline() {
     outline
         .set_color_property("color", [255, 0, 0, 255])
         .unwrap();
-    outline.set_integer_property("index", 1).unwrap();
+    outline.set_integer_property("index", 0).unwrap();
     draw.add_stage(outline).unwrap();
     let output = run(&draw, image.clone());
     assert_eq!(output.image.get_pixel(2, 3).0, [0, 0, 0]);

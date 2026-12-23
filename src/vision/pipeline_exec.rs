@@ -16,6 +16,7 @@ use image::{Rgb, RgbImage};
 use crate::model::{
     CvPipeline, CvStage, LengthUnit, PipelineColor, PipelineLocation, PipelineObject, PipelineValue,
 };
+use crate::vision::image_filters::{luminance, reflect101_index};
 use crate::vision::pipeline::{StageExecutionSupport, apply_stage_defaults, stage_descriptor};
 use crate::vision::template_stages::{self, AffineTransform2D, TemplateMatch};
 
@@ -773,18 +774,19 @@ fn threshold(stage: &CvStage, state: &mut ExecutionState) -> Result<()> {
 }
 
 fn threshold_adaptive(stage: &CvStage, state: &mut ExecutionState) -> Result<()> {
-    let method = string_property(stage, "adaptiveMethod")?.unwrap_or_else(|| "Mean".to_owned());
+    let method = string_property_any(stage, &["adaptiveMethod", "adaptive-method"])?
+        .unwrap_or_else(|| "Mean".to_owned());
     ensure!(
         matches!(method.as_str(), "Mean" | "Gaussian"),
         "unknown adaptiveMethod {method:?}; expected Mean or Gaussian"
     );
-    let invert = bool_property(stage, "invert")?.unwrap_or(false);
-    let block_size = int_property(stage, "blockSize")?.unwrap_or(127);
+    let invert = bool_property_any(stage, &["invert"])?.unwrap_or(false);
+    let block_size = int_property_any(stage, &["blockSize", "block-size"])?.unwrap_or(127);
     ensure!(
         block_size >= 3 && block_size % 2 == 1,
         "blockSize must be an odd integer >= 3, got {block_size}"
     );
-    let c_parm = int_property(stage, "cParm")?.unwrap_or(80);
+    let c_parm = int_property_any(stage, &["cParm", "c-parm"])?.unwrap_or(80);
     let block_size = block_size as usize;
     let (width, height) = state.image.dimensions();
     let (w, h) = (width as usize, height as usize);
@@ -804,7 +806,12 @@ fn threshold_adaptive(stage: &CvStage, state: &mut ExecutionState) -> Result<()>
             }
         };
         for (index, pixel) in output.pixels_mut().enumerate() {
-            let above = f64::from(pixel.0[channel]) > local[index] - c_parm as f64;
+            // OpenCV adaptiveThreshold computes the local mean in the 8-bit
+            // working depth, subtracts the constant with saturation, and then
+            // compares against that quantized threshold.
+            let mean = local[index].round_ties_even().clamp(0.0, 255.0) as i64;
+            let threshold = (mean - c_parm).clamp(0, 255);
+            let above = i64::from(pixel.0[channel]) > threshold;
             let value = if above ^ invert { 255 } else { 0 };
             pixel.0[channel] = value;
         }
@@ -2120,15 +2127,20 @@ fn detect_edges_roberts_cross(state: &mut ExecutionState) -> Result<()> {
             let mut channels = [0u8; 3];
             for (channel, value) in channels.iter_mut().enumerate() {
                 let sample = |dx: i64, dy: i64| -> i32 {
-                    let sx = border_index(i64::from(x) + dx, w, Border::Replicate) as u32;
-                    let sy = border_index(i64::from(y) + dy, h, Border::Replicate) as u32;
+                    let sx = border_index(i64::from(x) + dx, w, Border::Reflect101) as u32;
+                    let sy = border_index(i64::from(y) + dy, h, Border::Reflect101) as u32;
                     i32::from(source.get_pixel(sx, sy).0[channel])
                 };
-                let a = sample(0, 0);
-                let b = sample(1, 0);
-                let c = sample(0, 1);
-                let d = sample(1, 1);
-                *value = ((a - d).abs() + (b - c).abs()).min(255) as u8;
+                // OpenCV filter2D uses anchor (1, 1) for a 2x2 kernel and
+                // BORDER_REFLECT_101. The two Roberts kernels are
+                // [[0, 1], [-1, 0]] and [[1, 0], [0, -1]].
+                let top_left = sample(-1, -1);
+                let top = sample(0, -1);
+                let left = sample(-1, 0);
+                let center = sample(0, 0);
+                let first = (top - left).abs();
+                let second = (top_left - center).abs();
+                *value = (first + second).min(255) as u8;
             }
             *output.get_pixel_mut(x, y) = Rgb(channels);
         }
@@ -2147,13 +2159,15 @@ fn detect_edges_laplacian(state: &mut ExecutionState) -> Result<()> {
             let mut channels = [0u8; 3];
             for (channel, value) in channels.iter_mut().enumerate() {
                 let sample = |dx: i64, dy: i64| -> i32 {
-                    let sx = border_index(i64::from(x) + dx, w, Border::Replicate) as u32;
-                    let sy = border_index(i64::from(y) + dy, h, Border::Replicate) as u32;
+                    let sx = border_index(i64::from(x) + dx, w, Border::Reflect101) as u32;
+                    let sy = border_index(i64::from(y) + dy, h, Border::Reflect101) as u32;
                     i32::from(source.get_pixel(sx, sy).0[channel])
                 };
                 let center = sample(0, 0);
                 let neighbors = sample(-1, 0) + sample(1, 0) + sample(0, -1) + sample(0, 1);
-                *value = (4 * center - neighbors).clamp(0, 255) as u8;
+                // Imgproc.Laplacian with ksize=1 computes neighbors - 4*center
+                // and saturates to the 8-bit working image type.
+                *value = (neighbors - 4 * center).clamp(0, 255) as u8;
             }
             *output.get_pixel_mut(x, y) = Rgb(channels);
         }
@@ -2200,18 +2214,23 @@ fn find_contours(stage: &CvStage, state: &mut ExecutionState) -> Result<()> {
         .map(|pixel| luminance(pixel.0) > 127)
         .collect();
     let mut contours = Vec::new();
+    let mut foreground_contours = Vec::new();
     for start in component_starts(&foreground, w, h, true, false) {
         let mut points = trace_boundary(&foreground, w, h, start);
         if simplify {
             points = simplify_collinear(points);
         }
         let area = polygon_area(&points);
-        contours.push(DetectedContour {
+        foreground_contours.push(DetectedContour {
             points,
             area,
             is_hole: false,
         });
     }
+    // OpenCV's findContours prepends discovered contours, so external
+    // contours appear in reverse scan order.
+    foreground_contours.reverse();
+    contours.extend(foreground_contours);
     if include_holes {
         let background: Vec<bool> = foreground.iter().map(|value| !value).collect();
         for start in component_starts(&background, w, h, true, true) {
@@ -3651,13 +3670,44 @@ fn min_area_rect(points: &[ImagePoint]) -> DetectedRotatedRect {
             best = Some((area, rect));
         }
     }
-    best.map(|(_, rect)| rect).unwrap_or(DetectedRotatedRect {
-        x: hull[0].0,
-        y: hull[0].1,
-        width: 0.0,
-        height: 0.0,
-        angle: 0.0,
-    })
+    best.map(|(_, rect)| canonicalize_rotated_rect(rect))
+        .unwrap_or(DetectedRotatedRect {
+            x: hull[0].0,
+            y: hull[0].1,
+            width: 0.0,
+            height: 0.0,
+            angle: 0.0,
+        })
+}
+
+/// Match OpenCV 4.5.5 `minAreaRect`'s raw width/height/angle representation so
+/// callers such as `ConvertModelToKeyPoints` receive the same angle value.
+fn canonicalize_rotated_rect(mut rect: DetectedRotatedRect) -> DetectedRotatedRect {
+    // A vertical edge at -90 degrees is the same width direction as +90 in
+    // OpenCV's representation; do not swap width and height at that boundary.
+    if (rect.angle + 90.0).abs() < 1e-9 {
+        rect.angle = 90.0;
+    }
+    while rect.angle < 0.0 {
+        rect.angle += 90.0;
+        std::mem::swap(&mut rect.width, &mut rect.height);
+    }
+    while rect.angle > 90.0 {
+        rect.angle -= 90.0;
+        std::mem::swap(&mut rect.width, &mut rect.height);
+    }
+    // For axis-aligned rectangles OpenCV represents the rectangle along the
+    // longer extent (and uses 90 degrees for horizontal/vertical ties).
+    if rect.angle.abs() < 1e-9 {
+        if rect.height >= rect.width {
+            rect.angle = 90.0;
+            std::mem::swap(&mut rect.width, &mut rect.height);
+        }
+    } else if (rect.angle - 90.0).abs() < 1e-9 && rect.height > rect.width {
+        rect.angle = 0.0;
+        std::mem::swap(&mut rect.width, &mut rect.height);
+    }
+    rect
 }
 
 fn circle_from_two(a: (f64, f64), b: (f64, f64)) -> (f64, f64, f64) {
@@ -3784,6 +3834,10 @@ fn circles_from_stage(
     }
 }
 
+fn cv_round(value: f64) -> i32 {
+    value.round_ties_even() as i32
+}
+
 fn detect_circles_hough(stage: &CvStage, state: &mut ExecutionState) -> Result<()> {
     let min_distance = int_property_any(stage, &["minDistance", "min-distance"])?.unwrap_or(10);
     ensure!(
@@ -3796,8 +3850,8 @@ fn detect_circles_hough(stage: &CvStage, state: &mut ExecutionState) -> Result<(
         min_diameter >= 1 && max_diameter >= min_diameter,
         "invalid diameter range {min_diameter}..={max_diameter}"
     );
-    let min_radius = (min_diameter / 2).max(1);
-    let max_radius = (max_diameter / 2).max(min_radius);
+    let min_radius = (min_diameter / 2).max(0) as i32;
+    let mut max_radius = (max_diameter / 2) as i32;
     let dp = number_property_any(stage, &["dp"])?.unwrap_or(1.0);
     ensure!(dp.is_finite() && dp > 0.0, "dp must be finite and positive");
     let param1 = number_property_any(stage, &["param1"])?.unwrap_or(80.0);
@@ -3806,142 +3860,268 @@ fn detect_circles_hough(stage: &CvStage, state: &mut ExecutionState) -> Result<(
         param1.is_finite() && param1 >= 0.0 && param2.is_finite() && param2 >= 0.0,
         "param1 and param2 must be finite and not negative"
     );
-    let edge_threshold = param1.max(1.0);
     let (width, height) = state.image.dimensions();
     let (w, h) = (width as usize, height as usize);
-    let gray: Vec<f64> = state
+    if w == 0 || h == 0 {
+        state
+            .results
+            .insert(stage.name.clone(), PipelineStageResult::Circles(Vec::new()));
+        return Ok(());
+    }
+    if max_radius <= 0 {
+        max_radius = width.max(height) as i32;
+    } else if max_radius <= min_radius {
+        max_radius = min_radius + 2;
+    }
+    // Java converts the working image to 8-bit gray before HoughCircles.
+    // Reflecting OpenCV's Bgr2Gray input here matches luminance() exactly.
+    let gray_values: Vec<u8> = state
         .image
         .pixels()
-        .map(|pixel| {
-            0.299 * f64::from(pixel.0[0])
-                + 0.587 * f64::from(pixel.0[1])
-                + 0.114 * f64::from(pixel.0[2])
-        })
+        .map(|pixel| luminance(pixel.0))
         .collect();
-    let mut edges = Vec::new();
+    let mut gray_image = RgbImage::new(width, height);
     for y in 0..h {
         for x in 0..w {
-            let sample = |dx: i64, dy: i64| -> f64 {
-                let sx = border_index(x as i64 + dx, w, Border::Replicate);
-                let sy = border_index(y as i64 + dy, h, Border::Replicate);
-                gray[sy * w + sx]
-            };
-            let gx = (sample(1, -1) + 2.0 * sample(1, 0) + sample(1, 1))
-                - (sample(-1, -1) + 2.0 * sample(-1, 0) + sample(-1, 1));
-            let gy = (sample(-1, 1) + 2.0 * sample(0, 1) + sample(1, 1))
-                - (sample(-1, -1) + 2.0 * sample(0, -1) + sample(1, -1));
-            let magnitude = gx.hypot(gy);
-            if magnitude >= edge_threshold && magnitude > 0.0 {
-                edges.push((x as f64, y as f64, gx / magnitude, gy / magnitude));
-            }
+            let value = gray_values[y * w + x];
+            gray_image.put_pixel(x as u32, y as u32, Rgb([value, value, value]));
         }
     }
-    let radii = u64::from((max_radius - min_radius + 1) as u32);
+    // HoughCirclesGradient computes 3x3 Sobel derivatives with BORDER_REPLICATE
+    // and runs Canny on those gradients. image_filters::canny uses the same
+    // Sobel/L1 non-maximum suppression on the grayscale image.
+    let sample = |x: i64, y: i64| -> i32 {
+        let sx = border_index(x, w, Border::Replicate);
+        let sy = border_index(y, h, Border::Replicate);
+        i32::from(gray_values[sy * w + sx])
+    };
+    let mut dx = vec![0_i32; w * h];
+    let mut dy = vec![0_i32; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            let (xi, yi) = (x as i64, y as i64);
+            let gx = -sample(xi - 1, yi - 1) + sample(xi + 1, yi - 1) - 2 * sample(xi - 1, yi)
+                + 2 * sample(xi + 1, yi)
+                - sample(xi - 1, yi + 1)
+                + sample(xi + 1, yi + 1);
+            let gy = -sample(xi - 1, yi - 1) - 2 * sample(xi, yi - 1) - sample(xi + 1, yi - 1)
+                + sample(xi - 1, yi + 1)
+                + 2 * sample(xi, yi + 1)
+                + sample(xi + 1, yi + 1);
+            dx[y * w + x] = gx;
+            dy[y * w + x] = gy;
+        }
+    }
+    let canny_threshold = cv_round(param1).max(1);
+    let low_threshold = f64::from((canny_threshold / 2).max(1));
+    let high_threshold = f64::from(canny_threshold);
+    let edges = crate::vision::image_filters::canny(&gray_image, low_threshold, high_threshold);
+    let dp_effective = dp.max(1.0) as f32;
+    let idp = 1.0_f32 / dp_effective;
+    let acols = (width as f32 * idp).ceil() as usize;
+    let arows = (height as f32 * idp).ceil() as usize;
+    let astep = acols + 2;
+    let matrix_rows = arows + 2;
+    let matrix_cols = acols + 2;
+    let mut accum = vec![0_i32; matrix_rows * matrix_cols];
+    let mut nz_points: Vec<(i32, i32)> = Vec::new();
+    let mut edge_data: Vec<(usize, usize, i32, i32)> = Vec::new();
+    for y in 0..h {
+        for x in 0..w {
+            if edges.get_pixel(x as u32, y as u32).0[0] == 0 {
+                continue;
+            }
+            let vx = dx[y * w + x];
+            let vy = dy[y * w + x];
+            if vx == 0 && vy == 0 {
+                continue;
+            }
+            let vx_f = vx as f32;
+            let vy_f = vy as f32;
+            let mag = (vx_f * vx_f + vy_f * vy_f).sqrt();
+            if mag < 1.0 {
+                continue;
+            }
+            nz_points.push((x as i32, y as i32));
+            edge_data.push((x, y, vx, vy));
+        }
+    }
+    let radii = u64::from((max_radius - min_radius + 1).max(0) as u32);
     ensure!(
-        (edges.len() as u64).saturating_mul(radii).saturating_mul(2) <= 20_000_000,
+        (edge_data.len() as u64)
+            .saturating_mul(radii)
+            .saturating_mul(2)
+            <= 20_000_000,
         "circle search is too large: {} edge pixels and {} radii",
-        edges.len(),
+        edge_data.len(),
         radii
     );
-    let mut votes: HashMap<(i32, i32, i64), u32> = HashMap::new();
-    for &(px, py, nx, ny) in &edges {
-        for radius in min_radius..=max_radius {
-            for sign in [-1.0_f64, 1.0_f64] {
-                let cx = px + sign * nx * radius as f64;
-                let cy = py + sign * ny * radius as f64;
-                if cx < -0.5
-                    || cy < -0.5
-                    || cx > (w as f64 - 1.0) + 0.5
-                    || cy > (h as f64 - 1.0) + 0.5
-                {
-                    continue;
+    // HoughCirclesAccumInvoker: step along both gradient directions inside
+    // the radius range and vote for quantized centre cells.
+    for &(x, y, vx, vy) in &edge_data {
+        let vx_f = vx as f32;
+        let vy_f = vy as f32;
+        let mag = (vx_f * vx_f + vy_f * vy_f).sqrt();
+        let mut sx = cv_round(f64::from((vx_f * idp) * 1024.0 / mag));
+        let mut sy = cv_round(f64::from((vy_f * idp) * 1024.0 / mag));
+        let x0 = cv_round(f64::from((x as f32 * idp) * 1024.0));
+        let y0 = cv_round(f64::from((y as f32 * idp) * 1024.0));
+        for _direction in 0..2 {
+            let mut x1 = x0 + min_radius * sx;
+            let mut y1 = y0 + min_radius * sy;
+            for _radius in min_radius..=max_radius {
+                let x2 = x1 >> 10;
+                let y2 = y1 >> 10;
+                if x2 < 0 || y2 < 0 || x2 as usize >= acols || y2 as usize >= arows {
+                    break;
                 }
-                let bin_x = (cx / dp).round();
-                let bin_y = (cy / dp).round();
-                let snapped_x = bin_x * dp;
-                let snapped_y = bin_y * dp;
-                if snapped_x < 0.0
-                    || snapped_y < 0.0
-                    || snapped_x > (w as f64 - 1.0)
-                    || snapped_y > (h as f64 - 1.0)
-                {
-                    continue;
-                }
-                *votes
-                    .entry((bin_x as i32, bin_y as i32, radius))
-                    .or_insert(0) += 1;
+                accum[(y2 as usize) * astep + x2 as usize] += 1;
+                x1 += sx;
+                y1 += sy;
+            }
+            sx = -sx;
+            sy = -sy;
+        }
+    }
+    let acc_threshold = cv_round(param2);
+    let mut centers = Vec::new();
+    for y in 1..matrix_rows - 1 {
+        for x in 1..matrix_cols - 1 {
+            let base = y * matrix_cols + x;
+            if accum[base] > acc_threshold
+                && accum[base] > accum[base - 1]
+                && accum[base] >= accum[base + 1]
+                && accum[base] > accum[base - matrix_cols]
+                && accum[base] >= accum[base + matrix_cols]
+            {
+                centers.push(base);
             }
         }
     }
-    // OpenCV's gradient Hough transform accumulates circle centres across all
-    // radii. Collapse the per-radius votes before peak selection so that a
-    // single edge does not create a high-scoring false centre near borders.
-    let mut center_votes: HashMap<(i32, i32), u32> = HashMap::new();
-    for (&(bin_x, bin_y, _), &count) in &votes {
-        *center_votes.entry((bin_x, bin_y)).or_insert(0) += count;
-    }
-    let mut candidates = Vec::new();
-    for &(bin_x, bin_y) in center_votes.keys() {
-        let mut score = 0_u32;
-        for dx in -1..=1 {
-            for dy in -1..=1 {
-                if let Some(count) = center_votes.get(&(bin_x + dx, bin_y + dy)) {
-                    score = score.saturating_add(*count);
+    centers.sort_by(|&a, &b| accum[b].cmp(&accum[a]).then_with(|| a.cmp(&b)));
+    let min_radius_f = min_radius as f32;
+    let max_radius_f = max_radius as f32;
+    let min_radius2 = min_radius_f * min_radius_f;
+    let max_radius2 = max_radius_f * max_radius_f;
+    let n_bins_per_dr = 10_i32;
+    let n_bins = cv_round(f64::from(
+        (max_radius_f - min_radius_f) / dp_effective * n_bins_per_dr as f32,
+    ));
+    let mut estimated: Vec<(f32, f32, f32, i32)> = Vec::new();
+    for ofs in centers {
+        let cy = (ofs / matrix_cols) as i32;
+        let cx = (ofs % matrix_cols) as i32;
+        let center_x = (cx as f32 + 0.5) * dp_effective;
+        let center_y = (cy as f32 + 0.5) * dp_effective;
+        let mut max_count = 0_i32;
+        let mut best_radius = 0.0_f32;
+        if n_bins > 0 {
+            let mut distances = Vec::new();
+            for &(px, py) in &nz_points {
+                let ddx = center_x - px as f32;
+                let ddy = center_y - py as f32;
+                let r2 = ddx * ddx + ddy * ddy;
+                if min_radius2 <= r2 && r2 <= max_radius2 {
+                    distances.push(r2);
                 }
             }
-        }
-        if f64::from(score) < param2 {
-            continue;
-        }
-        let mut best_radius = min_radius;
-        let mut best_votes = 0_u32;
-        for radius in min_radius..=max_radius {
-            let mut radius_votes = 0_u32;
-            for dx in -1..=1 {
-                for dy in -1..=1 {
-                    if let Some(count) = votes.get(&(bin_x + dx, bin_y + dy, radius)) {
-                        radius_votes = radius_votes.saturating_add(*count);
+            if !distances.is_empty() {
+                let mut bins = vec![0_i32; n_bins as usize];
+                for r2 in distances {
+                    let dist = r2.sqrt();
+                    let bin = cv_round(f64::from(
+                        (dist - min_radius_f) / dp_effective * n_bins_per_dr as f32,
+                    ))
+                    .clamp(0, n_bins - 1) as usize;
+                    bins[bin] += 1;
+                }
+                // Mirrors the radius-histogram scan in
+                // HoughCircleEstimateRadiusInvoker, including its inner-loop
+                // index advancement.
+                let mut j = n_bins - 1;
+                while j > 0 {
+                    if bins[j as usize] != 0 {
+                        let upbin = j;
+                        let mut cur_count = 0_i32;
+                        while j >= 0 && j > upbin - n_bins_per_dr {
+                            cur_count += bins[j as usize];
+                            j -= 1;
+                        }
+                        let r_cur = ((upbin + j) as f32 / 2.0) / n_bins_per_dr as f32
+                            * dp_effective
+                            + min_radius_f;
+                        if cur_count as f32 * best_radius >= max_count as f32 * r_cur
+                            || (best_radius < f32::EPSILON && cur_count >= max_count)
+                        {
+                            best_radius = r_cur;
+                            max_count = cur_count;
+                        }
                     }
+                    j -= 1;
                 }
             }
-            if radius_votes > best_votes {
-                best_votes = radius_votes;
-                best_radius = radius;
-            }
         }
-        candidates.push((score, best_radius, bin_x, bin_y));
+        if max_count > acc_threshold {
+            estimated.push((center_x, center_y, best_radius, max_count));
+        }
     }
-    candidates.sort_by(|a, b| {
-        b.0.cmp(&a.0)
-            .then_with(|| b.1.cmp(&a.1))
-            .then_with(|| a.2.cmp(&b.2))
-            .then_with(|| a.3.cmp(&b.3))
+    estimated.sort_by(|a, b| {
+        b.3.cmp(&a.3)
+            .then_with(|| b.2.total_cmp(&a.2))
+            .then_with(|| a.0.total_cmp(&b.0))
+            .then_with(|| a.1.total_cmp(&b.1))
     });
-    let mut accepted: Vec<(f64, f64, i64)> = Vec::new();
-    for (_, radius, bin_x, bin_y) in candidates {
-        let x = f64::from(bin_x) * dp;
-        let y = f64::from(bin_y) * dp;
-        let separated = accepted
-            .iter()
-            .all(|&(other_x, other_y, _)| (other_x - x).hypot(other_y - y) >= min_distance as f64);
+    let min_dist2 = (min_distance as f32) * (min_distance as f32);
+    let mut accepted: Vec<(f32, f32, f32)> = Vec::new();
+    for (cx, cy, radius, _) in estimated {
+        let separated = accepted.iter().all(|&(other_x, other_y, _)| {
+            let ddx = cx - other_x;
+            let ddy = cy - other_y;
+            ddx * ddx + ddy * ddy >= min_dist2
+        });
         if separated {
-            accepted.push((x, y, radius));
+            accepted.push((cx, cy, radius));
         }
     }
-    // Candidates are already ordered by accumulator score, matching OpenCV's
-    // strongest-circle-first result order.
     let circles = accepted
         .into_iter()
         .map(|(x, y, radius)| DetectedCircle {
-            x,
-            y,
-            diameter: radius as f64 * 2.0,
+            x: f64::from(x),
+            y: f64::from(y),
+            diameter: f64::from(radius) * 2.0,
         })
         .collect();
     state
         .results
         .insert(stage.name.clone(), PipelineStageResult::Circles(circles));
     Ok(())
+}
+
+struct OpenCvRng {
+    state: u64,
+}
+
+impl OpenCvRng {
+    fn new(state: u64) -> Self {
+        Self {
+            state: if state == 0 { 0xffff_ffff } else { state },
+        }
+    }
+
+    fn next(&mut self) -> u32 {
+        self.state = (self.state as u32 as u64)
+            .wrapping_mul(4_164_903_690)
+            .wrapping_add(self.state >> 32);
+        self.state as u32
+    }
+
+    fn uniform(&mut self, low: i32, high: i32) -> i32 {
+        if low == high {
+            low
+        } else {
+            (self.next() % (high - low) as u32) as i32 + low
+        }
+    }
 }
 
 fn detect_lines_hough(stage: &CvStage, state: &mut ExecutionState) -> Result<()> {
@@ -3969,120 +4149,181 @@ fn detect_lines_hough(stage: &CvStage, state: &mut ExecutionState) -> Result<()>
             && max_line_gap_percent >= 0.0,
         "line length/gap percentages must be finite and not negative"
     );
-    let theta_bins = (std::f64::consts::PI / theta_step).ceil() as usize;
+    let (width, height) = state.image.dimensions();
+    let diagonal = ((width as f64) * (width as f64) + (height as f64) * (height as f64)).sqrt();
+    let line_length = cv_round(diagonal * (min_line_length_percent / 100.0));
+    let line_gap = cv_round(diagonal * (max_line_gap_percent / 100.0));
+    let rho_f = rho_step as f32;
+    let theta_f = theta_step as f32;
+    let theta_bins = cv_round(std::f64::consts::PI / f64::from(theta_f));
     ensure!(
         (1..=4096).contains(&theta_bins),
         "theta resolution creates {theta_bins} Hough angle bins"
     );
-    let (width, height) = state.image.dimensions();
-    let (w, h) = (width as f64, height as f64);
-    let diagonal = w.hypot(h);
-    let min_length = diagonal * min_line_length_percent / 100.0;
-    let max_gap = diagonal * max_line_gap_percent / 100.0;
-    let mut points = Vec::new();
+    let numangle = theta_bins as usize;
+    let numerator = ((width + height) as usize * 2 + 1) as f32;
+    let numrho = cv_round(f64::from(numerator / rho_f)) as usize;
+    ensure!(numrho > 0, "rho resolution creates no Hough distance bins");
+    ensure!(
+        numrho <= 20_000,
+        "rho resolution creates {numrho} Hough distance bins"
+    );
+    let accumulator_len = numangle.saturating_mul(numrho);
+    ensure!(
+        accumulator_len <= 4_000_000,
+        "Hough accumulator is too large ({numangle} x {numrho})"
+    );
+    let irho = 1.0_f32 / rho_f;
+    let mut cos_table = vec![0.0_f32; numangle];
+    let mut sin_table = vec![0.0_f32; numangle];
+    for n in 0..numangle {
+        let angle = n as f64 * f64::from(theta_f);
+        cos_table[n] = (angle.cos() * f64::from(irho)) as f32;
+        sin_table[n] = (angle.sin() * f64::from(irho)) as f32;
+    }
+    let (width_px, height_px) = (width as usize, height as usize);
+    let mut mask = vec![false; width_px * height_px];
+    let mut nzloc: Vec<(i32, i32)> = Vec::new();
     for (x, y, pixel) in state.image.enumerate_pixels() {
-        if luminance(pixel.0) >= 128 {
-            points.push((f64::from(x), f64::from(y)));
+        if luminance(pixel.0) != 0 {
+            mask[y as usize * width_px + x as usize] = true;
+            nzloc.push((x as i32, y as i32));
         }
     }
+    let mut accum = vec![0_i32; accumulator_len];
+    let threshold_i32 = threshold.clamp(0, i64::from(i32::MAX)) as i32;
+    let half_range = (numrho as i32 - 1) / 2;
+    let mut rng = OpenCvRng::new(u64::MAX);
     let mut lines = Vec::new();
-    if !points.is_empty() {
-        let max_rho = diagonal.max(1.0);
-        let rho_bins = ((2.0 * max_rho) / rho_step).ceil() as usize + 1;
-        ensure!(
-            rho_bins <= 20_000,
-            "rho resolution creates {rho_bins} Hough distance bins"
-        );
-        let accumulator_len = theta_bins.saturating_mul(rho_bins);
-        ensure!(
-            accumulator_len <= 4_000_000,
-            "Hough accumulator is too large ({theta_bins} x {rho_bins})"
-        );
-        let mut accumulator = vec![0_u32; accumulator_len];
-        for theta_index in 0..theta_bins {
-            let angle = theta_index as f64 * theta_step;
-            let (sin, cos) = angle.sin_cos();
-            let row = theta_index * rho_bins;
-            for &(x, y) in &points {
-                let rho = x * cos + y * sin;
-                let bin = ((rho + max_rho) / rho_step).round();
-                if bin < 0.0 || bin >= rho_bins as f64 {
-                    continue;
-                }
-                accumulator[row + bin as usize] += 1;
+    let mut count = nzloc.len() as i32;
+    let shift = 16_i32;
+    while count > 0 {
+        let idx = rng.uniform(0, count) as usize;
+        let (j, i) = nzloc[idx];
+        let last = (count - 1) as usize;
+        nzloc[idx] = nzloc[last];
+        count -= 1;
+        if !mask[i as usize * width_px + j as usize] {
+            continue;
+        }
+        let mut max_val = threshold_i32 - 1;
+        let mut max_n = 0usize;
+        for n in 0..numangle {
+            let r =
+                cv_round(f64::from(j as f32 * cos_table[n] + i as f32 * sin_table[n])) + half_range;
+            if r < 0 || r >= numrho as i32 {
+                continue;
+            }
+            let index = n * numrho + r as usize;
+            accum[index] += 1;
+            let val = accum[index];
+            if max_val < val {
+                max_val = val;
+                max_n = n;
             }
         }
-        let minimum_votes = threshold.max(1) as u32;
-        let mut peaks = Vec::new();
-        for theta_index in 0..theta_bins {
-            let row = theta_index * rho_bins;
-            for rho_index in 0..rho_bins {
-                let count = accumulator[row + rho_index];
-                if count >= minimum_votes {
-                    peaks.push((count, theta_index, rho_index));
+        if max_val < threshold_i32 {
+            continue;
+        }
+        let a = -sin_table[max_n];
+        let b = cos_table[max_n];
+        let (x0, y0, dx0, dy0, xflag);
+        if a.abs() > b.abs() {
+            xflag = true;
+            dx0 = if a > 0.0 { 1 } else { -1 };
+            dy0 = cv_round(f64::from(b * 65536.0 / a.abs()));
+            x0 = j;
+            y0 = (i << shift) + (1 << (shift - 1));
+        } else {
+            xflag = false;
+            dy0 = if b > 0.0 { 1 } else { -1 };
+            dx0 = cv_round(f64::from(a * 65536.0 / b.abs()));
+            x0 = (j << shift) + (1 << (shift - 1));
+            y0 = i;
+        }
+        let mut line_end = [(0_i32, 0_i32); 2];
+        for (k, end) in line_end.iter_mut().enumerate() {
+            let mut gap = 0_i32;
+            let mut x = x0;
+            let mut y = y0;
+            let mut dx = dx0;
+            let mut dy = dy0;
+            if k > 0 {
+                dx = -dx;
+                dy = -dy;
+            }
+            loop {
+                let (j1, i1) = if xflag {
+                    (x, y >> shift)
+                } else {
+                    (x >> shift, y)
+                };
+                if j1 < 0 || i1 < 0 || j1 >= width_px as i32 || i1 >= height_px as i32 {
+                    break;
                 }
+                if mask[i1 as usize * width_px + j1 as usize] {
+                    gap = 0;
+                    *end = (j1, i1);
+                } else {
+                    gap += 1;
+                    if gap > line_gap {
+                        break;
+                    }
+                }
+                x = x.wrapping_add(dx);
+                y = y.wrapping_add(dy);
             }
         }
-        peaks.sort_by(|a, b| {
-            b.0.cmp(&a.0)
-                .then_with(|| a.1.cmp(&b.1))
-                .then_with(|| a.2.cmp(&b.2))
-        });
-        let mut selected_peaks: Vec<(f64, f64)> = Vec::new();
-        let gap_limit = max_gap.max(1.0);
-        for (_, theta_index, rho_index) in peaks {
+        let good_line = (line_end[1].0 - line_end[0].0).abs() >= line_length
+            || (line_end[1].1 - line_end[0].1).abs() >= line_length;
+        for (k, end) in line_end.iter().copied().enumerate() {
+            let mut x = x0;
+            let mut y = y0;
+            let mut dx = dx0;
+            let mut dy = dy0;
+            if k > 0 {
+                dx = -dx;
+                dy = -dy;
+            }
+            loop {
+                let (j1, i1) = if xflag {
+                    (x, y >> shift)
+                } else {
+                    (x >> shift, y)
+                };
+                if j1 < 0 || i1 < 0 || j1 >= width_px as i32 || i1 >= height_px as i32 {
+                    break;
+                }
+                let mask_index = i1 as usize * width_px + j1 as usize;
+                if mask[mask_index] {
+                    if good_line {
+                        for n in 0..numangle {
+                            let r = cv_round(f64::from(
+                                j1 as f32 * cos_table[n] + i1 as f32 * sin_table[n],
+                            )) + half_range;
+                            if r >= 0 && r < numrho as i32 {
+                                accum[n * numrho + r as usize] -= 1;
+                            }
+                        }
+                    }
+                    mask[mask_index] = false;
+                }
+                if i1 == end.1 && j1 == end.0 {
+                    break;
+                }
+                x = x.wrapping_add(dx);
+                y = y.wrapping_add(dy);
+            }
+        }
+        if good_line {
+            lines.push(DetectedLine {
+                x1: f64::from(line_end[0].0),
+                y1: f64::from(line_end[0].1),
+                x2: f64::from(line_end[1].0),
+                y2: f64::from(line_end[1].1),
+            });
             if lines.len() >= 1024 {
                 break;
-            }
-            let angle = theta_index as f64 * theta_step;
-            let rho = rho_index as f64 * rho_step - max_rho;
-            let duplicate_peak = selected_peaks.iter().any(|&(other_angle, other_rho)| {
-                let mut difference = (angle - other_angle).abs();
-                if difference > std::f64::consts::PI {
-                    difference = 2.0 * std::f64::consts::PI - difference;
-                }
-                difference <= theta_step * 1.5 && (rho - other_rho).abs() <= rho_step * 2.0
-            });
-            if duplicate_peak {
-                continue;
-            }
-            let (sin, cos) = angle.sin_cos();
-            let tolerance = (rho_step * 1.5).max(1.0);
-            let mut along = Vec::new();
-            for &(x, y) in &points {
-                if (x * cos + y * sin - rho).abs() <= tolerance {
-                    along.push(-x * sin + y * cos);
-                }
-            }
-            if along.is_empty() {
-                continue;
-            }
-            along.sort_by(f64::total_cmp);
-            let mut groups = Vec::new();
-            let mut start = along[0];
-            let mut previous = along[0];
-            for &value in &along[1..] {
-                if value - previous > gap_limit {
-                    groups.push((start, previous));
-                    start = value;
-                }
-                previous = value;
-            }
-            groups.push((start, previous));
-            let mut found_for_peak = false;
-            for (start, end) in groups {
-                if end <= start || end - start + 1.0 < min_length {
-                    continue;
-                }
-                let x1 = (rho * cos - start * sin).clamp(0.0, w - 1.0);
-                let y1 = (rho * sin + start * cos).clamp(0.0, h - 1.0);
-                let x2 = (rho * cos - end * sin).clamp(0.0, w - 1.0);
-                let y2 = (rho * sin + end * cos).clamp(0.0, h - 1.0);
-                lines.push(DetectedLine { x1, y1, x2, y2 });
-                found_for_peak = true;
-            }
-            if found_for_peak {
-                selected_peaks.push((angle, rho));
             }
         }
     }
@@ -4428,18 +4669,35 @@ fn add_images(stage: &CvStage, state: &mut ExecutionState) -> Result<()> {
     let second_scale = second_scalar.abs();
     let add = second_scalar > 0.0;
     let (width, height) = first_image.dimensions();
+    // Java's Add stage multiplies with `new Scalar(v)` only when the scalar is
+    // not 1.0. OpenCV's single-value Scalar constructor sets only channel 0
+    // (blue in BGR) and leaves the other channel multipliers at zero.
+    let scaled = |pixel: [u8; 3], scalar: f64| -> [u8; 3] {
+        let blue = (f64::from(pixel[2]) * scalar)
+            .round_ties_even()
+            .clamp(0.0, 255.0) as u8;
+        [0, 0, blue]
+    };
     let output = RgbImage::from_fn(width, height, |x, y| {
-        let first_pixel = first_image.get_pixel(x, y).0;
-        let second_pixel = second_image.get_pixel(x, y).0;
+        let first_pixel = *first_image.get_pixel(x, y);
+        let second_pixel = *second_image.get_pixel(x, y);
+        let first_pixel = if first_scalar == 1.0 {
+            first_pixel.0
+        } else {
+            scaled(first_pixel.0, first_scalar)
+        };
+        let second_pixel = if second_scalar == 1.0 {
+            second_pixel.0
+        } else {
+            scaled(second_pixel.0, second_scale)
+        };
         Rgb(std::array::from_fn(|channel| {
-            let first_value = (f64::from(first_pixel[channel]) * first_scalar).round();
-            let second_value = (f64::from(second_pixel[channel]) * second_scale).round();
             let value = if add {
-                first_value + second_value
+                i32::from(first_pixel[channel]) + i32::from(second_pixel[channel])
             } else {
-                first_value - second_value
+                i32::from(first_pixel[channel]) - i32::from(second_pixel[channel])
             };
-            value.round().clamp(0.0, 255.0) as u8
+            value.clamp(0, 255) as u8
         }))
     });
     state.image = output;
@@ -5316,6 +5574,18 @@ fn template_match_property(matched: &TemplateMatch, property: &str) -> Result<Pi
     }
 }
 
+fn ocr_property(
+    model: &crate::vision::ocr::OcrModel,
+    property: &str,
+) -> Result<PipelineStageResult> {
+    match property {
+        "numChars" | "num_chars" => Ok(PipelineStageResult::Number(model.num_chars as f64)),
+        "overallScore" | "overall_score" => Ok(PipelineStageResult::Number(model.overall_score)),
+        "avgScore" | "avg_score" => Ok(PipelineStageResult::Number(model.avg_score())),
+        _ => bail!("Unknown OcrModel property {property:?}"),
+    }
+}
+
 fn read_model_property(stage: &CvStage, state: &mut ExecutionState) -> Result<()> {
     let model_name = stage_name_property_any(stage, &["modelStageName", "model-stage-name"])?
         .unwrap_or_default();
@@ -5342,6 +5612,7 @@ fn read_model_property(stage: &CvStage, state: &mut ExecutionState) -> Result<()
             [matched] => template_match_property(matched, property)?,
             _ => bail!("Unsupported model property {property:?} for TemplateMatches"),
         },
+        PipelineStageResult::Ocr(model) => ocr_property(model, property)?,
         _ => bail!("Unsupported model type."),
     };
     state.results.insert(stage.name.clone(), output);
@@ -5399,12 +5670,6 @@ fn color_property(stage: &CvStage, name: &str) -> Result<Option<PipelineColor>> 
     }
 }
 
-fn luminance([r, g, b]: [u8; 3]) -> u8 {
-    // OpenCV 4.5.5 COLOR_BGR2GRAY coefficients at 15-bit precision.
-    ((i32::from(r) * 9798 + i32::from(g) * 19235 + i32::from(b) * 3735 + 16384) >> 15).clamp(0, 255)
-        as u8
-}
-
 fn otsu_threshold(image: &RgbImage) -> u8 {
     let mut histogram = [0u64; 256];
     for pixel in image.pixels() {
@@ -5454,20 +5719,8 @@ fn border_index(index: i64, len: usize, border: Border) -> usize {
     }
     match border {
         Border::Replicate => index.clamp(0, len as i64 - 1) as usize,
-        Border::Reflect101 => reflect101(index, len),
+        Border::Reflect101 => reflect101_index(index, len),
     }
-}
-
-fn reflect101(index: i64, len: usize) -> usize {
-    if len <= 1 {
-        return 0;
-    }
-    let period = 2 * (len as i64 - 1);
-    let mut reflected = index.rem_euclid(period);
-    if reflected >= len as i64 {
-        reflected = period - 1 - reflected;
-    }
-    reflected as usize
 }
 
 fn gaussian_kernel(size: usize) -> Vec<f64> {

@@ -685,3 +685,64 @@ fn circular_symmetry_heat_map_modifies_image_and_can_be_disabled() {
     let output = execute_pipeline(&plain_pipeline, source.clone()).unwrap();
     assert_eq!(output.image.as_raw(), source.as_raw());
 }
+
+#[test]
+fn circular_symmetry_fixture_respects_multi_target_search_window() {
+    let input = image::open(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/vision-parity/inputs/circles.png"),
+    )
+    .unwrap()
+    .to_rgb8();
+    let find = |max_diameter: i64| {
+        let mut detect = stage("DetectCircularSymmetry", "circles");
+        detect.set_integer_property("minDiameter", 20).unwrap();
+        detect
+            .set_integer_property("maxDiameter", max_diameter)
+            .unwrap();
+        detect.set_integer_property("maxDistance", 100).unwrap();
+        detect.set_integer_property("maxTargetCount", 2).unwrap();
+        detect.set_integer_property("subSampling", 4).unwrap();
+        detect
+            .set_string_property("symmetryScore", "OverallVarianceVsRingVarianceSum")
+            .unwrap();
+        let mut pipeline = CvPipeline::new();
+        pipeline.add_stage(detect).unwrap();
+        let output = execute_pipeline(&pipeline, input.clone()).unwrap();
+        output
+            .result("circles")
+            .unwrap()
+            .circles()
+            .unwrap()
+            .to_vec()
+    };
+
+    // With maxDiameter 60 the second disk peak lies on the last score-map
+    // row/column, which Java's local-maxima loop does not visit. Java 21 and
+    // OpenCV 4.5.5 therefore return only the first disk for these fixture
+    // parameters.
+    let circles = find(60);
+    assert_eq!(circles.len(), 1, "{circles:?}");
+    assert!((circles[0].x - 41.5).abs() <= 0.01, "{:?}", circles[0]);
+    assert!((circles[0].y - 43.5).abs() <= 0.01, "{:?}", circles[0]);
+    assert!(
+        (circles[0].diameter - 40.0).abs() <= 0.01,
+        "{:?}",
+        circles[0]
+    );
+
+    // Reducing maxDiameter widens the searchable score map enough to visit
+    // both peaks; the same parameters return both disks in Java and Rust.
+    let circles = find(48);
+    assert_eq!(circles.len(), 2, "{circles:?}");
+    for (expected_x, expected_y, expected_diameter) in [(93.5, 87.5, 28.0), (41.5, 43.5, 40.0)] {
+        assert!(
+            circles.iter().any(|circle| {
+                (circle.x - expected_x).abs() <= 0.01
+                    && (circle.y - expected_y).abs() <= 0.01
+                    && (circle.diameter - expected_diameter).abs() <= 0.01
+            }),
+            "missing ({expected_x}, {expected_y}, {expected_diameter}) in {circles:?}"
+        );
+    }
+}

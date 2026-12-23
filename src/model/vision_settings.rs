@@ -815,7 +815,7 @@ fn parse_property_value(node: Element<'_, '_>) -> Result<PipelineValue> {
 
 fn parse_color_value(node: Element<'_, '_>) -> Result<Option<PipelineColor>> {
     let tag = node.tag_name().name();
-    if !(tag == "color" || tag.ends_with("-color"))
+    if !(tag == "color" || tag.ends_with("-color") || tag.ends_with("Color"))
         || node.children().any(|child| child.is_element())
         || direct_text(node).is_some()
     {

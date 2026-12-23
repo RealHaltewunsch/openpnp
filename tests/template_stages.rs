@@ -228,11 +228,11 @@ fn create_model_template_image_rotates_landscape_rect_to_portrait() -> Result<()
         angle: 0.0,
     };
     let (cropped, model) = create_model_template_image(&source, rect, 0.0)?;
-    assert_eq!(cropped.dimensions(), (10, 20));
+    assert_eq!(cropped.dimensions(), (11, 21));
     assert_eq!(model.width, 10.0);
     assert_eq!(model.height, 20.0);
-    assert_eq!(model.x, 5.0);
-    assert_eq!(model.y, 10.0);
+    assert_eq!(model.x, 5.5);
+    assert_eq!(model.y, 10.5);
     assert!((model.angle - 0.0).abs() < 1e-6);
     // After the 90-degree counter-clockwise rotation the original right
     // (blue) half is at the top of the portrait crop.
@@ -243,10 +243,12 @@ fn create_model_template_image_rotates_landscape_rect_to_portrait() -> Result<()
 
     // Requesting degrees=90 keeps the landscape orientation in the output.
     let (landscape, model) = create_model_template_image(&source, rect, 90.0)?;
-    assert_eq!(landscape.dimensions(), (20, 10));
+    assert_eq!(landscape.dimensions(), (21, 11));
     assert!((model.angle - 90.0).abs() < 1e-6);
     assert_eq!(model.width, 10.0);
     assert_eq!(model.height, 20.0);
+    assert_eq!(model.x, 10.5);
+    assert_eq!(model.y, 5.5);
     let left = *landscape.get_pixel(3, 5);
     let right = *landscape.get_pixel(16, 5);
     assert!(left.0[0] > 180, "left {left:?}");
