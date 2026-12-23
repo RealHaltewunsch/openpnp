@@ -4,9 +4,9 @@
 use image::{Rgb, RgbImage};
 
 fn luminance([r, g, b]: [u8; 3]) -> u8 {
-    (0.299 * f64::from(r) + 0.587 * f64::from(g) + 0.114 * f64::from(b))
-        .round()
-        .clamp(0.0, 255.0) as u8
+    // OpenCV 4.5.5 COLOR_BGR2GRAY coefficients at 15-bit precision.
+    ((i32::from(r) * 9798 + i32::from(g) * 19235 + i32::from(b) * 3735 + 16384) >> 15).clamp(0, 255)
+        as u8
 }
 
 fn border_index(value: i64, limit: usize) -> usize {
@@ -17,11 +17,25 @@ fn border_index(value: i64, limit: usize) -> usize {
     }
 }
 
+fn reflect101_index(value: i64, limit: usize) -> usize {
+    if limit <= 1 {
+        return 0;
+    }
+    let limit = limit as i64;
+    let period = 2 * (limit - 1);
+    let mut reflected = value.rem_euclid(period);
+    if reflected >= limit {
+        reflected = period - reflected;
+    }
+    reflected as usize
+}
+
 /// Canny edge detection matching `Imgproc.Canny(mat, mat, threshold1, threshold2)`.
 ///
-/// The image is converted to single-channel luminance, smoothed with the 3x3
-/// Sobel operator (replicate border), thinned with non-maximum suppression and
-/// linked with 8-connected hysteresis. Edges are white, other pixels black.
+/// The image is converted to single-channel luminance, differentiated with the
+/// 3x3 Sobel operator (replicate border), thinned with OpenCV's integer
+/// non-maximum suppression and linked with 8-connected hysteresis. Edges are
+/// white, other pixels black.
 pub fn canny(image: &RgbImage, threshold1: f64, threshold2: f64) -> RgbImage {
     let (width, height) = image.dimensions();
     let mut output = RgbImage::new(width, height);
@@ -29,45 +43,40 @@ pub fn canny(image: &RgbImage, threshold1: f64, threshold2: f64) -> RgbImage {
         return output;
     }
     let (w, h) = (width as usize, height as usize);
-    let mut low = if threshold1.is_finite() {
-        threshold1.max(0.0)
-    } else {
-        0.0
-    };
-    let mut high = if threshold2.is_finite() {
-        threshold2.max(0.0)
-    } else {
-        0.0
-    };
-    if high < low {
-        std::mem::swap(&mut low, &mut high);
+    let finite = |value: f64| if value.is_finite() { value } else { 0.0 };
+    let mut low_threshold = finite(threshold1);
+    let mut high_threshold = finite(threshold2);
+    if low_threshold > high_threshold {
+        std::mem::swap(&mut low_threshold, &mut high_threshold);
     }
+    let low = low_threshold.floor() as i64;
+    let high = high_threshold.floor() as i64;
 
-    let gray: Vec<f64> = image
+    let gray: Vec<i32> = image
         .pixels()
-        .map(|pixel| f64::from(luminance(pixel.0)))
+        .map(|pixel| i32::from(luminance(pixel.0)))
         .collect();
-    let sample = |x: i64, y: i64| -> f64 {
+    let sample = |x: i64, y: i64| -> i32 {
         let sx = border_index(x, w);
         let sy = border_index(y, h);
         gray[sy * w + sx]
     };
 
-    let mut gx = vec![0.0_f64; w * h];
-    let mut gy = vec![0.0_f64; w * h];
-    let mut magnitude = vec![0.0_f64; w * h];
+    let mut gx = vec![0i32; w * h];
+    let mut gy = vec![0i32; w * h];
+    let mut magnitude = vec![0i32; w * h];
     for y in 0..h {
         for x in 0..w {
             let (xi, yi) = (x as i64, y as i64);
             let gx_value = -sample(xi - 1, yi - 1) + sample(xi + 1, yi - 1)
-                - 2.0 * sample(xi - 1, yi)
-                + 2.0 * sample(xi + 1, yi)
+                - 2 * sample(xi - 1, yi)
+                + 2 * sample(xi + 1, yi)
                 - sample(xi - 1, yi + 1)
                 + sample(xi + 1, yi + 1);
             let gy_value =
-                -sample(xi - 1, yi - 1) - 2.0 * sample(xi, yi - 1) - sample(xi + 1, yi - 1)
+                -sample(xi - 1, yi - 1) - 2 * sample(xi, yi - 1) - sample(xi + 1, yi - 1)
                     + sample(xi - 1, yi + 1)
-                    + 2.0 * sample(xi, yi + 1)
+                    + 2 * sample(xi, yi + 1)
                     + sample(xi + 1, yi + 1);
             let index = y * w + x;
             gx[index] = gx_value;
@@ -77,86 +86,58 @@ pub fn canny(image: &RgbImage, threshold1: f64, threshold2: f64) -> RgbImage {
         }
     }
 
-    // Non-maximum suppression along the quantized gradient direction.
-    let mut suppressed = vec![0.0_f64; w * h];
+    let magnitude_at = |x: i64, y: i64| -> i32 {
+        if x < 0 || y < 0 || x >= w as i64 || y >= h as i64 {
+            0
+        } else {
+            magnitude[y as usize * w + x as usize]
+        }
+    };
+
+    // Non-maximum suppression with OpenCV's exact sector tests (TG22).
+    const TG22: i64 = 13573;
+    let mut strong = vec![false; w * h];
+    let mut weak = vec![false; w * h];
+    let mut stack = Vec::new();
     for y in 0..h {
         for x in 0..w {
             let index = y * w + x;
-            let value = magnitude[index];
-            if value <= 0.0 {
+            let m = i64::from(magnitude[index]);
+            if m <= low {
                 continue;
             }
-            let (dx, dy) = (gx[index], gy[index]);
-            let (ax, ay) = (dx.abs(), dy.abs());
-            let (n1, n2) = if ay <= ax * 0.414_213_562_373_095_1 {
-                // Horizontal gradient: compare left and right neighbours.
-                (
-                    if x > 0 { magnitude[y * w + x - 1] } else { 0.0 },
-                    if x + 1 < w {
-                        magnitude[y * w + x + 1]
-                    } else {
-                        0.0
-                    },
-                )
-            } else if ax <= ay * 0.414_213_562_373_095_1 {
-                // Vertical gradient: compare top and bottom neighbours.
-                (
-                    if y > 0 {
-                        magnitude[(y - 1) * w + x]
-                    } else {
-                        0.0
-                    },
-                    if y + 1 < h {
-                        magnitude[(y + 1) * w + x]
-                    } else {
-                        0.0
-                    },
-                )
-            } else if dx * dy > 0.0 {
-                // Down-right / up-left diagonal.
-                (
-                    if x > 0 && y > 0 {
-                        magnitude[(y - 1) * w + x - 1]
-                    } else {
-                        0.0
-                    },
-                    if x + 1 < w && y + 1 < h {
-                        magnitude[(y + 1) * w + x + 1]
-                    } else {
-                        0.0
-                    },
-                )
+            let xs = gx[index] as i64;
+            let ys = gy[index] as i64;
+            let ax = xs.abs();
+            let ay = ys.abs() << 15;
+            let tg22x = ax * TG22;
+            let (xi, yi) = (x as i64, y as i64);
+            let passed = if ay < tg22x {
+                m > i64::from(magnitude_at(xi - 1, yi)) && m >= i64::from(magnitude_at(xi + 1, yi))
             } else {
-                // Up-right / down-left diagonal.
-                (
-                    if x + 1 < w && y > 0 {
-                        magnitude[(y - 1) * w + x + 1]
-                    } else {
-                        0.0
-                    },
-                    if x > 0 && y + 1 < h {
-                        magnitude[(y + 1) * w + x - 1]
-                    } else {
-                        0.0
-                    },
-                )
+                let tg67x = tg22x + (ax << 16);
+                if ay > tg67x {
+                    m > i64::from(magnitude_at(xi, yi - 1))
+                        && m >= i64::from(magnitude_at(xi, yi + 1))
+                } else {
+                    let s = if (xs ^ ys) < 0 { -1 } else { 1 };
+                    m > i64::from(magnitude_at(xi - s, yi - 1))
+                        && m > i64::from(magnitude_at(xi + s, yi + 1))
+                }
             };
-            if value >= n1 && value >= n2 {
-                suppressed[index] = value;
+            if passed {
+                if m > high {
+                    strong[index] = true;
+                    stack.push(index);
+                } else {
+                    weak[index] = true;
+                }
             }
         }
     }
 
-    // Hysteresis: keep weak edges connected (8-neighbourhood) to strong edges.
-    let mut edges = vec![false; w * h];
-    let mut queue = std::collections::VecDeque::new();
-    for (index, &value) in suppressed.iter().enumerate() {
-        if value >= high {
-            edges[index] = true;
-            queue.push_back(index);
-        }
-    }
-    while let Some(index) = queue.pop_front() {
+    // Hysteresis: 8-connected weak edges are kept when linked to strong edges.
+    while let Some(index) = stack.pop() {
         let x = (index % w) as i64;
         let y = (index / w) as i64;
         for dy in -1..=1 {
@@ -170,14 +151,14 @@ pub fn canny(image: &RgbImage, threshold1: f64, threshold2: f64) -> RgbImage {
                     continue;
                 }
                 let neighbor = ny as usize * w + nx as usize;
-                if !edges[neighbor] && suppressed[neighbor] >= low && suppressed[neighbor] > 0.0 {
-                    edges[neighbor] = true;
-                    queue.push_back(neighbor);
+                if weak[neighbor] && !strong[neighbor] {
+                    strong[neighbor] = true;
+                    stack.push(neighbor);
                 }
             }
         }
     }
-    for (index, &edge) in edges.iter().enumerate() {
+    for (index, &edge) in strong.iter().enumerate() {
         if edge {
             let x = (index % w) as u32;
             let y = (index / w) as u32;
@@ -187,66 +168,82 @@ pub fn canny(image: &RgbImage, threshold1: f64, threshold2: f64) -> RgbImage {
     output
 }
 
-fn tile_bounds(index: usize, tiles: usize, size: u32) -> (u32, u32) {
-    let start = (index as u64 * u64::from(size) / tiles as u64) as u32;
-    let end = ((index as u64 + 1) * u64::from(size) / tiles as u64) as u32;
-    (start, end)
-}
-
+#[allow(clippy::too_many_arguments)]
 fn clahe_tile_lut(
     image: &RgbImage,
     channel: usize,
-    x0: u32,
-    x1: u32,
-    y0: u32,
-    y1: u32,
+    tile_x: usize,
+    tile_y: usize,
+    tile_width: usize,
+    tile_height: usize,
+    right_pad: usize,
+    bottom_pad: usize,
     clip_limit: f64,
 ) -> [u8; 256] {
-    let area = u64::from(x1.saturating_sub(x0)) * u64::from(y1.saturating_sub(y0));
-    if area == 0 {
-        return std::array::from_fn(|value| value as u8);
-    }
-    let mut histogram = [0u64; 256];
-    for y in y0..y1 {
-        for x in x0..x1 {
-            histogram[usize::from(image.get_pixel(x, y).0[channel])] += 1;
+    let (width, height) = image.dimensions();
+    let padded_width = width as usize + right_pad;
+    let padded_height = height as usize + bottom_pad;
+    let x0 = tile_x * tile_width;
+    let y0 = tile_y * tile_height;
+    let mut histogram = [0i32; 256];
+    for y in y0..(y0 + tile_height) {
+        let py = if y < height as usize {
+            y
+        } else {
+            reflect101_index(y as i64, height as usize)
+        };
+        for x in x0..(x0 + tile_width) {
+            let px = if x < width as usize {
+                x
+            } else {
+                reflect101_index(x as i64, width as usize)
+            };
+            let _ = (padded_width, padded_height);
+            histogram[usize::from(image.get_pixel(px as u32, py as u32).0[channel])] += 1;
         }
     }
-    let requested = if clip_limit.is_finite() && clip_limit > 0.0 {
-        clip_limit
-    } else {
-        1.0
-    };
-    let clip = ((requested * area as f64 / 256.0).round() as u64).max(1);
-    let mut excess = 0u64;
-    for count in &mut histogram {
-        if *count > clip {
-            excess += *count - clip;
-            *count = clip;
+    let tile_area = (tile_width * tile_height) as i32;
+    if clip_limit > 0.0 {
+        let clip = ((clip_limit * f64::from(tile_area) / 256.0) as i32).max(1);
+        let mut clipped = 0i32;
+        for count in &mut histogram {
+            if *count > clip {
+                clipped += *count - clip;
+                *count = clip;
+            }
+        }
+        let redist_batch = clipped / 256;
+        let mut residual = clipped - redist_batch * 256;
+        for count in &mut histogram {
+            *count += redist_batch;
+        }
+        if residual != 0 {
+            let residual_step = (256 / residual).max(1) as usize;
+            let mut index = 0usize;
+            while index < 256 && residual > 0 {
+                histogram[index] += 1;
+                index += residual_step;
+                residual -= 1;
+            }
         }
     }
-    if excess > 0 {
-        let share = excess / 256;
-        let remainder = excess % 256;
-        for (value, count) in histogram.iter_mut().enumerate() {
-            *count += share + if (value as u64) < remainder { 1 } else { 0 };
-        }
-    }
-    let mut running = 0u64;
-    let scale = 255.0 / area as f64;
+    let lut_scale = 255.0f32 / tile_area as f32;
+    let mut sum = 0i32;
     std::array::from_fn(|value| {
-        running += histogram[value];
-        ((running as f64 * scale).round()).clamp(0.0, 255.0) as u8
+        sum += histogram[value];
+        (sum as f32 * lut_scale).round_ties_even().clamp(0.0, 255.0) as u8
     })
 }
 
 /// Contrast limited adaptive histogram equalization matching
-/// `Imgproc.createCLAHE(clipLimit, new Size(numberOfTileRows, numberOfTileCols))`.
+/// `Imgproc.createCLAHE(clipLimit, new Size(gridWidthTiles, gridHeightTiles))`.
 ///
-/// `channels` is a bit mask where bit 0 selects the red channel, bit 1 the
-/// green channel and bit 2 the blue channel. As in the Java stage, OpenCV's
-/// `Size(width, height)` argument order means `grid_width_tiles` is the number
-/// of tiles along X and `grid_height_tiles` the number along Y.
+/// `channels` is a bit mask where bit 0 selects pixel channel 0 (red in
+/// `RgbImage`), bit 1 selects green and bit 2 selects blue. OpenCV pads the
+/// image with `BORDER_REFLECT_101` to a whole number of tiles when either
+/// dimension is not divisible, truncates the clip limit and LUT values, and
+/// bilinearly interpolates between tile LUTs. This port follows those steps so
+/// results match OpenCV, including for tile grids that do not divide the image.
 pub fn clahe(
     image: &RgbImage,
     channels: u8,
@@ -261,6 +258,22 @@ pub fn clahe(
     }
     let tiles_x = grid_width_tiles.max(1).min(width as usize);
     let tiles_y = grid_height_tiles.max(1).min(height as usize);
+    let (right_pad, bottom_pad) = if width as usize % tiles_x == 0 && height as usize % tiles_y == 0
+    {
+        (0, 0)
+    } else {
+        (
+            tiles_x - width as usize % tiles_x,
+            tiles_y - height as usize % tiles_y,
+        )
+    };
+    let tile_width = (width as usize + right_pad) / tiles_x;
+    let tile_height = (height as usize + bottom_pad) / tiles_y;
+    let clip_limit = if clip_limit.is_finite() {
+        clip_limit
+    } else {
+        0.0
+    };
 
     for channel in 0..3 {
         if channels & (1 << channel) == 0 {
@@ -268,32 +281,45 @@ pub fn clahe(
         }
         let mut lookups: Vec<[u8; 256]> = Vec::with_capacity(tiles_x * tiles_y);
         for ty in 0..tiles_y {
-            let (y0, y1) = tile_bounds(ty, tiles_y, height);
             for tx in 0..tiles_x {
-                let (x0, x1) = tile_bounds(tx, tiles_x, width);
-                lookups.push(clahe_tile_lut(image, channel, x0, x1, y0, y1, clip_limit));
+                lookups.push(clahe_tile_lut(
+                    image,
+                    channel,
+                    tx,
+                    ty,
+                    tile_width,
+                    tile_height,
+                    right_pad,
+                    bottom_pad,
+                    clip_limit,
+                ));
             }
         }
+        let inv_tw = 1.0f32 / tile_width as f32;
+        let inv_th = 1.0f32 / tile_height as f32;
         for y in 0..height {
-            let fy_pos = ((f64::from(y) + 0.5) * tiles_y as f64 / f64::from(height) - 0.5)
-                .clamp(0.0, (tiles_y - 1) as f64);
-            let ty0 = fy_pos.floor() as usize;
-            let ty1 = (ty0 + 1).min(tiles_y - 1);
-            let fy = fy_pos - ty0 as f64;
+            let tyf = y as f32 * inv_th - 0.5f32;
+            let ty1_raw = tyf.floor() as i32;
+            let ty1 = ty1_raw.max(0) as usize;
+            let ty2 = (ty1_raw + 1).clamp(0, tiles_y as i32 - 1) as usize;
+            let ya = tyf - ty1_raw as f32;
+            let ya1 = 1.0f32 - ya;
             for x in 0..width {
-                let fx_pos = ((f64::from(x) + 0.5) * tiles_x as f64 / f64::from(width) - 0.5)
-                    .clamp(0.0, (tiles_x - 1) as f64);
-                let tx0 = fx_pos.floor() as usize;
-                let tx1 = (tx0 + 1).min(tiles_x - 1);
-                let fx = fx_pos - tx0 as f64;
+                let txf = x as f32 * inv_tw - 0.5f32;
+                let tx1_raw = txf.floor() as i32;
+                let tx1 = tx1_raw.max(0) as usize;
+                let tx2 = (tx1_raw + 1).clamp(0, tiles_x as i32 - 1) as usize;
+                let xa = txf - tx1_raw as f32;
+                let xa1 = 1.0f32 - xa;
                 let value = usize::from(image.get_pixel(x, y).0[channel]);
-                let top_left = f64::from(lookups[ty0 * tiles_x + tx0][value]);
-                let top_right = f64::from(lookups[ty0 * tiles_x + tx1][value]);
-                let bottom_left = f64::from(lookups[ty1 * tiles_x + tx0][value]);
-                let bottom_right = f64::from(lookups[ty1 * tiles_x + tx1][value]);
-                let top = top_left + (top_right - top_left) * fx;
-                let bottom = bottom_left + (bottom_right - bottom_left) * fx;
-                let mapped = (top + (bottom - top) * fy).round().clamp(0.0, 255.0) as u8;
+                let top_left = f32::from(lookups[ty1 * tiles_x + tx1][value]);
+                let top_right = f32::from(lookups[ty1 * tiles_x + tx2][value]);
+                let bottom_left = f32::from(lookups[ty2 * tiles_x + tx1][value]);
+                let bottom_right = f32::from(lookups[ty2 * tiles_x + tx2][value]);
+                let mapped = ((top_left * xa1 + top_right * xa) * ya1
+                    + (bottom_left * xa1 + bottom_right * xa) * ya)
+                    .round_ties_even()
+                    .clamp(0.0, 255.0) as u8;
                 output.get_pixel_mut(x, y).0[channel] = mapped;
             }
         }
@@ -318,10 +344,14 @@ mod tests {
     #[test]
     fn canny_finds_square_border_and_is_empty_on_solid_image() {
         let edges = canny(&white_square(), 40.0, 180.0);
-        assert_eq!(edges.get_pixel(4, 8).0, [255, 255, 255]);
+        // OpenCV Canny keeps the outer side on the left/top edges and the
+        // inner side on the right/bottom edges of this 8x8 square.
+        assert_eq!(edges.get_pixel(3, 8).0, [255, 255, 255]);
         assert_eq!(edges.get_pixel(11, 8).0, [255, 255, 255]);
-        assert_eq!(edges.get_pixel(8, 4).0, [255, 255, 255]);
+        assert_eq!(edges.get_pixel(8, 3).0, [255, 255, 255]);
         assert_eq!(edges.get_pixel(8, 11).0, [255, 255, 255]);
+        assert_eq!(edges.get_pixel(4, 8).0, [0, 0, 0]);
+        assert_eq!(edges.get_pixel(8, 4).0, [0, 0, 0]);
         assert_eq!(edges.get_pixel(8, 8).0, [0, 0, 0]);
         assert_eq!(edges.get_pixel(1, 1).0, [0, 0, 0]);
         assert_eq!(edges.get_pixel(14, 14).0, [0, 0, 0]);

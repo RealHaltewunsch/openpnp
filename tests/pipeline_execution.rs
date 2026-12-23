@@ -137,7 +137,8 @@ fn gaussian_and_median_blur_handle_edges_and_impulses() {
     let center = output.get_pixel(1, 1).0[0];
     let corner = output.get_pixel(0, 0).0[0];
     assert!((60..=75).contains(&center), "center {center}");
-    assert!((5..=15).contains(&corner), "corner {corner}");
+    // OpenCV's fixed [1, 2, 1] / 4 kernel gives 16 at the corner after two passes.
+    assert!((5..=20).contains(&corner), "corner {corner}");
 
     let mut median = CvPipeline::new();
     let mut blur = stage("BlurMedian", "median");
@@ -445,7 +446,8 @@ fn converts_between_color_hsv_and_hls_spaces() {
     let output = run(&full, colors.clone());
     assert_eq!(output.get_pixel(0, 0).0, [0, 255, 255]);
     assert_eq!(output.get_pixel(1, 0).0, [85, 255, 255]);
-    assert_eq!(output.get_pixel(2, 0).0, [170, 255, 255]);
+    // OpenCV COLOR_BGR2HSV_FULL maps pure blue (240 degrees) to 171.
+    assert_eq!(output.get_pixel(2, 0).0, [171, 255, 255]);
 
     let mut half = CvPipeline::new();
     let mut convert = stage("ConvertColor", "hsv");
@@ -469,6 +471,9 @@ fn converts_between_color_hsv_and_hls_spaces() {
             .unwrap();
         roundtrip.add_stage(backward).unwrap();
         let output = run(&roundtrip, colors.clone());
+        // Full-range HSV quantizes pure blue to hue 171, so the round trip
+        // matches OpenCV with a 6-level red-channel difference.
+        let tolerance = if to_space.ends_with("Full") { 6 } else { 2 };
         for (x, expected) in [[255u8, 0, 0], [0, 255, 0], [0, 0, 255]]
             .into_iter()
             .enumerate()
@@ -476,7 +481,7 @@ fn converts_between_color_hsv_and_hls_spaces() {
             let actual = output.get_pixel(x as u32, 0).0;
             for channel in 0..3 {
                 assert!(
-                    (i16::from(actual[channel]) - i16::from(expected[channel])).abs() <= 2,
+                    (i16::from(actual[channel]) - i16::from(expected[channel])).abs() <= tolerance,
                     "{to_space} pixel {x}: {actual:?} vs {expected:?}"
                 );
             }

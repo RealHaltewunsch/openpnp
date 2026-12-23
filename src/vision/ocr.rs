@@ -218,8 +218,16 @@ impl OcrFont {
     pub fn load(font_name: &str, pixel_height: u32) -> Result<Self> {
         ensure!(pixel_height > 0, "OCR font pixel height must be positive");
         let font = load_font(font_name)?;
-        let scale = PxScale::from(pixel_height as f32);
+        // Java `new Font(name, PLAIN, size)` uses `size` as the em height in
+        // pixels. `ab_glyph`'s PxScale instead selects the line height
+        // (ascent - descent), so convert through the font's unscaled metrics.
+        let units_per_em = font
+            .units_per_em()
+            .filter(|value| *value > 0.0)
+            .unwrap_or_else(|| font.height_unscaled().max(1.0));
+        let scale = PxScale::from(pixel_height as f32 * font.height_unscaled() / units_per_em);
         let scaled = font.as_scaled(scale);
+        // Java FontMetrics rounds ascent and descent to whole pixels.
         let ascent = scaled.ascent().round().max(0.0) as i32;
         let descent = (-scaled.descent()).round().max(0.0) as i32;
         Ok(Self {

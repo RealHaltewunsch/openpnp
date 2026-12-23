@@ -23,7 +23,6 @@ import org.openpnp.vision.pipeline.stages.ConvertColor;
 import org.openpnp.vision.pipeline.stages.CreateFootprintTemplateImage;
 import org.openpnp.vision.pipeline.stages.CreateModelTemplateImage;
 import org.openpnp.vision.pipeline.stages.CreateShapeTemplateImage;
-import org.openpnp.vision.pipeline.stages.DetectCircularSymmetry;
 import org.openpnp.vision.pipeline.stages.DetectFixedCirclesHough;
 import org.openpnp.vision.pipeline.stages.DetectNozzleEdge;
 import org.openpnp.vision.pipeline.stages.DetectRectangleHough;
@@ -84,7 +83,6 @@ public class CvPipelineEditor extends JPanel {
         registerStageClass(DetectNozzleEdge.class);
         registerStageClass(DetectRectangleHough.class);
         registerStageClass(DetectFixedCirclesHough.class);
-        registerStageClass(DetectCircularSymmetry.class);
         registerStageClass(DetectRectlinearSymmetry.class);
         registerStageClass(DrawRotatedRects.class);
         registerStageClass(FilterContours.class);

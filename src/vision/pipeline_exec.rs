@@ -13,7 +13,9 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 use image::{Rgb, RgbImage};
 
-use crate::model::{CvPipeline, CvStage, PipelineColor, PipelineValue};
+use crate::model::{
+    CvPipeline, CvStage, LengthUnit, PipelineColor, PipelineLocation, PipelineObject, PipelineValue,
+};
 use crate::vision::pipeline::{StageExecutionSupport, apply_stage_defaults, stage_descriptor};
 use crate::vision::template_stages::{self, AffineTransform2D, TemplateMatch};
 
@@ -589,48 +591,108 @@ fn convert_color(stage: &CvStage, state: &mut ExecutionState) -> Result<()> {
     Ok(())
 }
 
+/// Fixed-point reciprocal tables used by OpenCV `RGB2HSV_b` (OpenCV 4.5.5,
+/// `color_hsv.simd.hpp`).
+struct HsvTables {
+    sdiv: [i32; 256],
+    hdiv_180: [i32; 256],
+    hdiv_256: [i32; 256],
+}
+
+fn hsv_tables() -> &'static HsvTables {
+    static TABLES: std::sync::OnceLock<HsvTables> = std::sync::OnceLock::new();
+    TABLES.get_or_init(|| {
+        let mut tables = HsvTables {
+            sdiv: [0; 256],
+            hdiv_180: [0; 256],
+            hdiv_256: [0; 256],
+        };
+        for i in 1..256 {
+            let denominator = i as f64;
+            tables.sdiv[i] = (f64::from(255 << 12) / denominator)
+                .round_ties_even()
+                .clamp(0.0, f64::from(i32::MAX)) as i32;
+            tables.hdiv_180[i] = (f64::from(180 << 12) / (6.0 * denominator))
+                .round_ties_even()
+                .clamp(0.0, f64::from(i32::MAX)) as i32;
+            tables.hdiv_256[i] = (f64::from(256 << 12) / (6.0 * denominator))
+                .round_ties_even()
+                .clamp(0.0, f64::from(i32::MAX)) as i32;
+        }
+        tables
+    })
+}
+
 fn rgb_to_hsv_scaled([red, green, blue]: [u8; 3], hue_scale: f64) -> (u8, u8, u8) {
-    let (r, g, b) = (f64::from(red), f64::from(green), f64::from(blue));
-    let max = r.max(g).max(b);
-    let min = r.min(g).min(b);
-    let delta = max - min;
-    if delta == 0.0 {
-        return (0, 0, max.round().clamp(0.0, 255.0) as u8);
-    }
-    let hue = if max == r {
-        60.0 * ((g - b) / delta).rem_euclid(6.0)
-    } else if max == g {
-        60.0 * ((b - r) / delta + 2.0)
+    const HSV_SHIFT: i32 = 12;
+    let hue_range = if hue_scale > 180.0 { 256 } else { 180 };
+    let tables = hsv_tables();
+    let hdiv = if hue_range == 180 {
+        &tables.hdiv_180
     } else {
-        60.0 * ((r - g) / delta + 4.0)
+        &tables.hdiv_256
     };
-    let hue = (hue.rem_euclid(360.0) * hue_scale / 360.0)
-        .round()
-        .clamp(0.0, hue_scale) as u8;
-    let saturation = (delta * 255.0 / max).round().clamp(0.0, 255.0) as u8;
-    (hue, saturation, max.round().clamp(0.0, 255.0) as u8)
+    let (r, g, b) = (i32::from(red), i32::from(green), i32::from(blue));
+    let value = r.max(g).max(b);
+    let minimum = r.min(g).min(b);
+    let diff = value - minimum;
+    let saturation = ((diff * tables.sdiv[value as usize] + (1 << (HSV_SHIFT - 1))) >> HSV_SHIFT)
+        .clamp(0, 255) as u8;
+    let mut hue = if value == r {
+        g - b
+    } else if value == g {
+        b - r + 2 * diff
+    } else {
+        r - g + 4 * diff
+    };
+    hue = (hue * hdiv[diff as usize] + (1 << (HSV_SHIFT - 1))) >> HSV_SHIFT;
+    if hue < 0 {
+        hue += hue_range;
+    }
+    (hue.clamp(0, 255) as u8, saturation, value as u8)
 }
 
 fn hsv_to_rgb_scaled([hue, saturation, value]: [u8; 3], hue_scale: f64) -> [u8; 3] {
+    // OpenCV 4.5.5 `HSV2RGB_b` uses hue range 180 for HSV2BGR and 255 for
+    // HSV2BGR_FULL (`color_hsv.simd.hpp`). The scalar path rounds the float
+    // channels with `cvRound` (round to nearest, ties to even).
+    let hue_range = if hue_scale > 180.0 { 255.0 } else { 180.0 };
+    let hscale = 6.0f32 / hue_range;
+    let s = f32::from(saturation) * (1.0 / 255.0);
+    let v = f32::from(value) * (1.0 / 255.0);
+    let channel = |component: f32| (component * 255.0).clamp(0.0, 255.0).round_ties_even() as u8;
     if saturation == 0 {
-        return [value, value, value];
+        return [channel(v), channel(v), channel(v)];
     }
-    let h = f64::from(hue) * 360.0 / hue_scale;
-    let s = f64::from(saturation) / 255.0;
-    let v = f64::from(value) / 255.0;
-    let chroma = v * s;
-    let x = chroma * (1.0 - ((h / 60.0) % 2.0 - 1.0).abs());
-    let m = v - chroma;
-    let sector = (h / 60.0).floor() as i32 % 6;
-    let (r, g, b) = match sector {
-        0 => (chroma, x, 0.0),
-        1 => (x, chroma, 0.0),
-        2 => (0.0, chroma, x),
-        3 => (0.0, x, chroma),
-        4 => (x, 0.0, chroma),
-        _ => (chroma, 0.0, x),
-    };
-    [r + m, g + m, b + m].map(|component| (component * 255.0).round().clamp(0.0, 255.0) as u8)
+    let mut h = f32::from(hue) * hscale;
+    h %= 6.0;
+    let floor_sector = h.floor();
+    let mut sector = floor_sector as i32;
+    let mut frac = h - floor_sector;
+    if !(0..6).contains(&sector) {
+        sector = 0;
+        frac = 0.0;
+    }
+    let tab = [
+        v,
+        v * (1.0 - s),
+        v * (1.0 - s * frac),
+        v * (1.0 - s * (1.0 - frac)),
+    ];
+    const SECTOR_DATA: [[usize; 3]; 6] = [
+        [1, 3, 0],
+        [1, 0, 2],
+        [3, 0, 1],
+        [0, 2, 1],
+        [0, 1, 3],
+        [2, 1, 0],
+    ];
+    let data = SECTOR_DATA[sector as usize];
+    [
+        channel(tab[data[2]]),
+        channel(tab[data[1]]),
+        channel(tab[data[0]]),
+    ]
 }
 
 fn rgb_to_hls_scaled([red, green, blue]: [u8; 3], hue_scale: f64) -> (u8, u8, u8) {
@@ -752,7 +814,7 @@ fn threshold_adaptive(stage: &CvStage, state: &mut ExecutionState) -> Result<()>
 }
 
 fn blur_gaussian(stage: &CvStage, state: &mut ExecutionState) -> Result<()> {
-    let kernel_size = int_property(stage, "kernelSize")?.unwrap_or(3);
+    let kernel_size = int_property_any(stage, &["kernelSize", "kernel-size"])?.unwrap_or(3);
     ensure!(
         kernel_size >= 3 && kernel_size % 2 == 1,
         "kernelSize must be an odd integer >= 3, got {kernel_size}"
@@ -778,7 +840,7 @@ fn blur_gaussian(stage: &CvStage, state: &mut ExecutionState) -> Result<()> {
 }
 
 fn blur_median(stage: &CvStage, state: &mut ExecutionState) -> Result<()> {
-    let kernel_size = int_property(stage, "kernelSize")?.unwrap_or(3);
+    let kernel_size = int_property_any(stage, &["kernelSize", "kernel-size"])?.unwrap_or(3);
     ensure!(
         kernel_size >= 3 && kernel_size % 2 == 1,
         "kernelSize must be an odd integer >= 3, got {kernel_size}"
@@ -793,9 +855,15 @@ fn blur_median(stage: &CvStage, state: &mut ExecutionState) -> Result<()> {
             for channel in 0..3 {
                 values.clear();
                 for dy in 0..=2 * radius {
-                    let sy = reflect101(y as i64 + dy as i64 - radius as i64, h);
+                    // OpenCV's 3x3/5x5 medianBlur sort network clamps border coordinates.
+                    let sy =
+                        border_index(y as i64 + dy as i64 - radius as i64, h, Border::Replicate);
                     for dx in 0..=2 * radius {
-                        let sx = reflect101(x as i64 + dx as i64 - radius as i64, w);
+                        let sx = border_index(
+                            x as i64 + dx as i64 - radius as i64,
+                            w,
+                            Border::Replicate,
+                        );
                         values.push(state.image.get_pixel(sx as u32, sy as u32).0[channel]);
                     }
                 }
@@ -1123,10 +1191,13 @@ fn mask_hsv(stage: &CvStage, state: &mut ExecutionState) -> Result<()> {
         }
     };
     let binary_mask = bool_property_any(stage, &["binary-mask", "binaryMask"])?.unwrap_or(false);
+    // Like Java, this stage interprets the working image channels directly as
+    // HSV. Pipelines convert the image to HSV space (for example with
+    // ConvertColor Bgr2HsvFull) before MaskHsv.
     let source = state.image.clone();
     let hsv_values: Vec<(u8, u8, u8)> = source
         .pixels()
-        .map(|pixel| rgb_to_hsv_full(pixel.0))
+        .map(|pixel| (pixel.0[0], pixel.0[1], pixel.0[2]))
         .collect();
     if auto {
         auto_adjust_hsv(
@@ -1393,26 +1464,6 @@ fn linear_histogram_limits(histogram: &[f64; 256], peak: usize, amount_to_mask: 
     (start, end)
 }
 
-fn rgb_to_hsv_full([red, green, blue]: [u8; 3]) -> (u8, u8, u8) {
-    let (r, g, b) = (f64::from(red), f64::from(green), f64::from(blue));
-    let max = r.max(g).max(b);
-    let min = r.min(g).min(b);
-    let delta = max - min;
-    if delta == 0.0 {
-        return (0, 0, max.round() as u8);
-    }
-    let hue = if max == r {
-        60.0 * ((g - b) / delta).rem_euclid(6.0)
-    } else if max == g {
-        60.0 * ((b - r) / delta + 2.0)
-    } else {
-        60.0 * ((r - g) / delta + 4.0)
-    };
-    let hue = (hue.rem_euclid(360.0) * 255.0 / 360.0).round() as u8;
-    let saturation = (delta * 255.0 / max).round().clamp(0.0, 255.0) as u8;
-    (hue, saturation, max.round() as u8)
-}
-
 fn histogram_equalize(stage: &CvStage, state: &mut ExecutionState) -> Result<()> {
     let selection = string_property_any(stage, &["channels-to-equalize", "channelsToEqualize"])?
         .unwrap_or_else(|| "All".to_owned());
@@ -1497,10 +1548,12 @@ fn histogram_equalize_adaptive(stage: &CvStage, state: &mut ExecutionState) -> R
             "unknown channelsToEqualize {other:?}; expected First, Second, Third, FirstAndSecond, FirstAndThird, SecondAndThird, or All"
         ),
     };
+    // The Java stage selects channels of the OpenCV BGR Mat. Rust stores RGB,
+    // so map First (blue) to channel 2 and Third (red) to channel 0.
     let mask = if state.format == ImageFormat::Gray {
         0b001
     } else {
-        mask
+        ((mask & 0b001) << 2) | (mask & 0b010) | ((mask & 0b100) >> 2)
     };
     let clip_limit = number_property_any(stage, &["clipLimit", "clip-limit"])?.unwrap_or(2.0);
     ensure!(
@@ -1533,51 +1586,259 @@ fn histogram_equalize_adaptive(stage: &CvStage, state: &mut ExecutionState) -> R
     Ok(())
 }
 
+fn circular_symmetry_round_i32(value: f64) -> i32 {
+    // Java Math.round: round half up (towards positive infinity for ties).
+    (value + 0.5).floor() as i32
+}
+
+fn circular_symmetry_object_value<'a>(object: &'a PipelineObject, name: &str) -> Option<&'a str> {
+    object
+        .attributes
+        .iter()
+        .rev()
+        .find(|attribute| attribute.name == name)
+        .map(|attribute| attribute.value.as_str())
+        .or_else(|| {
+            object
+                .children
+                .iter()
+                .rev()
+                .find(|child| child.name == name)
+                .and_then(|child| child.text.as_deref())
+        })
+}
+
+fn circular_symmetry_length_pixels(
+    key: &str,
+    object: &PipelineObject,
+    state: &ExecutionState,
+) -> Result<f64> {
+    if let Some(class_name) = object.class_name() {
+        let short = class_name.rsplit('.').next().unwrap_or(class_name);
+        ensure!(
+            short == "Length",
+            "pipeline property {key:?} must be a number or length"
+        );
+    }
+    let value_text = circular_symmetry_object_value(object, "value")
+        .with_context(|| format!("pipeline property {key:?} length has no value"))?;
+    let value = value_text
+        .trim()
+        .parse::<f64>()
+        .with_context(|| format!("pipeline property {key:?} has invalid length value"))?;
+    ensure!(
+        value.is_finite(),
+        "pipeline property {key:?} must have a finite length"
+    );
+    let units_text = circular_symmetry_object_value(object, "units")
+        .with_context(|| format!("pipeline property {key:?} length has no units"))?;
+    let units = LengthUnit::parse(units_text.trim()).with_context(|| {
+        format!("pipeline property {key:?} has unknown length units {units_text:?}")
+    })?;
+    let units_per_pixel = state
+        .context
+        .units_per_pixel_mm
+        .with_context(|| format!("pipeline property {key:?} requires camera units_per_pixel_mm"))?;
+    ensure!(
+        units_per_pixel[0].is_finite()
+            && units_per_pixel[1].is_finite()
+            && units_per_pixel[0] > 0.0
+            && units_per_pixel[1] > 0.0,
+        "pipeline property {key:?} requires positive camera units_per_pixel_mm, got {units_per_pixel:?}"
+    );
+    let average_units_per_pixel = (units_per_pixel[0] + units_per_pixel[1]) * 0.5;
+    Ok(value * units.millimeters_per_unit() / average_units_per_pixel)
+}
+
+fn circular_symmetry_double_override(state: &ExecutionState, key: &str) -> Result<Option<f64>> {
+    let Some(value) = state.context.properties.get(key) else {
+        return Ok(None);
+    };
+    let number = match value {
+        PipelineValue::Integer(number) => *number as f64,
+        PipelineValue::Number(number) if number.is_finite() => *number,
+        PipelineValue::Object(object) => circular_symmetry_length_pixels(key, object, state)?,
+        _ => bail!("pipeline property {key:?} must be a number or length"),
+    };
+    ensure!(
+        number.is_finite(),
+        "pipeline property {key:?} must be finite"
+    );
+    Ok(Some(number))
+}
+
+fn circular_symmetry_int_override(state: &ExecutionState, key: &str) -> Result<Option<i32>> {
+    let Some(value) = state.context.properties.get(key) else {
+        return Ok(None);
+    };
+    let number = match value {
+        PipelineValue::Integer(number) => return Ok(Some(*number as i32)),
+        PipelineValue::Number(number) if number.is_finite() => *number,
+        PipelineValue::Object(object) => circular_symmetry_length_pixels(key, object, state)?,
+        _ => bail!("pipeline property {key:?} must be a number or length"),
+    };
+    ensure!(
+        number.is_finite(),
+        "pipeline property {key:?} must be finite"
+    );
+    Ok(Some(circular_symmetry_round_i32(number)))
+}
+
+fn circular_symmetry_location_pixels(
+    key: &str,
+    location: &PipelineLocation,
+    state: &ExecutionState,
+) -> Result<(f64, f64)> {
+    let units_text = location
+        .units
+        .as_deref()
+        .with_context(|| format!("pipeline property {key:?} location has no units"))?;
+    let units = LengthUnit::parse(units_text.trim()).with_context(|| {
+        format!("pipeline property {key:?} has unknown location units {units_text:?}")
+    })?;
+    let units_per_pixel = state
+        .context
+        .units_per_pixel_mm
+        .with_context(|| format!("pipeline property {key:?} requires camera units_per_pixel_mm"))?;
+    ensure!(
+        units_per_pixel[0].is_finite()
+            && units_per_pixel[1].is_finite()
+            && units_per_pixel[0] > 0.0
+            && units_per_pixel[1] > 0.0,
+        "pipeline property {key:?} requires positive camera units_per_pixel_mm, got {units_per_pixel:?}"
+    );
+    let offset_x = location.x.unwrap_or(0.0) * units.millimeters_per_unit();
+    let offset_y = location.y.unwrap_or(0.0) * units.millimeters_per_unit();
+    let (width, height) = state.image.dimensions();
+    let x = f64::from(width) * 0.5 + offset_x / units_per_pixel[0];
+    let y = f64::from(height) * 0.5 - offset_y / units_per_pixel[1];
+    ensure!(
+        x.is_finite() && y.is_finite(),
+        "pipeline property {key:?} must be finite"
+    );
+    Ok((x, y))
+}
+
+fn circular_symmetry_point_object_pixels(key: &str, object: &PipelineObject) -> Result<(f64, f64)> {
+    let coordinate = |name: &str| -> Result<f64> {
+        let text = circular_symmetry_object_value(object, name)
+            .with_context(|| format!("pipeline property {key:?} point has no {name}"))?;
+        let value = text
+            .trim()
+            .parse::<f64>()
+            .with_context(|| format!("pipeline property {key:?} has invalid point {name}"))?;
+        ensure!(
+            value.is_finite(),
+            "pipeline property {key:?} must be finite"
+        );
+        Ok(value)
+    };
+    Ok((coordinate("x")?, coordinate("y")?))
+}
+
+fn circular_symmetry_center_override(
+    state: &ExecutionState,
+    key: &str,
+) -> Result<Option<(f64, f64)>> {
+    let Some(value) = state.context.properties.get(key) else {
+        return Ok(None);
+    };
+    let center = match value {
+        PipelineValue::Location(location) => {
+            circular_symmetry_location_pixels(key, location, state)?
+        }
+        PipelineValue::Object(object) => circular_symmetry_point_object_pixels(key, object)?,
+        _ => bail!("pipeline property {key:?} must be a point or location"),
+    };
+    Ok(Some(center))
+}
+
 fn detect_circular_symmetry(stage: &CvStage, state: &mut ExecutionState) -> Result<()> {
     use crate::vision::circular_symmetry::{
-        CircularSymmetryOptions, SymmetryScore, find_circular_symmetry,
+        CircularSymmetryOptions, SymmetryScore, find_circular_symmetry_in_place,
     };
     let score = string_property_any(stage, &["symmetryScore", "symmetry-score"])?
         .unwrap_or_else(|| "OverallVarianceVsRingVarianceSum".to_owned());
     let symmetry_score = SymmetryScore::parse(&score).map_err(anyhow::Error::msg)?;
-    let options = CircularSymmetryOptions {
-        min_diameter: int_property_any(stage, &["minDiameter", "min-diameter"])?.unwrap_or(10)
-            as i32,
-        max_diameter: int_property_any(stage, &["maxDiameter", "max-diameter"])?.unwrap_or(100)
-            as i32,
-        max_distance: int_property_any(stage, &["maxDistance", "max-distance"])?.unwrap_or(100)
-            as i32,
-        search_width: int_property_any(stage, &["searchWidth", "search-width"])?.unwrap_or(0)
-            as i32,
-        search_height: int_property_any(stage, &["searchHeight", "search-height"])?.unwrap_or(0)
-            as i32,
-        max_target_count: int_property_any(stage, &["maxTargetCount", "max-target-count"])?
-            .unwrap_or(1) as i32,
-        min_symmetry: number_property_any(stage, &["minSymmetry", "min-symmetry"])?.unwrap_or(1.2),
-        corr_symmetry: number_property_any(stage, &["corrSymmetry", "corr-symmetry"])?
-            .unwrap_or(0.0),
-        sub_sampling: int_property_any(stage, &["subSampling", "sub-sampling"])?.unwrap_or(8)
-            as i32,
-        super_sampling: int_property_any(stage, &["superSampling", "super-sampling"])?.unwrap_or(1)
-            as i32,
-        symmetry_score,
-        center: None,
-    };
-    let matches = find_circular_symmetry(&state.image, &options);
+    let property_name =
+        string_property_any(stage, &["propertyName", "property-name"])?.unwrap_or_default();
+    let outer_margin = number_property_any(stage, &["outerMargin", "outer-margin"])?.unwrap_or(0.2);
+    let inner_margin = number_property_any(stage, &["innerMargin", "inner-margin"])?.unwrap_or(0.4);
     let diagnostics = bool_property_any(stage, &["diagnostics"])?.unwrap_or(false);
-    if diagnostics {
-        for (index, found) in matches.iter().enumerate() {
-            let color = indexed_color(index as i32);
-            let cx = found.x.round() as i64;
-            let cy = found.y.round() as i64;
-            let radius = (found.diameter / 2.0).trunc().max(0.0) as i64;
-            draw_circle_outline(&mut state.image, cx, cy, radius, 1, color);
-            let mark = (radius / 4).max(4);
-            draw_line(&mut state.image, cx - mark, cy, cx + mark, cy, 1, color);
-            draw_line(&mut state.image, cx, cy - mark, cx, cy + mark, 1, color);
+    let heat_map = bool_property_any(stage, &["heatMap", "heat-map"])?.unwrap_or(false);
+    let mut min_diameter =
+        int_property_any(stage, &["minDiameter", "min-diameter"])?.unwrap_or(10) as i32;
+    let mut max_diameter =
+        int_property_any(stage, &["maxDiameter", "max-diameter"])?.unwrap_or(100) as i32;
+    let mut max_distance =
+        int_property_any(stage, &["maxDistance", "max-distance"])?.unwrap_or(100) as i32;
+    let mut search_width =
+        int_property_any(stage, &["searchWidth", "search-width"])?.unwrap_or(0) as i32;
+    let mut search_height =
+        int_property_any(stage, &["searchHeight", "search-height"])?.unwrap_or(0) as i32;
+    let max_target_count =
+        int_property_any(stage, &["maxTargetCount", "max-target-count"])?.unwrap_or(1) as i32;
+    let min_symmetry = number_property_any(stage, &["minSymmetry", "min-symmetry"])?.unwrap_or(1.2);
+    let corr_symmetry =
+        number_property_any(stage, &["corrSymmetry", "corr-symmetry"])?.unwrap_or(0.0);
+    let sub_sampling =
+        int_property_any(stage, &["subSampling", "sub-sampling"])?.unwrap_or(8) as i32;
+    let super_sampling =
+        int_property_any(stage, &["superSampling", "super-sampling"])?.unwrap_or(1) as i32;
+    let mut center = None;
+
+    if !property_name.is_empty() {
+        let diameter_key = format!("{property_name}.diameter");
+        if let Some(diameter) = circular_symmetry_double_override(state, &diameter_key)? {
+            if diameter.is_finite() {
+                min_diameter = circular_symmetry_round_i32(diameter * (1.0 - inner_margin));
+                max_diameter = circular_symmetry_round_i32(diameter * (1.0 + outer_margin));
+            }
+        }
+        let max_distance_key = format!("{property_name}.maxDistance");
+        if let Some(value) = circular_symmetry_int_override(state, &max_distance_key)? {
+            max_distance = value;
+        }
+        let search_width_key = format!("{property_name}.searchWidth");
+        if let Some(value) = circular_symmetry_int_override(state, &search_width_key)? {
+            search_width = value;
+        }
+        let search_height_key = format!("{property_name}.searchHeight");
+        if let Some(value) = circular_symmetry_int_override(state, &search_height_key)? {
+            search_height = value;
+        }
+        let center_key = format!("{property_name}.center");
+        if let Some(value) = circular_symmetry_center_override(state, &center_key)? {
+            center = Some(value);
         }
     }
-    let circles = matches
+    if search_width <= 0 {
+        search_width = max_distance.saturating_mul(2);
+    }
+    if search_height <= 0 {
+        search_height = max_distance.saturating_mul(2);
+    }
+
+    let options = CircularSymmetryOptions {
+        min_diameter,
+        max_diameter,
+        max_distance,
+        search_width,
+        search_height,
+        max_target_count,
+        min_symmetry,
+        corr_symmetry,
+        sub_sampling,
+        super_sampling,
+        symmetry_score,
+        center,
+        diagnostics,
+        heat_map,
+        grayscale: state.format == ImageFormat::Gray,
+    };
+    let output = find_circular_symmetry_in_place(&mut state.image, &options);
+    let circles = output
+        .matches
         .iter()
         .map(|found| DetectedCircle {
             x: found.x,
@@ -2368,21 +2629,11 @@ fn draw_key_points(stage: &CvStage, state: &mut ExecutionState) -> Result<()> {
             .unwrap_or_else(|| indexed_color(index as i32));
         let cx = point.x.round() as i64;
         let cy = point.y.round() as i64;
-        let radius = (point.size / 2.0).round().max(1.0) as i64;
-        draw_circle_outline(&mut state.image, cx, cy, radius, 1, color);
-        if point.angle >= 0.0 && point.size > 0.0 {
-            let (sin, cos) = point.angle.to_radians().sin_cos();
-            let length = point.size.max(2.0);
-            draw_line(
-                &mut state.image,
-                cx,
-                cy,
-                (point.x + cos * length).round() as i64,
-                (point.y + sin * length).round() as i64,
-                1,
-                color,
-            );
-        }
+        // Java calls `Features2d.drawKeypoints` with `flags = 0` (non-rich
+        // mode), which uses a fixed radius of 3 px, thickness 1 and does not
+        // draw the orientation line. The outline is AA in OpenCV; parity
+        // tests allow for the AA fringe difference.
+        draw_circle_outline(&mut state.image, cx, cy, 3, 1, color);
     }
     Ok(())
 }
@@ -2504,10 +2755,8 @@ fn min_area_rect_contours(stage: &CvStage, state: &mut ExecutionState) -> Result
     Ok(())
 }
 
-/// Pure-Rust approximation of Java `FitEllipseContours`: fit a rotated rect
-/// (center, size and orientation) to every contour. For the circular sprocket
-/// holes and parts this preserves the center and diameter used by
-/// `FeederVisionHelper`.
+/// Java `FitEllipseContours`: fit an ellipse to every contour with OpenCV's
+/// `fitEllipseAMS` (the numerically stable algebraic fit).
 fn fit_ellipse_contours(stage: &CvStage, state: &mut ExecutionState) -> Result<()> {
     let Some(stage_name) =
         stage_name_property_any(stage, &["contoursStageName", "contours-stage-name"])?
@@ -2520,12 +2769,381 @@ fn fit_ellipse_contours(stage: &CvStage, state: &mut ExecutionState) -> Result<(
     let contours = contours_from_stage(stage, state, &stage_name)?;
     let rects = contours
         .iter()
-        .map(|contour| min_area_rect(&contour.points))
+        .map(|contour| fit_ellipse(&contour.points))
         .collect();
     state
         .results
         .insert(stage.name.clone(), PipelineStageResult::RotatedRects(rects));
     Ok(())
+}
+
+fn fit_ellipse(points: &[ImagePoint]) -> DetectedRotatedRect {
+    if points.len() >= 5 {
+        if let Some(rect) = fit_ellipse_ams(points) {
+            return rect;
+        }
+    }
+    min_area_rect(points)
+}
+
+/// Port of OpenCV 4.5.5 `cv::fitEllipseAMS` (`shapedescr.cpp`).
+fn fit_ellipse_ams(points: &[ImagePoint]) -> Option<DetectedRotatedRect> {
+    let n = points.len() as f64;
+    if points.len() < 5 {
+        return None;
+    }
+    let cx = points.iter().map(|point| point.x).sum::<f64>() / n;
+    let cy = points.iter().map(|point| point.y).sum::<f64>() / n;
+    let total = points
+        .iter()
+        .map(|point| (point.x - cx).abs() + (point.y - cy).abs())
+        .sum::<f64>();
+    let scale = 100.0
+        / if total > f64::from(f32::EPSILON) {
+            total
+        } else {
+            f64::from(f32::EPSILON)
+        };
+    let mut dm = [[0.0f64; 6]; 6];
+    for point in points {
+        let px = (point.x - cx) * scale;
+        let py = (point.y - cy) * scale;
+        let row = [px * px, px * py, py * py, px, py, 1.0];
+        for (dm_row, left) in dm.iter_mut().zip(row) {
+            for (cell, right) in dm_row.iter_mut().zip(row) {
+                *cell += left * right;
+            }
+        }
+    }
+    for dm_row in &mut dm {
+        for cell in dm_row {
+            *cell /= n;
+        }
+    }
+    let d00 = dm[0][0];
+    let d01 = dm[0][1];
+    let d02 = dm[0][2];
+    let d03 = dm[0][3];
+    let d04 = dm[0][4];
+    let d05 = dm[0][5];
+    let d11 = dm[1][1];
+    let d12 = dm[1][2];
+    let d13 = dm[1][3];
+    let d14 = dm[1][4];
+    let d15 = dm[1][5];
+    let d22 = dm[2][2];
+    let d23 = dm[2][3];
+    let d24 = dm[2][4];
+    let d25 = dm[2][5];
+    let d33 = dm[3][3];
+    let d34 = dm[3][4];
+    let d44 = dm[4][4];
+    let dnm = d25 * (d05 + d25) - d15 * d15;
+    let ddm = 4.0 * (d05 + d25) * (d05 * d25 - d15 * d15);
+    let ddmm = 2.0 * (d05 + d25) * (d05 * d25 - d15 * d15);
+    if ddm.abs() < 1e-30 || ddmm.abs() < 1e-30 {
+        return None;
+    }
+    let mut m = [[0.0f64; 5]; 5];
+    m[0][0] = ((-d00 + d02 + d05 * d05) * (d15 * d15)
+        + (-2.0 * d01 * d15 + d05 * (d00 - d05 * d05 + d15 * d15)) * d25
+        + (d00 - d05 * d05) * (d25 * d25))
+        / ddm;
+    m[0][1] = ((d15 * d15) * (-d01 + d12 + d05 * d15)
+        + (d01 * d05 - (d05 * d05 + 2.0 * d11) * d15 + d15 * d15 * d15) * d25
+        + (d01 - d05 * d15) * (d25 * d25))
+        / ddm;
+    m[0][2] = (-2.0 * d12 * d15 * d25 - d05 * (d25 * d25) * (d05 + d25)
+        + d02 * dnm
+        + (d15 * d15) * (d22 + d25 * (d05 + d25)))
+        / ddm;
+    m[0][3] = (d15 * (d15 * d23 - 2.0 * d13 * d25) + d03 * dnm) / ddm;
+    m[0][4] = (d15 * (d15 * d24 - 2.0 * d14 * d25) + d04 * dnm) / ddm;
+    m[1][0] = (-(d02 * d05 * d15) + (2.0 * d01 * d05 - d00 * d15) * d25) / ddmm;
+    m[1][1] = (-(d01 * d15 * d25) + d05 * (-(d12 * d15) + 2.0 * d11 * d25)) / ddmm;
+    m[1][2] = (-(d02 * d15 * d25) + d05 * (-(d15 * d22) + 2.0 * d12 * d25)) / ddmm;
+    m[1][3] = (-(d03 * d15 * d25) + d05 * (-(d15 * d23) + 2.0 * d13 * d25)) / ddmm;
+    m[1][4] = (-(d04 * d15 * d25) + d05 * (-(d15 * d24) + 2.0 * d14 * d25)) / ddmm;
+    m[2][0] = (-2.0 * d01 * d05 * d15
+        + (d00 + d05 * d05) * (d15 * d15)
+        + d05 * (-(d05 * d05) + d15 * d15) * d25
+        - (d05 * d05) * (d25 * d25)
+        + d02 * (-(d15 * d15) + d05 * (d05 + d25)))
+        / ddm;
+    m[2][1] = ((d05 * d05) * (d12 - d15 * d25)
+        + (d15 * d15) * (d01 - d12 + d15 * d25)
+        + d05 * (d12 * d25 + d15 * (-2.0 * d11 + (d15 * d15) - (d25 * d25))))
+        / ddm;
+    m[2][2] = ((d05 * d05) * (d22 - (d25 * d25))
+        + (d15 * d15) * (d02 - d22 + (d25 * d25))
+        + d05 * (-2.0 * d12 * d15 + d25 * ((d15 * d15) + d22 - (d25 * d25))))
+        / ddm;
+    m[2][3] =
+        ((d15 * d15) * (d03 - d23) + (d05 * d05) * d23 + d05 * (-2.0 * d13 * d15 + d23 * d25))
+            / ddm;
+    m[2][4] =
+        ((d15 * d15) * (d04 - d24) + (d05 * d05) * d24 + d05 * (-2.0 * d14 * d15 + d24 * d25))
+            / ddm;
+    m[3][0] = d03;
+    m[3][1] = d13;
+    m[3][2] = d23;
+    m[3][3] = d33;
+    m[3][4] = d34;
+    m[4][0] = d04;
+    m[4][1] = d14;
+    m[4][2] = d24;
+    m[4][3] = d34;
+    m[4][4] = d44;
+    if determinant_5(&m).abs() <= 1.0e-10 {
+        return None;
+    }
+    let eigenvector = smallest_eigenvector_5(&m)?;
+    let norm = eigenvector
+        .iter()
+        .map(|value| value * value)
+        .sum::<f64>()
+        .sqrt();
+    if !norm.is_finite() || norm <= 0.0 {
+        return None;
+    }
+    let p: [f64; 5] = std::array::from_fn(|i| eigenvector[i] / norm);
+    let c5 = -p[0] * d05 - p[1] * d15 - p[2] * d25;
+    let c0 = p[0];
+    let c1 = p[1];
+    let c2 = p[2];
+    let c3 = p[3];
+    let c4 = p[4];
+    let is_ellipse = (c0 < 0.0
+        && c2 < (c1 * c1) / (4.0 * c0)
+        && c5 > (-(c2 * (c3 * c3)) + c1 * c3 * c4 - c0 * (c4 * c4)) / ((c1 * c1) - 4.0 * c0 * c2))
+        || (c0 > 0.0
+            && c2 > (c1 * c1) / (4.0 * c0)
+            && c5
+                < (-(c2 * (c3 * c3)) + c1 * c3 * c4 - c0 * (c4 * c4))
+                    / ((c1 * c1) - 4.0 * c0 * c2));
+    if !is_ellipse {
+        return None;
+    }
+    let u1 = p[2] * p[3] * p[3] - p[1] * p[3] * p[4] + p[0] * p[4] * p[4] + p[1] * p[1] * c5;
+    let u2 = p[0] * p[2] * c5;
+    let l1 = (p[1] * p[1] + (p[0] - p[2]) * (p[0] - p[2])).sqrt();
+    let l2 = p[0] + p[2];
+    let l3 = p[1] * p[1] - 4.0 * p[0] * p[2];
+    let p1 = 2.0 * p[2] * p[3] - p[1] * p[4];
+    let p2 = 2.0 * p[0] * p[4] - p[1] * p[3];
+    let x0 = p1 / l3 / scale + cx;
+    let y0 = p2 / l3 / scale + cy;
+    let a = std::f64::consts::SQRT_2 * ((u1 - 4.0 * u2) / ((l1 - l2) * l3)).sqrt() / scale;
+    let b = std::f64::consts::SQRT_2 * (-((u1 - 4.0 * u2) / ((l1 + l2) * l3))).sqrt() / scale;
+    let theta = if p[1] == 0.0 {
+        if p[0] < p[2] {
+            0.0
+        } else {
+            std::f64::consts::FRAC_PI_2
+        }
+    } else {
+        std::f64::consts::FRAC_PI_2 + 0.5 * p[1].atan2(p[0] - p[2])
+    };
+    let mut width = 2.0 * a;
+    let mut height = 2.0 * b;
+    if !(x0.is_finite()
+        && y0.is_finite()
+        && width.is_finite()
+        && height.is_finite()
+        && theta.is_finite())
+    {
+        return None;
+    }
+    let mut angle = theta.to_degrees() % 180.0;
+    if width > height {
+        std::mem::swap(&mut width, &mut height);
+        angle = 90.0 + theta.to_degrees();
+    }
+    Some(DetectedRotatedRect {
+        x: x0,
+        y: y0,
+        width,
+        height,
+        angle,
+    })
+}
+
+fn determinant_5(matrix: &[[f64; 5]; 5]) -> f64 {
+    let mut a = *matrix;
+    let mut determinant = 1.0;
+    for col in 0..5 {
+        let mut pivot = col;
+        for row in col + 1..5 {
+            if a[row][col].abs() > a[pivot][col].abs() {
+                pivot = row;
+            }
+        }
+        if a[pivot][col].abs() < 1e-300 {
+            return 0.0;
+        }
+        if pivot != col {
+            a.swap(pivot, col);
+            determinant = -determinant;
+        }
+        determinant *= a[col][col];
+        for row in col + 1..5 {
+            let factor = a[row][col] / a[col][col];
+            for k in col + 1..5 {
+                a[row][k] -= factor * a[col][k];
+            }
+        }
+    }
+    determinant
+}
+
+fn solve_5(matrix: &[[f64; 5]; 5], rhs: &[f64; 5]) -> Option<[f64; 5]> {
+    let mut a = *matrix;
+    let mut b = *rhs;
+    for col in 0..5 {
+        let mut pivot = col;
+        for row in col + 1..5 {
+            if a[row][col].abs() > a[pivot][col].abs() {
+                pivot = row;
+            }
+        }
+        if a[pivot][col].abs() < 1e-14 {
+            return None;
+        }
+        if pivot != col {
+            a.swap(pivot, col);
+            b.swap(pivot, col);
+        }
+        for row in col + 1..5 {
+            let factor = a[row][col] / a[col][col];
+            for k in col..5 {
+                a[row][k] -= factor * a[col][k];
+            }
+            b[row] -= factor * b[col];
+        }
+    }
+    let mut x = [0.0; 5];
+    for row in (0..5).rev() {
+        let mut sum = b[row];
+        for (k, value) in x.iter().enumerate().skip(row + 1) {
+            sum -= a[row][k] * value;
+        }
+        x[row] = sum / a[row][row];
+    }
+    Some(x)
+}
+
+fn multiply_5(left: &[[f64; 5]; 5], right: &[[f64; 5]; 5]) -> [[f64; 5]; 5] {
+    let mut output = [[0.0; 5]; 5];
+    for i in 0..5 {
+        for j in 0..5 {
+            output[i][j] = (0..5).map(|k| left[i][k] * right[k][j]).sum();
+        }
+    }
+    output
+}
+
+fn complex_mul(a: (f64, f64), b: (f64, f64)) -> (f64, f64) {
+    (a.0 * b.0 - a.1 * b.1, a.0 * b.1 + a.1 * b.0)
+}
+
+fn complex_sub(a: (f64, f64), b: (f64, f64)) -> (f64, f64) {
+    (a.0 - b.0, a.1 - b.1)
+}
+
+fn complex_div(a: (f64, f64), b: (f64, f64)) -> (f64, f64) {
+    let norm = b.0 * b.0 + b.1 * b.1;
+    (
+        (a.0 * b.0 + a.1 * b.1) / norm,
+        (a.1 * b.0 - a.0 * b.1) / norm,
+    )
+}
+
+fn complex_poly_eval(coefficients: &[f64; 6], z: (f64, f64)) -> (f64, f64) {
+    let mut value = (coefficients[0], 0.0);
+    for coefficient in &coefficients[1..] {
+        value = complex_mul(value, z);
+        value.0 += coefficient;
+    }
+    value
+}
+
+/// Finds the eigenvector belonging to the smallest real eigenvalue of a 5x5
+/// matrix. The characteristic polynomial is built with Faddeev-LeVerrier and
+/// solved with Durand-Kerner; inverse iteration then yields the eigenvector.
+fn smallest_eigenvector_5(matrix: &[[f64; 5]; 5]) -> Option<[f64; 5]> {
+    let mut b = [[0.0f64; 5]; 5];
+    for (i, row) in b.iter_mut().enumerate() {
+        row[i] = 1.0;
+    }
+    let mut coefficients = [1.0f64, 0.0, 0.0, 0.0, 0.0, 0.0];
+    for (k, coefficient) in coefficients.iter_mut().enumerate().skip(1) {
+        let product = multiply_5(matrix, &b);
+        let trace: f64 = (0..5).map(|i| product[i][i]).sum();
+        let ck = -trace / k as f64;
+        *coefficient = ck;
+        b = product;
+        for (i, row) in b.iter_mut().enumerate() {
+            row[i] += ck;
+        }
+    }
+    let bound = 1.0
+        + coefficients[1..]
+            .iter()
+            .map(|value| value.abs())
+            .fold(0.0f64, f64::max);
+    let mut roots: Vec<(f64, f64)> = (0..5)
+        .map(|index| {
+            let angle = std::f64::consts::TAU * index as f64 / 5.0 + 0.4;
+            (bound * angle.cos(), bound * angle.sin())
+        })
+        .collect();
+    for _ in 0..300 {
+        let previous = roots.clone();
+        let mut largest_step = 0.0f64;
+        for i in 0..5 {
+            let value = complex_poly_eval(&coefficients, previous[i]);
+            let mut denominator = (1.0, 0.0);
+            for j in 0..5 {
+                if i != j {
+                    denominator = complex_mul(denominator, complex_sub(previous[i], previous[j]));
+                }
+            }
+            if denominator.0.hypot(denominator.1) < 1e-300 {
+                continue;
+            }
+            let delta = complex_div(value, denominator);
+            roots[i] = complex_sub(previous[i], delta);
+            largest_step = largest_step.max(delta.0.abs().max(delta.1.abs()));
+        }
+        if largest_step < 1e-12 {
+            break;
+        }
+    }
+    let mut lambda = f64::INFINITY;
+    for root in roots {
+        let real = root.0;
+        if root.1.abs() <= 1e-4 * (1.0 + real.abs()) && real < lambda {
+            lambda = real;
+        }
+    }
+    if !lambda.is_finite() {
+        return None;
+    }
+    let shift = lambda - 1e-6 * (1.0 + lambda.abs());
+    let mut shifted = *matrix;
+    for (i, row) in shifted.iter_mut().enumerate() {
+        row[i] -= shift;
+    }
+    let mut vector = [0.4, 0.9, -0.7, 0.2, 1.0];
+    for _ in 0..12 {
+        let solved = solve_5(&shifted, &vector)?;
+        let norm = solved.iter().map(|value| value * value).sum::<f64>().sqrt();
+        if !norm.is_finite() || norm <= 0.0 {
+            return None;
+        }
+        vector = std::array::from_fn(|i| solved[i] / norm);
+    }
+    Some(vector)
 }
 
 fn convert_model_to_points(stage: &CvStage, state: &mut ExecutionState) -> Result<()> {
@@ -4782,9 +5400,9 @@ fn color_property(stage: &CvStage, name: &str) -> Result<Option<PipelineColor>> 
 }
 
 fn luminance([r, g, b]: [u8; 3]) -> u8 {
-    (0.299 * f64::from(r) + 0.587 * f64::from(g) + 0.114 * f64::from(b))
-        .round()
-        .clamp(0.0, 255.0) as u8
+    // OpenCV 4.5.5 COLOR_BGR2GRAY coefficients at 15-bit precision.
+    ((i32::from(r) * 9798 + i32::from(g) * 19235 + i32::from(b) * 3735 + 16384) >> 15).clamp(0, 255)
+        as u8
 }
 
 fn otsu_threshold(image: &RgbImage) -> u8 {
@@ -4853,6 +5471,30 @@ fn reflect101(index: i64, len: usize) -> usize {
 }
 
 fn gaussian_kernel(size: usize) -> Vec<f64> {
+    // OpenCV's sigma=0 kernels are fixed integer tables for sizes 3, 5, 7 and 9.
+    match size {
+        3 => return vec![0.25, 0.5, 0.25],
+        5 => return vec![0.0625, 0.25, 0.375, 0.25, 0.0625],
+        7 => {
+            return vec![
+                0.03125, 0.109375, 0.21875, 0.28125, 0.21875, 0.109375, 0.03125,
+            ];
+        }
+        9 => {
+            return vec![
+                4.0 / 256.0,
+                13.0 / 256.0,
+                30.0 / 256.0,
+                51.0 / 256.0,
+                60.0 / 256.0,
+                51.0 / 256.0,
+                30.0 / 256.0,
+                13.0 / 256.0,
+                4.0 / 256.0,
+            ];
+        }
+        _ => {}
+    }
     let sigma = 0.3 * ((size as f64 - 1.0) * 0.5 - 1.0) + 0.8;
     let radius = (size / 2) as i64;
     let mut weights = Vec::with_capacity(size);
@@ -5098,10 +5740,42 @@ fn parse_shape_int(raw: &str) -> Option<i64> {
 }
 
 fn indexed_color(index: i32) -> [u8; 3] {
-    let hue = (f64::from(index) * 59.0) % 360.0;
-    let saturation = f64::from((index * index) % 100).max(80.0) / 100.0;
-    let lightness = f64::from((index * index) % 100).max(50.0) / 100.0;
-    hsl_to_rgb(hue, saturation, lightness)
+    // Java `FluentCv.indexedColor` uses integer arithmetic for the HSL input
+    // and `HslColor` with float arithmetic; the resulting float components
+    // are rounded by `java.awt.Color(float, float, float)`.
+    let hue = ((index * 59) % 360) as f32;
+    let saturation = ((index * index) % 100).max(80) as f32;
+    let lightness = ((index * index) % 100).max(50) as f32;
+    let h = (hue % 360.0) / 360.0;
+    let s = saturation / 100.0;
+    let l = lightness / 100.0;
+    let q = if l < 0.5 {
+        l * (1.0 + s)
+    } else {
+        (l + s) - (s * l)
+    };
+    let p = 2.0 * l - q;
+    let hue_to_rgb = |p: f32, q: f32, mut h: f32| {
+        if h < 0.0 {
+            h += 1.0;
+        }
+        if h > 1.0 {
+            h -= 1.0;
+        }
+        if 6.0 * h < 1.0 {
+            p + ((q - p) * 6.0 * h)
+        } else if 2.0 * h < 1.0 {
+            q
+        } else if 3.0 * h < 2.0 {
+            p + ((q - p) * 6.0 * ((2.0 / 3.0) - h))
+        } else {
+            p
+        }
+    };
+    let r = hue_to_rgb(p, q, h + (1.0 / 3.0)).clamp(0.0, 1.0);
+    let g = hue_to_rgb(p, q, h).clamp(0.0, 1.0);
+    let b = hue_to_rgb(p, q, h - (1.0 / 3.0)).clamp(0.0, 1.0);
+    [r, g, b].map(|value| ((value * 255.0 + 0.5).clamp(0.0, 255.0)) as u8)
 }
 
 fn hsl_to_rgb(hue: f64, saturation: f64, lightness: f64) -> [u8; 3] {

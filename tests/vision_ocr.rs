@@ -380,7 +380,8 @@ fn auto_detect_size_finds_text_rendered_larger_than_configured() {
 #[test]
 fn ocr_utils_helpers_and_text_renderer_work() {
     let rendered = ocr::render_text(TEST_FONT, 20, "R12", [0, 0, 0], [255, 255, 255]).unwrap();
-    assert_eq!(rendered.dimensions().1, 20);
+    // OcrFont uses the Java AWT em scale: 20 px em has ascent 20 + descent 6.
+    assert_eq!(rendered.dimensions().1, 26);
     assert!(
         rendered
             .pixels()

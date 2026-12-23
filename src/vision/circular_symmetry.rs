@@ -1,13 +1,12 @@
-//! Pure-Rust port of the core circular symmetry search from
+//! Pure-Rust port of the circular symmetry search from
 //! `org.openpnp.vision.pipeline.stages.DetectCircularSymmetry`.
 //!
-//! The port works on a luminance image derived from an RGB frame and keeps the
-//! Java algorithm: a coarse sub-sampled search over candidate centers, local
-//! refinement with finer sampling, optional super-sampling for sub-pixel
-//! precision and the three symmetry score modes. Diagnostics overlays, heat
-//! maps and pipeline property overrides are intentionally left to the caller.
+//! The port keeps the Java algorithm: a coarse sub-sampled search over
+//! candidate centers, local refinement with finer sampling, optional
+//! super-sampling for sub-pixel precision, the three symmetry score modes,
+//! score-range tracking, diagnostics and heat-map overlays.
 
-use image::RgbImage;
+use image::{Rgb, RgbImage};
 
 /// Symmetry score calculation method.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -67,6 +66,13 @@ pub struct CircularSymmetryOptions {
     /// Nominal search center in image coordinates. `None` uses the image
     /// center.
     pub center: Option<(f64, f64)>,
+    /// Draw diagnostic indicators (cross-hairs and diameter outlines).
+    pub diagnostics: bool,
+    /// Overlay the local symmetry score as a heat map.
+    pub heat_map: bool,
+    /// Process the image like a Java 1-channel grayscale `Mat` instead of a
+    /// 3-channel BGR/RGB `Mat`.
+    pub grayscale: bool,
 }
 
 impl Default for CircularSymmetryOptions {
@@ -84,6 +90,9 @@ impl Default for CircularSymmetryOptions {
             super_sampling: 1,
             symmetry_score: SymmetryScore::OverallVarianceVsRingVarianceSum,
             center: None,
+            diagnostics: false,
+            heat_map: false,
+            grayscale: false,
         }
     }
 }
@@ -96,6 +105,72 @@ pub struct CircularSymmetryMatch {
     pub y: f64,
     pub diameter: f64,
     pub score: f64,
+}
+
+/// Score statistics matching Java `DetectCircularSymmetry.ScoreRange`.
+///
+/// Scores are accumulated for every evaluated candidate center across the
+/// complete search (including recursive local refinement passes).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScoreRange {
+    pub min_score: f64,
+    pub max_score: f64,
+    pub final_score: f64,
+    sum_score: f64,
+    n: usize,
+}
+
+impl Default for ScoreRange {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ScoreRange {
+    pub fn new() -> Self {
+        Self {
+            min_score: f64::INFINITY,
+            max_score: f64::NEG_INFINITY,
+            final_score: f64::NEG_INFINITY,
+            sum_score: 0.0,
+            n: 0,
+        }
+    }
+
+    /// Add a candidate score. Scores at or below the Java `scoreFloor` (0)
+    /// are ignored.
+    pub fn add(&mut self, score: f64) {
+        if score > 0.0 {
+            self.min_score = self.min_score.min(score);
+            self.max_score = self.max_score.max(score);
+            self.final_score = self.final_score.max(score);
+            self.sum_score += score;
+            self.n += 1;
+        }
+    }
+
+    pub fn count(&self) -> usize {
+        self.n
+    }
+
+    /// Normalized heat value used by the diagnostic overlay.
+    pub fn score_heat(&self, score: f64) -> f64 {
+        if self.n == 0 {
+            return f64::NAN;
+        }
+        let range = self.max_score - self.min_score;
+        let avg = (self.sum_score / self.n as f64 - self.min_score) / range;
+        let s = (score - self.min_score) / range;
+        let exp = 0.71_f64.ln() / avg.ln();
+        s.powf(exp)
+    }
+}
+
+/// Result of a full circular symmetry search including the score range.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CircularSymmetryOutput {
+    pub matches: Vec<CircularSymmetryMatch>,
+    pub score_range: ScoreRange,
 }
 
 const ITERATION_RADIUS: i32 = 2;
@@ -120,6 +195,9 @@ struct SearchConfig {
     sub_sampling: i32,
     super_sampling: i32,
     symmetry_score: SymmetryScore,
+    diagnostics: bool,
+    heat_map: bool,
+    grayscale: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -133,27 +211,62 @@ struct InternalCircle {
 struct Sample {
     dx: i32,
     dy: i32,
+    channel: usize,
     histogram: usize,
 }
 
-/// Find circles with the greatest circular symmetry in the luminance image.
-pub fn find_circular_symmetry(
-    image: &RgbImage,
+/// Java `Math.round`: round half up (towards positive infinity for ties).
+fn java_round(value: f64) -> i32 {
+    if value.is_nan() {
+        return 0;
+    }
+    let rounded = (value + 0.5).floor();
+    if rounded >= i32::MAX as f64 {
+        i32::MAX
+    } else if rounded <= i32::MIN as f64 {
+        i32::MIN
+    } else {
+        rounded as i32
+    }
+}
+
+/// Java `(int) double`: truncate toward zero, NaN -> 0 and saturated at the
+/// integer limits.
+fn java_to_int(value: f64) -> i32 {
+    if value.is_nan() {
+        0
+    } else if value >= i32::MAX as f64 {
+        i32::MAX
+    } else if value <= i32::MIN as f64 {
+        i32::MIN
+    } else {
+        value.trunc() as i32
+    }
+}
+
+/// Java `(byte) double`: double -> int -> low 8 bits.
+fn java_byte(value: f64) -> u8 {
+    java_to_int(value) as u8
+}
+
+fn empty_output() -> CircularSymmetryOutput {
+    CircularSymmetryOutput {
+        matches: Vec::new(),
+        score_range: ScoreRange::new(),
+    }
+}
+
+/// Find circles with the greatest circular symmetry and return diagnostics
+/// including the `ScoreRange`, modifying `image` when diagnostics or the heat
+/// map are enabled.
+pub fn find_circular_symmetry_in_place(
+    image: &mut RgbImage,
     options: &CircularSymmetryOptions,
-) -> Vec<CircularSymmetryMatch> {
+) -> CircularSymmetryOutput {
     let (width, height) = image.dimensions();
     if width == 0 || height == 0 || width > i32::MAX as u32 || height > i32::MAX as u32 {
-        return Vec::new();
+        return empty_output();
     }
-    let pixels: Vec<u8> = image
-        .pixels()
-        .map(|pixel| {
-            let [r, g, b] = pixel.0;
-            (0.299 * f64::from(r) + 0.587 * f64::from(g) + 0.114 * f64::from(b))
-                .round()
-                .clamp(0.0, 255.0) as u8
-        })
-        .collect();
     let max_distance = options.max_distance.clamp(0, MAX_PARAMETER);
     let search_width = if options.search_width <= 0 {
         max_distance.saturating_mul(2)
@@ -169,8 +282,8 @@ pub fn find_circular_symmetry(
         .center
         .unwrap_or((f64::from(width) * 0.5, f64::from(height) * 0.5));
     let config = SearchConfig {
-        x_center: center.0 as i32,
-        y_center: center.1 as i32,
+        x_center: java_to_int(center.0),
+        y_center: java_to_int(center.1),
         min_diameter: options.min_diameter.clamp(-MAX_PARAMETER, MAX_PARAMETER),
         max_diameter: options.max_diameter.clamp(-MAX_PARAMETER, MAX_PARAMETER),
         search_diameter: max_distance.saturating_mul(2),
@@ -182,32 +295,54 @@ pub fn find_circular_symmetry(
         sub_sampling: options.sub_sampling.clamp(0, MAX_PARAMETER),
         super_sampling: options.super_sampling.clamp(0, 16),
         symmetry_score: options.symmetry_score,
+        diagnostics: options.diagnostics,
+        heat_map: options.heat_map,
+        grayscale: options.grayscale,
     };
-    find_impl(&pixels, width as i32, height as i32, &config)
-        .into_iter()
-        .map(|circle| CircularSymmetryMatch {
-            x: circle.x,
-            y: circle.y,
-            diameter: circle.diameter,
-            score: circle.score,
-        })
-        .collect()
+    let mut score_range = ScoreRange::new();
+    let circles = find_impl(image, &config, &mut score_range);
+    CircularSymmetryOutput {
+        matches: circles
+            .into_iter()
+            .map(|circle| CircularSymmetryMatch {
+                x: circle.x,
+                y: circle.y,
+                diameter: circle.diameter,
+                score: circle.score,
+            })
+            .collect(),
+        score_range,
+    }
 }
 
-/// Java `Math.round`: round half up (towards positive infinity for ties).
-fn java_round(value: f64) -> i32 {
-    (value + 0.5).floor() as i32
+/// Find circles with the greatest circular symmetry in the luminance image.
+///
+/// This compatibility wrapper leaves the source image unchanged. Use
+/// [`find_circular_symmetry_in_place`] when diagnostics or a heat map are
+/// requested or when the [`ScoreRange`] is needed.
+pub fn find_circular_symmetry(
+    image: &RgbImage,
+    options: &CircularSymmetryOptions,
+) -> Vec<CircularSymmetryMatch> {
+    let mut copy = image.clone();
+    find_circular_symmetry_in_place(&mut copy, options).matches
 }
 
-fn find_impl(pixels: &[u8], width: i32, height: i32, config: &SearchConfig) -> Vec<InternalCircle> {
-    if width <= 0 || height <= 0 {
+fn find_impl(
+    image: &mut RgbImage,
+    config: &SearchConfig,
+    score_range: &mut ScoreRange,
+) -> Vec<InternalCircle> {
+    let (width_u32, height_u32) = image.dimensions();
+    if width_u32 == 0 || height_u32 == 0 {
         return Vec::new();
     }
+    let width = width_u32 as i32;
+    let height = height_u32 as i32;
     let width_usize = width as usize;
-    let height_usize = height as usize;
-    if pixels.len() < width_usize.saturating_mul(height_usize) {
-        return Vec::new();
-    }
+    let channels = if config.grayscale { 1usize } else { 3usize };
+
+    let outermost = !score_range.final_score.is_finite();
 
     let min_diameter = (config.min_diameter | 1).max(3);
     let max_diameter = (config.max_diameter | 1).max(min_diameter.saturating_add(4));
@@ -215,13 +350,10 @@ fn find_impl(pixels: &[u8], width: i32, height: i32, config: &SearchConfig) -> V
     let ring_step_limit = ((max_diameter - min_diameter) / 4).min(min_diameter / 2);
     let sub_sampling_eff = config.sub_sampling.min(ring_step_limit).max(1);
 
+    let r_search = config.search_diameter / 2 + 1;
+    let r_search_sq = i64::from(r_search) * i64::from(r_search);
     let r = max_diameter / 2;
     let r0 = min_diameter / 2 - 1;
-    let r_dim_i = (r - r0 + 1) / sub_sampling_eff;
-    if r_dim_i <= 0 {
-        return Vec::new();
-    }
-    let r_dim = r_dim_i as usize;
 
     // Constrain the search range to the image using Java's truncating integer
     // division. i64 keeps extreme parameters from overflowing.
@@ -257,8 +389,6 @@ fn find_impl(pixels: &[u8], width: i32, height: i32, config: &SearchConfig) -> V
     let y0i = y0 as i32;
     let x_search = x_center - r64 - x0;
     let y_search = y_center - r64 - y0;
-    let r_search = i64::from(config.search_diameter) / 2 + 1;
-    let r_search_sq = r_search * r_search;
 
     let final_sampling_pass = sub_sampling_eff == 1
         && (config.search_diameter <= ITERATION_RADIUS || super_sampling <= 1);
@@ -273,32 +403,57 @@ fn find_impl(pixels: &[u8], width: i32, height: i32, config: &SearchConfig) -> V
     let w_map = (w_search_range / sub_sampling_eff) as usize;
     let h_map = (h_search_range / sub_sampling_eff) as usize;
     let map_len = w_map.saturating_mul(h_map);
-    let use_score_map = config.max_target_count > 1;
-    let (mut score_map, mut radius_map, mut x_offset_map, mut y_offset_map) = if use_score_map {
-        (
-            vec![f64::NEG_INFINITY; map_len],
-            vec![0i32; map_len],
-            vec![0.0f64; map_len],
-            vec![0.0f64; map_len],
-        )
+    let show_diagnostics = (config.diagnostics || config.heat_map) && offsets.len() == 1;
+    let mut score_map = Vec::new();
+    let mut radius_map = Vec::new();
+    let mut x_offset_map = Vec::new();
+    let mut y_offset_map = Vec::new();
+    if show_diagnostics || config.max_target_count > 1 {
+        score_map = vec![f64::NEG_INFINITY; map_len];
+        radius_map = vec![0i32; map_len];
+        x_offset_map = vec![0.0f64; map_len];
+        y_offset_map = vec![0.0f64; map_len];
+        // Java resets the final score so it reflects the last pass' maximum.
+        score_range.final_score = 0.0;
+    }
+
+    let r_dim_i = (r - r0 + 1) / sub_sampling_eff;
+    if r_dim_i <= 0 {
+        return Vec::new();
+    }
+    let r_dim = r_dim_i as usize;
+    let angle_dim = config.symmetry_score.angular_bins();
+    let angle_mask = (angle_dim - 1) as i32;
+    let fa = angle_dim as f64 / (std::f64::consts::PI * 2.0);
+    let histogram_dim = angle_dim * r_dim * channels;
+
+    // Snapshot the current image pixels, like Java does for each recursive
+    // invocation (diagnostic overlays from deeper calls may be visible here).
+    let mut pixels: Vec<u8> = Vec::with_capacity(width_usize * height as usize * channels);
+    if channels == 3 {
+        for pixel in image.pixels() {
+            let [red, green, blue] = pixel.0;
+            // Java/OpenCV channel order is BGR.
+            pixels.push(blue);
+            pixels.push(green);
+            pixels.push(red);
+        }
     } else {
-        (Vec::new(), Vec::new(), Vec::new(), Vec::new())
-    };
+        for pixel in image.pixels() {
+            pixels.push(pixel.0[0]);
+        }
+    }
 
     let ring_radii: Vec<i32> = (0..r_dim)
         .map(|index| r0 + (index as i32) * sub_sampling_eff)
         .collect();
-    let angle_dim = config.symmetry_score.angular_bins();
-    let angle_mask = (angle_dim - 1) as i32;
-    let fa = angle_dim as f64 / (std::f64::consts::PI * 2.0);
-    let histogram_dim = angle_dim * r_dim;
 
     let mut samples: Vec<Sample> = Vec::new();
-    let mut histogram_n: Vec<i32> = vec![0; histogram_dim];
+    let mut histogram_n: Vec<i64> = vec![0; histogram_dim];
     let mut histogram_factor: Vec<f64> = vec![0.0; histogram_dim];
     let mut histogram_sum: Vec<i64> = vec![0; histogram_dim];
     let mut histogram_sum_sq: Vec<i64> = vec![0; histogram_dim];
-    let mut segment_values: Vec<f64> = Vec::with_capacity(angle_dim);
+    let mut segment_values = [0.0f64; 16];
 
     let mut score_best = f64::NEG_INFINITY;
     let mut x_best = 0.0f64;
@@ -319,36 +474,39 @@ fn find_impl(pixels: &[u8], width: i32, height: i32, config: &SearchConfig) -> V
                     let dy = f64::from(y) - y_offset;
                     let distance = dx.hypot(dy);
                     let idx_r = (-r0 + java_round(distance)) / sub_sampling_eff;
-                    if (0..r_dim_i).contains(&idx_r) {
+                    if idx_r >= 0 && idx_r < r_dim_i {
                         let idx_angle = if angle_mask == 0 {
                             0
                         } else {
                             let angle = dy.atan2(dx);
                             java_round(angle * fa) & angle_mask
                         };
-                        let histogram = idx_r as usize * angle_dim + idx_angle as usize;
-                        samples.push(Sample {
-                            dx: x + r,
-                            dy: y + r,
-                            histogram,
-                        });
-                        histogram_n[histogram] += 1;
+                        let histogram_base = (idx_r as usize * angle_dim
+                            + (idx_angle & angle_mask) as usize)
+                            * channels;
+                        for channel in 0..channels {
+                            let histogram = histogram_base + channel;
+                            histogram_n[histogram] += 1;
+                            samples.push(Sample {
+                                dx: x + r,
+                                dy: y + r,
+                                channel,
+                                histogram,
+                            });
+                        }
                     }
                     x += sub_sampling_eff;
                 }
                 y += sub_sampling_eff;
             }
             for (factor, &count) in histogram_factor.iter_mut().zip(histogram_n.iter()) {
-                *factor = if count > 0 {
-                    1.0 / f64::from(count)
-                } else {
-                    0.0
-                };
+                *factor = if count > 0 { 1.0 / count as f64 } else { 0.0 };
             }
 
             // Iterate through all candidate centers inside the search disc.
             let mut yi = 0i32;
             while yi < h_search_range {
+                let yis = (yi / sub_sampling_eff) as usize;
                 let mut xi = 0i32;
                 while xi < w_search_range {
                     let dx_search = i64::from(xi) - x_search;
@@ -356,11 +514,13 @@ fn find_impl(pixels: &[u8], width: i32, height: i32, config: &SearchConfig) -> V
                     if dx_search * dx_search + dy_search * dy_search <= r_search_sq {
                         histogram_sum.fill(0);
                         histogram_sum_sq.fill(0);
-                        let origin = (y0i as usize + yi as usize) * width_usize
-                            + (x0i as usize + xi as usize);
+                        let origin =
+                            ((y0i + yi) as usize * width_usize + (x0i + xi) as usize) * channels;
                         for sample in &samples {
-                            let pixel_index =
-                                origin + sample.dy as usize * width_usize + sample.dx as usize;
+                            let pixel_index = origin
+                                + sample.dy as usize * width_usize * channels
+                                + sample.dx as usize * channels
+                                + sample.channel;
                             if let Some(&value) = pixels.get(pixel_index) {
                                 let value = i64::from(value);
                                 histogram_sum[sample.histogram] += value;
@@ -368,111 +528,110 @@ fn find_impl(pixels: &[u8], width: i32, height: i32, config: &SearchConfig) -> V
                             }
                         }
 
-                        // Ratio of overall variance to the sum of ring
-                        // variances. Variances are weighted by pixel count.
                         let mut contrast_best = f64::NEG_INFINITY;
                         let mut ri_contrast_best = 0i32;
                         let mut variance_ring = 0.0f64;
-                        let mut sum_across = 0.0f64;
-                        let mut sum_sq_across = 0.0f64;
-                        let mut last_avg = 0.0f64;
-                        let mut n_across = 0i64;
+                        let mut sum_across = [0.0f64; 3];
+                        let mut sum_sq_across = [0.0f64; 3];
+                        let mut last_avg = [0.0f64; 3];
+                        let mut n_across = [0i64; 3];
                         for (idx_r, &ring_radius) in ring_radii.iter().enumerate() {
-                            let ring_base = idx_r * angle_dim;
-                            let mut sum_ring = 0.0f64;
-                            let mut sum_sq_ring = 0.0f64;
-                            let mut n_ring = 0i64;
-                            match config.symmetry_score {
-                                SymmetryScore::OverallVarianceVsRingVarianceSum => {
-                                    n_ring = i64::from(histogram_n[ring_base]);
-                                    sum_ring = histogram_sum[ring_base] as f64;
-                                    sum_sq_ring = histogram_sum_sq[ring_base] as f64;
-                                    if n_ring > 0 {
-                                        variance_ring +=
+                            let mut contrast = 0.0f64;
+                            for channel in 0..channels {
+                                let mut sum_ring = 0.0f64;
+                                let mut sum_sq_ring = 0.0f64;
+                                let mut n_ring = 0i64;
+                                match config.symmetry_score {
+                                    SymmetryScore::OverallVarianceVsRingVarianceSum => {
+                                        let histogram = (idx_r * angle_dim) * channels + channel;
+                                        sum_ring = histogram_sum[histogram] as f64;
+                                        sum_sq_ring = histogram_sum_sq[histogram] as f64;
+                                        n_ring = histogram_n[histogram];
+                                        let variance =
                                             sum_sq_ring - sum_ring * sum_ring / n_ring as f64;
+                                        variance_ring += variance;
+                                        sum_across[channel] += sum_ring;
+                                        sum_sq_across[channel] += sum_sq_ring;
                                     }
-                                    sum_across += sum_ring;
-                                    sum_sq_across += sum_sq_ring;
-                                }
-                                SymmetryScore::RingAvgeragesVarianceVsRingVarianceSum => {
-                                    for idx_angle in 0..angle_dim {
-                                        let histogram = ring_base + idx_angle;
-                                        let n = i64::from(histogram_n[histogram]);
-                                        let segment_avg = histogram_sum[histogram] as f64
-                                            * histogram_factor[histogram];
-                                        sum_ring += histogram_sum[histogram] as f64;
-                                        sum_sq_ring += histogram_sum_sq[histogram] as f64;
-                                        sum_sq_across += segment_avg * segment_avg * n as f64;
-                                        n_ring += n;
-                                    }
-                                    sum_across += sum_ring;
-                                    if n_ring > 0 {
-                                        variance_ring +=
-                                            sum_sq_ring - sum_ring * sum_ring / n_ring as f64;
-                                    }
-                                }
-                                SymmetryScore::RingMedianVarianceVsRingVarianceSum => {
-                                    segment_values.clear();
-                                    for idx_angle in 0..angle_dim {
-                                        let histogram = ring_base + idx_angle;
-                                        let n = histogram_n[histogram];
-                                        if n > 0 {
-                                            segment_values.push(
-                                                histogram_sum[histogram] as f64
-                                                    * histogram_factor[histogram],
-                                            );
+                                    SymmetryScore::RingAvgeragesVarianceVsRingVarianceSum => {
+                                        for idx_angle in 0..angle_dim {
+                                            let histogram = (idx_r * angle_dim + idx_angle)
+                                                * channels
+                                                + channel;
+                                            let n = histogram_n[histogram] as f64;
+                                            let segment_avg = histogram_sum[histogram] as f64
+                                                * histogram_factor[histogram];
+                                            let segment_avg_sq = segment_avg * segment_avg;
                                             sum_ring += histogram_sum[histogram] as f64;
                                             sum_sq_ring += histogram_sum_sq[histogram] as f64;
-                                            n_ring += i64::from(n);
+                                            sum_sq_across[channel] += segment_avg_sq * n;
+                                            n_ring += histogram_n[histogram];
                                         }
-                                    }
-                                    segment_values.sort_by(f64::total_cmp);
-                                    let median = if segment_values.is_empty() {
-                                        0.0
-                                    } else {
-                                        let slot = segment_values.len();
-                                        let lower = (slot / 2).saturating_sub(1);
-                                        (segment_values[lower] + segment_values[slot / 2]) * 0.5
-                                    };
-                                    sum_across += median * n_ring as f64;
-                                    sum_sq_across += median * median * n_ring as f64;
-                                    if n_ring > 0 {
-                                        variance_ring +=
+                                        sum_across[channel] += sum_ring;
+                                        let variance =
                                             sum_sq_ring - sum_ring * sum_ring / n_ring as f64;
+                                        variance_ring += variance;
+                                    }
+                                    SymmetryScore::RingMedianVarianceVsRingVarianceSum => {
+                                        let mut slot_angle = 0usize;
+                                        for idx_angle in 0..angle_dim {
+                                            let histogram = (idx_r * angle_dim + idx_angle)
+                                                * channels
+                                                + channel;
+                                            let n = histogram_n[histogram];
+                                            if n > 0 {
+                                                let segment_avg = histogram_sum[histogram] as f64
+                                                    * histogram_factor[histogram];
+                                                segment_values[slot_angle] = segment_avg;
+                                                slot_angle += 1;
+                                                sum_ring += histogram_sum[histogram] as f64;
+                                                sum_sq_ring += histogram_sum_sq[histogram] as f64;
+                                                n_ring += n;
+                                            }
+                                        }
+                                        segment_values[..slot_angle].sort_by(f64::total_cmp);
+                                        let median = if slot_angle == 0 {
+                                            (segment_values[0] + segment_values[0]) * 0.5
+                                        } else {
+                                            let lower = (slot_angle / 2).saturating_sub(1);
+                                            (segment_values[lower] + segment_values[slot_angle / 2])
+                                                * 0.5
+                                        };
+                                        sum_across[channel] += median * n_ring as f64;
+                                        sum_sq_across[channel] += median * median * n_ring as f64;
+                                        let variance =
+                                            sum_sq_ring - sum_ring * sum_ring / n_ring as f64;
+                                        variance_ring += variance;
                                     }
                                 }
+                                n_across[channel] += n_ring;
+                                let avg1 = sum_ring / n_ring as f64;
+                                let difference = last_avg[channel] - avg1;
+                                contrast += difference * difference;
+                                last_avg[channel] = avg1;
                             }
-                            n_across += n_ring;
-                            let avg = if n_ring > 0 {
-                                sum_ring / n_ring as f64
-                            } else {
-                                0.0
-                            };
-                            let difference = last_avg - avg;
-                            let contrast = difference * difference;
-                            last_avg = avg;
-                            if i64::from(ring_radius) * 2 >= i64::from(min_diameter)
-                                && contrast_best < contrast
-                            {
+                            if ring_radius * 2 >= min_diameter && contrast_best < contrast {
                                 contrast_best = contrast;
                                 ri_contrast_best = ring_radius;
                             }
                         }
-                        let variance_across = if n_across > 0 {
-                            sum_sq_across - sum_across * sum_across / n_across as f64
-                        } else {
-                            0.0
-                        };
+                        let mut variance_across = 0.0f64;
+                        for channel in 0..channels {
+                            variance_across += sum_sq_across[channel]
+                                - sum_across[channel] * sum_across[channel]
+                                    / n_across[channel] as f64;
+                        }
                         let score = (variance_across + DIV0_GUARD) / (variance_ring + DIV0_GUARD);
+                        score_range.add(score);
                         if score_best < score {
                             score_best = score;
                             x_best = f64::from(xi + x0i + r) + 0.5 + x_offset;
                             y_best = f64::from(yi + y0i + r) + 0.5 + y_offset;
                             r_contrast_best = ri_contrast_best;
                         }
-                        if use_score_map {
-                            let map_index = (yi / sub_sampling_eff) as usize * w_map
-                                + (xi / sub_sampling_eff) as usize;
+                        if !score_map.is_empty() {
+                            let xis = (xi / sub_sampling_eff) as usize;
+                            let map_index = yis * w_map + xis;
                             if map_index < score_map.len() && score_map[map_index] < score {
                                 score_map[map_index] = score;
                                 radius_map[map_index] = ri_contrast_best;
@@ -514,10 +673,12 @@ fn find_impl(pixels: &[u8], width: i32, height: i32, config: &SearchConfig) -> V
                             && score_map[map_index + w_map + 1] < score
                         {
                             maxima.push(InternalCircle {
-                                x: f64::from(xis as i32 * sub_sampling_eff + x0i + r)
+                                x: xis as f64 * f64::from(sub_sampling_eff)
+                                    + f64::from(x0i + r)
                                     + 0.5
                                     + x_offset_map[map_index],
-                                y: f64::from(yis as i32 * sub_sampling_eff + y0i + r)
+                                y: yis as f64 * f64::from(sub_sampling_eff)
+                                    + f64::from(y0i + r)
                                     + 0.5
                                     + y_offset_map[map_index],
                                 diameter: f64::from(radius_map[map_index] * 2),
@@ -565,8 +726,8 @@ fn find_impl(pixels: &[u8], width: i32, height: i32, config: &SearchConfig) -> V
                 let local_search_range = sub_sampling_eff.saturating_mul(ITERATION_RADIUS);
                 for local_best in &maxima_filtered {
                     let local = SearchConfig {
-                        x_center: local_best.x as i32,
-                        y_center: local_best.y as i32,
+                        x_center: java_to_int(local_best.x),
+                        y_center: java_to_int(local_best.y),
                         search_diameter: local_search_range,
                         search_width: local_search_range,
                         search_height: local_search_range,
@@ -574,8 +735,9 @@ fn find_impl(pixels: &[u8], width: i32, height: i32, config: &SearchConfig) -> V
                         sub_sampling: sub_sampling_eff / ITERATION_DIVISION,
                         ..*config
                     };
-                    if let Some(&first) = find_impl(pixels, width, height, &local).first() {
-                        filtered.push(first);
+                    let local_ret = find_impl(image, &local, score_range);
+                    if let Some(first) = local_ret.first() {
+                        filtered.push(*first);
                     }
                 }
                 filtered
@@ -600,8 +762,8 @@ fn find_impl(pixels: &[u8], width: i32, height: i32, config: &SearchConfig) -> V
         // preliminary center.
         let local_search_range = sub_sampling_eff.saturating_mul(ITERATION_RADIUS);
         let local = SearchConfig {
-            x_center: x_best as i32,
-            y_center: y_best as i32,
+            x_center: java_to_int(x_best),
+            y_center: java_to_int(y_best),
             search_diameter: local_search_range,
             search_width: local_search_range,
             search_height: local_search_range,
@@ -609,9 +771,189 @@ fn find_impl(pixels: &[u8], width: i32, height: i32, config: &SearchConfig) -> V
             sub_sampling: sub_sampling_eff / ITERATION_DIVISION,
             ..*config
         };
-        circles = find_impl(pixels, width, height, &local);
+        circles = find_impl(image, &local, score_range);
+    }
+
+    if show_diagnostics {
+        paint_diagnostics(
+            image,
+            config,
+            score_range,
+            outermost,
+            channels,
+            sub_sampling_eff,
+            w_search_range,
+            h_search_range,
+            x0i,
+            y0i,
+            r,
+            w_map,
+            &score_map,
+            x_best,
+            y_best,
+            &circles,
+        );
     }
     circles
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_diagnostics(
+    image: &mut RgbImage,
+    config: &SearchConfig,
+    score_range: &ScoreRange,
+    outermost: bool,
+    channels: usize,
+    sub_sampling_eff: i32,
+    w_search_range: i32,
+    h_search_range: i32,
+    x0: i32,
+    y0: i32,
+    r: i32,
+    w_map: usize,
+    score_map: &[f64],
+    x_best: f64,
+    y_best: f64,
+    ret: &[InternalCircle],
+) {
+    let heat_max = score_range.score_heat(score_range.max_score);
+    let heat_min = score_range.score_heat(score_range.min_score);
+    let rscale = 1.0 / (heat_max - heat_min);
+    let scale = 255.0 * channels as f64 * rscale;
+    let width = image.width() as i64;
+    let height = image.height() as i64;
+    let min_diameter = (config.min_diameter | 1).max(3);
+    let max_diameter = (config.max_diameter | 1).max(min_diameter.saturating_add(4));
+
+    let start_y = -sub_sampling_eff / 2;
+    let end_y = h_search_range - sub_sampling_eff / 2;
+    let start_x = -sub_sampling_eff / 2;
+    let end_x = w_search_range - sub_sampling_eff / 2;
+    for yi in start_y..end_y {
+        for xi in start_x..end_x {
+            let xis = (xi + sub_sampling_eff / 2) / sub_sampling_eff;
+            let yis = (yi + sub_sampling_eff / 2) / sub_sampling_eff;
+            if xis < 0 || yis < 0 {
+                continue;
+            }
+            let map_index = yis as usize * w_map + xis as usize;
+            let Some(&s) = score_map.get(map_index) else {
+                continue;
+            };
+            if s.is_nan() || s <= 0.0 {
+                continue;
+            }
+            let col = xi + x0 + r;
+            let row = yi + y0 + r;
+            let dx2 = f64::from(col) - x_best;
+            let dy2 = f64::from(row) - y_best;
+            let distance2 = java_round((dx2 * dx2 + dy2 * dy2).sqrt());
+            // Put the heat-map/indicator pixel back, but only if outside the
+            // local search range.
+            if !(sub_sampling_eff == 1 || distance2 >= sub_sampling_eff * ITERATION_RADIUS / 2) {
+                continue;
+            }
+            let mut heat = score_range.score_heat(s);
+            if !heat.is_finite() {
+                heat = score_range.score_heat(score_range.min_score);
+            }
+            heat -= heat_min;
+            let score = heat * scale;
+            // Determine if this pixel coordinate is part of the indicator
+            // (cross-hairs and diameter).
+            let mut indicate = 0.0f64;
+            if outermost && config.diagnostics {
+                if ret.is_empty() {
+                    // No results: show the nominal circle size in the center.
+                    let dx = f64::from(col - config.x_center) + 0.501;
+                    let dy = f64::from(row - config.y_center) + 0.501;
+                    let distance = (dx * dx + dy * dy).sqrt();
+                    let nominal_diameter = f64::from((max_diameter + min_diameter) / 4);
+                    indicate = 1.0 - (distance - nominal_diameter).abs();
+                    if indicate > 0.0 {
+                        // dashed circle
+                        if (java_to_int((dy.atan2(dx) / std::f64::consts::PI * 12.0) + 12.0) & 1)
+                            == 0
+                        {
+                            indicate = 0.0;
+                        }
+                    }
+                } else {
+                    for circle in ret {
+                        let dx = f64::from(col) - circle.x + 0.501;
+                        let dy = f64::from(row) - circle.y + 0.501;
+                        let distance = (dx * dx + dy * dy).sqrt();
+                        if distance < circle.diameter {
+                            indicate = 1.0
+                                - (distance - circle.diameter / 2.0)
+                                    .abs()
+                                    .min(dx.abs())
+                                    .min(dy.abs());
+                            if indicate > 0.0 {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            // Overlay the score as a heat-map, alpha-blended with the image.
+            let mut alpha = (heat * rscale).powf(3.0);
+            let mut alpha_compl = 1.0 - alpha;
+            if channels == 3 {
+                let mut red = 0i32;
+                let mut green = 0i32;
+                let mut blue = 0i32;
+                if indicate > 0.0 {
+                    if ret.is_empty() {
+                        red = 255;
+                        green = 0;
+                        blue = 0;
+                    } else {
+                        red = 0;
+                        green = 255;
+                        blue = 0;
+                    }
+                    alpha = indicate;
+                    alpha_compl = 1.0 - alpha;
+                } else if score <= 255.0 {
+                    blue = java_to_int(score);
+                } else if score <= 255.0 + 255.0 {
+                    blue = java_to_int(255.0 + 255.0 - score);
+                    red = java_to_int(score - 255.0);
+                } else {
+                    red = 255;
+                    green = java_to_int(score - 255.0 - 255.0);
+                }
+                if (indicate > 0.0 || config.heat_map)
+                    && col >= 0
+                    && row >= 0
+                    && i64::from(col) < width
+                    && i64::from(row) < height
+                {
+                    let old = image.get_pixel(col as u32, row as u32).0;
+                    let red_out =
+                        java_byte(alpha * f64::from(red) + alpha_compl * f64::from(old[0]));
+                    let green_out =
+                        java_byte(alpha * f64::from(green) + alpha_compl * f64::from(old[1]));
+                    let blue_out =
+                        java_byte(alpha * f64::from(blue) + alpha_compl * f64::from(old[2]));
+                    *image.get_pixel_mut(col as u32, row as u32) =
+                        Rgb([red_out, green_out, blue_out]);
+                }
+            } else {
+                if col < 0 || row < 0 || i64::from(col) >= width || i64::from(row) >= height {
+                    continue;
+                }
+                let old = image.get_pixel(col as u32, row as u32).0[0];
+                let value = if indicate > 0.0 {
+                    255u8
+                } else {
+                    java_byte(alpha * score + alpha_compl * f64::from(old))
+                };
+                *image.get_pixel_mut(col as u32, row as u32) = Rgb([value, value, value]);
+            }
+        }
+    }
 }
 
 fn sort_and_limit(
@@ -780,5 +1122,99 @@ mod tests {
                 "{symmetry_score:?}: {found:?}"
             );
         }
+    }
+
+    #[test]
+    fn score_range_tracks_positive_scores_and_heat_values() {
+        let empty = ScoreRange::new();
+        assert!(empty.score_heat(1.0).is_nan());
+        assert_eq!(empty.count(), 0);
+        assert_eq!(empty.min_score, f64::INFINITY);
+        assert_eq!(empty.max_score, f64::NEG_INFINITY);
+        assert_eq!(empty.final_score, f64::NEG_INFINITY);
+
+        let mut range = ScoreRange::new();
+        range.add(0.0);
+        range.add(-1.0);
+        assert_eq!(range.count(), 0);
+        range.add(1.0);
+        range.add(3.0);
+        range.add(2.0);
+        assert_eq!(range.count(), 3);
+        assert_eq!(range.min_score, 1.0);
+        assert_eq!(range.max_score, 3.0);
+        assert_eq!(range.final_score, 3.0);
+        let high = range.score_heat(3.0);
+        let low = range.score_heat(1.0);
+        assert!(high > low, "{high} <= {low}");
+        assert!((high - 1.0).abs() < 1e-12, "{high}");
+        assert!(low.abs() < 1e-12, "{low}");
+    }
+
+    #[test]
+    fn in_place_output_reports_score_range_and_heat_map_modifies_image() {
+        let source = disks_image(161, 161, &[(44.0, 80.0, 14.0), (116.0, 80.0, 14.0)]);
+        let options = CircularSymmetryOptions {
+            min_diameter: 8,
+            max_diameter: 48,
+            max_distance: 55,
+            max_target_count: 2,
+            sub_sampling: 4,
+            corr_symmetry: 0.0,
+            heat_map: true,
+            ..Default::default()
+        };
+        let mut image = source.clone();
+        let output = find_circular_symmetry_in_place(&mut image, &options);
+        assert_eq!(output.matches.len(), 2, "{:?}", output.matches);
+        assert!(output.score_range.max_score > output.score_range.min_score);
+        assert!(output.score_range.final_score > 0.0);
+        assert!(output.score_range.count() > 2);
+        assert_ne!(image.as_raw(), source.as_raw());
+
+        let mut diagnostic_image = source.clone();
+        let diagnostic_options = CircularSymmetryOptions {
+            heat_map: false,
+            diagnostics: true,
+            ..options
+        };
+        let output = find_circular_symmetry_in_place(&mut diagnostic_image, &diagnostic_options);
+        assert_eq!(output.matches.len(), 2, "{:?}", output.matches);
+        assert_ne!(diagnostic_image.as_raw(), source.as_raw());
+    }
+
+    #[test]
+    fn grayscale_mode_matches_color_mode_for_replicated_gray_image() {
+        let gray = RgbImage::from_fn(129, 129, |x, y| {
+            let value = if (f64::from(x) - 64.0).hypot(f64::from(y) - 64.0) <= 20.0 {
+                255
+            } else {
+                0
+            };
+            Rgb([value, value, value])
+        });
+        let color_options = CircularSymmetryOptions {
+            min_diameter: 10,
+            max_diameter: 60,
+            max_distance: 6,
+            sub_sampling: 4,
+            ..Default::default()
+        };
+        let gray_options = CircularSymmetryOptions {
+            grayscale: true,
+            ..color_options.clone()
+        };
+        let color = find_circular_symmetry(&gray, &color_options);
+        let mut gray_image = gray;
+        let gray_result = find_circular_symmetry_in_place(&mut gray_image, &gray_options);
+        assert_eq!(gray_result.matches.len(), color.len());
+        assert_eq!(gray_result.matches.len(), 1);
+        assert!(
+            (gray_result.matches[0].x - color[0].x).abs() < 1e-9
+                && (gray_result.matches[0].y - color[0].y).abs() < 1e-9,
+            "{:?} vs {:?}",
+            gray_result.matches[0],
+            color[0]
+        );
     }
 }

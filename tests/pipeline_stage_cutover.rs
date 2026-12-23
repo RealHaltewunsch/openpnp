@@ -10,12 +10,17 @@ use std::{
 };
 
 use image::{Rgb, RgbImage};
-use openpnp::model::{CvPipeline, CvStage, PipelineValue};
+use openpnp::model::{
+    CvPipeline, CvStage, PipelineAttribute, PipelineLocation, PipelineObject, PipelineValue,
+};
 use openpnp::vision::pipeline::{StageExecutionSupport, stage_descriptor, validate_pipeline};
-use openpnp::vision::pipeline_exec::{execute_pipeline, is_stage_executable};
+use openpnp::vision::pipeline_exec::{
+    PipelineContext, execute_pipeline, execute_pipeline_with_context, is_stage_executable,
+};
 
 const REMOVED_STAGE_JAVA: &[&str] = &[
     "src/main/java/org/openpnp/vision/pipeline/stages/ConvertModelToKeyPoints.java",
+    "src/main/java/org/openpnp/vision/pipeline/stages/DetectCircularSymmetry.java",
     "src/main/java/org/openpnp/vision/pipeline/stages/DetectEdgesCanny.java",
     "src/main/java/org/openpnp/vision/pipeline/stages/DrawEllipses.java",
     "src/main/java/org/openpnp/vision/pipeline/stages/DrawKeyPoints.java",
@@ -27,6 +32,7 @@ const REMOVED_STAGE_JAVA: &[&str] = &[
 
 const REMOVED_STAGE_CLASSES: &[&str] = &[
     "ConvertModelToKeyPoints",
+    "DetectCircularSymmetry",
     "DetectEdgesCanny",
     "DrawEllipses",
     "DrawKeyPoints",
@@ -38,6 +44,33 @@ const REMOVED_STAGE_CLASSES: &[&str] = &[
 
 fn stage(class_name: &str, name: &str) -> CvStage {
     CvStage::new(class_name, name).unwrap()
+}
+
+fn pipeline_object(class_name: &str, values: &[(&str, &str)]) -> PipelineValue {
+    let mut attributes = vec![PipelineAttribute {
+        name: "class".to_owned(),
+        value: class_name.to_owned(),
+    }];
+    attributes.extend(values.iter().map(|&(name, value)| PipelineAttribute {
+        name: name.to_owned(),
+        value: value.to_owned(),
+    }));
+    PipelineValue::Object(PipelineObject {
+        attributes,
+        text: None,
+        children: Vec::new(),
+    })
+}
+
+fn length_override(value: &str, units: &str) -> PipelineValue {
+    pipeline_object(
+        "org.openpnp.model.Length",
+        &[("value", value), ("units", units)],
+    )
+}
+
+fn point_override(x: &str, y: &str) -> PipelineValue {
+    pipeline_object("org.openpnp.model.Point", &[("x", x), ("y", y)])
 }
 
 fn collect_java(directory: &Path, output: &mut Vec<PathBuf>) {
@@ -300,8 +333,10 @@ fn canny_stage_detects_square_edges_and_swaps_thresholds() {
         .add_stage(stage("DetectEdgesCanny", "edges"))
         .unwrap();
     let output = execute_pipeline(&pipeline, source.clone()).unwrap();
-    assert_eq!(output.image.get_pixel(4, 8).0, [255, 255, 255]);
-    assert_eq!(output.image.get_pixel(8, 4).0, [255, 255, 255]);
+    assert_eq!(output.image.get_pixel(3, 8).0, [255, 255, 255]);
+    assert_eq!(output.image.get_pixel(8, 3).0, [255, 255, 255]);
+    assert_eq!(output.image.get_pixel(11, 8).0, [255, 255, 255]);
+    assert_eq!(output.image.get_pixel(8, 11).0, [255, 255, 255]);
     assert_eq!(output.image.get_pixel(8, 8).0, [0, 0, 0]);
     assert_eq!(output.image.get_pixel(1, 1).0, [0, 0, 0]);
 
@@ -335,17 +370,19 @@ fn adaptive_histogram_equalization_stage_changes_selected_channel_only() {
     pipeline.add_stage(clahe).unwrap();
     let output = execute_pipeline(&pipeline, source.clone()).unwrap();
     assert_ne!(output.image.as_raw(), source.as_raw());
+    // Java channel names follow BGR order, so "First" is the blue channel
+    // (Rust RGB image channel index 2).
     assert!(
         source
             .pixels()
             .zip(output.image.pixels())
-            .all(|(before, after)| before.0[1] == after.0[1] && before.0[2] == after.0[2])
+            .all(|(before, after)| before.0[0] == after.0[0] && before.0[1] == after.0[1])
     );
     assert!(
         source
             .pixels()
             .zip(output.image.pixels())
-            .any(|(before, after)| before.0[0] != after.0[0])
+            .any(|(before, after)| before.0[2] != after.0[2])
     );
 
     let uniform = RgbImage::from_pixel(24, 24, Rgb([123, 80, 200]));
@@ -498,4 +535,153 @@ fn circular_symmetry_stage_finds_disk_and_draws_diagnostics() {
         source.as_raw(),
         "diagnostics must draw the match"
     );
+}
+
+#[test]
+fn circular_symmetry_property_name_overrides_point_lengths_and_ranges() {
+    let source = RgbImage::from_fn(200, 200, |x, y| {
+        if (f64::from(x) - 150.0).hypot(f64::from(y) - 120.0) <= 12.0 {
+            Rgb([255, 255, 255])
+        } else {
+            Rgb([0, 0, 0])
+        }
+    });
+    let mut detect = stage("DetectCircularSymmetry", "circles");
+    detect.set_integer_property("minDiameter", 120).unwrap();
+    detect.set_integer_property("maxDiameter", 180).unwrap();
+    detect.set_integer_property("maxDistance", 1).unwrap();
+    detect.set_integer_property("searchWidth", 2).unwrap();
+    detect.set_integer_property("searchHeight", 2).unwrap();
+    detect.set_integer_property("subSampling", 4).unwrap();
+    detect.set_number_property("innerMargin", 0.05).unwrap();
+    detect.set_number_property("outerMargin", 0.05).unwrap();
+    detect
+        .set_string_property("propertyName", "Fiducial")
+        .unwrap();
+
+    let mut pipeline = CvPipeline::new();
+    pipeline.add_stage(detect).unwrap();
+
+    // Units are 0.1 x 0.3 mm per pixel, average 0.2. The 4.8 mm length is
+    // therefore a 24 px diameter (margins give 23..25 px), the 16 mm search
+    // height is 80 px, and the Point keeps the search centered on the disk.
+    let mut context = PipelineContext {
+        units_per_pixel_mm: Some([0.1, 0.3]),
+        ..Default::default()
+    };
+    context.properties.insert(
+        "Fiducial.diameter".to_owned(),
+        length_override("4.8", "Millimeters"),
+    );
+    context.properties.insert(
+        "Fiducial.maxDistance".to_owned(),
+        length_override("7.0", "Millimeters"),
+    );
+    context.properties.insert(
+        "Fiducial.searchWidth".to_owned(),
+        PipelineValue::Number(80.0),
+    );
+    context.properties.insert(
+        "Fiducial.searchHeight".to_owned(),
+        length_override("16.0", "Millimeters"),
+    );
+    context
+        .properties
+        .insert("Fiducial.center".to_owned(), point_override("135", "130"));
+    let output = execute_pipeline_with_context(&pipeline, source.clone(), &context).unwrap();
+    let circles = output.result("circles").unwrap().circles().unwrap();
+    assert_eq!(circles.len(), 1, "{circles:?}");
+    let found = circles[0];
+    assert!((found.x - 150.5).abs() <= 2.0, "{found:?}");
+    assert!((found.y - 120.5).abs() <= 2.0, "{found:?}");
+    assert!(
+        (21.0..=27.0).contains(&found.diameter),
+        "Length diameter override should give the 24 px disk, got {found:?}"
+    );
+
+    // Integer overrides and a Location centered on the disk. With 0.1 x 0.3
+    // mm per pixel, x=5 mm and y=-6 mm map to (150, 120) from the 200x200
+    // image center; ignoring the override would leave the disk outside the
+    // 30 px search range.
+    let mut location_context = PipelineContext {
+        units_per_pixel_mm: Some([0.1, 0.3]),
+        ..Default::default()
+    };
+    location_context
+        .properties
+        .insert("Fiducial.diameter".to_owned(), PipelineValue::Number(24.0));
+    location_context.properties.insert(
+        "Fiducial.maxDistance".to_owned(),
+        PipelineValue::Integer(30),
+    );
+    location_context.properties.insert(
+        "Fiducial.searchWidth".to_owned(),
+        PipelineValue::Integer(40),
+    );
+    location_context.properties.insert(
+        "Fiducial.searchHeight".to_owned(),
+        PipelineValue::Integer(40),
+    );
+    location_context.properties.insert(
+        "Fiducial.center".to_owned(),
+        PipelineValue::Location(PipelineLocation {
+            units: Some("Millimeters".to_owned()),
+            x: Some(5.0),
+            y: Some(-6.0),
+            z: None,
+            rotation: None,
+        }),
+    );
+    let output =
+        execute_pipeline_with_context(&pipeline, source.clone(), &location_context).unwrap();
+    let circles = output.result("circles").unwrap().circles().unwrap();
+    assert_eq!(circles.len(), 1, "{circles:?}");
+    let found = circles[0];
+    assert!((found.x - 150.5).abs() <= 2.0, "{found:?}");
+    assert!((found.y - 120.5).abs() <= 2.0, "{found:?}");
+    assert!((21.0..=27.0).contains(&found.diameter), "got {found:?}");
+
+    // Length overrides need camera units per pixel.
+    let mut missing_camera = context.clone();
+    missing_camera.units_per_pixel_mm = None;
+    let error = execute_pipeline_with_context(&pipeline, source, &missing_camera).unwrap_err();
+    assert!(format!("{error:#}").contains("units_per_pixel_mm"));
+}
+
+#[test]
+fn circular_symmetry_heat_map_modifies_image_and_can_be_disabled() {
+    let source = RgbImage::from_fn(129, 129, |x, y| {
+        if (f64::from(x) - 64.0).hypot(f64::from(y) - 64.0) <= 20.0 {
+            Rgb([255, 255, 255])
+        } else {
+            Rgb([0, 0, 0])
+        }
+    });
+    let mut detect = stage("DetectCircularSymmetry", "circles");
+    detect.set_integer_property("minDiameter", 10).unwrap();
+    detect.set_integer_property("maxDiameter", 60).unwrap();
+    detect.set_integer_property("maxDistance", 6).unwrap();
+    detect.set_integer_property("subSampling", 4).unwrap();
+    detect.set_boolean_property("diagnostics", false).unwrap();
+    detect.set_boolean_property("heatMap", true).unwrap();
+    let mut pipeline = CvPipeline::new();
+    pipeline.add_stage(detect).unwrap();
+    let output = execute_pipeline(&pipeline, source.clone()).unwrap();
+    let circles = output.result("circles").unwrap().circles().unwrap();
+    assert_eq!(circles.len(), 1, "{circles:?}");
+    assert_ne!(
+        output.image.as_raw(),
+        source.as_raw(),
+        "heatMap must write the heat overlay even when diagnostics is false"
+    );
+
+    let mut plain = stage("DetectCircularSymmetry", "circles");
+    plain.set_integer_property("minDiameter", 10).unwrap();
+    plain.set_integer_property("maxDiameter", 60).unwrap();
+    plain.set_integer_property("maxDistance", 6).unwrap();
+    plain.set_integer_property("subSampling", 4).unwrap();
+    let mut plain_pipeline = CvPipeline::new();
+    plain_pipeline.add_stage(plain).unwrap();
+    let output = execute_pipeline(&plain_pipeline, source.clone()).unwrap();
+    assert_eq!(output.image.as_raw(), source.as_raw());
 }

@@ -6,9 +6,10 @@ Ziel ist ein vollständiger Windows-x64-Port von OpenPnP in Rust mit
 MSI-Auslieferung und **0 Java-Dateien im Branch**. Bestehende
 Maschinenkonfigurationen, Jobs, Bauteil- und Paketdaten müssen weiter
 funktionieren. Der Ausgangscommit hatte 795 Java-Dateien. Der aktuelle Stand
-hat 511 im Arbeitsbaum: 285 Java-Dateien wurden entfernt, eine gemeinsame
-Wizard-Basisdatei kam hinzu (284 Netto-Löschungen); zuletzt entfielen
-`SimpleOcr`/`OcrUtils` sowie `MjpgCaptureCamera` mit Wizard.
+hat 510 im Arbeitsbaum: 286 Java-Dateien wurden entfernt, eine gemeinsame
+Wizard-Basisdatei kam hinzu (285 Netto-Löschungen); zuletzt entfielen
+`SimpleOcr`/`OcrUtils`, `MjpgCaptureCamera` mit Wizard sowie
+`DetectCircularSymmetry`.
 
 **Fokus:** Es geht um den allgemeinen OpenPnP-Port, nicht um Blade10, eine
 einzelne Leiterplatte oder eine bestimmte Maschine. Zuerst wird die Struktur
@@ -823,6 +824,110 @@ und dem vorhandenen eframe/egui 0.31.1 abgestimmt werden.
 - **Nächster Schritt:** Kameras und Linsenkalibrierung (Rang 7, 37
   Java-Dateien); zuvor für die Vision-Feeder `SimpleOcr` portieren.
 
+**Stand 23. Dezember 2026 (Java/OpenCV-Referenzfixtures für die Port-Parität):**
+- Neues Fixture-Paket `tests/fixtures/vision-parity/` mit 18 Referenzfällen,
+  Eingabe-PNGs, 16 erwarteten Java/OpenCV-Ausgabe-PNGs und
+  `cases.json`-Manifest inklusive Pipeline-XML, Ergebnismodellen und
+  dokumentierten Toleranzen. Die Herkunft ist im Manifest belegt: Java
+  21.0.13.1 und OpenCV 4.5.5, erzeugt mit den Original-Java-Stufenklassen aus
+  `target/classes` (einschließlich der vor dem Cutover entfernten Klassen).
+  Abgedeckt sind unter anderem Farbe/Grau/HSV, Schwellwerte, Gauß- und
+  Median-Blur, Masken, Canny, CLAHE, Konturen/Ellipsen, `MinAreaRect`,
+  Keypoints, Template-Matching mit Zeichnung, Kreissymmetrie und `SimpleOcr`.
+- Neuer Integrationstest `tests/vision_parity.rs` vergleicht Bilder und
+  Ergebnismodelle der Rust-Stufen mit den Java-Referenzen. RotatedRects und
+  Keypoints werden wegen abweichender Konturreihenfolge über die nächste
+  Mitte zugeordnet; AA-/Hershey-Rastertoleranzen und ausgeschlossene
+  Textbereiche sind im Manifest begründet. Kreissymmetrie wird einschließlich
+  Diagnose- und Heatmap-Overlay pixelgenau verglichen.
+- Die Parität deckte echte Abweichungen auf und korrigierte sie: 15-Bit-
+  `BGR2GRAY`, OpenCV-Gauß-Kernel für Sigma 0, Median-Replicate-Rand, HSV-
+  Fixed-Point-Umwandlung, CLAHE-Padding/LUT, Canny-NMS/Hysterese,
+  `FitEllipseAMS`, rohe HSV-Kanäle in `MaskHsv`, BGR-Kanalreihenfolge in
+  CLAHE, `indexedColor`-HSL-Gleitkommarechnung, `DrawKeyPoints` mit Radius 3
+  ohne Orientierungslinie sowie AWT-kompatible OCR-Schriftmetriken. Bestehende
+  Tests wurden an das nachweislich OpenCV-konforme Verhalten angepasst
+  (Canny-Kantenlage, CLAHE-Kanalzuordnung, HSV-Blauwert 171, Gauß-Eckwert,
+  OCR-Zeilenhöhe).
+- Prüfnachweis mit Rust 1.85.0 auf `x86_64-pc-windows-gnu`:
+  `cargo test --locked --all-features` bestand mit **840 Tests (0 Fehler)**;
+  `cargo clippy --locked --all-features --all-targets -- -D warnings`,
+  `cargo fmt --all --check` und `git diff --check` bestanden. Java wurde nicht
+  geändert; verbleibend **511 Java-Dateien im Arbeitsbaum**, kein Java-Abbau
+  in diesem Schritt. Kein Commit und kein Push (nicht beauftragt).
+- **Nächster Schritt:** unverändert Kamera-/Linsenkalibrierungs-Cutover
+  fortsetzen; die neuen Fixtures dienen als Paritätsregression für die
+  portierten Vision-Stufen.
+
+**Stand 23. Dezember 2026 (Kreissymmetrie-Cutover abgeschlossen, 1 Java-Datei entfernt):**
+- `DetectCircularSymmetry.java` ist gelöscht; Import und Registrierung in
+  `CvPipelineEditor.java` sind entfernt. `VisionSolutions.java` verwendet die
+  gelöschte Stufe nicht mehr: Die statische Legacy-Suche und die Typen
+  `ScoreRange`, `SymmetryScore`, `SymmetryCircle` sind als verschachtelte
+  Java-Kopie in der Klasse erhalten (keine Java-Rust-Brücke vorhanden). Die
+  gespeicherten XML-Klassennamen und Property-Namen in
+  `CalibrateCameraProcess.java` und `AdvancedCalibration.java` bleiben lesbar.
+- `src/vision/circular_symmetry.rs` bildet jetzt das Java-Verhalten vollständig
+  ab: 3-Kanal-Farb- und 1-Kanal-Grauauswertung, `ScoreRange` (`min_score`,
+  `max_score`, `final_score`, `score_heat`), Rekursion/Super-Sampling,
+  Diagnosezeichnung und Heatmap. Die neue API `find_circular_symmetry_in_place`
+  liefert `CircularSymmetryOutput` mit Treffern und `ScoreRange`; der bisherige
+  Wrapper bleibt erhalten.
+- `src/vision/pipeline_exec.rs` wertet `propertyName`-Überschreibungen für
+  `.diameter`, `.maxDistance`, `.searchWidth`, `.searchHeight` und `.center`
+  aus (`Number`/`Integer`/`Length` sowie `Point`/`Location`, inklusive
+  Kamera-Maßstab, Java-Rundung und Fehlern bei fehlendem Kamera-Maßstab).
+  `heatMap` und `diagnostics` werden an die neue In-Place-Ausführung
+  weitergereicht.
+- Java/OpenCV-Paritätsfixtures um exakte Referenz-PNGs für
+  `circular_symmetry_diagnostics` und `circular_symmetry_heat_map` erweitert
+  (jetzt 18 Fälle, 16 erwartete PNGs; erzeugt mit der Originalklasse aus
+  `target/classes` unter Java 21.0.13.1/OpenCV 4.5.5, Toleranz 0). Neue Tests
+  in `tests/pipeline_stage_cutover.rs` decken Dateiabwesenheit,
+  Property-Overrides mit Längen-/Punkt-/Location-Umrechnung, Heatmap an/aus und
+  die unveränderte Bildausgabe ohne Diagnose ab.
+- Prüfnachweis mit Rust 1.85.0 auf `x86_64-pc-windows-msvc` (rust-lld mit
+  16-MiB-Stack für das Debug-CLI): `cargo test --locked --all-features` bestand
+  mit **845 Tests (0 Fehler)**; `cargo clippy --locked --all-features
+  --all-targets -- -D warnings`, `cargo fmt --all --check` und
+  `git diff --check` bestanden. 503 Java-Quellen unter `src/main/java` und
+  `src/test/java` übersetzen mit `javac` gegen `target/lib/*` ohne Fehler
+  (6 bestehende Deprecation-Warnungen).
+- Java-Entfernung: **1 Datei gelöscht** (`DetectCircularSymmetry.java`);
+  verbleibend **510 Java-Dateien im Arbeitsbaum** (503 unter `src/main/java`
+  und `src/test/java`, 6 Skript-Beispiele, 1 `NozzleReplay`).
+  `git ls-files '*.java' | wc -l` liefert 511, solange die Löschung nicht
+  gestaged/committet ist (nach Commit 510). Kein Commit und kein Push
+  (nicht beauftragt).
+- **Nächster Schritt:** Kamera-/Linsenkalibrierungs-Cutover fortsetzen;
+  offen sind insbesondere die Rust-Anbindung der Kalibrierungspipelines und
+  die verbleibenden Kamera-/Wizard-Klassen.
+
+**Stand 23. Dezember 2026 (SimpleOcr-Cutover im aktuellen Arbeitsstand verifiziert):**
+- Der SimpleOcr-Cutover war bereits mit Commit `09cffe1a` abgeschlossen und
+  mit `6a5dee6c` in `todo.md` festgehalten: `SimpleOcr.java` und
+  `OcrUtils.java` sind gelöscht (2 der 4 in `09cffe1a` entfernten Java-Dateien),
+  `FeederVisionHelper.java` nutzt den gelöschten Klassentyp nicht mehr
+  (OCR-Modell als `Object` mit Reflexion), Import und Registrierung in
+  `CvPipelineEditor.java` sind entfernt. Die Rust-Seite umfasst
+  `src/vision/ocr.rs`, Katalogeintrag und Executor, Property-Overrides sowie
+  `tests/vision_ocr.rs`, die Feeder-Pipeline-Tests und den Parity-Fall
+  `simple_ocr`.
+- Erneute Prüfung im Arbeitsstand: keine SimpleOcr-/OcrUtils-Referenzen mehr im
+  Java-Quellcode; der Legacy-XML-Klassenname bleibt lesbar.
+  `tests/vision_ocr.rs` bestand mit 8 Tests; `cargo test --locked
+  --all-features` bestand mit **845 Tests (0 Fehler)**, `cargo clippy --locked
+  --all-features --all-targets -- -D warnings`, `cargo fmt --all --check` und
+  `git diff --check` bestanden.
+- Java-Entfernung unverändert: **2 Dateien** (`SimpleOcr.java`, `OcrUtils.java`)
+  für dieses Paket, insgesamt 4 in `09cffe1a`; `git ls-files '*.java' | wc -l`
+  liefert aktuell **511** (510 Dateien im Arbeitsbaum, da die Löschung von
+  `DetectCircularSymmetry.java` noch ungestaged ist). Kein Commit und kein
+  Push.
+- **Nächster Schritt:** Kamera-/Linsenkalibrierungs-Cutover fortsetzen; bekannte
+  Grenzen bleiben der nicht portierte `[Barcode]`/ZXing-Pfad und die noch nicht
+  verdrahteten OCR-Aktionen der Rust-Live-Feeder.
+
 ### Java-Retirement-Karte (Stand 23. Dezember 2026)
 
 Grundlage der Karte ist der Stand vor dem Feeder-Cutover:
@@ -835,16 +940,17 @@ Gruppe des geprüften Subsystems zugeordnet. Die Rangfolge sortiert nach der
 Zahl der Java-Dateien, die ein vollständiger Cutover entfernen kann
 (Gleichstand = gleicher Rang). Sie ist keine Umsetzungsreihenfolge: Gruppen
 mit vielen Dateien (Desktop, SPI, Modell) hängen von allen anderen ab und
-fallen zuletzt. Nach dem SimpleOcr-Port und dem Start des Kamera-Cutovers
-(Arbeitsstand 23. Dezember 2026) verbleiben **511 Java-Dateien** (585 − 24
-gelöschte Feeder-Dateien + 1 neue gemeinsame Basisdatei − 40 gelöschte
-Motion-Dateien, davon 39 aus G06 und `GcodeDriverSolutions.java` − 7
-gelöschte Vision-Pipeline-Stufenklassen − 1 `SimpleOcr` − 1 `OcrUtils` −
-2 MJPEG-Kamera/Wizard). Der laufende Cutover betrifft **Kameras und
+fallen zuletzt. Nach dem SimpleOcr-Port, dem Start des Kamera-Cutovers und dem
+Kreissymmetrie-Cutover (Arbeitsstand 23. Dezember 2026) verbleiben
+**510 Java-Dateien** (585 − 24 gelöschte Feeder-Dateien + 1 neue gemeinsame
+Basisdatei − 40 gelöschte Motion-Dateien, davon 39 aus G06 und
+`GcodeDriverSolutions.java` − 7 gelöschte Vision-Pipeline-Stufenklassen −
+1 `SimpleOcr` − 1 `OcrUtils` − 2 MJPEG-Kamera/Wizard − 1
+`DetectCircularSymmetry`). Der laufende Cutover betrifft **Kameras und
 Linsenkalibrierung (Rang 7, noch 35 Dateien)**; danach Vision-Pipeline,
 Bottom-Vision/Service und Maschinen-Setup. Der Kern von
-`DetectCircularSymmetry` ist umgesetzt, die Java-Hülle bleibt vorerst wegen
-`VisionSolutions`.
+`DetectCircularSymmetry` ist portiert und die Java-Stufe gelöscht;
+`VisionSolutions` enthält die frühere Hilfssuche lokal.
 
 | Rang | Cutover-Gruppe | Java-Dateien | Kurzinhalt/Pfade |
 | ---: | --- | ---: | --- |

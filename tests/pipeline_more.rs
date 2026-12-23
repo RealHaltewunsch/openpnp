@@ -30,7 +30,8 @@ fn edge_image() -> RgbImage {
 
 #[test]
 fn masks_hsv_ranges_with_wrap_binary_and_legacy_invert() {
-    let colors = [[255, 0, 0], [0, 255, 0], [0, 0, 255]];
+    // MaskHsv reads the working image as HSV channels, like the Java stage.
+    let colors = [[0, 255, 255], [85, 255, 255], [170, 255, 255]];
     let source = rgb_row(&colors);
 
     let mut wrapped = CvPipeline::new();
@@ -41,7 +42,7 @@ fn masks_hsv_ranges_with_wrap_binary_and_legacy_invert() {
     wrapped.add_stage(mask).unwrap();
     let output = run(&wrapped, source.clone());
     assert_eq!(output.get_pixel(0, 0).0, [0, 0, 0]); // red hue 0 is in wrapped range
-    assert_eq!(output.get_pixel(1, 0).0, [0, 255, 0]); // green hue 85 is outside
+    assert_eq!(output.get_pixel(1, 0).0, [85, 255, 255]); // green hue 85 is outside
     assert_eq!(output.get_pixel(2, 0).0, [0, 0, 0]); // blue hue 170 is in wrapped range
 
     let mut binary = CvPipeline::new();
@@ -63,9 +64,9 @@ fn masks_hsv_ranges_with_wrap_binary_and_legacy_invert() {
     mask.set_boolean_property("invert", true).unwrap();
     inverted.add_stage(mask).unwrap();
     let output = run(&inverted, source.clone());
-    assert_eq!(output.get_pixel(0, 0).0, [255, 0, 0]);
+    assert_eq!(output.get_pixel(0, 0).0, [0, 255, 255]);
     assert_eq!(output.get_pixel(1, 0).0, [0, 0, 0]);
-    assert_eq!(output.get_pixel(2, 0).0, [0, 0, 255]);
+    assert_eq!(output.get_pixel(2, 0).0, [170, 255, 255]);
 
     // Old-format stage without invert swaps an inverted hue range and sets invert.
     let mut legacy = CvPipeline::new();
@@ -75,7 +76,7 @@ fn masks_hsv_ranges_with_wrap_binary_and_legacy_invert() {
     legacy.add_stage(mask).unwrap();
     let output = run(&legacy, source.clone());
     assert_eq!(output.get_pixel(0, 0).0, [0, 0, 0]);
-    assert_eq!(output.get_pixel(1, 0).0, [0, 255, 0]);
+    assert_eq!(output.get_pixel(1, 0).0, [85, 255, 255]);
     assert_eq!(output.get_pixel(2, 0).0, [0, 0, 0]);
 
     // Kebab-case XML properties are accepted and saturation/value limits apply.
@@ -90,12 +91,12 @@ fn masks_hsv_ranges_with_wrap_binary_and_legacy_invert() {
     saturated.add_stage(mask).unwrap();
     let output = run(
         &saturated,
-        rgb_row(&[[255, 0, 0], [0, 255, 0], [128, 128, 128], [255, 255, 255]]),
+        rgb_row(&[[0, 255, 255], [85, 255, 255], [0, 0, 128], [0, 0, 255]]),
     );
     assert_eq!(output.get_pixel(0, 0).0, [0, 0, 0]); // saturated red masked
     assert_eq!(output.get_pixel(1, 0).0, [0, 0, 0]); // saturated green masked
-    assert_eq!(output.get_pixel(2, 0).0, [128, 128, 128]); // gray saturation 0 kept
-    assert_eq!(output.get_pixel(3, 0).0, [255, 255, 255]); // white saturation 0 kept
+    assert_eq!(output.get_pixel(2, 0).0, [0, 0, 128]); // gray saturation 0 kept
+    assert_eq!(output.get_pixel(3, 0).0, [0, 0, 255]); // white saturation 0 kept
 }
 
 #[test]
@@ -246,7 +247,7 @@ fn detects_edges_with_roberts_cross_and_laplacian() {
 
 #[test]
 fn masks_hsv_auto_adjusts_histogram_and_soft_edge_blends() {
-    let source = rgb_row(&[[255, 0, 0], [255, 0, 0], [255, 0, 0], [0, 255, 0]]);
+    let source = rgb_row(&[[0, 255, 255], [0, 255, 255], [0, 255, 255], [85, 255, 255]]);
 
     let mut auto = CvPipeline::new();
     let mut mask = stage("MaskHsv", "mask");
@@ -257,9 +258,9 @@ fn masks_hsv_auto_adjusts_histogram_and_soft_edge_blends() {
     for x in 0..3 {
         assert_eq!(output.get_pixel(x, 0).0, [0, 0, 0], "red {x}");
     }
-    assert_eq!(output.get_pixel(3, 0).0, [0, 255, 0]);
+    assert_eq!(output.get_pixel(3, 0).0, [85, 255, 255]);
 
-    let soft_source = rgb_row(&[[255, 0, 0], [0, 255, 0]]);
+    let soft_source = rgb_row(&[[0, 255, 255], [85, 255, 255]]);
     let mut binary = CvPipeline::new();
     let mut mask = stage("MaskHsv", "mask");
     mask.set_integer_property("hue-min", 0).unwrap();
@@ -281,10 +282,10 @@ fn masks_hsv_auto_adjusts_histogram_and_soft_edge_blends() {
     factor.add_stage(mask).unwrap();
     let output = run(&factor, soft_source);
     let red = output.get_pixel(0, 0).0;
-    assert!((126..=128).contains(&red[0]), "dimmed red {red:?}");
-    assert_eq!(red[1], 0);
+    assert!((126..=128).contains(&red[1]), "dimmed red {red:?}");
+    assert_eq!(red[0], 0);
     let green = output.get_pixel(1, 0).0;
-    assert!((245..=250).contains(&green[1]), "soft green {green:?}");
+    assert!((245..=250).contains(&green[2]), "soft green {green:?}");
 }
 
 #[test]
