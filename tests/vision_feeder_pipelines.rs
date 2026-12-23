@@ -155,6 +155,7 @@ fn template_write_read_debug_and_part_template_match_execute() {
         package_id: Some("PKG1".to_owned()),
         debug_directory: Some(debug.clone()),
         units_per_pixel_mm: None,
+        ..PipelineContext::default()
     };
     execute_pipeline_with_context(&write, source.clone(), &context).unwrap();
     let written = new_templates.join("top-P1.png");

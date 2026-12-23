@@ -2,6 +2,7 @@
 
 pub mod circular_symmetry;
 pub mod image_filters;
+pub mod ocr;
 pub mod pipeline;
 pub mod pipeline_exec;
 pub mod template_stages;

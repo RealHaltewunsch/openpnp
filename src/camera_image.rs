@@ -366,6 +366,142 @@ impl AdvancedCalibration {
     }
 }
 
+/// Smallest radial slope accepted before a lens map counts as folded.
+const MIN_LENS_SLOPE: f64 = 0.05;
+
+/// Check that a fitted Bottom lens map is invertible over the sensor and its
+/// rectified preview, like Java `BottomCalibrationGeometry.verify`.
+///
+/// This check runs after fitting a lens model and before saving it. Loading a
+/// saved calibration never calls it, so legacy calibrations with a recorded
+/// fold stay readable and applicable.
+pub fn verify_lens_map(
+    physical: &[f64; 9],
+    distortion: &[f64; 5],
+    rectification: &[f64; 9],
+    image_size: [u32; 2],
+    principal_point: [f64; 3],
+) -> Result<()> {
+    let fx = physical[0];
+    let fy = physical[4];
+    let cx = physical[2];
+    let cy = physical[5];
+    let width = f64::from(image_size[0]);
+    let height = f64::from(image_size[1]);
+    ensure!(
+        fx > 0.0 && fy > 0.0 && cx >= 0.0 && cx < width && cy >= 0.0 && cy < height,
+        "invalid physical camera intrinsics"
+    );
+    let sensor_radius =
+        ((cx.max(width - 1.0 - cx) / fx).powi(2) + (cy.max(height - 1.0 - cy) / fy).powi(2)).sqrt();
+    let d = *distortion;
+    let tangent = d[2].hypot(d[3]);
+
+    // Find an invertible disk whose distorted boundary encloses every sensor
+    // pixel. The tangential displacement and Jacobian have norms bounded by
+    // 3*p*r^2 and 6*p*r.
+    let mut low = 0.0;
+    let mut high = 1.0_f64.max(2.0 * sensor_radius);
+    if !lens_map_well_conditioned(high, &d, tangent) {
+        for _ in 0..32 {
+            let mid = (low + high) / 2.0;
+            if lens_map_well_conditioned(mid, &d, tangent) {
+                low = mid;
+            } else {
+                high = mid;
+            }
+        }
+        high = low;
+    }
+    let t = high * high;
+    let enclosed = high * lens_map_polynomial(t, d[0], d[1], d[4]) - 3.0 * tangent * t;
+    ensure!(
+        enclosed >= sensor_radius,
+        "lens correction folds or becomes singular before covering the sensor corners"
+    );
+
+    // Check the largest preview area, including rays beyond the measured
+    // sensor rectangle.
+    let mut coefficients = [0.0; 8];
+    coefficients[..5].copy_from_slice(&d);
+    let (virtual_matrix, output) = compute_virtual_camera_matrix(
+        *physical,
+        coefficients,
+        *rectification,
+        [width, height],
+        1.0,
+        Some(principal_point),
+    )?;
+    let vfx = virtual_matrix[0];
+    let vfy = virtual_matrix[4];
+    let vcx = virtual_matrix[2];
+    let vcy = virtual_matrix[5];
+    ensure!(
+        vfx > 0.0 && vfy > 0.0 && output[0] > 0.0 && output[1] > 0.0,
+        "invalid rectified preview intrinsics"
+    );
+    let r = *rectification;
+    let mut radius: f64 = 0.0;
+    for pixel_x in [0.0, output[0] - 1.0] {
+        for pixel_y in [0.0, output[1] - 1.0] {
+            let x = (pixel_x - vcx) / vfx;
+            let y = (pixel_y - vcy) / vfy;
+            // Inverse of the orthogonal rectification (including a possible mirror).
+            let z = r[2] * x + r[5] * y + r[8];
+            ensure!(z > 0.0, "the rectified preview crosses the camera horizon");
+            radius = radius.max((r[0] * x + r[3] * y + r[6]).hypot(r[1] * x + r[4] * y + r[7]) / z);
+        }
+    }
+    ensure!(
+        lens_map_well_conditioned(radius, &d, tangent),
+        "lens correction folds or becomes singular in the rectified preview"
+    );
+    Ok(())
+}
+
+fn lens_map_well_conditioned(radius: f64, d: &[f64; 5], tangent: f64) -> bool {
+    let t = radius * radius;
+    // The radial Jacobian eigenvalues are scale(r) and d(r * scale(r))/dr.
+    let min = lens_map_minimum(t, d[0], d[1], d[4]).min(lens_map_minimum(
+        t,
+        3.0 * d[0],
+        5.0 * d[1],
+        7.0 * d[4],
+    ));
+    min.is_finite() && min - 6.0 * tangent * radius > MIN_LENS_SLOPE
+}
+
+fn lens_map_minimum(end: f64, a: f64, b: f64, c: f64) -> f64 {
+    let min = 1.0_f64.min(lens_map_polynomial(end, a, b, c));
+    if c == 0.0 {
+        return if b == 0.0 {
+            min
+        } else {
+            lens_map_include_critical_point(min, -a / (2.0 * b), end, a, b, c)
+        };
+    }
+    let discriminant = b * b - 3.0 * c * a;
+    if discriminant >= 0.0 {
+        let root = discriminant.sqrt();
+        let min = lens_map_include_critical_point(min, (-b + root) / (3.0 * c), end, a, b, c);
+        lens_map_include_critical_point(min, (-b - root) / (3.0 * c), end, a, b, c)
+    } else {
+        min
+    }
+}
+
+fn lens_map_include_critical_point(min: f64, t: f64, end: f64, a: f64, b: f64, c: f64) -> f64 {
+    if t > 0.0 && t < end {
+        min.min(lens_map_polynomial(t, a, b, c))
+    } else {
+        min
+    }
+}
+
+fn lens_map_polynomial(t: f64, a: f64, b: f64, c: f64) -> f64 {
+    1.0 + t * (a + t * (b + t * c))
+}
+
 fn round_size(value: f64) -> u32 {
     value.round().clamp(0.0, f64::from(u32::MAX)) as u32
 }

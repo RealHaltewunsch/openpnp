@@ -260,6 +260,9 @@ pub struct ReferenceCamera {
 
     /// Class-specific simulation and capture-device fields.
     pub source_uri: Option<String>,
+    /// `MjpgCaptureCamera` stream URL and connection timeout.
+    pub mjpg_url: Option<String>,
+    pub mjpg_timeout_ms: i32,
     pub image_units_per_pixel: Option<Location>,
     pub image_offset: Location,
     pub simulated_rotation: f64,
@@ -307,6 +310,7 @@ impl ReferenceCamera {
             .as_deref()
             .and_then(|name| name.rsplit('.').next());
         let is_image = short_class == Some("ImageCamera");
+        let is_mjpg = short_class == Some("MjpgCaptureCamera");
         let is_simulated_up = short_class == Some("SimulatedUpCamera");
         let is_openpnp_capture = short_class == Some("OpenPnpCaptureCamera");
 
@@ -320,7 +324,7 @@ impl ReferenceCamera {
             None => default_looking,
         };
 
-        let default_units_per_pixel = if is_image {
+        let default_units_per_pixel = if is_image || is_mjpg {
             Location::new(LengthUnit::Millimeters, 0.04233, 0.04233, 0.0, 0.0)
         } else if is_simulated_up {
             Location::new(LengthUnit::Millimeters, 0.0234375, 0.0234375, 0.0, 0.0)
@@ -465,6 +469,12 @@ impl ReferenceCamera {
             None if is_image => Some("classpath://samples/pnp-test/pnp-test.png".to_owned()),
             None => None,
         };
+        let mjpg_url = optional_attr(entry, &["mjpgURL", "mjpg-url", "mjpg-u-r-l", "url", "URL"]);
+        let mjpg_timeout_ms = int_attr_any(entry, &["timeout", "mjpg-timeout-ms"], 3000)?;
+        ensure!(
+            mjpg_timeout_ms >= 0,
+            "camera {id} timeout must not be negative"
+        );
 
         let background_scenario =
             match attr_any(entry, &["background-scenario", "backgroundScenario"]) {
@@ -640,6 +650,8 @@ impl ReferenceCamera {
             calibration,
             advanced_calibration,
             source_uri,
+            mjpg_url,
+            mjpg_timeout_ms,
             image_units_per_pixel,
             image_offset,
             simulated_rotation: number_attr_any(

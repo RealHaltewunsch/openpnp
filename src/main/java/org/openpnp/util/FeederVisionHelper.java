@@ -49,7 +49,6 @@ import org.openpnp.vision.Ransac.Line;
 import org.openpnp.vision.pipeline.CvPipeline;
 import org.openpnp.vision.pipeline.CvStage;
 import org.openpnp.vision.pipeline.CvStage.Result;
-import org.openpnp.vision.pipeline.stages.SimpleOcr;
 import org.pmw.tinylog.Logger;
 
 /*
@@ -166,8 +165,8 @@ public class FeederVisionHelper {
     private Location calibratedHole1Location;
     private Location calibratedHole2Location;
     private Location calibratedPickLocation;
-    // OCR detection
-    private SimpleOcr.OcrModel detectedOcrModel;
+    // OCR detection: the Rust OCR stage owns the OCR model now.
+    private Object detectedOcrModel;
 
     // RotationInFeeder is not required by the Helper class as it is only needed to determine the final Pick Location
     // This Helper class does not provide a public method for Pick Location and only determines it internally for drawing purposes exclusively, where rotation is considered 0
@@ -218,7 +217,7 @@ public class FeederVisionHelper {
       return this.calibratedPickLocation;
     }
 
-    public SimpleOcr.OcrModel getDetectedOcrModel() {
+    public Object getDetectedOcrModel() {
       return this.detectedOcrModel;
     }
 
@@ -317,14 +316,30 @@ public class FeederVisionHelper {
         }
     }
 
+    private String detectedOcrText() {
+        if (detectedOcrModel == null) {
+            return null;
+        }
+        // The pipeline model is produced by the Rust OCR stage replacement;
+        // read its Java-style getText() accessor without depending on the deleted stage class.
+        try {
+            Object text = detectedOcrModel.getClass().getMethod("getText").invoke(detectedOcrModel);
+            return text instanceof String ? (String) text : null;
+        }
+        catch (Exception e) {
+            return null;
+        }
+    }
+
     private void drawOcrText(Mat mat, Color color) {
-        if (detectedOcrModel != null) {
-            Imgproc.putText(mat, detectedOcrModel.getText(),
+        String text = detectedOcrText();
+        if (text != null) {
+            Imgproc.putText(mat, text,
                     new org.opencv.core.Point(20, mat.rows()-20),
                     Imgproc.FONT_HERSHEY_PLAIN,
                     3,
                     FluentCv.colorToScalar(Color.black), 6, 0, false);
-            Imgproc.putText(mat, detectedOcrModel.getText(),
+            Imgproc.putText(mat, text,
                     new org.opencv.core.Point(20, mat.rows()-20),
                     Imgproc.FONT_HERSHEY_PLAIN,
                     3,
@@ -717,7 +732,7 @@ public class FeederVisionHelper {
             if (ocrStageResult != null) {
                 // when the stage is not enabled, a weird situation is created since the thrown error is about "Result.Circle, RotatedRect, KeyPoint"
                 if (ocrStageResult.stage.isEnabled()) {
-                      detectedOcrModel = (SimpleOcr.OcrModel) ocrStageResult.model;
+                      detectedOcrModel = ocrStageResult.model;
                 }
             }
 

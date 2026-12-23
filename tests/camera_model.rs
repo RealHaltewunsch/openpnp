@@ -681,3 +681,51 @@ fn figure_invalid_id(directory: &Path) {
         ),
     );
 }
+
+#[test]
+fn mjpg_capture_camera_defaults_and_attributes_follow_java() {
+    let defaults = ReferenceCamera::from_xml(
+        r#"<camera class="org.openpnp.machine.reference.camera.MjpgCaptureCamera" id="M0"/>"#,
+    )
+    .unwrap();
+    assert_eq!(defaults.looking, CameraLooking::Down);
+    assert_eq!(defaults.units_per_pixel.x(), 0.04233);
+    assert_eq!(defaults.units_per_pixel.y(), 0.04233);
+    assert_eq!(defaults.mjpg_url, None);
+    assert_eq!(defaults.mjpg_timeout_ms, 3000);
+
+    let saved = ReferenceCamera::from_xml(
+        r#"<camera class="org.openpnp.machine.reference.camera.MjpgCaptureCamera" id="M1"
+            mjpgURL="http://192.168.1.66:5802/stream" timeout="2500"/>"#,
+    )
+    .unwrap();
+    assert_eq!(
+        saved.mjpg_url.as_deref(),
+        Some("http://192.168.1.66:5802/stream")
+    );
+    assert_eq!(saved.mjpg_timeout_ms, 2500);
+
+    let hyphenated = ReferenceCamera::from_xml(
+        r#"<camera class="org.openpnp.machine.reference.camera.MjpgCaptureCamera" id="M2"
+            mjpg-url="http://cam.local/video" timeout="0"/>"#,
+    )
+    .unwrap();
+    assert_eq!(
+        hyphenated.mjpg_url.as_deref(),
+        Some("http://cam.local/video")
+    );
+    assert_eq!(hyphenated.mjpg_timeout_ms, 0);
+
+    let error = ReferenceCamera::from_xml(
+        r#"<camera class="org.openpnp.machine.reference.camera.MjpgCaptureCamera" id="M3"
+            timeout="-5"/>"#,
+    )
+    .unwrap_err();
+    assert!(format!("{error:#}").contains("timeout"), "{error:#}");
+
+    // Other camera classes keep their existing defaults and ignore MJPEG fields.
+    let plain = ReferenceCamera::from_xml(r#"<camera id="P"/>"#).unwrap();
+    assert_eq!(plain.mjpg_url, None);
+    assert_eq!(plain.mjpg_timeout_ms, 3000);
+    assert_eq!(plain.units_per_pixel.x(), 0.0);
+}

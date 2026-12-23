@@ -6,9 +6,9 @@ Ziel ist ein vollständiger Windows-x64-Port von OpenPnP in Rust mit
 MSI-Auslieferung und **0 Java-Dateien im Branch**. Bestehende
 Maschinenkonfigurationen, Jobs, Bauteil- und Paketdaten müssen weiter
 funktionieren. Der Ausgangscommit hatte 795 Java-Dateien. Der aktuelle Stand
-hat 515 im Arbeitsbaum: 281 Java-Dateien wurden entfernt, eine gemeinsame
-Wizard-Basisdatei kam hinzu (280 Netto-Löschungen); zuletzt entfielen 7
-Vision-Pipeline-Stufenklassen.
+hat 511 im Arbeitsbaum: 285 Java-Dateien wurden entfernt, eine gemeinsame
+Wizard-Basisdatei kam hinzu (284 Netto-Löschungen); zuletzt entfielen
+`SimpleOcr`/`OcrUtils` sowie `MjpgCaptureCamera` mit Wizard.
 
 **Fokus:** Es geht um den allgemeinen OpenPnP-Port, nicht um Blade10, eine
 einzelne Leiterplatte oder eine bestimmte Maschine. Zuerst wird die Struktur
@@ -714,6 +714,70 @@ und dem vorhandenen eframe/egui 0.31.1 abgestimmt werden.
   Lookahead/Interpolation, G-Code-Konsole, Planner-/Treiber-Wizards,
   Scripting-Engine und Hardwareabnahme.
 
+**Stand 23. Dezember 2026 (SimpleOcr portiert, Start Kamera-/Linsenkalibrierungs-Cutover, 4 Java-Dateien entfernt, Arbeitsstand ohne Commit):**
+- `SimpleOcr` von Java nach Rust portiert: neues Modul `src/vision/ocr.rs`
+  (Schrifterkennung per Vorlagenabgleich wie Java: Zeichenvorlagen aus
+  `ab_glyph`-Schriften, TM_CCOEFF_NORMED, `matMaxima`-Maxima, Bonus/Malus- und
+  Zeilenlogik, `OcrModel` und `OcrUtils`-Helfer), Katalogeintrag in
+  `src/vision/pipeline.rs` (`Ported`, Java-Vorgaben) und Executor in
+  `src/vision/pipeline_exec.rs` mit `PipelineStageResult::Ocr`. Neue
+  Laufzeit-Überschreibungen über `PipelineContext.properties` wie
+  `CvPipeline.setProperty` (`SimpleOcr.alphabet`, `.fontName`, `.fontSizePt`).
+  `ab_glyph 0.2.33` ist jetzt direkte Abhängigkeit (war schon über egui in
+  `Cargo.lock`). Schriften werden über Systemverzeichnisse aufgelöst; fehlt die
+  Schrift, dient die mitgelieferte Atkinson Hyperlegible Next als Rückfall.
+  Der `[Barcode]`-Pseudoschrift-Pfad (ZXing) ist nicht portiert und liefert
+  einen klaren Fehler.
+- `BlindsFeeder-DefaultPipeline.xml`, `ReferenceStripFeeder-DefaultPipeline.xml`
+  und die `FeederVisionHelper`-Pipelines lesen und validieren jetzt ohne
+  unbekannte Stufen; BlindsFeeder und PushPull sind vollständig ausführbar.
+  `FeederVisionHelper.java` hält das OCR-Modell ohne die gelöschte Klasse als
+  `Object` und liest `getText()` per Reflexion; Import und Registrierung in
+  `CvPipelineEditor.java` sind entfernt.
+- Start des Kamera-/Linsenkalibrierungs-Cutovers: `MjpgCaptureCamera` nach
+  Rust portiert (`src/capture.rs`: `capture_mjpg_url` mit `ureq`, JPEG-Rahmen
+  von SOI bis EOI, 16-MiB-Grenze; HTTP-URLs als Gerät wie
+  `--device http://…` ersetzen FFmpeg). `src/model/camera.rs` liest `mjpgURL`
+  und `timeout` (Vorgabe 3000 ms) und setzt die Java-Vorgaben der Klasse
+  (0,04233 mm/Pixel, Blickrichtung Down). Java `MjpgCaptureCamera.java` und
+  `MjpgCaptureCameraWizard.java` sind gelöscht, die Registrierung in
+  `ReferenceMachine.java` ist entfernt.
+- Linsenkalibrierung: `verify_lens_map` in `src/camera_image.rs` portiert die
+  Java-Prüfung `BottomCalibrationGeometry.verify` (Sensorradius, tangentiale
+  Grenze, Binärsuche, Vorschau-Rechteck, Horizont, Mindeststeigung 0,05). Sie
+  bleibt eigenständig und wird beim Laden gespeicherter Kalibrierungen nicht
+  aufgerufen, damit Altkalibrierungen mit dokumentierter Faltung lesbar
+  bleiben. `BottomCalibrationGeometry.java` bleibt vorerst, weil
+  `AdvancedCalibration.processBottomCalibrationData` sie beim Fitten aufruft.
+  `CameraCalibrationUtils`, `LensCalibrationParams`, `AdvancedCalibration`,
+  Autofokus/Settling/Batch, Wizards und die übrigen Provider sind offen;
+  gespeicherte `mjpg_timeout_ms` sind noch nicht an die Aufnahme verdrahtet,
+  `https://` braucht ein TLS-Merkmal für `ureq`.
+- Tests: neu `tests/vision_ocr.rs` (8 Tests: Katalogvorgaben, synthetische
+  Erkennung mit Bundeschrift, Überschreibungen, fehlende Einheiten/Barcode,
+  Zeichenstile, automatische Größe, OcrUtils-Helfer), `tests/camera_capture.rs`
+  (5 Tests mit lokalem HTTP-Server), `tests/camera_calibration.rs` (4 Tests aus
+  `BottomCalibrationGeometryTest` und Bildmodus-Verhalten) sowie MJPEG-Vorgaben
+  in `tests/camera_model.rs`; `pipeline_*`-Tests angepasst; zwei Inline-Tests
+  in `ocr.rs`.
+- Prüfnachweis mit Rust 1.85.0 auf `x86_64-pc-windows-gnu`:
+  `cargo test --locked --all-features` bestand mit **839 Tests (0 Fehler,
+  81 Testprogramme)**; `cargo clippy --locked --all-features --all-targets -- -D warnings`,
+  `cargo fmt --all --check` und `git diff --check` bestanden. Die 504
+  Java-Quellen unter `src/main/java` und `src/test/java` übersetzen mit
+  `javac` gegen `target/lib/*` ohne Fehler (6 Warnungen). Keine
+  Desktop-Sitzung und keine visuelle Prüfung (keine UI-Änderung); noch kein
+  Commit und kein Push.
+- Java-Entfernung: **4 Dateien gelöscht** (`SimpleOcr.java`, `OcrUtils.java`,
+  `MjpgCaptureCamera.java`, `MjpgCaptureCameraWizard.java`); verbleibend
+  **511 Java-Dateien im Arbeitsbaum** (504 unter `src/main/java` und
+  `src/test/java`, 6 Skript-Beispiele, 1 `NozzleReplay`). `git ls-files
+  '*.java' | wc -l` liefert nach dem Commit 511.
+- **Nächster Schritt:** Kamera-/Linsenkalibrierungs-Cutover fortsetzen
+  (verlustfreie Kamera-Bearbeitung und Wizards, Autofokus/Settling/Batch,
+  Bottom-Kalibrierablauf, übrige Provider); SimpleOcr-`[Barcode]`-Pfad und die
+  13 verbleibenden Pipeline-Stufen bleiben offen.
+
 **Stand 23. Dezember 2026 (Vision-Stufen-Cutover, 7 Java-Dateien entfernt, Commit `59a7d40e` und Push auf `codex/rust-port`):**
 - Sieben Vision-Pipeline-Stufenklassen von Java nach Rust portiert und
   gelöscht: `DetectEdgesCanny`, `HistogramEqualizeAdaptive`, `DrawEllipses`,
@@ -771,26 +835,27 @@ Gruppe des geprüften Subsystems zugeordnet. Die Rangfolge sortiert nach der
 Zahl der Java-Dateien, die ein vollständiger Cutover entfernen kann
 (Gleichstand = gleicher Rang). Sie ist keine Umsetzungsreihenfolge: Gruppen
 mit vielen Dateien (Desktop, SPI, Modell) hängen von allen anderen ab und
-fallen zuletzt. Nach dem Vision-Stufen-Cutover (Arbeitsstand 23. Dezember 2026) verbleiben
-**515 Java-Dateien** (585 − 24 gelöschte Feeder-Dateien + 1 neue gemeinsame
-Basisdatei − 40 gelöschte Motion-Dateien, davon 39 aus G06 und
-`GcodeDriverSolutions.java` − 7 gelöschte Vision-Pipeline-Stufenklassen).
-Der nächste praktische Cutover-Kandidat sind **Kameras und
-Linsenkalibrierung (Rang 7, 37 Dateien)**; danach Vision-Pipeline,
-Bottom-Vision/Service und Maschinen-Setup. Für die Vision-Feeder ist zuerst
-`SimpleOcr` zu portieren; der Kern von `DetectCircularSymmetry` ist umgesetzt,
-die Java-Hülle bleibt vorerst wegen `VisionSolutions`.
+fallen zuletzt. Nach dem SimpleOcr-Port und dem Start des Kamera-Cutovers
+(Arbeitsstand 23. Dezember 2026) verbleiben **511 Java-Dateien** (585 − 24
+gelöschte Feeder-Dateien + 1 neue gemeinsame Basisdatei − 40 gelöschte
+Motion-Dateien, davon 39 aus G06 und `GcodeDriverSolutions.java` − 7
+gelöschte Vision-Pipeline-Stufenklassen − 1 `SimpleOcr` − 1 `OcrUtils` −
+2 MJPEG-Kamera/Wizard). Der laufende Cutover betrifft **Kameras und
+Linsenkalibrierung (Rang 7, noch 35 Dateien)**; danach Vision-Pipeline,
+Bottom-Vision/Service und Maschinen-Setup. Der Kern von
+`DetectCircularSymmetry` ist umgesetzt, die Java-Hülle bleibt vorerst wegen
+`VisionSolutions`.
 
 | Rang | Cutover-Gruppe | Java-Dateien | Kurzinhalt/Pfade |
 | ---: | --- | ---: | --- |
 | 1 | Desktop-UI, Shell, Panels, Dialoge und Swing-Hilfen | 141 | `Main.java`; `gui/**` (140) |
-| 2 | Vision-Pipeline-Stufenklassen | 46 | `vision/pipeline/stages/**` ohne `ScriptRun` |
+| 2 | Vision-Pipeline-Stufenklassen | 45 | `vision/pipeline/stages/**` ohne `ScriptRun` |
 | 3 | SPI-Verträge und abstrakte Basen | 50 | `spi/**` (32) und `spi/base/**` (18) |
 | 4 | Kernmodell und Konfiguration | 45 | `model/**` (43) und 2 Modelltests |
 | 5= | Maschinen-Setup: Achsen, Heads, Düsen, Tips, Property Sheets | 39 | `machine/reference` (6), `axis` inkl. Wizards (14), `reference/wizards` (12), `psh` (7) |
 | 5= | Motion control: Treiber, Aktoren, Signaler (Cutover umgesetzt) | 39 | `driver` (18), Aktoren/Signaler inkl. `reference` (11), Aktor-Wizards (6), 4 Tests |
-| 7 | Kameras und Linsenkalibrierung | 37 | `camera/**` (30), `reference` (5), 2 Tests |
-| 8 | Hilfsfunktionen (Geometrie, Vision, Reise, UI) | 31 | `util/**` (28) und 3 Tests |
+| 7 | Kameras und Linsenkalibrierung (Cutover begonnen) | 35 | `camera/**` (28), `reference` (5), 2 Tests |
+| 8 | Hilfsfunktionen (Geometrie, Vision, Reise, UI) | 30 | `util/**` (27) und 3 Tests |
 | 9 | Feeder (Cutover umgesetzt) | 24 | `feeder/**` (20), `ReferenceFeeder`, 3 Tests |
 | 10= | Vision-Pipeline-Kern und Editor-UI | 17 | `vision/pipeline` (7), `vision/pipeline/ui` (9), `CvStageTest` |
 | 10= | Bottom-Vision, Alternativen, ONNX/Fiduzial und Vision-Dienst | 17 | `vision/alternative` (5), `vision/service` (2), 10 Tests |
@@ -823,29 +888,30 @@ die Java-Hülle bleibt vorerst wegen `VisionSolutions`.
      Dateilogging sind unvollständig; 83 Java-Wizards hängen an
      `gui/support`; `Main`/`MainFrame` und Maven/Alt-Installer fallen erst beim
      End-Cutover, wenn alle Bedienabläufe in Rust geprüft sind.
-2. **Vision-Pipeline-Stufenklassen — 46 Dateien.**
-   - Inhalt: alle 47 Klassen unter `vision/pipeline/stages/**` außer
+2. **Vision-Pipeline-Stufenklassen — 45 Dateien.**
+   - Inhalt: alle 46 Klassen unter `vision/pipeline/stages/**` außer
      `ScriptRun.java` (inklusive `stages/convert/ColorConverter.java`).
-   - Rust-Ersatz: `src/vision/pipeline.rs` (60 Stufenbeschreibungen mit
-     Vorgaben/Validierung), `src/vision/pipeline_exec.rs` (57 native
-     ausführbare Stufenklassen; 32 der 46 verbleibenden Java-Stufen haben
+   - Rust-Ersatz: `src/vision/pipeline.rs` (61 Stufenbeschreibungen mit
+     Vorgaben/Validierung), `src/vision/pipeline_exec.rs` (58 native
+     ausführbare Stufenklassen; 32 der 45 verbleibenden Java-Stufen haben
      bereits einen Rust-Executor), `src/vision/image_filters.rs` (Canny,
-     CLAHE), `src/vision/circular_symmetry.rs`,
+     CLAHE), `src/vision/circular_symmetry.rs`, `src/vision/ocr.rs`,
      `src/vision/template_stages.rs`; Nachweise in `tests/pipeline_*.rs`,
-     `vision_feeder_pipelines.rs`, `template_stages.rs`.
-   - Blocker: 14 Stufen sind nicht ausführbar. Als `RequiresOpenCv` markiert:
+     `vision_feeder_pipelines.rs`, `template_stages.rs`, `vision_ocr.rs`.
+   - Blocker: 13 Stufen sind nicht ausführbar. Als `RequiresOpenCv` markiert:
      `DetectFixedCirclesHough`, `MinAreaRect`. Ohne Katalogeintrag/Executor:
      `ActuatorWrite`, `ColorConverter`, `CreateFootprintTemplateImage`,
      `CreateShapeTemplateImage`, `DetectNozzleEdge`, `DetectRectangleHough`,
      `DetectRectlinearSymmetry`, `GrabCut`, `ParameterBool`,
-     `ParameterNumeric`, `SimpleBlobDetector`, `SimpleOcr`. Die Java-Hülle
+     `ParameterNumeric`, `SimpleBlobDetector`. Die Java-Hülle
      `DetectCircularSymmetry.java` bleibt vorerst, weil `VisionSolutions` die
      statische `findCircularSymmetry`-Methode und `ScoreRange`/`SymmetryScore`
      nutzt; der Rust-Executor und `src/vision/circular_symmetry.rs` sind aktiv.
-     Für GrabCut, SimpleOcr, SimpleBlobDetector und die verbleibenden
-     Symmetrie-/Hough-Varianten ist eine Pure-Rust-Umsetzung oder
-     dokumentierte Streichung nötig; Java-Standardpipelines, Wizards und
-     `PipelineControls` verweisen noch auf die Klassen.
+     Der SimpleOcr-`[Barcode]`-Pfad (ZXing) ist offen. Für GrabCut,
+     SimpleBlobDetector und die verbleibenden Symmetrie-/Hough-Varianten ist
+     eine Pure-Rust-Umsetzung oder dokumentierte Streichung nötig;
+     Java-Standardpipelines, Wizards und `PipelineControls` verweisen noch auf
+     die Klassen.
 3. **SPI-Verträge und abstrakte Basen — 50 Dateien.**
    - Inhalt: `spi/*.java` (32) und `spi/base/*.java` (18).
    - Rust-Ersatz: `src/spi/mod.rs` (Traits für Machine, Head, Camera, Feeder,
@@ -921,30 +987,36 @@ die Java-Hülle bleibt vorerst wegen `VisionSolutions`.
      bleibt ohne Scripting-Engine abgelehnt; simulierte Transporte, Neoden4-
      und Sound-Signaler-Wiedergabe sowie Hardwareprüfung mit realen
      Serial-/TCP-Controllern und Aktoren stehen aus.
-7. **Kameras und Linsenkalibrierung — 37 Dateien.**
-   - Inhalt: `machine/reference/camera` direkt 15, `camera/calibration` 4,
-     `camera/wizards` 11, `ReferenceCameraBatchOperation`, 4 Kamera-Wizards aus
+7. **Kameras und Linsenkalibrierung — 35 Dateien (Cutover begonnen).**
+   - Inhalt: `machine/reference/camera` direkt 14, `camera/calibration` 4,
+     `camera/wizards` 10, `ReferenceCameraBatchOperation`, 4 Kamera-Wizards aus
      `reference/wizards`; Tests `AdvancedCalibrationImageModeTest`,
      `BottomCalibrationGeometryTest`.
-   - Rust-Ersatz: `src/model/camera.rs`, `src/capture.rs`,
+   - Rust-Ersatz: `src/model/camera.rs` (inklusive MJPEG-Vorgaben),
+     `src/capture.rs` (FFmpeg und HTTP-MJPEG; `capture_mjpg_url`),
      `src/capture/discovery.rs` (FFmpeg/DirectShow), `src/camera.rs`,
      `src/camera_image.rs` (virtuelle Matrix, Distortion/Rektifizierung,
-     Maßstab/Offsets), `src/camera/{fiducials,homing,fiducial_circle}.rs`,
+     Maßstab/Offsets, `verify_lens_map`),
+     `src/camera/{fiducials,homing,fiducial_circle}.rs`,
      `src/desktop/camera.rs`, `src/desktop/camera/**`,
      `src/desktop/shell/machine.rs` (lesend).
-   - Blocker: Aufnahme ist nur FFmpeg (`dshow`/`avfoundation`/`v4l2`); native
-     `OpenPnpCaptureCamera`, GStreamer, OpenCV-Kamera, ONVIF, MJPEG, Webcams,
-     Bild-, Simulated-Up-, Switcher-, Broadcasting- und Settling-Kamera sind
-     nicht portiert. Für Alt-/Nischen-Provider ist eine Produktentscheidung
-     nötig (XML-Klassennamen müssen lesbar bleiben). Kalibrier-Workflows und
+   - Blocker: Aufnahme ist FFmpeg (`dshow`/`avfoundation`/`v4l2`) und
+     HTTP-MJPEG (`https://` braucht ein TLS-Merkmal für `ureq`; gespeicherte
+     `mjpg_timeout_ms` sind noch nicht verdrahtet); native
+     `OpenPnpCaptureCamera`, GStreamer, OpenCV-Kamera, ONVIF, Webcams, Bild-,
+     Simulated-Up-, Switcher-, Broadcasting- und Settling-Kamera sind nicht
+     portiert. Für Alt-/Nischen-Provider ist eine Produktentscheidung nötig
+     (XML-Klassennamen müssen lesbar bleiben). Kalibrier-Workflows und
      Wizards, Weißabgleich/Transformationen/Position/Autofokus/Settling/
-     Batch-Betrieb, Bottom-Calibration-Geometrie und `CameraSolutions`-
-     Integration fehlen; keine verlustfreie Kamera-Bearbeitung/UI. Zwei Tests
-     und Java-Aufrufer (`ReferenceMachine`, Property Sheets,
+     Batch-Betrieb, Bottom-Kalibrierablauf und `CameraSolutions`-Integration
+     fehlen; keine verlustfreie Kamera-Bearbeitung/UI.
+     `BottomCalibrationGeometry.java` bleibt, weil Java-`AdvancedCalibration`
+     sie beim Fitten aufruft; der Rust-Ersatz `verify_lens_map` ist aktiv.
+     Zwei Tests und Java-Aufrufer (`ReferenceMachine`, Property Sheets,
      `CameraSolutions`, GUI-Prozesse/Wizards) umstellen; reale DirectShow-,
      Licht- und Bottom-Kamera-Abnahme offen.
-8. **Hilfsfunktionen (Geometrie, Vision, Reise, UI) — 31 Dateien.**
-   - Inhalt: `util/**` (28) sowie `Utils2DTest`, `QuickHullTest`,
+8. **Hilfsfunktionen (Geometrie, Vision, Reise, UI) — 30 Dateien.**
+   - Inhalt: `util/**` (27) sowie `Utils2DTest`, `QuickHullTest`,
      `TavellingSalesmanTest`.
    - Rust-Ersatz: `src/geometry.rs`, `src/model/**`, `src/alignment.rs`,
      `src/routes.rs`, `src/simulation.rs`; `src/image_tools.rs`,

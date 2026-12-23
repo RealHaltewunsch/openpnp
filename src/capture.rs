@@ -53,7 +53,13 @@ pub fn capture_rgb(device: &str, transform: &CameraImageTransform) -> Result<Rgb
 }
 
 /// Capture one raw RGB frame without applying an OpenPnP camera profile.
+///
+/// An `http://` or `https://` device string selects an MJPEG stream, matching
+/// Java `MjpgCaptureCamera`; all other device strings use FFmpeg.
 pub fn capture_raw_rgb(device: &str) -> Result<RgbImage> {
+    if device.starts_with("http://") || device.starts_with("https://") {
+        return capture_mjpg_url(device, 3000);
+    }
     let (backend, source) = input(std::env::consts::OS, device)?;
     let dir = tempfile::tempdir()?;
     let frame = dir.path().join("frame.png");
@@ -86,6 +92,70 @@ pub fn capture_raw_rgb(device: &str) -> Result<RgbImage> {
         );
     }
     load_rgb(&frame)
+}
+
+/// Maximum number of stream bytes buffered while looking for one JPEG frame.
+const MAX_MJPEG_FRAME_BYTES: usize = 16 * 1024 * 1024 + 64 * 1024;
+
+/// Fetch one raw RGB frame from an HTTP(S) MJPEG stream.
+///
+/// The first complete JPEG frame (SOI `FF D8` through EOI `FF D9`) in the
+/// response body is decoded. `timeout_ms` limits the whole request, including
+/// reading the frame, like Java `MjpgCaptureCamera.timeout`.
+pub fn capture_mjpg_url(url: &str, timeout_ms: i32) -> Result<RgbImage> {
+    let timeout = Duration::from_millis(u64::try_from(timeout_ms.max(1)).unwrap_or(1));
+    let config = ureq::Agent::config_builder()
+        .proxy(None)
+        .max_redirects(5)
+        .timeout_global(Some(timeout))
+        .http_status_as_error(false)
+        .build();
+    let agent: ureq::Agent = config.into();
+    let response = agent
+        .get(url)
+        .call()
+        .with_context(|| format!("requesting MJPEG stream from {url}"))?;
+    let status = response.status();
+    ensure!(
+        (200..300).contains(&status.as_u16()),
+        "MJPEG stream {url} returned HTTP {status}"
+    );
+    let mut reader = response.into_body().into_reader();
+    let mut buffer = Vec::new();
+    let mut chunk = [0u8; 8192];
+    let mut start = None;
+    let mut scan = 0usize;
+    loop {
+        let read = reader
+            .read(&mut chunk)
+            .with_context(|| format!("reading MJPEG stream from {url}"))?;
+        if read == 0 {
+            break;
+        }
+        buffer.extend_from_slice(&chunk[..read]);
+        ensure!(
+            buffer.len() <= MAX_MJPEG_FRAME_BYTES,
+            "MJPEG stream {url} sent more than 16 MiB without a complete JPEG frame"
+        );
+        while scan + 1 < buffer.len() {
+            if start.is_none() {
+                if buffer[scan] == 0xFF && buffer[scan + 1] == 0xD8 {
+                    start = Some(scan);
+                    scan += 2;
+                } else {
+                    scan += 1;
+                }
+            } else if buffer[scan] == 0xFF && buffer[scan + 1] == 0xD9 {
+                let frame_start = start.expect("JPEG start was recorded");
+                return image::load_from_memory(&buffer[frame_start..scan + 2])
+                    .with_context(|| format!("decoding JPEG frame from {url}"))
+                    .map(|image| image.to_rgb8());
+            } else {
+                scan += 1;
+            }
+        }
+    }
+    bail!("MJPEG stream {url} ended without a complete JPEG frame")
 }
 
 fn ffmpeg_command() -> Result<Command> {

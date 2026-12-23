@@ -51,7 +51,6 @@ import org.openpnp.vision.pipeline.stages.ParameterNumeric;
 import org.openpnp.vision.pipeline.stages.ReadPartTemplateImage;
 import org.openpnp.vision.pipeline.stages.ScriptRun;
 import org.openpnp.vision.pipeline.stages.SimpleBlobDetector;
-import org.openpnp.vision.pipeline.stages.SimpleOcr;
 import org.openpnp.vision.pipeline.stages.WritePartTemplateImage;
 import org.pmw.tinylog.Logger;
 
@@ -111,7 +110,6 @@ public class CvPipelineEditor extends JPanel {
         registerStageClass(WritePartTemplateImage.class);
         registerStageClass(ActuatorWrite.class);
         registerStageClass(AffineWarp.class);
-        registerStageClass(SimpleOcr.class);
         
     }
 

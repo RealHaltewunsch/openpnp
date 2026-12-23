@@ -550,8 +550,9 @@ fn feeder_default_pipelines_validate_and_report_executable_stages() {
     let blinds = CvPipeline::from_xml_str(&fs::read_to_string(blinds_path).unwrap()).unwrap();
     let blinds_summary = execution_summary(&blinds);
     assert!(
-        !blinds_summary.is_fully_executable(),
-        "BlindsFeeder-DefaultPipeline.xml should still need OCR"
+        blinds_summary.is_fully_executable(),
+        "BlindsFeeder-DefaultPipeline.xml should be fully executable after the OCR port: {}",
+        blinds_summary.describe()
     );
 
     // The circular symmetry stage is native now, so the reference strip

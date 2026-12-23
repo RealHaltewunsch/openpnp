@@ -9,6 +9,7 @@ description = "OpenPnP pick-and-place job engine"
 repository = "https://github.com/RealHaltewunsch/openpnp"
 
 [dependencies]
+ab_glyph = "0.2.33"
 anyhow = "1.0"
 base64 = "0.23"
 clap = { version = "4.5", features = ["derive"] }

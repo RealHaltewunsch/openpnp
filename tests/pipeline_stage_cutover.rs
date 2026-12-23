@@ -22,6 +22,7 @@ const REMOVED_STAGE_JAVA: &[&str] = &[
     "src/main/java/org/openpnp/vision/pipeline/stages/DrawTemplateMatches.java",
     "src/main/java/org/openpnp/vision/pipeline/stages/FitEllipseContours.java",
     "src/main/java/org/openpnp/vision/pipeline/stages/HistogramEqualizeAdaptive.java",
+    "src/main/java/org/openpnp/vision/pipeline/stages/SimpleOcr.java",
 ];
 
 const REMOVED_STAGE_CLASSES: &[&str] = &[
@@ -32,6 +33,7 @@ const REMOVED_STAGE_CLASSES: &[&str] = &[
     "DrawTemplateMatches",
     "FitEllipseContours",
     "HistogramEqualizeAdaptive",
+    "SimpleOcr",
 ];
 
 fn stage(class_name: &str, name: &str) -> CvStage {
@@ -144,10 +146,10 @@ fn removed_stage_java_files_are_gone_and_not_referenced_in_java_code() {
 #[test]
 fn stock_pipelines_with_removed_stage_classes_stay_readable() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let cases = [
+    let cases: [(&str, &[&str]); 2] = [
         (
             "src/main/resources/org/openpnp/machine/reference/vision/ReferenceFiducialLocator-TemplatePipeline.xml",
-            [
+            &[
                 "ConvertModelToKeyPoints",
                 "DrawKeyPoints",
                 "DrawTemplateMatches",
@@ -155,10 +157,11 @@ fn stock_pipelines_with_removed_stage_classes_stay_readable() {
         ),
         (
             "src/main/resources/org/openpnp/util/FeederVisionHelper-ColorKeyed-Pipeline.xml",
-            [
+            &[
                 "HistogramEqualizeAdaptive",
                 "FitEllipseContours",
                 "DrawEllipses",
+                "SimpleOcr",
             ],
         ),
     ];
@@ -181,7 +184,7 @@ fn stock_pipelines_with_removed_stage_classes_stay_readable() {
         }
         for unknown in &report.unknown_stages {
             assert!(
-                unknown == "maxDistance" || unknown == "template" || unknown == "OCR",
+                unknown == "maxDistance" || unknown == "template",
                 "{file}: cutover stage left unknown: {unknown}"
             );
         }

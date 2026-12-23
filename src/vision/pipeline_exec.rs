@@ -72,6 +72,7 @@ pub const EXECUTABLE_STAGE_CLASSES: &[&str] = &[
     "org.openpnp.vision.pipeline.stages.Rotate",
     "org.openpnp.vision.pipeline.stages.SelectSingleRect",
     "org.openpnp.vision.pipeline.stages.SetColor",
+    "org.openpnp.vision.pipeline.stages.SimpleOcr",
     "org.openpnp.vision.pipeline.stages.SizeCheck",
     "org.openpnp.vision.pipeline.stages.Threshold",
     "org.openpnp.vision.pipeline.stages.ThresholdAdaptive",
@@ -212,6 +213,7 @@ pub enum PipelineStageResult {
     KeyPoints(Vec<DetectedKeyPoint>),
     TemplateMatches(Vec<TemplateMatch>),
     AffineTransform(AffineTransform2D),
+    Ocr(crate::vision::ocr::OcrModel),
 }
 
 impl PipelineStageResult {
@@ -299,6 +301,13 @@ impl PipelineStageResult {
             _ => None,
         }
     }
+
+    pub fn ocr(&self) -> Option<&crate::vision::ocr::OcrModel> {
+        match self {
+            Self::Ocr(model) => Some(model),
+            _ => None,
+        }
+    }
 }
 
 /// Optional offline context for stages that resolve files or camera geometry.
@@ -309,6 +318,9 @@ pub struct PipelineContext {
     pub package_id: Option<String>,
     pub debug_directory: Option<PathBuf>,
     pub units_per_pixel_mm: Option<[f64; 2]>,
+    /// Runtime pipeline properties like Java `CvPipeline.setProperty`, used
+    /// for stage property overrides such as `SimpleOcr.alphabet`.
+    pub properties: HashMap<String, PipelineValue>,
 }
 
 /// Output of one pipeline run.
@@ -488,6 +500,7 @@ fn execute_stage(stage: &CvStage, state: &mut ExecutionState) -> Result<()> {
         "SizeCheck" => size_check(stage, state),
         "OrientRotatedRects" => orient_rotated_rects(stage, state),
         "DrawRotatedRects" => draw_rotated_rects(stage, state),
+        "SimpleOcr" => simple_ocr(stage, state),
         _ => {
             let reason = stage_descriptor(&stage.class_name)
                 .map(|descriptor| match descriptor.execution {
@@ -1575,6 +1588,264 @@ fn detect_circular_symmetry(stage: &CvStage, state: &mut ExecutionState) -> Resu
     state
         .results
         .insert(stage.name.clone(), PipelineStageResult::Circles(circles));
+    Ok(())
+}
+
+struct ScaledOcrInput {
+    image: RgbImage,
+    rescale: f64,
+    scale_pt: f64,
+}
+
+fn ocr_scaled_input(
+    original: &RgbImage,
+    units_per_pixel_y: f64,
+    font_max_pixel_size: i32,
+    font_size_pt: f64,
+) -> ScaledOcrInput {
+    let mut scale_pt = (25.4 / 72.0) / units_per_pixel_y;
+    let mut rescale = 1.0;
+    let max_pixel_size = f64::from(font_max_pixel_size);
+    if font_max_pixel_size >= 7 && max_pixel_size < 0.5 * rescale * scale_pt * font_size_pt {
+        rescale = max_pixel_size / (rescale * scale_pt * font_size_pt);
+    }
+    if rescale != 1.0 {
+        let width = ((original.width() as f64) * rescale).round().max(1.0) as u32;
+        let height = ((original.height() as f64) * rescale).round().max(1.0) as u32;
+        let image = image::imageops::resize(
+            original,
+            width,
+            height,
+            image::imageops::FilterType::Triangle,
+        );
+        scale_pt *= rescale;
+        ScaledOcrInput {
+            image,
+            rescale,
+            scale_pt,
+        }
+    } else {
+        ScaledOcrInput {
+            image: original.clone(),
+            rescale,
+            scale_pt,
+        }
+    }
+}
+
+fn ocr_override_string(key: &str, value: &PipelineValue) -> Result<String> {
+    match value {
+        PipelineValue::String(text) => Ok(text.clone()),
+        PipelineValue::Integer(number) => Ok(number.to_string()),
+        PipelineValue::Number(number) if number.is_finite() => Ok(number.to_string()),
+        _ => bail!("pipeline property {key:?} must be a string"),
+    }
+}
+
+fn ocr_override_number(key: &str, value: &PipelineValue) -> Result<f64> {
+    match value {
+        PipelineValue::Integer(number) => Ok(*number as f64),
+        PipelineValue::Number(number) if number.is_finite() => Ok(*number),
+        _ => bail!("pipeline property {key:?} must be a finite number"),
+    }
+}
+
+/// Pure-Rust port of Java `SimpleOcr.process` and `performOcr`.
+fn simple_ocr(stage: &CvStage, state: &mut ExecutionState) -> Result<()> {
+    let property_name = string_property_any(stage, &["propertyName", "property-name"])?
+        .unwrap_or_else(|| "SimpleOcr".to_owned());
+    let alphabet = {
+        let key = format!("{property_name}.alphabet");
+        match state.context.properties.get(&key) {
+            Some(value) => ocr_override_string(&key, value)?,
+            None => string_property_any(stage, &["alphabet"])?
+                .unwrap_or_else(|| crate::vision::ocr::DEFAULT_ALPHABET.to_owned()),
+        }
+    };
+    if alphabet.is_empty() {
+        // An empty alphabet disables the stage for the calling vision code.
+        return Ok(());
+    }
+    let font_name = {
+        let key = format!("{property_name}.fontName");
+        match state.context.properties.get(&key) {
+            Some(value) => ocr_override_string(&key, value)?,
+            None => string_property_any(stage, &["fontName", "font-name"])?
+                .unwrap_or_else(|| crate::vision::ocr::DEFAULT_FONT_NAME.to_owned()),
+        }
+    };
+    if font_name.is_empty() {
+        return Ok(());
+    }
+    if font_name == crate::vision::ocr::BARCODE_PSEUDO_FONT {
+        bail!(
+            "SimpleOcr barcode decoding ({}) is not ported to Rust",
+            crate::vision::ocr::BARCODE_PSEUDO_FONT
+        );
+    }
+    let font_size_pt = {
+        let key = format!("{property_name}.fontSizePt");
+        match state.context.properties.get(&key) {
+            Some(value) => ocr_override_number(&key, value)?,
+            None => number_property_any(stage, &["fontSizePt", "font-size-pt"])?.unwrap_or(7.0),
+        }
+    };
+    if font_size_pt == 0.0 {
+        return Ok(());
+    }
+    ensure!(
+        font_size_pt.is_finite() && font_size_pt > 0.0,
+        "SimpleOcr fontSizePt must be positive, got {font_size_pt}"
+    );
+    let font_max_pixel_size =
+        int_property_any(stage, &["fontMaxPixelSize", "font-max-pixel-size"])?.unwrap_or(20) as i32;
+    let auto_detect_size =
+        bool_property_any(stage, &["autoDetectSize", "auto-detect-size"])?.unwrap_or(false);
+    let threshold = number_property_any(stage, &["threshold"])?.unwrap_or(0.75);
+    let draw_style = string_property_any(stage, &["drawStyle", "draw-style"])?
+        .unwrap_or_else(|| "OverOriginalImage".to_owned());
+    match draw_style.as_str() {
+        "None" | "OverScaledImage" | "OverOriginalImage" => {}
+        other => bail!("unknown SimpleOcr drawStyle {other:?}"),
+    }
+    let debug = bool_property_any(stage, &["debug"])?.unwrap_or(false);
+    let units_per_pixel = state.context.units_per_pixel_mm.context(
+        "SimpleOcr requires camera units_per_pixel_mm (property \"camera\" is required)",
+    )?;
+    ensure!(
+        units_per_pixel[0].is_finite()
+            && units_per_pixel[1].is_finite()
+            && units_per_pixel[0] > 0.0
+            && units_per_pixel[1] > 0.0,
+        "SimpleOcr requires positive camera units_per_pixel_mm, got {units_per_pixel:?}"
+    );
+    let original = state.image.clone();
+    let debug_directory = if debug {
+        state.context.debug_directory.as_deref()
+    } else {
+        None
+    };
+
+    let mut chosen_size = font_size_pt;
+    if auto_detect_size {
+        let mut best: Option<(f64, f64)> = None;
+        let mut test_size = font_size_pt * 0.5;
+        let mut iterations = 0;
+        while test_size < font_size_pt * 2.0 && iterations < 1000 {
+            let scaled = ocr_scaled_input(
+                &original,
+                units_per_pixel[1],
+                font_max_pixel_size,
+                test_size,
+            );
+            let pixel_height = (scaled.scale_pt * test_size).round();
+            let model = if pixel_height <= 0.0 {
+                crate::vision::ocr::OcrModel::new("", 0, 0.0)
+            } else {
+                crate::vision::ocr::recognize(
+                    &scaled.image,
+                    &font_name,
+                    pixel_height as u32,
+                    &alphabet,
+                    threshold,
+                    None,
+                )?
+                .model
+            };
+            if model.overall_score > 0.0 {
+                let better = match best {
+                    None => true,
+                    Some((score, _)) => score < model.overall_score,
+                };
+                if better {
+                    best = Some((model.overall_score, test_size));
+                }
+            }
+            test_size *= 1.05;
+            iterations += 1;
+        }
+        if let Some((_, size)) = best {
+            chosen_size = size;
+        }
+    }
+
+    let scaled = ocr_scaled_input(
+        &original,
+        units_per_pixel[1],
+        font_max_pixel_size,
+        chosen_size,
+    );
+    let pixel_height = (scaled.scale_pt * chosen_size).round();
+    let recognized = if pixel_height <= 0.0 {
+        crate::vision::ocr::RecognizedText {
+            model: crate::vision::ocr::OcrModel::new("", 0, 0.0),
+            matches: Vec::new(),
+            dud: true,
+        }
+    } else {
+        crate::vision::ocr::recognize(
+            &scaled.image,
+            &font_name,
+            pixel_height as u32,
+            &alphabet,
+            threshold,
+            debug_directory,
+        )?
+    };
+    if recognized.dud {
+        // Java returns the (possibly rescaled) working image with an empty model.
+        state.image = scaled.image;
+        state.results.insert(
+            stage.name.clone(),
+            PipelineStageResult::Ocr(recognized.model),
+        );
+        return Ok(());
+    }
+
+    let mut output_image = if draw_style == "OverOriginalImage" {
+        original
+    } else {
+        scaled.image
+    };
+    if draw_style != "None" && !recognized.matches.is_empty() {
+        let (draw_scale_pt, match_scale) =
+            if draw_style == "OverOriginalImage" && scaled.rescale != 1.0 {
+                (scaled.scale_pt / scaled.rescale, 1.0 / scaled.rescale)
+            } else {
+                (scaled.scale_pt, 1.0)
+            };
+        let draw_pixel_height = (draw_scale_pt * chosen_size).round();
+        if draw_pixel_height > 0.0 {
+            let draw_font =
+                crate::vision::ocr::OcrFont::load(&font_name, draw_pixel_height as u32)?;
+            let denominator = 1.0 - threshold;
+            for matched in &recognized.matches {
+                if matched.char_num() <= 0 {
+                    continue;
+                }
+                let score = if denominator.abs() > f64::EPSILON {
+                    ((matched.score() - threshold) / denominator).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let negative = 1.0 - score;
+                let color = [
+                    (negative * 255.0).round().clamp(0.0, 255.0) as u8,
+                    (score * 255.0).round().clamp(0.0, 255.0) as u8,
+                    0,
+                ];
+                let x = (matched.x() * match_scale).round() as i32;
+                let baseline =
+                    (matched.y() * match_scale + f64::from(draw_font.ascent())).round() as i32;
+                draw_font.draw_glyph(&mut output_image, x, baseline, matched.ch(), color, 0.4);
+            }
+        }
+    }
+    state.image = output_image;
+    state.results.insert(
+        stage.name.clone(),
+        PipelineStageResult::Ocr(recognized.model),
+    );
     Ok(())
 }
 

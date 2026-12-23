@@ -54,6 +54,7 @@ const CHANNELS_TO_EQUALIZE: &[&str] = &[
     "All",
 ];
 const LENGTH_UNITS: &[&str] = &["Millimeters", "Inches", "Microns", "Centimeters", "Mils"];
+const DRAW_STYLES: &[&str] = &["None", "OverScaledImage", "OverOriginalImage"];
 
 /// How far the Rust port is from executing a stage.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -631,6 +632,14 @@ fn validate_property_value(
             ensure!(
                 count >= 1,
                 "stage {} (HistogramEqualizeAdaptive): {property_name} must be positive, got {count}",
+                stage.name
+            );
+        }
+        ("SimpleOcr", "fontSizePt") => {
+            let size = number_value(value).context("fontSizePt number")?;
+            ensure!(
+                size >= 0.0,
+                "stage {} (SimpleOcr): fontSizePt must not be negative, got {size}",
                 stage.name
             );
         }
@@ -2024,6 +2033,61 @@ fn build_catalog() -> Vec<StageDescriptor> {
                 )),
             ],
             vec![reference("modelStageName", "model", true)],
+        ),
+        stage(
+            "org.openpnp.vision.pipeline.stages.SimpleOcr",
+            None,
+            "A very simple OCR stage that returns a (multi-line) text string. The Java [Barcode] pseudo font is not ported to Rust.",
+            StageExecutionSupport::Ported,
+            vec![
+                string_prop(
+                    "alphabet",
+                    "Alphabet of all the characters that can be recognized; the smaller the alphabet, the faster and the more reliable the OCR.",
+                    Some(crate::vision::ocr::DEFAULT_ALPHABET),
+                ),
+                string_prop(
+                    "fontName",
+                    "Name of the font to be recognized or [Barcode]. Monospace fonts work better.",
+                    Some(crate::vision::ocr::DEFAULT_FONT_NAME),
+                ),
+                number_prop(
+                    "fontSizePt",
+                    "Size of the font in typographic points (1 pt = 1/72 in).",
+                    7.0,
+                ),
+                int_prop(
+                    "fontMaxPixelSize",
+                    "If the font size is larger in pixels than this value, the OCR stage resizes the image to a smaller resolution first.",
+                    20,
+                ),
+                bool_prop(
+                    "autoDetectSize",
+                    "Auto-detect the font size upwards and downwards of the configured point size.",
+                    false,
+                ),
+                number_prop(
+                    "threshold",
+                    "Template matching minimum match threshold (CCOEFF_NORMED method).",
+                    0.75,
+                ),
+                enum_prop(
+                    "drawStyle",
+                    "Draw the OCR match onto the image.",
+                    "OverOriginalImage",
+                    DRAW_STYLES,
+                ),
+                bool_prop(
+                    "debug",
+                    "Write debug images and messages. Will slow down operation.",
+                    false,
+                ),
+                string_prop(
+                    "propertyName",
+                    "Property name as controlled by the vision operation using this pipeline.",
+                    Some("SimpleOcr"),
+                ),
+            ],
+            vec![],
         ),
         stage(
             "org.openpnp.vision.pipeline.stages.ScriptRun",
