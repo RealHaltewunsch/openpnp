@@ -1149,6 +1149,19 @@ und dem vorhandenen eframe/egui 0.31.1 abgestimmt werden.
 - Prüfnachweis mit Rust 1.85.0 auf `x86_64-pc-windows-msvc`: `cargo test --locked --all-features` bestand mit **853 Tests (0 Fehler)** einschließlich des 92-Fall-Paritätstests und des Abdeckungswächters; `cargo clippy --locked --all-features --all-targets -- -D warnings`, `cargo fmt --all --check` und `git diff --check` bestanden.
 - **Nächster Schritt:** Kamera-/Linsenkalibrierungs-Cutover fortsetzen; bekannte Grenzen bleiben der nicht portierte `[Barcode]`/ZXing-Pfad, die noch nicht verdrahteten OCR-Aktionen der Rust-Live-Feeder und die Persistenz von SimpleOcr `autoDetectSize`.
 
+**Nachtrag 23. Dezember 2026 (fokussierter Coverage-Guard-Test, Arbeitsstand ohne neuen Commit):**
+- `missing_executable_stage_fails_unless_explicitly_excluded` in `tests/vision_parity_coverage.rs` prüft, dass der Abdeckungswächter eine fehlende ausführbare Stufe ohne expliziten Ausschluss meldet und sie mit explizitem Ausschluss akzeptiert. Die Validierung wurde dafür in `check_manifest_coverage` ausgelagert und vom echten Manifest-Test mitgenutzt.
+- Java-Entfernung: **0 Dateien**; weiterhin **510 Java-Dateien im Arbeitsbaum** (`git ls-files '*.java' | wc -l`). Letzter Commit bleibt `73107d7f`; dieser Nachtrag ist nicht committet oder gepusht (nicht beauftragt).
+- Prüfnachweis mit Rust 1.85.0 auf `x86_64-pc-windows-msvc`: `cargo test --locked --all-features --test vision_parity_coverage` bestand mit **2 Tests (0 Fehler)**; `cargo fmt --all --check` und `git diff --check` bestanden.
+- **Nächster Schritt:** unverändert Kamera-/Linsenkalibrierungs-Cutover fortsetzen; bekannte Grenzen bleiben der nicht portierte `[Barcode]`/ZXing-Pfad, die noch nicht verdrahteten OCR-Aktionen der Rust-Live-Feeder und die Persistenz von SimpleOcr `autoDetectSize`.
+
+**Stand 23. Dezember 2026 (Überprüfung von Coverage-Guard und manifestgesteuerten Ergebnistoleranzen, Arbeitsstand ohne neuen Commit):**
+- `tests/vision_parity_coverage.rs`: Kurze bzw. Legacy-Stufennamen werden über `stage_descriptor` auf kanonische Katalognamen aufgelöst. Dadurch zählen kurze Namen in Manifest und Ausschlüssen korrekt, und doppelte Ausschlüsse über Kurz- und Vollnamen werden erkannt. Leere Ausschlussklassennamen werden gemeldet. Fokussierte Tests decken fehlende ausführbare Stufen mit und ohne Ausschluss, Kurznamen sowie ungültige Manifest- und Ausschlusseinträge ab.
+- `tests/vision_parity.rs`: `coordinate` ist jetzt in der Gültigkeitsprüfung der Toleranzfelder enthalten; leere oder Whitespace-Begründungen werden auch bei Nulltoleranz abgelehnt; Winkelbudgets müssen bei RotatedRects unter 90° und bei KeyPoints unter 180° liegen. Die Vergleichshelfer behandeln NaN/Inf und negative Toleranzen immer als Fehler; zwei fokussierte Tests prüfen Validierung und Vergleich. Alle 15 `result_tolerance`-Einträge im Manifest wurden geprüft; keine Änderungen nötig.
+- Java-Entfernung: **0 Dateien**; weiterhin **510 Java-Dateien im Arbeitsbaum** (`git ls-files '*.java' | wc -l`). Letzter Commit bleibt `73107d7f`; dieser Arbeitsstand ist nicht committet oder gepusht (nicht beauftragt).
+- Prüfnachweis mit Rust 1.85.0 auf `x86_64-pc-windows-msvc`: `cargo test --locked --all-features` bestand mit **858 Tests (0 Fehler)** einschließlich 3 Tests in `vision_parity.rs` (92-Fall-Parität) und 4 Tests in `vision_parity_coverage.rs`; `cargo clippy --locked --all-features --all-targets -- -D warnings`, `cargo fmt --all --check` und `git diff --check` bestanden.
+- **Nächster Schritt:** Kamera-/Linsenkalibrierungs-Cutover fortsetzen; bekannte Grenzen bleiben der nicht portierte `[Barcode]`/ZXing-Pfad, die noch nicht verdrahteten OCR-Aktionen der Rust-Live-Feeder und die Persistenz von SimpleOcr `autoDetectSize`.
+
 ### Java-Retirement-Karte (Stand 23. Dezember 2026)
 
 Grundlage der Karte ist der Stand vor dem Feeder-Cutover:

@@ -363,12 +363,14 @@ fn validate_result_tolerance(case: &Case, errors: &mut Vec<String>) {
             has_positive = true;
         }
     }
-    if has_positive
-        && tolerance
-            .reason
-            .as_deref()
-            .is_none_or(|reason| reason.trim().is_empty())
-    {
+    let reason = tolerance.reason.as_deref().map(str::trim);
+    if reason.is_some_and(str::is_empty) {
+        errors.push(format!(
+            "[{}] result_tolerance.reason must not be empty when present",
+            case.name
+        ));
+    }
+    if has_positive && reason.is_none_or(str::is_empty) {
         errors.push(format!(
             "[{}] non-zero result_tolerance must include a documented reason",
             case.name
@@ -377,94 +379,121 @@ fn validate_result_tolerance(case: &Case, errors: &mut Vec<String>) {
     if tolerance.reason.is_some() && case.results.is_empty() {
         errors.push(format!("[{}] result_tolerance requires results", case.name));
     }
-    if tolerance.diameter > 0.0
-        && !case
-            .results
-            .values()
-            .any(|result| matches!(result, ExpectedResult::Circles { .. }))
-    {
-        errors.push(format!(
-            "[{}] result_tolerance.diameter requires a circles result",
-            case.name
-        ));
+
+    struct Applicability {
+        field: &'static str,
+        value: f64,
+        applies_to: fn(&ExpectedResult) -> bool,
+        required: &'static str,
     }
-    if (tolerance.center > 0.0 || tolerance.size > 0.0)
-        && !case.results.values().any(|result| {
-            matches!(
-                result,
-                ExpectedResult::RotatedRects { .. } | ExpectedResult::RotatedRect { .. }
-            )
-        })
-    {
-        errors.push(format!(
-            "[{}] result_tolerance.center/size requires a rotated_rect or rotated_rects result",
-            case.name
-        ));
+    let applicability = [
+        Applicability {
+            field: "coordinate",
+            value: tolerance.coordinate,
+            applies_to: |result| {
+                matches!(
+                    result,
+                    ExpectedResult::Circles { .. }
+                        | ExpectedResult::KeyPoints { .. }
+                        | ExpectedResult::TemplateMatches { .. }
+                        | ExpectedResult::Points { .. }
+                        | ExpectedResult::Lines { .. }
+                )
+            },
+            required: "a circles, key_points, template_matches, points, or lines result",
+        },
+        Applicability {
+            field: "diameter",
+            value: tolerance.diameter,
+            applies_to: |result| matches!(result, ExpectedResult::Circles { .. }),
+            required: "a circles result",
+        },
+        Applicability {
+            field: "center",
+            value: tolerance.center,
+            applies_to: |result| {
+                matches!(
+                    result,
+                    ExpectedResult::RotatedRects { .. } | ExpectedResult::RotatedRect { .. }
+                )
+            },
+            required: "a rotated_rect or rotated_rects result",
+        },
+        Applicability {
+            field: "size",
+            value: tolerance.size,
+            applies_to: |result| {
+                matches!(
+                    result,
+                    ExpectedResult::RotatedRects { .. } | ExpectedResult::RotatedRect { .. }
+                )
+            },
+            required: "a rotated_rect or rotated_rects result",
+        },
+        Applicability {
+            field: "angle",
+            value: tolerance.angle,
+            applies_to: |result| {
+                matches!(
+                    result,
+                    ExpectedResult::RotatedRects { .. }
+                        | ExpectedResult::RotatedRect { .. }
+                        | ExpectedResult::KeyPoints { .. }
+                )
+            },
+            required: "a rotated_rect, rotated_rects, or key_points result",
+        },
+        Applicability {
+            field: "template_score",
+            value: tolerance.template_score,
+            applies_to: |result| matches!(result, ExpectedResult::TemplateMatches { .. }),
+            required: "a template_matches result",
+        },
+        Applicability {
+            field: "ocr_score",
+            value: tolerance.ocr_score,
+            applies_to: |result| matches!(result, ExpectedResult::Ocr { .. }),
+            required: "an ocr result",
+        },
+        Applicability {
+            field: "number",
+            value: tolerance.number,
+            applies_to: |result| matches!(result, ExpectedResult::Number { .. }),
+            required: "a number result",
+        },
+    ];
+    for rule in applicability {
+        if rule.value > 0.0 && !case.results.values().any(rule.applies_to) {
+            errors.push(format!(
+                "[{}] result_tolerance.{} requires {}",
+                case.name, rule.field, rule.required
+            ));
+        }
     }
-    if tolerance.angle > 0.0
-        && !case.results.values().any(|result| {
-            matches!(
-                result,
-                ExpectedResult::RotatedRects { .. }
-                    | ExpectedResult::RotatedRect { .. }
-                    | ExpectedResult::KeyPoints { .. }
-            )
-        })
-    {
-        errors.push(format!(
-            "[{}] result_tolerance.angle requires a rotated_rect, rotated_rects, or key_points result",
-            case.name
-        ));
-    }
-    if tolerance.template_score > 0.0
-        && !case
-            .results
-            .values()
-            .any(|result| matches!(result, ExpectedResult::TemplateMatches { .. }))
-    {
-        errors.push(format!(
-            "[{}] result_tolerance.template_score requires a template_matches result",
-            case.name
-        ));
-    }
-    if tolerance.ocr_score > 0.0
-        && !case
-            .results
-            .values()
-            .any(|result| matches!(result, ExpectedResult::Ocr { .. }))
-    {
-        errors.push(format!(
-            "[{}] result_tolerance.ocr_score requires an ocr result",
-            case.name
-        ));
-    }
-    if tolerance.number > 0.0
-        && !case
-            .results
-            .values()
-            .any(|result| matches!(result, ExpectedResult::Number { .. }))
-    {
-        errors.push(format!(
-            "[{}] result_tolerance.number requires a number result",
-            case.name
-        ));
-    }
-    if tolerance.coordinate > 0.0
-        && !case.results.values().any(|result| {
-            matches!(
-                result,
-                ExpectedResult::Circles { .. }
-                    | ExpectedResult::KeyPoints { .. }
-                    | ExpectedResult::TemplateMatches { .. }
-                    | ExpectedResult::Points { .. }
-                    | ExpectedResult::Lines { .. }
-            )
-        })
-    {
-        errors.push(format!(
-            "[{}] result_tolerance.coordinate requires a circles, key_points, template_matches, points, or lines result",
-            case.name
-        ));
+
+    let has_rotated_rects = case.results.values().any(|result| {
+        matches!(
+            result,
+            ExpectedResult::RotatedRects { .. } | ExpectedResult::RotatedRect { .. }
+        )
+    });
+    let has_key_points = case
+        .results
+        .values()
+        .any(|result| matches!(result, ExpectedResult::KeyPoints { .. }));
+    if tolerance.angle.is_finite() && tolerance.angle > 0.0 {
+        if has_rotated_rects && tolerance.angle >= 90.0 {
+            errors.push(format!(
+                "[{}] result_tolerance.angle must be below 90 for rotated rect results",
+                case.name
+            ));
+        }
+        if has_key_points && tolerance.angle >= 180.0 {
+            errors.push(format!(
+                "[{}] result_tolerance.angle must be below 180 for key_points results",
+                case.name
+            ));
+        }
     }
 }
 
@@ -1006,9 +1035,12 @@ fn compare_result(
     }
 }
 
+fn exceeds_tolerance(difference: f64, tolerance: f64) -> bool {
+    !difference.is_finite() || !tolerance.is_finite() || tolerance < 0.0 || difference > tolerance
+}
+
 fn difference_exceeds(expected: f64, actual: f64, tolerance: f64) -> bool {
-    let difference = (expected - actual).abs();
-    !difference.is_finite() || difference > tolerance
+    exceeds_tolerance((expected - actual).abs(), tolerance)
 }
 
 fn check_close(
@@ -1174,8 +1206,8 @@ fn compare_rotated_rects(
             ));
         }
         if sizes_finite
-            && (expected_major - expected_minor).abs() > tolerance.size
-            && (actual_major - actual_minor).abs() > tolerance.size
+            && difference_exceeds(expected_major, expected_minor, tolerance.size)
+            && difference_exceeds(actual_major, actual_minor, tolerance.size)
         {
             let expected_direction = major_axis_direction(
                 expected_rect.width,
@@ -1184,7 +1216,7 @@ fn compare_rotated_rects(
             );
             let actual_direction = major_axis_direction(rect.width, rect.height, rect.angle);
             let angle_diff = angle_difference_180(expected_direction, actual_direction);
-            if !angle_diff.is_finite() || angle_diff > tolerance.angle {
+            if exceeds_tolerance(angle_diff, tolerance.angle) {
                 errors.push(format!(
                     "stage {stage:?} rect {index} major axis angle differs: Java {} \
                      (w={}, h={}, angle={}), Rust {} (w={}, h={}, angle={}), diff={angle_diff}",
@@ -1373,7 +1405,7 @@ fn compare_key_points(
         // Java ConvertModelToKeyPoints copies RotatedRect.angle directly into
         // KeyPoint.angle. Compare the raw angle modulo one full turn only.
         let angle_diff = angle_difference_360(item.angle, point.angle);
-        if !angle_diff.is_finite() || angle_diff > tolerance.angle {
+        if exceeds_tolerance(angle_diff, tolerance.angle) {
             errors.push(format!(
                 "stage {stage:?} key point {index} angle: Java {}, Rust {}",
                 item.angle, point.angle
@@ -1460,4 +1492,86 @@ fn compare_ocr(
         tolerance.ocr_score,
     );
     errors
+}
+
+#[test]
+fn result_tolerance_validation_rejects_unusable_budgets_and_misapplied_fields() {
+    fn case_with_tolerance(tolerance: &str, results: &str) -> Case {
+        serde_json::from_str(&format!(
+            r#"{{"name":"test","description":"test","input":"input.png","pipeline":"<cv-pipeline/>","result_tolerance":{tolerance},"results":{results}}}"#
+        ))
+        .expect("parse synthetic case")
+    }
+
+    let rotated_rect = r#"{"stage":{"kind":"rotated_rect","item":{"x":1.0,"y":2.0,"width":3.0,"height":4.0,"angle":5.0}}}"#;
+    let key_points = r#"{"stage":{"kind":"key_points","items":[{"x":0.0,"y":0.0,"size":1.0,"angle":0.0,"response":0.0,"octave":0,"class_id":0}]}}"#;
+    let errors_for = |tolerance: &str, results: &str| {
+        let mut errors = Vec::new();
+        validate_result_tolerance(&case_with_tolerance(tolerance, results), &mut errors);
+        errors
+    };
+
+    let missing_reason = errors_for(r#"{"center":0.001}"#, rotated_rect);
+    assert!(
+        missing_reason
+            .iter()
+            .any(|error| error.contains("documented reason")),
+        "{missing_reason:?}"
+    );
+    let empty_reason = errors_for(r#"{"reason":"   "}"#, rotated_rect);
+    assert!(
+        empty_reason
+            .iter()
+            .any(|error| error.contains("reason must not be empty")),
+        "{empty_reason:?}"
+    );
+    let rect_angle = errors_for(r#"{"angle":90.0,"reason":"test"}"#, rotated_rect);
+    assert!(
+        rect_angle.iter().any(|error| error.contains("below 90")),
+        "{rect_angle:?}"
+    );
+    let key_point_angle = errors_for(r#"{"angle":180.0,"reason":"test"}"#, key_points);
+    assert!(
+        key_point_angle
+            .iter()
+            .any(|error| error.contains("below 180")),
+        "{key_point_angle:?}"
+    );
+    let misapplied = errors_for(r#"{"coordinate":0.001,"reason":"test"}"#, rotated_rect);
+    assert!(
+        misapplied
+            .iter()
+            .any(|error| error.contains("requires a circles")),
+        "{misapplied:?}"
+    );
+    let valid = errors_for(
+        r#"{"center":0.00002,"size":0.00001,"angle":0.000003,"reason":"measured"}"#,
+        rotated_rect,
+    );
+    assert!(valid.is_empty(), "{valid:?}");
+
+    let mut non_finite =
+        case_with_tolerance(r#"{"center":0.00002,"reason":"measured"}"#, rotated_rect);
+    non_finite.result_tolerance.center = f64::NAN;
+    let mut non_finite_errors = Vec::new();
+    validate_result_tolerance(&non_finite, &mut non_finite_errors);
+    assert!(
+        non_finite_errors
+            .iter()
+            .any(|error| error.contains("finite and non-negative")),
+        "{non_finite_errors:?}"
+    );
+}
+
+#[test]
+fn result_comparison_rejects_non_finite_or_negative_tolerance() {
+    assert!(exceeds_tolerance(0.0, f64::NAN));
+    assert!(exceeds_tolerance(0.0, f64::INFINITY));
+    assert!(exceeds_tolerance(0.0, -1.0));
+    assert!(!exceeds_tolerance(0.5, 0.5));
+    assert!(!exceeds_tolerance(0.5, 1.0));
+    assert!(difference_exceeds(f64::INFINITY, f64::INFINITY, 1.0));
+    assert!(difference_exceeds(1.0, 1.0, f64::NAN));
+    assert!(!difference_exceeds(1.0, 1.5, 0.5));
+    assert!(difference_exceeds(1.0, 1.5, 0.49));
 }
