@@ -714,7 +714,7 @@ und dem vorhandenen eframe/egui 0.31.1 abgestimmt werden.
   Lookahead/Interpolation, G-Code-Konsole, Planner-/Treiber-Wizards,
   Scripting-Engine und Hardwareabnahme.
 
-**Stand 23. Dezember 2026 (Vision-Stufen-Cutover, 7 Java-Dateien entfernt, Arbeitsstand ohne Commit):**
+**Stand 23. Dezember 2026 (Vision-Stufen-Cutover, 7 Java-Dateien entfernt, Commit `59a7d40e` und Push auf `codex/rust-port`):**
 - Sieben Vision-Pipeline-Stufenklassen von Java nach Rust portiert und
   gelöscht: `DetectEdgesCanny`, `HistogramEqualizeAdaptive`, `DrawEllipses`,
   `FitEllipseContours`, `ConvertModelToKeyPoints`, `DrawKeyPoints`,
@@ -750,8 +750,8 @@ und dem vorhandenen eframe/egui 0.31.1 abgestimmt werden.
   `cargo fmt --all --check` und `git diff --check` bestanden. Die 508
   Java-Quellen unter `src/main/java` und `src/test/java` übersetzen mit
   `javac` gegen `target/lib/*` ohne Fehler (6 Warnungen). Keine
-  Desktop-Sitzung und keine visuelle Prüfung (keine UI-Änderung); kein
-  Commit und kein Push.
+  Desktop-Sitzung und keine visuelle Prüfung (keine UI-Änderung). Commit
+  `59a7d40e` auf `codex/rust-port`, anschließend Push.
 - Java-Entfernung: **7 Dateien gelöscht**; verbleibend **515 Java-Dateien im
   Arbeitsbaum** (508 unter `src/main/java` und `src/test/java`, 6
   Skript-Beispiele, 1 `NozzleReplay`). `git ls-files '*.java' | wc -l` liefert
