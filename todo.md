@@ -824,7 +824,7 @@ und dem vorhandenen eframe/egui 0.31.1 abgestimmt werden.
 - **Nächster Schritt:** Kameras und Linsenkalibrierung (Rang 7, 37
   Java-Dateien); zuvor für die Vision-Feeder `SimpleOcr` portieren.
 
-**Stand 23. Dezember 2026 (Java/OpenCV-Referenzfixtures für die Port-Parität):**
+**Stand 23. Dezember 2026 (Java/OpenCV-Referenzfixtures für die Port-Parität, Commit `41eb1964` und Push auf `codex/rust-port`):**
 - Neues Fixture-Paket `tests/fixtures/vision-parity/` mit 18 Referenzfällen,
   Eingabe-PNGs, 16 erwarteten Java/OpenCV-Ausgabe-PNGs und
   `cases.json`-Manifest inklusive Pipeline-XML, Ergebnismodellen und
@@ -852,14 +852,15 @@ und dem vorhandenen eframe/egui 0.31.1 abgestimmt werden.
 - Prüfnachweis mit Rust 1.85.0 auf `x86_64-pc-windows-gnu`:
   `cargo test --locked --all-features` bestand mit **840 Tests (0 Fehler)**;
   `cargo clippy --locked --all-features --all-targets -- -D warnings`,
-  `cargo fmt --all --check` und `git diff --check` bestanden. Java wurde nicht
-  geändert; verbleibend **511 Java-Dateien im Arbeitsbaum**, kein Java-Abbau
-  in diesem Schritt. Kein Commit und kein Push (nicht beauftragt).
+  `cargo fmt --all --check` und `git diff --check` bestanden. Die Paritätsarbeit
+  änderte kein Java; zusammen mit dem Kreissymmetrie-Cutover verbleiben
+  **510 Java-Dateien im Arbeitsbaum**. Commit `41eb1964` und Push auf
+  `codex/rust-port`.
 - **Nächster Schritt:** unverändert Kamera-/Linsenkalibrierungs-Cutover
   fortsetzen; die neuen Fixtures dienen als Paritätsregression für die
   portierten Vision-Stufen.
 
-**Stand 23. Dezember 2026 (Kreissymmetrie-Cutover abgeschlossen, 1 Java-Datei entfernt):**
+**Stand 23. Dezember 2026 (Kreissymmetrie-Cutover abgeschlossen, 1 Java-Datei entfernt, Commit `41eb1964` und Push auf `codex/rust-port`):**
 - `DetectCircularSymmetry.java` ist gelöscht; Import und Registrierung in
   `CvPipelineEditor.java` sind entfernt. `VisionSolutions.java` verwendet die
   gelöschte Stufe nicht mehr: Die statische Legacy-Suche und die Typen
@@ -896,9 +897,8 @@ und dem vorhandenen eframe/egui 0.31.1 abgestimmt werden.
 - Java-Entfernung: **1 Datei gelöscht** (`DetectCircularSymmetry.java`);
   verbleibend **510 Java-Dateien im Arbeitsbaum** (503 unter `src/main/java`
   und `src/test/java`, 6 Skript-Beispiele, 1 `NozzleReplay`).
-  `git ls-files '*.java' | wc -l` liefert 511, solange die Löschung nicht
-  gestaged/committet ist (nach Commit 510). Kein Commit und kein Push
-  (nicht beauftragt).
+  `git ls-files '*.java' | wc -l` liefert nach Commit `41eb1964` **510**.
+  Commit `41eb1964` und Push auf `codex/rust-port`.
 - **Nächster Schritt:** Kamera-/Linsenkalibrierungs-Cutover fortsetzen;
   offen sind insbesondere die Rust-Anbindung der Kalibrierungspipelines und
   die verbleibenden Kamera-/Wizard-Klassen.
@@ -921,9 +921,8 @@ und dem vorhandenen eframe/egui 0.31.1 abgestimmt werden.
   `git diff --check` bestanden.
 - Java-Entfernung unverändert: **2 Dateien** (`SimpleOcr.java`, `OcrUtils.java`)
   für dieses Paket, insgesamt 4 in `09cffe1a`; `git ls-files '*.java' | wc -l`
-  liefert aktuell **511** (510 Dateien im Arbeitsbaum, da die Löschung von
-  `DetectCircularSymmetry.java` noch ungestaged ist). Kein Commit und kein
-  Push.
+  liefert nach Commit `41eb1964` **510** (510 Dateien im Arbeitsbaum). Commit
+  `41eb1964` und Push auf `codex/rust-port`.
 - **Nächster Schritt:** Kamera-/Linsenkalibrierungs-Cutover fortsetzen; bekannte
   Grenzen bleiben der nicht portierte `[Barcode]`/ZXing-Pfad und die noch nicht
   verdrahteten OCR-Aktionen der Rust-Live-Feeder.
