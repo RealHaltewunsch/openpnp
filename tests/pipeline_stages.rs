@@ -286,7 +286,7 @@ fn rejects_invalid_property_values_references_and_enums() {
 fn summarizes_unsupported_execution_and_reports_ported_catalog_stages() {
     let mut pipeline = CvPipeline::new();
     pipeline
-        .add_stage(stage("DetectEdgesCanny", "edges"))
+        .add_stage(stage("DetectFixedCirclesHough", "fixed"))
         .unwrap();
     pipeline.add_stage(stage("ScriptRun", "script")).unwrap();
     pipeline
@@ -315,7 +315,7 @@ fn summarizes_unsupported_execution_and_reports_ported_catalog_stages() {
 
     let text = pipeline_execution_summary(&pipeline);
     assert!(text.contains("3 of 3 stage(s) cannot execute in Rust"));
-    assert!(text.contains("edges (DetectEdgesCanny)"));
+    assert!(text.contains("fixed (DetectFixedCirclesHough)"));
     assert!(text.contains("OpenCV"));
     assert!(text.contains("scripting engine"));
     assert!(text.contains("custom"));
@@ -362,10 +362,18 @@ fn summarizes_unsupported_execution_and_reports_ported_catalog_stages() {
         "OrientRotatedRects",
         "SizeCheck",
         "MinAreaRectContours",
+        "DetectEdgesCanny",
+        "DetectCircularSymmetry",
+        "HistogramEqualizeAdaptive",
+        "DrawEllipses",
+        "ConvertModelToKeyPoints",
+        "DrawKeyPoints",
+        "DrawTemplateMatches",
+        "FitEllipseContours",
     ] {
         assert!(ported.contains(&expected), "{expected} should be ported");
     }
-    for unported in ["DetectEdgesCanny", "ScriptRun"] {
+    for unported in ["DetectFixedCirclesHough", "ScriptRun"] {
         assert!(
             !ported.contains(&unported),
             "{unported} should still be unported"

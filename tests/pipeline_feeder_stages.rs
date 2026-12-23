@@ -544,18 +544,28 @@ fn feeder_default_pipelines_validate_and_report_executable_stages() {
         );
     }
 
-    for file in [
-        "BlindsFeeder-DefaultPipeline.xml",
-        "ReferenceStripFeeder-DefaultPipeline.xml",
-    ] {
-        let path = format!("{root}/src/main/resources/org/openpnp/machine/reference/feeder/{file}");
-        let pipeline = CvPipeline::from_xml_str(&fs::read_to_string(&path).unwrap()).unwrap();
-        let summary = execution_summary(&pipeline);
-        assert!(
-            !summary.is_fully_executable(),
-            "{file} should still need OCR/symmetry"
-        );
-    }
+    let blinds_path = format!(
+        "{root}/src/main/resources/org/openpnp/machine/reference/feeder/BlindsFeeder-DefaultPipeline.xml"
+    );
+    let blinds = CvPipeline::from_xml_str(&fs::read_to_string(blinds_path).unwrap()).unwrap();
+    let blinds_summary = execution_summary(&blinds);
+    assert!(
+        !blinds_summary.is_fully_executable(),
+        "BlindsFeeder-DefaultPipeline.xml should still need OCR"
+    );
+
+    // The circular symmetry stage is native now, so the reference strip
+    // feeder pipeline is fully executable.
+    let strip_path = format!(
+        "{root}/src/main/resources/org/openpnp/machine/reference/feeder/ReferenceStripFeeder-DefaultPipeline.xml"
+    );
+    let strip = CvPipeline::from_xml_str(&fs::read_to_string(strip_path).unwrap()).unwrap();
+    let strip_summary = execution_summary(&strip);
+    assert!(
+        strip_summary.is_fully_executable(),
+        "ReferenceStripFeeder-DefaultPipeline.xml: {}",
+        strip_summary.describe()
+    );
 
     let loose_path = format!(
         "{root}/src/main/resources/org/openpnp/machine/reference/feeder/ReferenceLoosePartFeeder-DefaultPipeline.xml"

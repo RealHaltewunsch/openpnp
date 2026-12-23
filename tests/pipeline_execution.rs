@@ -420,8 +420,11 @@ fn rotate_disabled_stages_and_error_paths_are_explicit() {
             .iter()
             .all(|class| is_stage_executable(class))
     );
-    assert!(!is_stage_executable(
+    assert!(is_stage_executable(
         "org.openpnp.vision.pipeline.stages.DetectEdgesCanny"
+    ));
+    assert!(!is_stage_executable(
+        "org.openpnp.vision.pipeline.stages.GrabCut"
     ));
 }
 

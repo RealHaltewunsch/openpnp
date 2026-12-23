@@ -1,5 +1,7 @@
 //! Client for OpenPnP's local versioned vision service.
 
+pub mod circular_symmetry;
+pub mod image_filters;
 pub mod pipeline;
 pub mod pipeline_exec;
 pub mod template_stages;

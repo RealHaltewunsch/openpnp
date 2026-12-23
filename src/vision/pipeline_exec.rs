@@ -27,22 +27,29 @@ pub const EXECUTABLE_STAGE_CLASSES: &[&str] = &[
     "org.openpnp.vision.pipeline.stages.ClosestModel",
     "org.openpnp.vision.pipeline.stages.ComposeResult",
     "org.openpnp.vision.pipeline.stages.ConvertColor",
+    "org.openpnp.vision.pipeline.stages.ConvertModelToKeyPoints",
     "org.openpnp.vision.pipeline.stages.ConvertModelToPoints",
     "org.openpnp.vision.pipeline.stages.CreateModelTemplateImage",
     "org.openpnp.vision.pipeline.stages.DetectCirclesHough",
+    "org.openpnp.vision.pipeline.stages.DetectCircularSymmetry",
+    "org.openpnp.vision.pipeline.stages.DetectEdgesCanny",
     "org.openpnp.vision.pipeline.stages.DetectEdgesLaplacian",
     "org.openpnp.vision.pipeline.stages.DetectEdgesRobertsCross",
     "org.openpnp.vision.pipeline.stages.DetectLinesHough",
     "org.openpnp.vision.pipeline.stages.DilateModel",
     "org.openpnp.vision.pipeline.stages.DrawCircles",
     "org.openpnp.vision.pipeline.stages.DrawContours",
+    "org.openpnp.vision.pipeline.stages.DrawEllipses",
     "org.openpnp.vision.pipeline.stages.DrawImageCenter",
+    "org.openpnp.vision.pipeline.stages.DrawKeyPoints",
     "org.openpnp.vision.pipeline.stages.DrawRotatedRects",
+    "org.openpnp.vision.pipeline.stages.DrawTemplateMatches",
     "org.openpnp.vision.pipeline.stages.FilterContours",
     "org.openpnp.vision.pipeline.stages.FilterRects",
     "org.openpnp.vision.pipeline.stages.FindContours",
     "org.openpnp.vision.pipeline.stages.FitEllipseContours",
     "org.openpnp.vision.pipeline.stages.HistogramEqualize",
+    "org.openpnp.vision.pipeline.stages.HistogramEqualizeAdaptive",
     "org.openpnp.vision.pipeline.stages.ImageCapture",
     "org.openpnp.vision.pipeline.stages.ImageRead",
     "org.openpnp.vision.pipeline.stages.ImageRecall",
@@ -125,6 +132,18 @@ pub struct DetectedCircle {
     pub diameter: f64,
 }
 
+/// A detected key point matching OpenCV `KeyPoint` semantics.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DetectedKeyPoint {
+    pub x: f64,
+    pub y: f64,
+    pub size: f64,
+    pub angle: f64,
+    pub response: f64,
+    pub octave: i32,
+    pub class_id: i32,
+}
+
 /// One detected line segment.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DetectedLine {
@@ -189,6 +208,8 @@ pub enum PipelineStageResult {
     RotatedRect(DetectedRotatedRect),
     Number(f64),
     Point(ImagePoint),
+    KeyPoint(DetectedKeyPoint),
+    KeyPoints(Vec<DetectedKeyPoint>),
     TemplateMatches(Vec<TemplateMatch>),
     AffineTransform(AffineTransform2D),
 }
@@ -204,6 +225,21 @@ impl PipelineStageResult {
     pub fn circles(&self) -> Option<&[DetectedCircle]> {
         match self {
             Self::Circles(circles) => Some(circles),
+            _ => None,
+        }
+    }
+
+    pub fn key_point(&self) -> Option<&DetectedKeyPoint> {
+        match self {
+            Self::KeyPoint(point) => Some(point),
+            _ => None,
+        }
+    }
+
+    pub fn key_points(&self) -> Option<&[DetectedKeyPoint]> {
+        match self {
+            Self::KeyPoints(points) => Some(points),
+            Self::KeyPoint(point) => Some(std::slice::from_ref(point)),
             _ => None,
         }
     }
@@ -409,14 +445,20 @@ fn execute_stage(stage: &CvStage, state: &mut ExecutionState) -> Result<()> {
         "Rotate" => rotate(stage, state),
         "DrawImageCenter" => draw_image_center(stage, state),
         "HistogramEqualize" => histogram_equalize(stage, state),
+        "DetectEdgesCanny" => detect_edges_canny(stage, state),
         "DetectEdgesRobertsCross" => detect_edges_roberts_cross(state),
         "DetectEdgesLaplacian" => detect_edges_laplacian(state),
+        "HistogramEqualizeAdaptive" => histogram_equalize_adaptive(stage, state),
+        "DetectCircularSymmetry" => detect_circular_symmetry(stage, state),
         "FindContours" => find_contours(stage, state),
         "FilterContours" => filter_contours(stage, state),
         "DetectCirclesHough" => detect_circles_hough(stage, state),
         "DetectLinesHough" => detect_lines_hough(stage, state),
         "DrawContours" => draw_contours(stage, state),
         "DrawCircles" => draw_circles(stage, state),
+        "DrawEllipses" => draw_ellipses(stage, state),
+        "DrawKeyPoints" => draw_key_points(stage, state),
+        "DrawTemplateMatches" => draw_template_matches(stage, state),
         "ImageWrite" => image_write(stage, state),
         "ImageCapture" => image_capture(stage, state),
         "ImageRecall" => image_recall(stage, state),
@@ -439,6 +481,7 @@ fn execute_stage(stage: &CvStage, state: &mut ExecutionState) -> Result<()> {
         "MinEnclosingCircle" => min_enclosing_circle(stage, state),
         "MinAreaRectContours" => min_area_rect_contours(stage, state),
         "FitEllipseContours" => fit_ellipse_contours(stage, state),
+        "ConvertModelToKeyPoints" => convert_model_to_key_points(stage, state),
         "ConvertModelToPoints" => convert_model_to_points(stage, state),
         "DilateModel" => dilate_model(stage, state),
         "SelectSingleRect" => select_single_rect(stage, state),
@@ -1426,6 +1469,115 @@ fn equalize_channel(image: &mut RgbImage, channel: usize, replicate_gray: bool) 
     }
 }
 
+fn histogram_equalize_adaptive(stage: &CvStage, state: &mut ExecutionState) -> Result<()> {
+    let selection = string_property_any(stage, &["channelsToEqualize", "channels-to-equalize"])?
+        .unwrap_or_else(|| "All".to_owned());
+    let mask = match selection.as_str() {
+        "First" => 0b001,
+        "Second" => 0b010,
+        "Third" => 0b100,
+        "FirstAndSecond" => 0b011,
+        "FirstAndThird" => 0b101,
+        "SecondAndThird" => 0b110,
+        "All" => 0b111,
+        other => bail!(
+            "unknown channelsToEqualize {other:?}; expected First, Second, Third, FirstAndSecond, FirstAndThird, SecondAndThird, or All"
+        ),
+    };
+    let mask = if state.format == ImageFormat::Gray {
+        0b001
+    } else {
+        mask
+    };
+    let clip_limit = number_property_any(stage, &["clipLimit", "clip-limit"])?.unwrap_or(2.0);
+    ensure!(
+        clip_limit > 0.0,
+        "clipLimit must be positive, got {clip_limit}"
+    );
+    let tile_rows =
+        int_property_any(stage, &["numberOfTileRows", "number-of-tile-rows"])?.unwrap_or(10);
+    let tile_cols =
+        int_property_any(stage, &["numberOfTileCols", "number-of-tile-cols"])?.unwrap_or(16);
+    ensure!(
+        tile_rows > 0 && tile_cols > 0,
+        "numberOfTileRows and numberOfTileCols must be positive"
+    );
+    let output = crate::vision::image_filters::clahe(
+        &state.image,
+        mask,
+        clip_limit,
+        tile_rows as usize,
+        tile_cols as usize,
+    );
+    state.image = if state.format == ImageFormat::Gray {
+        RgbImage::from_fn(output.width(), output.height(), |x, y| {
+            let value = output.get_pixel(x, y).0[0];
+            Rgb([value, value, value])
+        })
+    } else {
+        output
+    };
+    Ok(())
+}
+
+fn detect_circular_symmetry(stage: &CvStage, state: &mut ExecutionState) -> Result<()> {
+    use crate::vision::circular_symmetry::{
+        CircularSymmetryOptions, SymmetryScore, find_circular_symmetry,
+    };
+    let score = string_property_any(stage, &["symmetryScore", "symmetry-score"])?
+        .unwrap_or_else(|| "OverallVarianceVsRingVarianceSum".to_owned());
+    let symmetry_score = SymmetryScore::parse(&score).map_err(anyhow::Error::msg)?;
+    let options = CircularSymmetryOptions {
+        min_diameter: int_property_any(stage, &["minDiameter", "min-diameter"])?.unwrap_or(10)
+            as i32,
+        max_diameter: int_property_any(stage, &["maxDiameter", "max-diameter"])?.unwrap_or(100)
+            as i32,
+        max_distance: int_property_any(stage, &["maxDistance", "max-distance"])?.unwrap_or(100)
+            as i32,
+        search_width: int_property_any(stage, &["searchWidth", "search-width"])?.unwrap_or(0)
+            as i32,
+        search_height: int_property_any(stage, &["searchHeight", "search-height"])?.unwrap_or(0)
+            as i32,
+        max_target_count: int_property_any(stage, &["maxTargetCount", "max-target-count"])?
+            .unwrap_or(1) as i32,
+        min_symmetry: number_property_any(stage, &["minSymmetry", "min-symmetry"])?.unwrap_or(1.2),
+        corr_symmetry: number_property_any(stage, &["corrSymmetry", "corr-symmetry"])?
+            .unwrap_or(0.0),
+        sub_sampling: int_property_any(stage, &["subSampling", "sub-sampling"])?.unwrap_or(8)
+            as i32,
+        super_sampling: int_property_any(stage, &["superSampling", "super-sampling"])?.unwrap_or(1)
+            as i32,
+        symmetry_score,
+        center: None,
+    };
+    let matches = find_circular_symmetry(&state.image, &options);
+    let diagnostics = bool_property_any(stage, &["diagnostics"])?.unwrap_or(false);
+    if diagnostics {
+        for (index, found) in matches.iter().enumerate() {
+            let color = indexed_color(index as i32);
+            let cx = found.x.round() as i64;
+            let cy = found.y.round() as i64;
+            let radius = (found.diameter / 2.0).trunc().max(0.0) as i64;
+            draw_circle_outline(&mut state.image, cx, cy, radius, 1, color);
+            let mark = (radius / 4).max(4);
+            draw_line(&mut state.image, cx - mark, cy, cx + mark, cy, 1, color);
+            draw_line(&mut state.image, cx, cy - mark, cx, cy + mark, 1, color);
+        }
+    }
+    let circles = matches
+        .iter()
+        .map(|found| DetectedCircle {
+            x: found.x,
+            y: found.y,
+            diameter: found.diameter,
+        })
+        .collect();
+    state
+        .results
+        .insert(stage.name.clone(), PipelineStageResult::Circles(circles));
+    Ok(())
+}
+
 fn detect_edges_roberts_cross(state: &mut ExecutionState) -> Result<()> {
     let source = state.image.clone();
     let (width, height) = source.dimensions();
@@ -1475,6 +1627,13 @@ fn detect_edges_laplacian(state: &mut ExecutionState) -> Result<()> {
         }
     }
     state.image = output;
+    Ok(())
+}
+
+fn detect_edges_canny(stage: &CvStage, state: &mut ExecutionState) -> Result<()> {
+    let threshold1 = number_property_any(stage, &["threshold1"])?.unwrap_or(40.0);
+    let threshold2 = number_property_any(stage, &["threshold2"])?.unwrap_or(180.0);
+    state.image = crate::vision::image_filters::canny(&state.image, threshold1, threshold2);
     Ok(())
 }
 
@@ -1819,6 +1978,197 @@ fn draw_circles(stage: &CvStage, state: &mut ExecutionState) -> Result<()> {
     Ok(())
 }
 
+fn draw_ellipses(stage: &CvStage, state: &mut ExecutionState) -> Result<()> {
+    let Some(stage_name) =
+        stage_name_property_any(stage, &["ellipsesStageName", "ellipses-stage-name"])?
+    else {
+        bail!("ellipsesStageName must be specified.");
+    };
+    if stage_name.trim().is_empty() {
+        bail!("ellipsesStageName must be specified.");
+    }
+    let name = stage_name.trim();
+    let result = state.results.get(name).with_context(|| {
+        format!(
+            "stage {}: earlier stage {name:?} returned no result",
+            stage.name
+        )
+    })?;
+    let rects: Vec<DetectedRotatedRect> = match result {
+        PipelineStageResult::RotatedRect(rect) => vec![*rect],
+        PipelineStageResult::RotatedRects(rects) => rects.clone(),
+        _ => bail!(
+            "stage {}: earlier stage {name:?} does not contain rotated rects",
+            stage.name
+        ),
+    };
+    let thickness = int_property_any(stage, &["thickness"])?.unwrap_or(1);
+    let thickness = if thickness <= 0 { 1 } else { thickness };
+    let explicit_color = if stage.property_value("color").is_some() {
+        Some(color_property(stage, "color")?.context("invalid color")?)
+    } else {
+        None
+    };
+    for (index, rect) in rects.iter().enumerate() {
+        ensure!(
+            rect.x.is_finite()
+                && rect.y.is_finite()
+                && rect.width.is_finite()
+                && rect.height.is_finite()
+                && rect.angle.is_finite(),
+            "ellipse {index} has non-finite geometry"
+        );
+        let color = explicit_color
+            .map(|color| [color.r, color.g, color.b])
+            .unwrap_or_else(|| indexed_color(index as i32));
+        let (sin, cos) = rect.angle.to_radians().sin_cos();
+        let half_width = rect.width / 2.0;
+        let half_height = rect.height / 2.0;
+        let samples = ((rect.width.max(rect.height) * std::f64::consts::PI / 2.0).ceil() as usize)
+            .clamp(48, 360);
+        let point = |step: usize| -> ImagePoint {
+            let angle = std::f64::consts::TAU * step as f64 / samples as f64;
+            let (sin_angle, cos_angle) = angle.sin_cos();
+            ImagePoint {
+                x: rect.x + cos * half_width * cos_angle + sin * half_height * sin_angle,
+                y: rect.y + sin * half_width * cos_angle - cos * half_height * sin_angle,
+            }
+        };
+        let mut previous = point(0);
+        for step in 1..=samples {
+            let next = point(step);
+            draw_line(
+                &mut state.image,
+                previous.x.round() as i64,
+                previous.y.round() as i64,
+                next.x.round() as i64,
+                next.y.round() as i64,
+                thickness,
+                color,
+            );
+            previous = next;
+        }
+    }
+    state
+        .results
+        .insert(stage.name.clone(), PipelineStageResult::RotatedRects(rects));
+    Ok(())
+}
+
+fn draw_key_points(stage: &CvStage, state: &mut ExecutionState) -> Result<()> {
+    let Some(stage_name) =
+        stage_name_property_any(stage, &["keyPointsStageName", "key-points-stage-name"])?
+    else {
+        return Ok(());
+    };
+    if stage_name.trim().is_empty() {
+        return Ok(());
+    }
+    let name = stage_name.trim();
+    let result = state.results.get(name).with_context(|| {
+        format!(
+            "stage {}: earlier stage {name:?} returned no result",
+            stage.name
+        )
+    })?;
+    let points: Vec<DetectedKeyPoint> = match result {
+        PipelineStageResult::KeyPoint(point) => vec![*point],
+        PipelineStageResult::KeyPoints(points) => points.clone(),
+        _ => bail!(
+            "stage {}: earlier stage {name:?} does not contain key points",
+            stage.name
+        ),
+    };
+    let explicit_color = if stage.property_value("color").is_some() {
+        Some(color_property(stage, "color")?.context("invalid color")?)
+    } else {
+        None
+    };
+    for (index, point) in points.iter().enumerate() {
+        ensure!(
+            point.x.is_finite()
+                && point.y.is_finite()
+                && point.size.is_finite()
+                && point.angle.is_finite(),
+            "key point {index} has non-finite geometry"
+        );
+        let color = explicit_color
+            .map(|color| [color.r, color.g, color.b])
+            .unwrap_or_else(|| indexed_color(index as i32));
+        let cx = point.x.round() as i64;
+        let cy = point.y.round() as i64;
+        let radius = (point.size / 2.0).round().max(1.0) as i64;
+        draw_circle_outline(&mut state.image, cx, cy, radius, 1, color);
+        if point.angle >= 0.0 && point.size > 0.0 {
+            let (sin, cos) = point.angle.to_radians().sin_cos();
+            let length = point.size.max(2.0);
+            draw_line(
+                &mut state.image,
+                cx,
+                cy,
+                (point.x + cos * length).round() as i64,
+                (point.y + sin * length).round() as i64,
+                1,
+                color,
+            );
+        }
+    }
+    Ok(())
+}
+
+fn draw_template_matches(stage: &CvStage, state: &mut ExecutionState) -> Result<()> {
+    let Some(stage_name) = stage_name_property_any(
+        stage,
+        &["templateMatchesStageName", "template-matches-stage-name"],
+    )?
+    else {
+        return Ok(());
+    };
+    if stage_name.trim().is_empty() {
+        return Ok(());
+    }
+    let name = stage_name.trim();
+    let matches = match state.results.get(name).with_context(|| {
+        format!(
+            "stage {}: earlier stage {name:?} returned no result",
+            stage.name
+        )
+    })? {
+        PipelineStageResult::TemplateMatches(matches) => matches.clone(),
+        _ => bail!(
+            "stage {}: earlier stage {name:?} does not contain template matches",
+            stage.name
+        ),
+    };
+    let explicit_color = if stage.property_value("color").is_some() {
+        Some(color_property(stage, "color")?.context("invalid color")?)
+    } else {
+        None
+    };
+    for (index, found) in matches.iter().enumerate() {
+        let color = explicit_color
+            .map(|color| [color.r, color.g, color.b])
+            .unwrap_or_else(|| indexed_color(index as i32));
+        let x0 = f64::from(found.x);
+        let y0 = f64::from(found.y);
+        let x1 = x0 + f64::from(found.width);
+        let y1 = y0 + f64::from(found.height);
+        let (x0, y0, x1, y1) = (
+            x0.round() as i64,
+            y0.round() as i64,
+            x1.round() as i64,
+            y1.round() as i64,
+        );
+        draw_line(&mut state.image, x0, y0, x1, y0, 1, color);
+        draw_line(&mut state.image, x1, y0, x1, y1, 1, color);
+        draw_line(&mut state.image, x1, y1, x0, y1, 1, color);
+        draw_line(&mut state.image, x0, y1, x0, y0, 1, color);
+        let score = format!("{:.3}", found.score);
+        draw_score_text(&mut state.image, x1 + 1, y1 + 1, &score, color);
+    }
+    Ok(())
+}
+
 fn image_write(stage: &CvStage, state: &mut ExecutionState) -> Result<()> {
     let file = string_property_any(stage, &["file"])?.unwrap_or_default();
     ensure!(!file.trim().is_empty(), "ImageWrite requires a file path");
@@ -1942,6 +2292,17 @@ fn convert_model_to_points(stage: &CvStage, state: &mut ExecutionState) -> Resul
             x: rect.x,
             y: rect.y,
         }],
+        PipelineStageResult::KeyPoint(point) => vec![ImagePoint {
+            x: point.x,
+            y: point.y,
+        }],
+        PipelineStageResult::KeyPoints(points) => points
+            .iter()
+            .map(|point| ImagePoint {
+                x: point.x,
+                y: point.y,
+            })
+            .collect(),
         other => bail!(
             "stage {}: don't know how to convert {other:?} to Point",
             stage.name
@@ -1950,6 +2311,83 @@ fn convert_model_to_points(stage: &CvStage, state: &mut ExecutionState) -> Resul
     state
         .results
         .insert(stage.name.clone(), PipelineStageResult::Points(points));
+    Ok(())
+}
+
+fn convert_model_to_key_points(stage: &CvStage, state: &mut ExecutionState) -> Result<()> {
+    let Some(model_stage_name) =
+        stage_name_property_any(stage, &["modelStageName", "model-stage-name"])?
+    else {
+        return Ok(());
+    };
+    if model_stage_name.trim().is_empty() {
+        return Ok(());
+    }
+    let name = model_stage_name.trim();
+    let result = state
+        .results
+        .get(name)
+        .with_context(|| {
+            format!(
+                "stage {}: earlier stage {name:?} returned no result",
+                stage.name
+            )
+        })?
+        .clone();
+    let keypoint = |x: f64, y: f64, size: f64, angle: f64, response: f64| DetectedKeyPoint {
+        x,
+        y,
+        size,
+        angle,
+        response,
+        octave: 0,
+        class_id: -1,
+    };
+    let output = match result {
+        PipelineStageResult::Circles(circles) => PipelineStageResult::KeyPoints(
+            circles
+                .iter()
+                .map(|circle| keypoint(circle.x, circle.y, circle.diameter, -1.0, 0.0))
+                .collect(),
+        ),
+        PipelineStageResult::Points(points) => PipelineStageResult::KeyPoints(
+            points
+                .iter()
+                .map(|point| keypoint(point.x, point.y, 0.0, -1.0, 0.0))
+                .collect(),
+        ),
+        PipelineStageResult::Point(point) => {
+            PipelineStageResult::KeyPoint(keypoint(point.x, point.y, 0.0, -1.0, 0.0))
+        }
+        PipelineStageResult::RotatedRect(rect) => {
+            PipelineStageResult::KeyPoint(keypoint(rect.x, rect.y, 0.0, rect.angle, 0.0))
+        }
+        PipelineStageResult::RotatedRects(rects) => PipelineStageResult::KeyPoints(
+            rects
+                .iter()
+                .map(|rect| keypoint(rect.x, rect.y, 0.0, rect.angle, 0.0))
+                .collect(),
+        ),
+        PipelineStageResult::TemplateMatches(matches) => PipelineStageResult::KeyPoints(
+            matches
+                .iter()
+                .map(|found| {
+                    keypoint(
+                        f64::from(found.x) + f64::from(found.width) / 2.0,
+                        f64::from(found.y) + f64::from(found.height) / 2.0,
+                        f64::from(found.width) + f64::from(found.height),
+                        -1.0,
+                        found.score,
+                    )
+                })
+                .collect(),
+        ),
+        other => bail!(
+            "stage {}: don't know how to convert {other:?} to KeyPoint",
+            stage.name
+        ),
+    };
+    state.results.insert(stage.name.clone(), output);
     Ok(())
 }
 
@@ -2927,6 +3365,77 @@ fn draw_circle_outline(
             x -= 1;
             error -= 2 * x + 1;
         }
+    }
+}
+
+fn draw_score_text(image: &mut RgbImage, x: i64, y: i64, text: &str, color: [u8; 3]) {
+    const GLYPHS: [[u8; 7]; 12] = [
+        [
+            0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110,
+        ],
+        [
+            0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110,
+        ],
+        [
+            0b01110, 0b10001, 0b00001, 0b00010, 0b00100, 0b01000, 0b11111,
+        ],
+        [
+            0b11110, 0b00001, 0b00001, 0b01110, 0b00001, 0b00001, 0b11110,
+        ],
+        [
+            0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010,
+        ],
+        [
+            0b11111, 0b10000, 0b11110, 0b00001, 0b00001, 0b10001, 0b01110,
+        ],
+        [
+            0b00110, 0b01000, 0b10000, 0b11110, 0b10001, 0b10001, 0b01110,
+        ],
+        [
+            0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000,
+        ],
+        [
+            0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110,
+        ],
+        [
+            0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00010, 0b01100,
+        ],
+        [
+            0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b00110, 0b00110,
+        ],
+        [
+            0b00000, 0b00000, 0b00000, 0b11111, 0b00000, 0b00000, 0b00000,
+        ],
+    ];
+    const SCALE: i64 = 2;
+    let mut pen_x = x;
+    for character in text.chars() {
+        let glyph = match character {
+            '0'..='9' => Some(GLYPHS[usize::from(character as u8 - b'0')]),
+            '.' => Some(GLYPHS[10]),
+            '-' => Some(GLYPHS[11]),
+            _ => None,
+        };
+        if let Some(rows) = glyph {
+            for (row, bits) in rows.iter().enumerate() {
+                for column in 0..5 {
+                    if bits & (1 << (4 - column)) != 0 {
+                        for sy in 0..SCALE {
+                            for sx in 0..SCALE {
+                                draw_mark(
+                                    image,
+                                    pen_x + column * SCALE + sx,
+                                    y + row as i64 * SCALE + sy,
+                                    1,
+                                    color,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        pen_x += 6 * SCALE;
     }
 }
 

@@ -6,9 +6,9 @@ Ziel ist ein vollständiger Windows-x64-Port von OpenPnP in Rust mit
 MSI-Auslieferung und **0 Java-Dateien im Branch**. Bestehende
 Maschinenkonfigurationen, Jobs, Bauteil- und Paketdaten müssen weiter
 funktionieren. Der Ausgangscommit hatte 795 Java-Dateien. Der aktuelle Stand
-hat 522 im Arbeitsbaum: 274 Java-Dateien wurden entfernt, eine gemeinsame
-Wizard-Basisdatei kam hinzu (273 Netto-Löschungen); zuletzt entfielen 40
-Motion-Java-Dateien.
+hat 515 im Arbeitsbaum: 281 Java-Dateien wurden entfernt, eine gemeinsame
+Wizard-Basisdatei kam hinzu (280 Netto-Löschungen); zuletzt entfielen 7
+Vision-Pipeline-Stufenklassen.
 
 **Fokus:** Es geht um den allgemeinen OpenPnP-Port, nicht um Blade10, eine
 einzelne Leiterplatte oder eine bestimmte Maschine. Zuerst wird die Struktur
@@ -714,7 +714,52 @@ und dem vorhandenen eframe/egui 0.31.1 abgestimmt werden.
   Lookahead/Interpolation, G-Code-Konsole, Planner-/Treiber-Wizards,
   Scripting-Engine und Hardwareabnahme.
 
-### Java-Retirement-Karte (Stand 22. Dezember 2026)
+**Stand 23. Dezember 2026 (Vision-Stufen-Cutover, 7 Java-Dateien entfernt, Arbeitsstand ohne Commit):**
+- Sieben Vision-Pipeline-Stufenklassen von Java nach Rust portiert und
+  gelöscht: `DetectEdgesCanny`, `HistogramEqualizeAdaptive`, `DrawEllipses`,
+  `FitEllipseContours`, `ConvertModelToKeyPoints`, `DrawKeyPoints`,
+  `DrawTemplateMatches`. Ihre Importe und Registrierungen in
+  `CvPipelineEditor.java` sind entfernt; die Stufenbeschreibungen in
+  `src/vision/pipeline.rs` sind auf `Ported` umgestellt.
+- Neue Rust-Module: `src/vision/image_filters.rs` (Canny mit
+  Schwellwerttausch, selektives CLAHE) und
+  `src/vision/circular_symmetry.rs` (Kern von `DetectCircularSymmetry` mit
+  allen drei Score-Modi). `src/vision/pipeline_exec.rs` enthält Executoren für
+  die sieben Stufen und `DetectCircularSymmetry` inklusive Keypoint-Ergebnis,
+  Template-Match-Beschriftung und Diagnosezeichnung.
+- `DetectCircularSymmetry.java` bleibt vorerst, weil `VisionSolutions` die
+  statische `findCircularSymmetry`-Methode und die verschachtelten Typen
+  `ScoreRange`/`SymmetryScore` aufruft. Stock-Pipelines wie
+  `ReferenceFiducialLocator-TemplatePipeline.xml` und
+  `FeederVisionHelper-ColorKeyed-Pipeline.xml` bleiben mit den alten
+  XML-Klassennamen lesbar und validieren ohne Warnungen; die
+  `ReferenceStripFeeder-DefaultPipeline.xml` ist jetzt vollständig
+  ausführbar.
+- Neue Regressionstests in `tests/pipeline_stage_cutover.rs` (7 Tests:
+  Dateiabwesenheit und Java-Quellenscan, Lesbarkeit der Stock-Pipelines,
+  Katalogvorgaben, Canny, CLAHE, Ellipsen/Keypoints/Template-Matches,
+  Kreissymmetrie); die bisherigen Canny-„nicht ausführbar“-Erwartungen in
+  `tests/pipeline_stages.rs`, `tests/pipeline_detectors.rs` und
+  `tests/pipeline_execution.rs` zeigen jetzt auf weiterhin nicht portierte
+  Stufen (`DetectFixedCirclesHough`, `SimpleBlobDetector`, `GrabCut`), und
+  `tests/pipeline_feeder_stages.rs` unterscheidet den weiterhin
+  OCR-abhängigen BlindsFeeder vom nun ausführbaren Strip-Feeder.
+- Prüfnachweis mit Rust 1.85.0 auf `x86_64-pc-windows-gnu`:
+  `cargo test --locked --all-features` bestand mit **819 Tests (0 Fehler)**;
+  `cargo clippy --locked --all-features --all-targets -- -D warnings`,
+  `cargo fmt --all --check` und `git diff --check` bestanden. Die 508
+  Java-Quellen unter `src/main/java` und `src/test/java` übersetzen mit
+  `javac` gegen `target/lib/*` ohne Fehler (6 Warnungen). Keine
+  Desktop-Sitzung und keine visuelle Prüfung (keine UI-Änderung); kein
+  Commit und kein Push.
+- Java-Entfernung: **7 Dateien gelöscht**; verbleibend **515 Java-Dateien im
+  Arbeitsbaum** (508 unter `src/main/java` und `src/test/java`, 6
+  Skript-Beispiele, 1 `NozzleReplay`). `git ls-files '*.java' | wc -l` liefert
+  nach dem Commit 515.
+- **Nächster Schritt:** Kameras und Linsenkalibrierung (Rang 7, 37
+  Java-Dateien); zuvor für die Vision-Feeder `SimpleOcr` portieren.
+
+### Java-Retirement-Karte (Stand 23. Dezember 2026)
 
 Grundlage der Karte ist der Stand vor dem Feeder-Cutover:
 `git ls-files '*.java' | wc -l` ergab **585** Dateien (538 unter
@@ -726,18 +771,20 @@ Gruppe des geprüften Subsystems zugeordnet. Die Rangfolge sortiert nach der
 Zahl der Java-Dateien, die ein vollständiger Cutover entfernen kann
 (Gleichstand = gleicher Rang). Sie ist keine Umsetzungsreihenfolge: Gruppen
 mit vielen Dateien (Desktop, SPI, Modell) hängen von allen anderen ab und
-fallen zuletzt. Nach dem Motion-Cutover (Commit `604f4244`) verbleiben **522 Java-Dateien**
-(585 − 24 gelöschte Feeder-Dateien + 1 neue gemeinsame Basisdatei − 40
-gelöschte Motion-Dateien, davon 39 aus G06 und `GcodeDriverSolutions.java`).
+fallen zuletzt. Nach dem Vision-Stufen-Cutover (Arbeitsstand 23. Dezember 2026) verbleiben
+**515 Java-Dateien** (585 − 24 gelöschte Feeder-Dateien + 1 neue gemeinsame
+Basisdatei − 40 gelöschte Motion-Dateien, davon 39 aus G06 und
+`GcodeDriverSolutions.java` − 7 gelöschte Vision-Pipeline-Stufenklassen).
 Der nächste praktische Cutover-Kandidat sind **Kameras und
 Linsenkalibrierung (Rang 7, 37 Dateien)**; danach Vision-Pipeline,
-Bottom-Vision/Service und Maschinen-Setup. Für die Vision-Feeder sind zuerst
-`SimpleOcr` und `DetectCircularSymmetry` zu portieren.
+Bottom-Vision/Service und Maschinen-Setup. Für die Vision-Feeder ist zuerst
+`SimpleOcr` zu portieren; der Kern von `DetectCircularSymmetry` ist umgesetzt,
+die Java-Hülle bleibt vorerst wegen `VisionSolutions`.
 
 | Rang | Cutover-Gruppe | Java-Dateien | Kurzinhalt/Pfade |
 | ---: | --- | ---: | --- |
 | 1 | Desktop-UI, Shell, Panels, Dialoge und Swing-Hilfen | 141 | `Main.java`; `gui/**` (140) |
-| 2 | Vision-Pipeline-Stufenklassen | 53 | `vision/pipeline/stages/**` ohne `ScriptRun` |
+| 2 | Vision-Pipeline-Stufenklassen | 46 | `vision/pipeline/stages/**` ohne `ScriptRun` |
 | 3 | SPI-Verträge und abstrakte Basen | 50 | `spi/**` (32) und `spi/base/**` (18) |
 | 4 | Kernmodell und Konfiguration | 45 | `model/**` (43) und 2 Modelltests |
 | 5= | Maschinen-Setup: Achsen, Heads, Düsen, Tips, Property Sheets | 39 | `machine/reference` (6), `axis` inkl. Wizards (14), `reference/wizards` (12), `psh` (7) |
@@ -776,27 +823,29 @@ Bottom-Vision/Service und Maschinen-Setup. Für die Vision-Feeder sind zuerst
      Dateilogging sind unvollständig; 83 Java-Wizards hängen an
      `gui/support`; `Main`/`MainFrame` und Maven/Alt-Installer fallen erst beim
      End-Cutover, wenn alle Bedienabläufe in Rust geprüft sind.
-2. **Vision-Pipeline-Stufenklassen — 53 Dateien.**
-   - Inhalt: alle 54 Klassen unter `vision/pipeline/stages/**` außer
+2. **Vision-Pipeline-Stufenklassen — 46 Dateien.**
+   - Inhalt: alle 47 Klassen unter `vision/pipeline/stages/**` außer
      `ScriptRun.java` (inklusive `stages/convert/ColorConverter.java`).
-   - Rust-Ersatz: `src/vision/pipeline.rs` (55 Stufenbeschreibungen mit
-     Vorgaben/Validierung), `src/vision/pipeline_exec.rs` (49 native
-     ausführbare Stufenklassen; 31 der 53 verbleibenden Stufen haben bereits
-     einen Rust-Executor), `src/vision/template_stages.rs`; Nachweise in
-     `tests/pipeline_*.rs`, `vision_feeder_pipelines.rs`, `template_stages.rs`.
-   - Blocker: 22 Stufen sind nicht ausführbar. Als `RequiresOpenCv` markiert:
-     `DetectEdgesCanny`, `DetectFixedCirclesHough`, `DrawEllipses`,
-     `HistogramEqualizeAdaptive`, `MinAreaRect`. Ohne Katalogeintrag/Executor:
-     `ActuatorWrite`, `ColorConverter`, `ConvertModelToKeyPoints`,
-     `CreateFootprintTemplateImage`, `CreateShapeTemplateImage`,
-     `DetectCircularSymmetry`, `DetectNozzleEdge`, `DetectRectangleHough`,
-     `DetectRectlinearSymmetry`, `DrawKeyPoints`, `DrawTemplateMatches`,
-     `FitEllipseContours`, `GrabCut`, `ParameterBool`, `ParameterNumeric`,
-     `SimpleBlobDetector`, `SimpleOcr`. Für GrabCut, SimpleOcr,
-     SimpleBlobDetector, Symmetrie- und Canny/Hough-Varianten ist eine
-     Pure-Rust-Umsetzung oder dokumentierte Streichung nötig; Java-
-     Standardpipelines, Wizards, `PipelineControls` und Editor verweisen noch
-     auf die Klassen.
+   - Rust-Ersatz: `src/vision/pipeline.rs` (60 Stufenbeschreibungen mit
+     Vorgaben/Validierung), `src/vision/pipeline_exec.rs` (57 native
+     ausführbare Stufenklassen; 32 der 46 verbleibenden Java-Stufen haben
+     bereits einen Rust-Executor), `src/vision/image_filters.rs` (Canny,
+     CLAHE), `src/vision/circular_symmetry.rs`,
+     `src/vision/template_stages.rs`; Nachweise in `tests/pipeline_*.rs`,
+     `vision_feeder_pipelines.rs`, `template_stages.rs`.
+   - Blocker: 14 Stufen sind nicht ausführbar. Als `RequiresOpenCv` markiert:
+     `DetectFixedCirclesHough`, `MinAreaRect`. Ohne Katalogeintrag/Executor:
+     `ActuatorWrite`, `ColorConverter`, `CreateFootprintTemplateImage`,
+     `CreateShapeTemplateImage`, `DetectNozzleEdge`, `DetectRectangleHough`,
+     `DetectRectlinearSymmetry`, `GrabCut`, `ParameterBool`,
+     `ParameterNumeric`, `SimpleBlobDetector`, `SimpleOcr`. Die Java-Hülle
+     `DetectCircularSymmetry.java` bleibt vorerst, weil `VisionSolutions` die
+     statische `findCircularSymmetry`-Methode und `ScoreRange`/`SymmetryScore`
+     nutzt; der Rust-Executor und `src/vision/circular_symmetry.rs` sind aktiv.
+     Für GrabCut, SimpleOcr, SimpleBlobDetector und die verbleibenden
+     Symmetrie-/Hough-Varianten ist eine Pure-Rust-Umsetzung oder
+     dokumentierte Streichung nötig; Java-Standardpipelines, Wizards und
+     `PipelineControls` verweisen noch auf die Klassen.
 3. **SPI-Verträge und abstrakte Basen — 50 Dateien.**
    - Inhalt: `spi/*.java` (32) und `spi/base/*.java` (18).
    - Rust-Ersatz: `src/spi/mod.rs` (Traits für Machine, Head, Camera, Feeder,

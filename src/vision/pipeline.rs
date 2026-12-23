@@ -39,6 +39,11 @@ const RETRIEVAL_MODES: &[&str] = &[
 ];
 const APPROXIMATION_METHODS: &[&str] = &["None", "Simple", "Tc89Kcos", "Tc89L1"];
 const ROTATED_RECT_ORIENTATIONS: &[&str] = &["Landscape", "Portrait", "SnapToAngle"];
+const SYMMETRY_SCORES: &[&str] = &[
+    "OverallVarianceVsRingVarianceSum",
+    "RingAvgeragesVarianceVsRingVarianceSum",
+    "RingMedianVarianceVsRingVarianceSum",
+];
 const CHANNELS_TO_EQUALIZE: &[&str] = &[
     "First",
     "Second",
@@ -1048,7 +1053,7 @@ fn build_catalog() -> Vec<StageDescriptor> {
             "org.openpnp.vision.pipeline.stages.DetectEdgesCanny",
             None,
             "Performs Canny edge detection on the working image.",
-            StageExecutionSupport::RequiresOpenCv,
+            StageExecutionSupport::Ported,
             vec![
                 number_prop("threshold1", "First Canny threshold.", 40.0),
                 number_prop("threshold2", "Second Canny threshold.", 180.0),
@@ -1091,6 +1096,88 @@ fn build_catalog() -> Vec<StageDescriptor> {
                     80.0,
                 ),
                 number_prop("param2", "Accumulator threshold for circle centers.", 10.0),
+            ],
+            vec![],
+        ),
+        stage(
+            "org.openpnp.vision.pipeline.stages.DetectCircularSymmetry",
+            None,
+            "Finds occurrences of maximum circular symmetry in the working image and stores them as circles.",
+            StageExecutionSupport::Ported,
+            vec![
+                int_prop(
+                    "minDiameter",
+                    "Minimum diameter of the circle, in pixels.",
+                    10,
+                ),
+                int_prop(
+                    "maxDiameter",
+                    "Maximum diameter of the circle, in pixels.",
+                    100,
+                ),
+                int_prop(
+                    "maxDistance",
+                    "Maximum search distance (radius) from nominal center, in pixels.",
+                    100,
+                ),
+                int_prop(
+                    "searchWidth",
+                    "Maximum search width across nominal center in pixels; 0 means 2 * maxDistance.",
+                    0,
+                ),
+                int_prop(
+                    "searchHeight",
+                    "Maximum search height across nominal center in pixels; 0 means 2 * maxDistance.",
+                    0,
+                ),
+                int_prop(
+                    "maxTargetCount",
+                    "Maximum number of targets to be found.",
+                    1,
+                ),
+                number_prop("minSymmetry", "Minimum relative circular symmetry.", 1.2),
+                number_prop(
+                    "corrSymmetry",
+                    "Correlated minimum circular symmetry for additional matches.",
+                    0.0,
+                ),
+                number_prop(
+                    "outerMargin",
+                    "Relative outer diameter margin used when propertyName is set.",
+                    0.2,
+                ),
+                number_prop(
+                    "innerMargin",
+                    "Relative inner diameter margin used when propertyName is set.",
+                    0.4,
+                ),
+                int_prop("subSampling", "Coarse search sub-sampling factor.", 8),
+                int_prop(
+                    "superSampling",
+                    "Final super-sampling factor for sub-pixel precision.",
+                    1,
+                ),
+                enum_prop(
+                    "symmetryScore",
+                    "Symmetry score calculation method.",
+                    "OverallVarianceVsRingVarianceSum",
+                    SYMMETRY_SCORES,
+                ),
+                string_prop(
+                    "propertyName",
+                    "Property name controlled by the vision operation using this pipeline.",
+                    Some(""),
+                ),
+                bool_prop(
+                    "diagnostics",
+                    "Display matches with circles and cross-hairs.",
+                    false,
+                ),
+                bool_prop(
+                    "heatMap",
+                    "Overlay a heat map indicating local circular symmetry.",
+                    false,
+                ),
             ],
             vec![],
         ),
@@ -1284,6 +1371,18 @@ fn build_catalog() -> Vec<StageDescriptor> {
             vec![reference("modelStageName", "model", false)],
         ),
         stage(
+            "org.openpnp.vision.pipeline.stages.ConvertModelToKeyPoints",
+            None,
+            "Converts points, circles, template matches, and rotated rectangles to key points.",
+            StageExecutionSupport::Ported,
+            vec![string_prop(
+                "modelStageName",
+                "Previous stage that outputs a model.",
+                None,
+            )],
+            vec![reference("modelStageName", "model", false)],
+        ),
+        stage(
             "org.openpnp.vision.pipeline.stages.DilateModel",
             Some("Image Processing"),
             "Dilates or contracts a model by a given number of pixels.",
@@ -1386,7 +1485,7 @@ fn build_catalog() -> Vec<StageDescriptor> {
             "org.openpnp.vision.pipeline.stages.DrawEllipses",
             None,
             "Draws fitted ellipses from an earlier stage's model onto the working image.",
-            StageExecutionSupport::RequiresOpenCv,
+            StageExecutionSupport::Ported,
             vec![
                 color_prop("color", "Ellipse outline color.", None),
                 required(string_prop(
@@ -1430,6 +1529,25 @@ fn build_catalog() -> Vec<StageDescriptor> {
             vec![reference("rotatedRectsStageName", "rotated rect", true)],
         ),
         stage(
+            "org.openpnp.vision.pipeline.stages.DrawTemplateMatches",
+            None,
+            "Draws template matches from an earlier stage's model onto the working image.",
+            StageExecutionSupport::Ported,
+            vec![
+                color_prop("color", "Template match outline and score color.", None),
+                string_prop(
+                    "templateMatchesStageName",
+                    "Stage whose model contains template matches.",
+                    None,
+                ),
+            ],
+            vec![reference(
+                "templateMatchesStageName",
+                "template matches",
+                false,
+            )],
+        ),
+        stage(
             "org.openpnp.vision.pipeline.stages.DrawImageCenter",
             Some("Image Processing"),
             "Draws a mark at the center of the image.",
@@ -1445,6 +1563,21 @@ fn build_catalog() -> Vec<StageDescriptor> {
                 int_prop("size", "Size of the center mark.", 40),
             ],
             vec![],
+        ),
+        stage(
+            "org.openpnp.vision.pipeline.stages.DrawKeyPoints",
+            None,
+            "Draws key points from an earlier stage's model onto the working image.",
+            StageExecutionSupport::Ported,
+            vec![
+                color_prop("color", "Key point circle and orientation color.", None),
+                string_prop(
+                    "keyPointsStageName",
+                    "Stage whose model contains key points.",
+                    None,
+                ),
+            ],
+            vec![reference("keyPointsStageName", "key points", false)],
         ),
         stage(
             "org.openpnp.vision.pipeline.stages.ImageRead",
@@ -1507,7 +1640,7 @@ fn build_catalog() -> Vec<StageDescriptor> {
             "org.openpnp.vision.pipeline.stages.HistogramEqualizeAdaptive",
             None,
             "Applies contrast limited adaptive histogram equalization to selected channels.",
-            StageExecutionSupport::RequiresOpenCv,
+            StageExecutionSupport::Ported,
             vec![
                 enum_prop(
                     "channelsToEqualize",

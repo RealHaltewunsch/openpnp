@@ -332,8 +332,11 @@ fn detector_and_drawing_stages_report_errors_and_stay_out_of_catalog_summary() {
     ] {
         assert!(is_stage_executable(class), "{class}");
     }
-    assert!(!is_stage_executable(
+    assert!(is_stage_executable(
         "org.openpnp.vision.pipeline.stages.DetectEdgesCanny"
+    ));
+    assert!(!is_stage_executable(
+        "org.openpnp.vision.pipeline.stages.SimpleBlobDetector"
     ));
 
     let source = solid(8, 8, [0, 0, 0]);
