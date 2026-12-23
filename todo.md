@@ -1013,6 +1013,142 @@ und dem vorhandenen eframe/egui 0.31.1 abgestimmt werden.
   verdrahteten OCR-Aktionen der Rust-Live-Feeder, die Persistenz von SimpleOcr
   `autoDetectSize` und die fünf oben genannten I/O-/Kamera-Paritätslücken.
 
+**Stand 23. Dezember 2026 (Offline-Paritätsfixtures für I/O- und Kamera-Pipeline-Stufen, Arbeitsstand ohne neuen Commit):**
+- 6 neue Java/OpenCV-Referenzfälle in `tests/fixtures/vision-parity/cases.json`
+  ergänzt (44 bestehende + 6 = **50 Fälle**; 42 erwartete PNGs, 8
+  Eingabe-PNGs). Neu: `image_write_file`, `image_write_debug_file`,
+  `read_part_template_image_part`, `read_part_template_image_package_fallback`,
+  `write_part_template_image` und `image_capture_injected_frame`. Damit sind die
+  fünf bisher offenen I/O-/Kamera-Stufen `ImageWrite`, `ImageWriteDebug`,
+  `ReadPartTemplateImage`, `WritePartTemplateImage` und `ImageCapture` offline
+  abgedeckt.
+- Paritäts-Harness (`tests/vision_parity.rs`) erweitert: optionale
+  Manifestfelder `seed_files`, `context` (`configuration_directory`, `part_id`,
+  `package_id`, `debug_directory`) und `output_files` (exakter Pfad oder ein
+  `*` im Dateinamen, genau ein Treffer). Pro Fall wird bei Bedarf ein isoliertes
+  `tempfile::TempDir` angelegt, `__TEMP__` im Pipeline-XML ersetzt,
+  Seed-Dateien werden hineinkopiert und geschriebene PNGs pixelgenau gegen
+  die Java-Referenz geprüft. Pfade müssen relativ ohne `..` sein; die
+  Temp-Verzeichnisse liegen außerhalb des Repos und werden automatisch
+  entfernt.
+- Java-Referenzen mit JDK 21 und OpenCV 4.5.5 erzeugt: `ImageWrite` wurde aus
+  `9aef43c0^` in ein temporäres Classes-Verzeichnis kompiliert;
+  `ReadPartTemplateImage`, `WritePartTemplateImage` und `ImageWriteDebug`
+  nutzten temporäre `Configuration`-Verzeichnisse (Read-Fälle mit Seed
+  `templates/top-P1.png` bzw. `templates/top-PKG1.png` und Kontext P1/PKG1;
+  erwartetes `RotatedRect`: `x=12.0, y=10.0, width=24.0, height=20.0,
+  angle=0.0`). `ImageWriteDebug` lief mit tinylog DEBUG; `ImageCapture` nutzte
+  eine Fake-`Camera`, die den injizierten Fall-Frame lieferte, nachdem
+  `ImageRead` eine andere Szene geladen hatte. Alle sechs neuen Fälle stimmen
+  ohne Bildtoleranz überein.
+- Java-Entfernung: **0 Dateien**; weiterhin **510 Java-Dateien im Arbeitsbaum**
+  (`git ls-files '*.java' | wc -l` liefert 510). HEAD/letzter Commit bleibt
+  `4ef47c3d`; dieser Arbeitsstand ist nicht committet oder gepusht (nicht
+  beauftragt).
+- Prüfnachweis mit Rust 1.85.0 auf `x86_64-pc-windows-msvc`: `cargo test
+  --locked --all-features` bestand einschließlich des 50-Fall-Paritätstests;
+  `cargo clippy --locked --all-features --all-targets -- -D warnings`,
+  `cargo fmt --all --check` und `git diff --check` bestanden.
+- **Nächster Schritt:** Kamera-/Linsenkalibrierungs-Cutover fortsetzen; bekannte
+  Grenzen bleiben der nicht portierte `[Barcode]`/ZXing-Pfad, die noch nicht
+  verdrahteten OCR-Aktionen der Rust-Live-Feeder und die Persistenz von SimpleOcr
+  `autoDetectSize`; die fünf I/O-/Kamera-Paritätslücken sind geschlossen.
+
+**Stand 23. Dezember 2026 (Paritätsabdeckungs-Wächter und manifestgesteuerte Ergebnistoleranzen, Arbeitsstand ohne neuen Commit):**
+- Neuer Abdeckungswächter `tests/vision_parity_coverage.rs`: Er liest alle
+  Pipeline-XMLs aus `tests/fixtures/vision-parity/cases.json` und vergleicht
+  die abgedeckten Stufenklassen mit allen ausführbaren Stufen aus
+  `stage_catalog()` (`StageExecutionSupport::Ported`). Fehlt eine ausführbare
+  Stufe im Manifest und steht sie nicht in der expliziten Liste
+  `PARITY_STAGE_EXCLUSIONS` (aktuell leer, da alle **58 ausführbaren Stufen**
+  abgedeckt sind), schlägt der Test mit den vollqualifizierten Klassennamen
+  fehl. Einträge in der Ausschlussliste werden auf doppelte Einträge, leere
+  Begründungen, nicht ausführbare Klassen und veraltete, bereits abgedeckte
+  Klassen geprüft.
+- Verbleibende Ergebnistoleranzen aus dem Vergleichscode in das Manifest
+  verschoben: `cases.json` und `tests/vision_parity.rs` unterstützen nun
+  `result_tolerance` pro Fall mit `coordinate`, `diameter`, `center`, `size`,
+  `angle`, `template_score`, `ocr_score`, `number` und `reason`. Alle
+  hartcodierten Vergleichstoleranzen (inklusive der `1e-6`-Quadratachsenprüfung)
+  wurden entfernt; ohne Manifesteintrag wird exakt (Toleranz 0) verglichen.
+  Validierung prüft endliche, nichtnegative Werte, eine Pflichtbegründung bei
+  positiven Toleranzen und die passende Ergebnisart. Gemessene, nach oben
+  gerundete Toleranzen stehen nur bei den zehn Fällen mit realen
+  Gleitkomma-/Schriftabweichungen (`fit_ellipse_draw`,
+  `min_area_rect_keypoints`, `template_match_draw`, `simple_ocr`,
+  `affine_warp_unwarp`, `min_enclosing_circle_draw`,
+  `min_area_rect_filter_orient_select`, `dilate_model_points`,
+  `compose_result`, `closest_model`); die übrigen 40 Fälle vergleichen exakt.
+- Java-Entfernung: **0 Dateien**; weiterhin **510 Java-Dateien im Arbeitsbaum**
+  (`git ls-files '*.java' | wc -l` liefert 510). HEAD/letzter Commit bleibt
+  `4ef47c3d`; dieser Arbeitsstand ist nicht committet oder gepusht (nicht
+  beauftragt).
+- Prüfnachweis mit Rust 1.85.0 auf `x86_64-pc-windows-msvc`: `cargo test
+  --locked --all-features` bestand mit **849 Tests (0 Fehler)** einschließlich
+  des 50-Fall-Paritätstests und des neuen Abdeckungswächters; `cargo clippy
+  --locked --all-features --all-targets -- -D warnings`, `cargo fmt --all
+  --check` und `git diff --check` bestanden.
+- **Nächster Schritt:** Kamera-/Linsenkalibrierungs-Cutover fortsetzen; bekannte
+  Grenzen bleiben der nicht portierte `[Barcode]`/ZXing-Pfad, die noch nicht
+  verdrahteten OCR-Aktionen der Rust-Live-Feeder und die Persistenz von SimpleOcr
+  `autoDetectSize`.
+
+**Stand 23. Dezember 2026 (Branch- und Edge-Case-Paritätsfixtures für die neu abgedeckten Vision-Stufen, Arbeitsstand ohne neuen Commit):**
+- 38 neue Java/OpenCV-Referenzfälle in `tests/fixtures/vision-parity/cases.json`
+  ergänzt (50 bestehende + 38 = **88 Fälle**; 68 erwartete PNGs, 8
+  Eingabe-PNGs). Neu: Gaussian- und invertierter Adaptive-Threshold; `Add` mit
+  Skalaren 1/0/-0.5 und Subtraktion; invertierte Masken (`MaskCircle`,
+  `MaskRectangle`, `MaskPolygon`, `MaskHsv`, `MaskModel`); `Rotate`
+  0/90/180/270/-45; alle sechs fehlenden `HistogramEqualize`-Kanalvarianten und
+  die vier fehlenden CLAHE-Kanalvarianten; `FilterContours`-Grenze inklusive
+  `-1`-Sentinel, `FilterRects`-Grenzen/Aspect-only/getauschte Grenzen und
+  `SizeCheck` exakte Toleranzgrenze; sechs Hough-Parametervariationen für Kreise
+  und Linien inklusive leerer Ergebnisse. `EXPECTED_CASE_COUNT` in
+  `tests/vision_parity.rs` auf 88 gesetzt; Provenienznotizen aktualisiert.
+  Gemessene Toleranzen mit Begründung gibt es nur für
+  `mask_polygon_inverted`, `mask_model_inverted`, `rotate_90`, `rotate_180`,
+  `rotate_270`, `rotate_negative_45`, drei `HistogramEqualize`-Kanalvarianten
+  sowie `filter_contours_unset_max`, `filter_rects_aspect_only` und
+  `filter_rects_swapped_limits`; alle übrigen neuen Fälle vergleichen exakt.
+- Die Paritätsfälle deckten echte Rust-Abweichungen auf und korrigierten sie:
+  `HistogramEqualize` wählte RGB-Kanäle statt Java/OpenCV-BGR-Kanälen (`First`
+  = Blau, `Third` = Rot, Paare entsprechend) und `FilterRects` nahm `.abs()`
+  auf Grenzwerte, was vorzeichenbehaftete Grenzen von Java
+  `Math.max`/`Math.min` abweichen ließ. `Rotate` berechnet die Bounding-Box
+  jetzt wie Javas `RotatedRect.points()`/`boundingRect()` in doppelter
+  Genauigkeit inklusive Floor/Ceil/+1, womit die 90°-/180°-/270°-Größen exakt
+  zu Java passen. Neue Regression in `tests/pipeline_feeder_stages.rs` prüft
+  alle sieben Kanalauswahlen; `tests/pipeline_more.rs` erwartet für `First`
+  jetzt korrekt den blauen Kanal.
+- Java-Referenzen mit JDK 21 und OpenCV 4.5.5 in temporären Verzeichnissen
+  erzeugt; fehlende Quellen aus `941db920^` (`ThresholdAdaptive`,
+  `MaskRectangle`, `MaskPolygon`, `Rotate`, `HistogramEqualize`,
+  `DetectLinesHough`) und `9aef43c0^` (`SizeCheck`) in ein temporäres
+  Classes-Verzeichnis vor `target/classes` kompiliert; keine echte
+  Benutzerkonfiguration verwendet, alle Temp-Dateien entfernt.
+- Java-Entfernung: **0 Dateien**; weiterhin **510 Java-Dateien im Arbeitsbaum**
+  (`git ls-files '*.java' | wc -l` liefert 510). HEAD/letzter Commit bleibt
+  `4ef47c3d`; dieser Arbeitsstand ist nicht committet oder gepusht (nicht
+  beauftragt).
+- Prüfnachweis mit Rust 1.85.0 auf `x86_64-pc-windows-msvc`: `cargo test
+  --locked --all-features` bestand mit **850 Tests (0 Fehler)** einschließlich
+  des 88-Fall-Paritätstests und des Abdeckungswächters; `cargo clippy --locked
+  --all-features --all-targets -- -D warnings`, `cargo fmt --all --check` und
+  `git diff --check` bestanden.
+- **Nächster Schritt:** Kamera-/Linsenkalibrierungs-Cutover fortsetzen; bekannte
+  Grenzen bleiben der nicht portierte `[Barcode]`/ZXing-Pfad, die noch nicht
+  verdrahteten OCR-Aktionen der Rust-Live-Feeder und die Persistenz von SimpleOcr
+  `autoDetectSize`.
+
+**Stand 23. Dezember 2026 (Überprüfung der neuen Paritätsfixtures, Vergleichererweiterungen und Hough-/Template-Ports, Arbeitsstand ohne neuen Commit):**
+- Manifest jetzt **92 Fälle** (50 bestehende inklusive sechs I/O-/Kamera-Fälle + 42 Branch-/Edge-Case-Fixtures) und **69 erwartete PNGs**. Ergänzt wurden `clahe_color_all_channels`, `filter_contours_unset_min` sowie die Lücken `filter_rects_derived_length` und `filter_rects_derived_width` für die abgeleiteten Breiten-/Längengrenzen (`sizeType=1`); Provenienznotizen und `EXPECTED_CASE_COUNT` angepasst.
+- Vergleicher (`tests/vision_parity.rs`): relative Pfade für Eingabe-, erwartete Bild- und Ausgabepfade validiert; `units_per_pixel_mm` positiv und endlich; `IgnoreRect` überlauffrei; NaN/Inf-Werte umgehen keine Toleranzen mehr in Vergleichern, Nächster-Nachbar- und Linienzuordnung. Der Abdeckungswächter `tests/vision_parity_coverage.rs` zählt nur aktivierte Stufen, lehnt aktivierte nicht ausführbare Stufen ab, prüft Ausschlüsse und doppelte/leere Namen und sammelt Manifestfehler.
+- Hough-Ports: `DetectCirclesHough` weist `param1`/`param2 <= 0` und Durchmesser außerhalb des `i32`-Bereichs zurück, entfernt überflüssige Canny-Klemmung und Pufferduplikat; `DetectLinesHough` ohne willkürliche 1024-Linien-Grenze. Die statische Validierung verlangt jetzt auch `param1`/`param2 > 0` (wie OpenCV und der Executor). Java/OpenCV-4.5.5-Proben bestätigten `dp < 1`, gleiche Kreis-Durchmesserbereiche und das Rundungsverhalten von `HoughLinesP`; neue Regressionstests in `tests/pipeline_detectors.rs` und `tests/pipeline_stages.rs`.
+- Template-/Rust-Korrekturen: `bounding_size()` erhält die `+1`-Ausdehnung aus Java `RotatedRect.boundingRect()`; camelCase-Farbtags (`<centerColor>`) sind getestet; unnötige Clippy-Ausnahme in `image_filters.rs` entfernt.
+- Java-Entfernung: **0 Dateien**; weiterhin **510 Java-Dateien im Arbeitsbaum** (`git ls-files '*.java' | wc -l`). HEAD bleibt `4ef47c3d`; Arbeitsstand nicht committet oder gepusht.
+- Prüfnachweis mit Rust 1.85.0 auf `x86_64-pc-windows-msvc`: `cargo test --locked --all-features` bestand mit **853 Tests (0 Fehler)** einschließlich des 92-Fall-Paritätstests und des Abdeckungswächters; `cargo clippy --locked --all-features --all-targets -- -D warnings`, `cargo fmt --all --check` und `git diff --check` bestanden.
+- **Nächster Schritt:** Kamera-/Linsenkalibrierungs-Cutover fortsetzen; bekannte Grenzen bleiben der nicht portierte `[Barcode]`/ZXing-Pfad, die noch nicht verdrahteten OCR-Aktionen der Rust-Live-Feeder und die Persistenz von SimpleOcr `autoDetectSize`.
+
 ### Java-Retirement-Karte (Stand 23. Dezember 2026)
 
 Grundlage der Karte ist der Stand vor dem Feeder-Cutover:

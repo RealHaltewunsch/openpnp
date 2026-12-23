@@ -409,3 +409,169 @@ fn detector_and_drawing_stages_report_errors_and_stay_out_of_catalog_summary() {
     let error = execute_pipeline(&huge_theta, source).unwrap_err();
     assert!(format!("{error:#}").contains("Hough angle bins"));
 }
+
+#[test]
+fn detect_circles_hough_matches_java_edge_parameters_and_validates_inputs() {
+    let color = image::open(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/vision-parity/inputs/circles.png"),
+    )
+    .unwrap()
+    .to_rgb8();
+    let run_circles = |dp: f64,
+                       param1: f64,
+                       param2: f64,
+                       min_diameter: i64,
+                       max_diameter: i64,
+                       min_distance: i64|
+     -> Result<Vec<(f64, f64, f64)>, String> {
+        let mut pipeline = CvPipeline::new();
+        let mut gray = stage("ConvertColor", "gray");
+        gray.set_string_property("conversion", "Bgr2Gray").unwrap();
+        pipeline.add_stage(gray).unwrap();
+        let mut detect = stage("DetectCirclesHough", "circles");
+        detect.set_number_property("dp", dp).unwrap();
+        detect.set_number_property("param1", param1).unwrap();
+        detect.set_number_property("param2", param2).unwrap();
+        detect
+            .set_integer_property("minDiameter", min_diameter)
+            .unwrap();
+        detect
+            .set_integer_property("maxDiameter", max_diameter)
+            .unwrap();
+        detect
+            .set_integer_property("minDistance", min_distance)
+            .unwrap();
+        pipeline.add_stage(detect).unwrap();
+        execute_pipeline(&pipeline, color.clone())
+            .map(|output| {
+                output
+                    .result("circles")
+                    .unwrap()
+                    .circles()
+                    .unwrap()
+                    .iter()
+                    .map(|circle| (circle.x, circle.y, circle.diameter))
+                    .collect()
+            })
+            .map_err(|error| format!("{error:#}"))
+    };
+    let assert_near = |actual: &[(f64, f64, f64)], expected: &[(f64, f64, f64)]| {
+        assert_eq!(actual.len(), expected.len(), "{actual:?}");
+        for (actual, expected) in actual.iter().zip(expected) {
+            assert!(
+                (actual.0 - expected.0).abs() < 1e-4
+                    && (actual.1 - expected.1).abs() < 1e-4
+                    && (actual.2 - expected.2).abs() < 1e-4,
+                "{actual:?} != {expected:?}"
+            );
+        }
+    };
+
+    let default = run_circles(1.0, 80.0, 10.0, 20, 60, 20).unwrap();
+    assert_near(&default, &[(41.5, 43.5, 40.4), (93.5, 87.5, 28.4)]);
+
+    // OpenCV rounds param1=0.4 to a zero Canny high threshold; Canny swaps
+    // the (1, 0) bounds to (0, 1).
+    let sub_one_param1 = run_circles(1.0, 0.4, 10.0, 20, 60, 20).unwrap();
+    assert_near(&sub_one_param1, &default);
+
+    // param2=0.4 is positive, then rounds to accumulator threshold zero.
+    let sub_one_param2 = run_circles(1.0, 80.0, 0.4, 20, 60, 20).unwrap();
+    assert_eq!(sub_one_param2.len(), 20);
+
+    let scaled = run_circles(1.5, 80.0, 10.0, 20, 60, 20).unwrap();
+    assert_near(&scaled, &[(93.75, 87.75, 28.4), (42.75, 42.75, 39.2)]);
+
+    // Equal minimum and maximum radii are widened like OpenCV's
+    // maxRadius <= minRadius fallback.
+    assert!(run_circles(1.0, 80.0, 10.0, 2, 2, 20).unwrap().is_empty());
+
+    for (label, params, message) in [
+        (
+            "param1=0",
+            (1.0, 0.0, 10.0, 20, 60, 20),
+            "param1 and param2 must be finite and positive",
+        ),
+        (
+            "param2=0",
+            (1.0, 80.0, 0.0, 20, 60, 20),
+            "param1 and param2 must be finite and positive",
+        ),
+        (
+            "dp=0",
+            (0.0, 80.0, 10.0, 20, 60, 20),
+            "dp must be finite and positive",
+        ),
+        (
+            "minDistance=0",
+            (1.0, 80.0, 10.0, 20, 60, 0),
+            "minDistance must be positive",
+        ),
+        (
+            "minDiameter=0",
+            (1.0, 80.0, 10.0, 0, 60, 20),
+            "invalid diameter range",
+        ),
+        (
+            "maxDiameter<minDiameter",
+            (1.0, 80.0, 10.0, 30, 20, 20),
+            "invalid diameter range",
+        ),
+    ] {
+        let error = run_circles(params.0, params.1, params.2, params.3, params.4, params.5)
+            .expect_err(label);
+        assert!(error.contains(message), "{label}: {error}");
+    }
+}
+
+#[test]
+fn detect_lines_hough_matches_java_zero_threshold_and_zero_gap() {
+    let input = image::open(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/vision-parity/inputs/lines_bw.png"),
+    )
+    .unwrap()
+    .to_rgb8();
+    let run_lines = |threshold: i64, min_length: f64, max_gap: f64| -> Vec<(i32, i32, i32, i32)> {
+        let mut pipeline = CvPipeline::new();
+        let mut gray = stage("ConvertColor", "gray");
+        gray.set_string_property("conversion", "Bgr2Gray").unwrap();
+        pipeline.add_stage(gray).unwrap();
+        let mut binary = stage("Threshold", "binary");
+        binary.set_integer_property("threshold", 127).unwrap();
+        binary.set_boolean_property("auto", false).unwrap();
+        binary.set_boolean_property("invert", false).unwrap();
+        pipeline.add_stage(binary).unwrap();
+        let mut lines = stage("DetectLinesHough", "lines");
+        lines.set_number_property("rho", 1.0).unwrap();
+        lines
+            .set_number_property("theta", std::f64::consts::PI / 180.0)
+            .unwrap();
+        lines.set_integer_property("threshold", threshold).unwrap();
+        lines
+            .set_number_property("minLineLength", min_length)
+            .unwrap();
+        lines.set_number_property("maxLineGap", max_gap).unwrap();
+        pipeline.add_stage(lines).unwrap();
+        let output = run(&pipeline, input.clone());
+        output
+            .result("lines")
+            .unwrap()
+            .lines()
+            .unwrap()
+            .iter()
+            .map(|line| {
+                (
+                    line.x1 as i32,
+                    line.y1 as i32,
+                    line.x2 as i32,
+                    line.y2 as i32,
+                )
+            })
+            .collect()
+    };
+
+    assert_eq!(run_lines(0, 30.0, 5.0), [(20, 76, 101, 24)]);
+    assert!(run_lines(30, 30.0, 0.0).is_empty());
+}

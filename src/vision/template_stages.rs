@@ -320,7 +320,7 @@ fn match_in_four_orientations(
         threshold.is_finite(),
         "template matching threshold must be finite"
     );
-    let (_bbox_x, _bbox_y, bbox_width, bbox_height) = bounding_rect(&rrect);
+    let (bbox_width, bbox_height) = bounding_size(&rrect);
     let msz = (f64::from(bbox_width).powi(2) + f64::from(bbox_height).powi(2)).sqrt();
     let crop_size = msz.trunc().max(1.0) as u32;
     let crop = crop_rect_sub_pix(image, rrect.x, rrect.y, crop_size, crop_size)?;
@@ -365,7 +365,7 @@ pub fn create_model_template_image(
     }
     let mut transform = rotation_matrix(normalized.x, normalized.y, normalized.angle - degrees);
     normalized.angle = degrees;
-    let (_bx, _by, output_width, output_height) = bounding_rect(&normalized);
+    let (output_width, output_height) = bounding_size(&normalized);
     ensure!(
         output_width > 0 && output_height > 0,
         "model template has an empty bounding rectangle"
@@ -551,7 +551,7 @@ fn ensure_finite_rect(rect: &DetectedRotatedRect, name: &str) -> Result<()> {
     Ok(())
 }
 
-fn bounding_rect(rect: &DetectedRotatedRect) -> (i32, i32, u32, u32) {
+fn bounding_size(rect: &DetectedRotatedRect) -> (u32, u32) {
     let corners = rect.corners();
     let min_x = corners
         .iter()
@@ -577,7 +577,7 @@ fn bounding_rect(rect: &DetectedRotatedRect) -> (i32, i32, u32, u32) {
     // extent from floor(min) through ceil(max).
     let width = (max_x - min_x + 1.0).max(1.0) as u32;
     let height = (max_y - min_y + 1.0).max(1.0) as u32;
-    (min_x as i32, min_y as i32, width, height)
+    (width, height)
 }
 
 fn rotation_matrix(center_x: f64, center_y: f64, degrees: f64) -> AffineTransform2D {
@@ -604,7 +604,7 @@ fn rotate_image_about_rect(
     ensure!(degrees.is_finite(), "rotation angle must be finite");
     let mut rotated = rect;
     rotated.angle -= degrees;
-    let (_bx, _by, output_width, output_height) = bounding_rect(&rotated);
+    let (output_width, output_height) = bounding_size(&rotated);
     ensure!(
         output_width > 0 && output_height > 0,
         "rotated rectangle has an empty bounding box"

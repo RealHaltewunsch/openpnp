@@ -583,17 +583,10 @@ fn validate_property_value(
         | ("DetectFixedCirclesHough", "dp" | "param1" | "param2") => {
             let number = number_value(value).context("Hough parameter number")?;
             ensure!(
-                number >= 0.0,
-                "stage {} ({stage_name}): {property_name} must not be negative, got {number}",
+                number > 0.0,
+                "stage {} ({stage_name}): {property_name} must be positive, got {number}",
                 stage.name
             );
-            if property_name == "dp" {
-                ensure!(
-                    number > 0.0,
-                    "stage {} ({stage_name}): dp must be positive, got {number}",
-                    stage.name
-                );
-            }
         }
         ("FilterContours", "minArea" | "maxArea") => {
             let area = number_value(value).context("contour area number")?;

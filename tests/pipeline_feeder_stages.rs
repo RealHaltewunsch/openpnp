@@ -590,3 +590,40 @@ fn feeder_default_pipelines_validate_and_report_executable_stages() {
         .unwrap();
     assert!(!results.is_empty());
 }
+
+#[test]
+fn histogram_equalize_selects_java_bgr_channels_on_rgb_images() {
+    // Each channel has four distinct values, so equalizeHist maps its four
+    // levels to 0, 85, 170 and 255 (CDF min=1, denominator=3).
+    let source = RgbImage::from_fn(4, 1, |x, _| {
+        Rgb([10 + x as u8 * 10, 100 + x as u8 * 10, 200 + x as u8 * 10])
+    });
+    let variants = [
+        ("First", [false, false, true]),
+        ("Second", [false, true, false]),
+        ("Third", [true, false, false]),
+        ("FirstAndSecond", [false, true, true]),
+        ("FirstAndThird", [true, false, true]),
+        ("SecondAndThird", [true, true, false]),
+        ("All", [true, true, true]),
+    ];
+    for (selection, selected) in variants {
+        let mut pipeline = CvPipeline::new();
+        push(&mut pipeline, "ImageCapture", "capture");
+        let equalize = push(&mut pipeline, "HistogramEqualize", "equalize");
+        equalize
+            .set_string_property("channelsToEqualize", selection)
+            .unwrap();
+        let output = execute_pipeline(&pipeline, source.clone()).unwrap();
+        let mut expected = source.clone();
+        let equalized = [0, 85, 170, 255];
+        for x in 0..4u32 {
+            for (channel, is_selected) in selected.iter().enumerate() {
+                if *is_selected {
+                    expected.get_pixel_mut(x, 0).0[channel] = equalized[x as usize];
+                }
+            }
+        }
+        assert_eq!(output.image, expected, "selection {selection}");
+    }
+}

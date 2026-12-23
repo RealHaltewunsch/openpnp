@@ -1895,6 +1895,32 @@ mod tests {
     }
 
     #[test]
+    fn parses_camel_case_color_elements_without_breaking_regular_elements() {
+        let pipeline = CvPipeline::from_xml_str(
+            r#"<cv-pipeline><stages><cv-stage class="example.Draw" name="draw">
+                <centerColor r="1" g="2" b="3" a="4"/>
+                <labelColor>text</labelColor>
+            </cv-stage></stages></cv-pipeline>"#,
+        )
+        .unwrap();
+        let stage = pipeline.stage("draw").unwrap();
+        assert_eq!(
+            stage.color_property("centerColor"),
+            Some(&PipelineColor {
+                r: 1,
+                g: 2,
+                b: 3,
+                a: 4,
+            })
+        );
+        assert_eq!(stage.string_property("labelColor"), None);
+        assert_eq!(
+            stage.object_property("labelColor").unwrap().text.as_deref(),
+            Some("text")
+        );
+    }
+
+    #[test]
     fn rejects_invalid_pipeline_xml() {
         for (xml, message) in [
             (

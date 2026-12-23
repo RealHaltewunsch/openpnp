@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 
 use image::{RgbImage, image_dimensions};
 use openpnp::model::CvPipeline;
@@ -16,7 +16,7 @@ use openpnp::vision::pipeline_exec::{
 };
 use serde::Deserialize;
 
-const EXPECTED_CASE_COUNT: usize = 44;
+const EXPECTED_CASE_COUNT: usize = 92;
 
 fn fixtures_dir() -> std::path::PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/vision-parity")
@@ -55,9 +55,33 @@ struct Case {
     #[serde(default)]
     image_tolerance: Option<ImageTolerance>,
     #[serde(default)]
+    result_tolerance: ResultTolerance,
+    #[serde(default)]
     results: BTreeMap<String, ExpectedResult>,
     #[serde(default)]
     units_per_pixel_mm: Option<[f64; 2]>,
+    #[serde(default)]
+    seed_files: BTreeMap<String, String>,
+    #[serde(default)]
+    context: Option<CaseContext>,
+    #[serde(default)]
+    output_files: Vec<ExpectedOutputFile>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct CaseContext {
+    configuration_directory: Option<String>,
+    part_id: Option<String>,
+    package_id: Option<String>,
+    debug_directory: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExpectedOutputFile {
+    path: String,
+    expected_image: String,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -74,6 +98,32 @@ struct ImageTolerance {
     reason: Option<String>,
 }
 
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct ResultTolerance {
+    /// Maximum absolute difference for circle centers, point coordinates,
+    /// line endpoints, key point coordinates/size/response, and template
+    /// match positions/sizes.
+    coordinate: f64,
+    /// Maximum absolute difference for circle diameters.
+    diameter: f64,
+    /// Maximum absolute difference for rotated rectangle centers.
+    center: f64,
+    /// Maximum absolute difference for rotated rectangle width/height; also
+    /// the threshold below which rectangle axes are treated as square.
+    size: f64,
+    /// Maximum absolute difference for rotated rectangle major-axis angles
+    /// and key point angles.
+    angle: f64,
+    /// Maximum absolute difference for template match scores.
+    template_score: f64,
+    /// Maximum absolute difference for OCR overall scores.
+    ocr_score: f64,
+    /// Maximum absolute difference for numeric result values.
+    number: f64,
+    reason: Option<String>,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct IgnoreRect {
@@ -85,7 +135,7 @@ struct IgnoreRect {
 
 impl IgnoreRect {
     fn contains(&self, x: u32, y: u32) -> bool {
-        x >= self.x && x < self.x + self.width && y >= self.y && y < self.y + self.height
+        x >= self.x && x - self.x < self.width && y >= self.y && y - self.y < self.height
     }
 }
 
@@ -243,7 +293,17 @@ fn validate_manifest(fixtures: &Path, manifest: &Manifest) -> Vec<String> {
         if case.description.trim().is_empty() {
             errors.push(format!("[{}] description must not be empty", case.name));
         }
-        if !fixtures.join(&case.input).is_file() {
+        if let Some([x, y]) = case.units_per_pixel_mm {
+            if !x.is_finite() || !y.is_finite() || x <= 0.0 || y <= 0.0 {
+                errors.push(format!(
+                    "[{}] units_per_pixel_mm must contain positive finite values",
+                    case.name
+                ));
+            }
+        }
+        if validate_relative_path(&case.name, "input", &case.input, &mut errors)
+            && !fixtures.join(&case.input).is_file()
+        {
             errors.push(format!(
                 "[{}] input file does not exist: {}",
                 case.name, case.input
@@ -251,17 +311,21 @@ fn validate_manifest(fixtures: &Path, manifest: &Manifest) -> Vec<String> {
         }
         match &case.expected_image {
             Some(expected_image) => {
-                let expected_path = fixtures.join(expected_image);
-                match image_dimensions(&expected_path) {
-                    Ok((width, height)) => {
-                        let default_tolerance = ImageTolerance::default();
-                        let tolerance = case.image_tolerance.as_ref().unwrap_or(&default_tolerance);
-                        validate_tolerance(&case.name, tolerance, width, height, &mut errors);
+                if validate_relative_path(&case.name, "expected_image", expected_image, &mut errors)
+                {
+                    let expected_path = fixtures.join(expected_image);
+                    match image_dimensions(&expected_path) {
+                        Ok((width, height)) => {
+                            let default_tolerance = ImageTolerance::default();
+                            let tolerance =
+                                case.image_tolerance.as_ref().unwrap_or(&default_tolerance);
+                            validate_tolerance(&case.name, tolerance, width, height, &mut errors);
+                        }
+                        Err(error) => errors.push(format!(
+                            "[{}] cannot read expected image {expected_image}: {error}",
+                            case.name
+                        )),
                     }
-                    Err(error) => errors.push(format!(
-                        "[{}] cannot read expected image {expected_image}: {error}",
-                        case.name
-                    )),
                 }
             }
             None if case.image_tolerance.is_some() => errors.push(format!(
@@ -270,8 +334,241 @@ fn validate_manifest(fixtures: &Path, manifest: &Manifest) -> Vec<String> {
             )),
             None => {}
         }
+        validate_case_temp_fields(fixtures, case, &mut errors);
+        validate_result_tolerance(case, &mut errors);
     }
     errors
+}
+
+fn validate_result_tolerance(case: &Case, errors: &mut Vec<String>) {
+    let tolerance = &case.result_tolerance;
+    let metrics = [
+        ("coordinate", tolerance.coordinate),
+        ("diameter", tolerance.diameter),
+        ("center", tolerance.center),
+        ("size", tolerance.size),
+        ("angle", tolerance.angle),
+        ("template_score", tolerance.template_score),
+        ("ocr_score", tolerance.ocr_score),
+        ("number", tolerance.number),
+    ];
+    let mut has_positive = false;
+    for (field, value) in metrics {
+        if !value.is_finite() || value < 0.0 {
+            errors.push(format!(
+                "[{}] result_tolerance.{field} must be finite and non-negative",
+                case.name
+            ));
+        } else if value > 0.0 {
+            has_positive = true;
+        }
+    }
+    if has_positive
+        && tolerance
+            .reason
+            .as_deref()
+            .is_none_or(|reason| reason.trim().is_empty())
+    {
+        errors.push(format!(
+            "[{}] non-zero result_tolerance must include a documented reason",
+            case.name
+        ));
+    }
+    if tolerance.reason.is_some() && case.results.is_empty() {
+        errors.push(format!("[{}] result_tolerance requires results", case.name));
+    }
+    if tolerance.diameter > 0.0
+        && !case
+            .results
+            .values()
+            .any(|result| matches!(result, ExpectedResult::Circles { .. }))
+    {
+        errors.push(format!(
+            "[{}] result_tolerance.diameter requires a circles result",
+            case.name
+        ));
+    }
+    if (tolerance.center > 0.0 || tolerance.size > 0.0)
+        && !case.results.values().any(|result| {
+            matches!(
+                result,
+                ExpectedResult::RotatedRects { .. } | ExpectedResult::RotatedRect { .. }
+            )
+        })
+    {
+        errors.push(format!(
+            "[{}] result_tolerance.center/size requires a rotated_rect or rotated_rects result",
+            case.name
+        ));
+    }
+    if tolerance.angle > 0.0
+        && !case.results.values().any(|result| {
+            matches!(
+                result,
+                ExpectedResult::RotatedRects { .. }
+                    | ExpectedResult::RotatedRect { .. }
+                    | ExpectedResult::KeyPoints { .. }
+            )
+        })
+    {
+        errors.push(format!(
+            "[{}] result_tolerance.angle requires a rotated_rect, rotated_rects, or key_points result",
+            case.name
+        ));
+    }
+    if tolerance.template_score > 0.0
+        && !case
+            .results
+            .values()
+            .any(|result| matches!(result, ExpectedResult::TemplateMatches { .. }))
+    {
+        errors.push(format!(
+            "[{}] result_tolerance.template_score requires a template_matches result",
+            case.name
+        ));
+    }
+    if tolerance.ocr_score > 0.0
+        && !case
+            .results
+            .values()
+            .any(|result| matches!(result, ExpectedResult::Ocr { .. }))
+    {
+        errors.push(format!(
+            "[{}] result_tolerance.ocr_score requires an ocr result",
+            case.name
+        ));
+    }
+    if tolerance.number > 0.0
+        && !case
+            .results
+            .values()
+            .any(|result| matches!(result, ExpectedResult::Number { .. }))
+    {
+        errors.push(format!(
+            "[{}] result_tolerance.number requires a number result",
+            case.name
+        ));
+    }
+    if tolerance.coordinate > 0.0
+        && !case.results.values().any(|result| {
+            matches!(
+                result,
+                ExpectedResult::Circles { .. }
+                    | ExpectedResult::KeyPoints { .. }
+                    | ExpectedResult::TemplateMatches { .. }
+                    | ExpectedResult::Points { .. }
+                    | ExpectedResult::Lines { .. }
+            )
+        })
+    {
+        errors.push(format!(
+            "[{}] result_tolerance.coordinate requires a circles, key_points, template_matches, points, or lines result",
+            case.name
+        ));
+    }
+}
+
+fn validate_case_temp_fields(fixtures: &Path, case: &Case, errors: &mut Vec<String>) {
+    for (destination, source) in &case.seed_files {
+        validate_relative_path(
+            &case.name,
+            &format!("seed_files destination {destination:?}"),
+            destination,
+            errors,
+        );
+        if validate_relative_path(
+            &case.name,
+            &format!("seed_files source for {destination:?}"),
+            source,
+            errors,
+        ) && !fixtures.join(source).is_file()
+        {
+            errors.push(format!(
+                "[{}] seed source file does not exist: {}",
+                case.name, source
+            ));
+        }
+    }
+    if let Some(context) = &case.context {
+        if let Some(directory) = &context.configuration_directory {
+            validate_relative_path(
+                &case.name,
+                "context.configuration_directory",
+                directory,
+                errors,
+            );
+        }
+        if let Some(directory) = &context.debug_directory {
+            validate_relative_path(&case.name, "context.debug_directory", directory, errors);
+        }
+    }
+    for (index, output) in case.output_files.iter().enumerate() {
+        validate_output_pattern(&case.name, index, &output.path, errors);
+        let field = format!("output_files[{index}].expected_image");
+        if validate_relative_path(&case.name, &field, &output.expected_image, errors) {
+            let expected_path = fixtures.join(&output.expected_image);
+            if let Err(error) = image_dimensions(&expected_path) {
+                errors.push(format!(
+                    "[{}] cannot read output expected image {}: {error}",
+                    case.name, output.expected_image
+                ));
+            }
+        }
+    }
+}
+
+fn validate_relative_path(
+    case_name: &str,
+    field: &str,
+    value: &str,
+    errors: &mut Vec<String>,
+) -> bool {
+    if value.trim().is_empty() {
+        errors.push(format!("[{case_name}] {field} must not be empty"));
+        return false;
+    }
+    let path = Path::new(value);
+    if path.is_absolute() {
+        errors.push(format!(
+            "[{case_name}] {field} must be a relative path: {value:?}"
+        ));
+        return false;
+    }
+    if path
+        .components()
+        .any(|component| !matches!(component, Component::Normal(_)))
+    {
+        errors.push(format!(
+            "[{case_name}] {field} must not contain '.', '..', roots or prefixes: {value:?}"
+        ));
+        return false;
+    }
+    true
+}
+
+fn validate_output_pattern(case_name: &str, index: usize, pattern: &str, errors: &mut Vec<String>) {
+    let field = format!("output_files[{index}].path");
+    if !validate_relative_path(case_name, &field, pattern, errors) {
+        return;
+    }
+    let wildcard_count = pattern.matches('*').count();
+    if wildcard_count > 1 {
+        errors.push(format!(
+            "[{case_name}] {field} must contain at most one '*': {pattern:?}"
+        ));
+        return;
+    }
+    if wildcard_count == 0 {
+        return;
+    }
+    let wildcard_in_file_name = Path::new(pattern)
+        .file_name()
+        .is_some_and(|name| name.to_string_lossy().contains('*'));
+    if !wildcard_in_file_name {
+        errors.push(format!(
+            "[{case_name}] {field} wildcard must be in the final filename component: {pattern:?}"
+        ));
+    }
 }
 
 fn validate_tolerance(
@@ -353,17 +650,74 @@ fn validate_tolerance(
 }
 
 fn run_case(fixtures: &Path, case: &Case) -> Result<(), Vec<String>> {
+    let needs_temp = case.pipeline.contains("__TEMP__")
+        || !case.seed_files.is_empty()
+        || case.context.is_some()
+        || !case.output_files.is_empty();
+    let temp_dir = if needs_temp {
+        Some(
+            tempfile::tempdir()
+                .map_err(|error| vec![format!("cannot create temp directory: {error}")])?,
+        )
+    } else {
+        None
+    };
+    let temp_root = temp_dir.as_ref().map(|directory| directory.path());
+
+    if let Some(root) = temp_root.filter(|_| !case.seed_files.is_empty()) {
+        for (destination, source) in &case.seed_files {
+            let source_path = fixtures.join(source);
+            let destination_path = root.join(destination);
+            if let Some(parent) = destination_path.parent() {
+                fs::create_dir_all(parent).map_err(|error| {
+                    vec![format!(
+                        "cannot create seed directory {}: {error}",
+                        parent.display()
+                    )]
+                })?;
+            }
+            fs::copy(&source_path, &destination_path).map_err(|error| {
+                vec![format!(
+                    "cannot copy seed file {} to {}: {error}",
+                    source_path.display(),
+                    destination_path.display()
+                )]
+            })?;
+        }
+    }
+
     let input_path = fixtures.join(&case.input);
     let input = image::open(&input_path)
         .map_err(|error| vec![format!("cannot read input image: {error}")])?
         .to_rgb8();
-    let pipeline_xml = case
+    let mut pipeline_xml = case
         .pipeline
         .replace("__FIXTURES__", &forward_slash(fixtures))
         .replace("__INPUT__", &forward_slash(&input_path));
+    if let Some(root) = temp_root {
+        pipeline_xml = pipeline_xml.replace("__TEMP__", &forward_slash(root));
+    }
     let pipeline = CvPipeline::from_xml_str(&pipeline_xml)
         .map_err(|error| vec![format!("pipeline XML: {error:#}")])?;
     let context = PipelineContext {
+        configuration_directory: case
+            .context
+            .as_ref()
+            .and_then(|context| context.configuration_directory.as_deref())
+            .and_then(|path| temp_root.map(|root| root.join(path))),
+        part_id: case
+            .context
+            .as_ref()
+            .and_then(|context| context.part_id.clone()),
+        package_id: case
+            .context
+            .as_ref()
+            .and_then(|context| context.package_id.clone()),
+        debug_directory: case
+            .context
+            .as_ref()
+            .and_then(|context| context.debug_directory.as_deref())
+            .and_then(|path| temp_root.map(|root| root.join(path))),
         units_per_pixel_mm: case.units_per_pixel_mm,
         ..PipelineContext::default()
     };
@@ -381,17 +735,116 @@ fn run_case(fixtures: &Path, case: &Case) -> Result<(), Vec<String>> {
     }
     for (stage, expected) in &case.results {
         match output.result(stage.as_str()) {
-            Some(actual) => errors.extend(compare_result(stage, expected, actual)),
+            Some(actual) => errors.extend(compare_result(
+                stage,
+                expected,
+                actual,
+                &case.result_tolerance,
+            )),
             None => errors.push(format!(
                 "stage {stage:?}: missing Rust result (completed stages: {:?})",
                 output.completed_stages
             )),
         }
     }
+    for expected_output in &case.output_files {
+        let Some(root) = temp_root else {
+            errors.push(format!(
+                "output file {:?}: no temporary directory was created",
+                expected_output.path
+            ));
+            continue;
+        };
+        match resolve_output_file(root, &expected_output.path) {
+            Ok(actual_path) => match image::open(&actual_path) {
+                Ok(actual_image) => {
+                    let actual = actual_image.to_rgb8();
+                    let expected_path = fixtures.join(&expected_output.expected_image);
+                    let tolerance = ImageTolerance::default();
+                    if let Err(error) = compare_image(&expected_path, &actual, &tolerance) {
+                        errors.push(format!("output file {:?}: {error}", expected_output.path));
+                    }
+                }
+                Err(error) => errors.push(format!(
+                    "cannot read output image {}: {error}",
+                    actual_path.display()
+                )),
+            },
+            Err(error) => errors.push(format!("output file {:?}: {error}", expected_output.path)),
+        }
+    }
     if errors.is_empty() {
         Ok(())
     } else {
         Err(errors)
+    }
+}
+
+fn resolve_output_file(temp_root: &Path, pattern: &str) -> Result<PathBuf, String> {
+    if !pattern.contains('*') {
+        let path = temp_root.join(pattern);
+        if !path.is_file() {
+            return Err(format!(
+                "expected output file does not exist: {}",
+                path.display()
+            ));
+        }
+        return Ok(path);
+    }
+    let relative = Path::new(pattern);
+    let file_name = relative
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| format!("invalid output pattern: {pattern:?}"))?;
+    let (prefix, suffix) = file_name
+        .split_once('*')
+        .ok_or_else(|| format!("invalid output pattern: {pattern:?}"))?;
+    let parent = relative
+        .parent()
+        .map(|parent| temp_root.join(parent))
+        .unwrap_or_else(|| temp_root.to_path_buf());
+    let entries = fs::read_dir(&parent)
+        .map_err(|error| format!("cannot read output directory {}: {error}", parent.display()))?;
+    let mut matches = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|error| {
+            format!("cannot read output directory {}: {error}", parent.display())
+        })?;
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let entry_name = entry.file_name();
+        let Some(name) = entry_name.to_str() else {
+            continue;
+        };
+        if name.len() >= prefix.len() + suffix.len()
+            && name.starts_with(prefix)
+            && name.ends_with(suffix)
+        {
+            matches.push(path);
+        }
+    }
+    matches.sort();
+    match matches.len() {
+        0 => Err(format!(
+            "no output file matches {pattern:?} in {}",
+            parent.display()
+        )),
+        1 => Ok(matches.remove(0)),
+        count => {
+            let names = matches
+                .iter()
+                .filter_map(|path| {
+                    path.file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            Err(format!(
+                "expected exactly one output file matching {pattern:?}, found {count}: {names}"
+            ))
+        }
     }
 }
 
@@ -482,26 +935,27 @@ fn compare_result(
     stage: &str,
     expected: &ExpectedResult,
     actual: &PipelineStageResult,
+    tolerance: &ResultTolerance,
 ) -> Vec<String> {
     match expected {
         ExpectedResult::Circles { items } => match actual.circles() {
-            Some(actual) => compare_circles(stage, items, actual),
+            Some(actual) => compare_circles(stage, items, actual, tolerance),
             None => vec![format!("stage {stage:?}: expected circles, got {actual:?}")],
         },
         ExpectedResult::RotatedRects { items } => match actual.rotated_rects() {
-            Some(actual) => compare_rotated_rects(stage, items, actual),
+            Some(actual) => compare_rotated_rects(stage, items, actual, tolerance),
             None => vec![format!(
                 "stage {stage:?}: expected rotated rects, got {actual:?}"
             )],
         },
         ExpectedResult::KeyPoints { items } => match actual.key_points() {
-            Some(actual) => compare_key_points(stage, items, actual),
+            Some(actual) => compare_key_points(stage, items, actual, tolerance),
             None => vec![format!(
                 "stage {stage:?}: expected key points, got {actual:?}"
             )],
         },
         ExpectedResult::TemplateMatches { items } => match actual.template_matches() {
-            Some(actual) => compare_template_matches(stage, items, actual),
+            Some(actual) => compare_template_matches(stage, items, actual, tolerance),
             None => vec![format!(
                 "stage {stage:?}: expected template matches, got {actual:?}"
             )],
@@ -511,7 +965,7 @@ fn compare_result(
             num_chars,
             overall_score,
         } => match actual.ocr() {
-            Some(actual) => compare_ocr(stage, text, *num_chars, *overall_score, actual),
+            Some(actual) => compare_ocr(stage, text, *num_chars, *overall_score, actual, tolerance),
             None => vec![format!(
                 "stage {stage:?}: expected OCR model, got {actual:?}"
             )],
@@ -521,35 +975,40 @@ fn compare_result(
                 stage,
                 std::slice::from_ref(item),
                 std::slice::from_ref(actual),
+                tolerance,
             ),
             None => vec![format!(
                 "stage {stage:?}: expected rotated rect, got {actual:?}"
             )],
         },
         ExpectedResult::Points { items } => match actual.points() {
-            Some(actual) => compare_points(stage, items, actual),
+            Some(actual) => compare_points(stage, items, actual, tolerance),
             None => vec![format!("stage {stage:?}: expected points, got {actual:?}")],
         },
         ExpectedResult::Number { value } => match actual.number() {
             Some(actual) => {
-                const NUMBER_TOLERANCE: f64 = 1e-6;
                 let mut errors = Vec::new();
                 check_close(
                     &mut errors,
                     format!("stage {stage:?} number"),
                     *value,
                     actual,
-                    NUMBER_TOLERANCE,
+                    tolerance.number,
                 );
                 errors
             }
             None => vec![format!("stage {stage:?}: expected number, got {actual:?}")],
         },
         ExpectedResult::Lines { items } => match actual.lines() {
-            Some(actual) => compare_lines(stage, items, actual),
+            Some(actual) => compare_lines(stage, items, actual, tolerance),
             None => vec![format!("stage {stage:?}: expected lines, got {actual:?}")],
         },
     }
+}
+
+fn difference_exceeds(expected: f64, actual: f64, tolerance: f64) -> bool {
+    let difference = (expected - actual).abs();
+    !difference.is_finite() || difference > tolerance
 }
 
 fn check_close(
@@ -559,7 +1018,7 @@ fn check_close(
     actual: f64,
     tolerance: f64,
 ) {
-    if (expected - actual).abs() > tolerance {
+    if difference_exceeds(expected, actual, tolerance) {
         errors.push(format!("{label}: Java {expected}, Rust {actual}"));
     }
 }
@@ -571,12 +1030,18 @@ fn nearest_unmatched<T>(
     matched: &mut [bool],
     position: impl Fn(&T) -> (f64, f64),
 ) -> Option<usize> {
+    if !x.is_finite() || !y.is_finite() {
+        return None;
+    }
     let mut best: Option<(usize, f64)> = None;
     for (actual_index, candidate) in actual.iter().enumerate() {
         if matched[actual_index] {
             continue;
         }
         let (candidate_x, candidate_y) = position(candidate);
+        if !candidate_x.is_finite() || !candidate_y.is_finite() {
+            continue;
+        }
         let distance = (x - candidate_x).abs().max((y - candidate_y).abs());
         if best.is_none_or(|(_, best_distance)| distance < best_distance) {
             best = Some((actual_index, distance));
@@ -605,9 +1070,8 @@ fn compare_circles(
     stage: &str,
     items: &[ExpectedCircle],
     actual: &[openpnp::vision::pipeline_exec::DetectedCircle],
+    tolerance: &ResultTolerance,
 ) -> Vec<String> {
-    const POSITION_TOLERANCE: f64 = 0.01;
-    const DIAMETER_TOLERANCE: f64 = 0.01;
     let mut errors = Vec::new();
     if items.len() != actual.len() {
         errors.push(format!(
@@ -623,21 +1087,21 @@ fn compare_circles(
             format!("stage {stage:?} circle {index} x"),
             item.x,
             circle.x,
-            POSITION_TOLERANCE,
+            tolerance.coordinate,
         );
         check_close(
             &mut errors,
             format!("stage {stage:?} circle {index} y"),
             item.y,
             circle.y,
-            POSITION_TOLERANCE,
+            tolerance.coordinate,
         );
         check_close(
             &mut errors,
             format!("stage {stage:?} circle {index} diameter"),
             item.diameter,
             circle.diameter,
-            DIAMETER_TOLERANCE,
+            tolerance.diameter,
         );
     }
     errors
@@ -647,10 +1111,8 @@ fn compare_rotated_rects(
     stage: &str,
     items: &[ExpectedRect],
     actual: &[DetectedRotatedRect],
+    tolerance: &ResultTolerance,
 ) -> Vec<String> {
-    const CENTER_TOLERANCE: f64 = 0.01;
-    const SIZE_TOLERANCE: f64 = 0.01;
-    const ANGLE_TOLERANCE: f64 = 0.01;
     let mut errors = Vec::new();
     if items.len() != actual.len() {
         errors.push(format!(
@@ -679,22 +1141,25 @@ fn compare_rotated_rects(
         };
         matched[actual_index] = true;
         let rect = &actual[actual_index];
-        if (expected_rect.x - rect.x)
-            .abs()
-            .max((expected_rect.y - rect.y).abs())
-            > CENTER_TOLERANCE
+        if difference_exceeds(expected_rect.x, rect.x, tolerance.center)
+            || difference_exceeds(expected_rect.y, rect.y, tolerance.center)
         {
             errors.push(format!(
                 "stage {stage:?} rect {index} center differs: Java ({}, {}), Rust ({}, {})",
                 expected_rect.x, expected_rect.y, rect.x, rect.y
             ));
         }
+        let sizes_finite = expected_rect.width.is_finite()
+            && expected_rect.height.is_finite()
+            && rect.width.is_finite()
+            && rect.height.is_finite();
         let expected_major = expected_rect.width.max(expected_rect.height);
         let expected_minor = expected_rect.width.min(expected_rect.height);
         let actual_major = rect.width.max(rect.height);
         let actual_minor = rect.width.min(rect.height);
-        if (expected_major - actual_major).abs() > SIZE_TOLERANCE
-            || (expected_minor - actual_minor).abs() > SIZE_TOLERANCE
+        if !sizes_finite
+            || difference_exceeds(expected_major, actual_major, tolerance.size)
+            || difference_exceeds(expected_minor, actual_minor, tolerance.size)
         {
             errors.push(format!(
                 "stage {stage:?} rect {index} size differs: Java {}x{} ({}x{}), Rust {}x{} ({}x{})",
@@ -708,8 +1173,9 @@ fn compare_rotated_rects(
                 actual_minor
             ));
         }
-        if (expected_major - expected_minor).abs() > 1e-6
-            && (actual_major - actual_minor).abs() > 1e-6
+        if sizes_finite
+            && (expected_major - expected_minor).abs() > tolerance.size
+            && (actual_major - actual_minor).abs() > tolerance.size
         {
             let expected_direction = major_axis_direction(
                 expected_rect.width,
@@ -718,7 +1184,7 @@ fn compare_rotated_rects(
             );
             let actual_direction = major_axis_direction(rect.width, rect.height, rect.angle);
             let angle_diff = angle_difference_180(expected_direction, actual_direction);
-            if angle_diff > ANGLE_TOLERANCE {
+            if !angle_diff.is_finite() || angle_diff > tolerance.angle {
                 errors.push(format!(
                     "stage {stage:?} rect {index} major axis angle differs: Java {} \
                      (w={}, h={}, angle={}), Rust {} (w={}, h={}, angle={}), diff={angle_diff}",
@@ -741,8 +1207,8 @@ fn compare_points(
     stage: &str,
     items: &[ExpectedPoint],
     actual: &[openpnp::vision::pipeline_exec::ImagePoint],
+    tolerance: &ResultTolerance,
 ) -> Vec<String> {
-    const COORDINATE_TOLERANCE: f64 = 0.01;
     let mut errors = Vec::new();
     if items.len() != actual.len() {
         errors.push(format!(
@@ -769,17 +1235,23 @@ fn compare_points(
             format!("stage {stage:?} point {index} x"),
             item.x,
             point.x,
-            COORDINATE_TOLERANCE,
+            tolerance.coordinate,
         );
         check_close(
             &mut errors,
             format!("stage {stage:?} point {index} y"),
             item.y,
             point.y,
-            COORDINATE_TOLERANCE,
+            tolerance.coordinate,
         );
     }
     errors
+}
+
+fn line_is_finite(line: &DetectedLine) -> bool {
+    [line.x1, line.y1, line.x2, line.y2]
+        .into_iter()
+        .all(f64::is_finite)
 }
 
 fn line_endpoint_distance(expected: &ExpectedLine, actual: &DetectedLine, swapped: bool) -> f64 {
@@ -799,8 +1271,8 @@ fn compare_lines(
     stage: &str,
     items: &[ExpectedLine],
     actual: &[openpnp::vision::pipeline_exec::DetectedLine],
+    tolerance: &ResultTolerance,
 ) -> Vec<String> {
-    const ENDPOINT_TOLERANCE: f64 = 0.01;
     let mut errors = Vec::new();
     if items.len() != actual.len() {
         errors.push(format!(
@@ -816,7 +1288,7 @@ fn compare_lines(
         // Rust segment with either endpoint order, but matching is one-to-one.
         let mut best: Option<(usize, bool, f64)> = None;
         for (actual_index, candidate) in actual.iter().enumerate() {
-            if matched[actual_index] {
+            if matched[actual_index] || !line_is_finite(candidate) {
                 continue;
             }
             for swapped in [false, true] {
@@ -850,7 +1322,7 @@ fn compare_lines(
                 format!("stage {stage:?} line {index} {name}"),
                 expected,
                 found,
-                ENDPOINT_TOLERANCE,
+                tolerance.coordinate,
             );
         }
     }
@@ -861,9 +1333,8 @@ fn compare_key_points(
     stage: &str,
     items: &[ExpectedKeyPoint],
     actual: &[DetectedKeyPoint],
+    tolerance: &ResultTolerance,
 ) -> Vec<String> {
-    const COORDINATE_TOLERANCE: f64 = 0.01;
-    const ANGLE_TOLERANCE: f64 = 0.01;
     let mut errors = Vec::new();
     if items.len() != actual.len() {
         errors.push(format!(
@@ -885,28 +1356,24 @@ fn compare_key_points(
         };
         matched[actual_index] = true;
         let point = &actual[actual_index];
-        for (name, expected, actual, tolerance) in [
-            ("x", item.x, point.x, COORDINATE_TOLERANCE),
-            ("y", item.y, point.y, COORDINATE_TOLERANCE),
-            ("size", item.size, point.size, COORDINATE_TOLERANCE),
-            (
-                "response",
-                item.response,
-                point.response,
-                COORDINATE_TOLERANCE,
-            ),
+        for (name, expected, actual) in [
+            ("x", item.x, point.x),
+            ("y", item.y, point.y),
+            ("size", item.size, point.size),
+            ("response", item.response, point.response),
         ] {
             check_close(
                 &mut errors,
                 format!("stage {stage:?} key point {index} {name}"),
                 expected,
                 actual,
-                tolerance,
+                tolerance.coordinate,
             );
         }
         // Java ConvertModelToKeyPoints copies RotatedRect.angle directly into
         // KeyPoint.angle. Compare the raw angle modulo one full turn only.
-        if angle_difference_360(item.angle, point.angle) > ANGLE_TOLERANCE {
+        let angle_diff = angle_difference_360(item.angle, point.angle);
+        if !angle_diff.is_finite() || angle_diff > tolerance.angle {
             errors.push(format!(
                 "stage {stage:?} key point {index} angle: Java {}, Rust {}",
                 item.angle, point.angle
@@ -928,9 +1395,8 @@ fn compare_template_matches(
     stage: &str,
     items: &[ExpectedTemplateMatch],
     actual: &[openpnp::vision::template_stages::TemplateMatch],
+    tolerance: &ResultTolerance,
 ) -> Vec<String> {
-    const POSITION_TOLERANCE: f64 = 0.01;
-    const SCORE_TOLERANCE: f64 = 1e-4;
     let mut errors = Vec::new();
     if items.len() != actual.len() {
         errors.push(format!(
@@ -948,17 +1414,17 @@ fn compare_template_matches(
             ("height", item.height, f64::from(found.height)),
             ("score", item.score, found.score),
         ] {
-            let tolerance = if name == "score" {
-                SCORE_TOLERANCE
+            let field_tolerance = if name == "score" {
+                tolerance.template_score
             } else {
-                POSITION_TOLERANCE
+                tolerance.coordinate
             };
             check_close(
                 &mut errors,
                 format!("stage {stage:?} template match {index} {name}"),
                 expected,
                 actual,
-                tolerance,
+                field_tolerance,
             );
         }
     }
@@ -971,10 +1437,8 @@ fn compare_ocr(
     expected_chars: u64,
     expected_score: f64,
     actual: &openpnp::vision::ocr::OcrModel,
+    tolerance: &ResultTolerance,
 ) -> Vec<String> {
-    // Observed Java/Rust delta is 0.0906 (3.15 vs 3.0594), caused by AWT vs
-    // Rust font rasterization. Keep the bound close to the observed difference.
-    const SCORE_TOLERANCE: f64 = 0.1;
     let mut errors = Vec::new();
     if expected_text != actual.text {
         errors.push(format!(
@@ -993,7 +1457,7 @@ fn compare_ocr(
         format!("stage {stage:?} OCR overall_score"),
         expected_score,
         actual.overall_score,
-        SCORE_TOLERANCE,
+        tolerance.ocr_score,
     );
     errors
 }

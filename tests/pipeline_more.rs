@@ -153,16 +153,17 @@ fn equalizes_selected_channels_and_gray_histograms() {
         .unwrap();
     pipeline.add_stage(equalize).unwrap();
     let output = run(&pipeline, source.clone());
-    for (x, expected_red) in [0u8, 85, 170, 255].into_iter().enumerate() {
-        assert_eq!(output.get_pixel(x as u32, 0).0[0], expected_red);
+    // Java selects OpenCV BGR channel 0 for "First", i.e. the blue channel.
+    for (x, expected_blue) in [0u8, 85, 170, 255].into_iter().enumerate() {
+        assert_eq!(
+            output.get_pixel(x as u32, 0).0[0],
+            source.get_pixel(x as u32, 0).0[0]
+        );
         assert_eq!(
             output.get_pixel(x as u32, 0).0[1],
             source.get_pixel(x as u32, 0).0[1]
         );
-        assert_eq!(
-            output.get_pixel(x as u32, 0).0[2],
-            source.get_pixel(x as u32, 0).0[2]
-        );
+        assert_eq!(output.get_pixel(x as u32, 0).0[2], expected_blue);
     }
 
     // The saved kebab-case XML property name selects the second channel only.

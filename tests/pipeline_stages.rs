@@ -256,6 +256,27 @@ fn rejects_invalid_property_values_references_and_enums() {
     let error = validate_pipeline(&bad_circles).unwrap_err();
     assert!(format!("{error:#}").contains("maxDiameter 20 must be at least minDiameter 30"));
 
+    for property in ["dp", "param1", "param2"] {
+        for value in [0.0, -1.0] {
+            let mut invalid_hough = CvPipeline::new();
+            let mut circles = stage("DetectCirclesHough", "circles");
+            circles.set_number_property(property, value).unwrap();
+            invalid_hough.add_stage(circles).unwrap();
+            let error = validate_pipeline(&invalid_hough).unwrap_err();
+            let message = format!("{error:#}");
+            assert!(
+                message.contains(property) && message.contains("must be positive"),
+                "{property}={value}: {message}"
+            );
+        }
+    }
+    let mut positive_hough = CvPipeline::new();
+    let mut circles = stage("DetectCirclesHough", "circles");
+    circles.set_number_property("param1", 0.4).unwrap();
+    circles.set_number_property("param2", 0.4).unwrap();
+    positive_hough.add_stage(circles).unwrap();
+    assert!(validate_pipeline(&positive_hough).is_ok());
+
     let mut missing_reference = CvPipeline::new();
     missing_reference
         .add_stage(stage("DrawContours", "draw"))

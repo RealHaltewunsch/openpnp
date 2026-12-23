@@ -168,7 +168,6 @@ pub fn canny(image: &RgbImage, threshold1: f64, threshold2: f64) -> RgbImage {
     output
 }
 
-#[allow(clippy::too_many_arguments)]
 fn clahe_tile_lut(
     image: &RgbImage,
     channel: usize,

@@ -986,11 +986,26 @@ fn rotate(stage: &CvStage, state: &mut ExecutionState) -> Result<()> {
     let frame = &state.image;
     let (width, height) = frame.dimensions();
     let (cx, cy) = (f64::from(width) / 2.0, f64::from(height) / 2.0);
-    let (sin, cos) = degrees.rem_euclid(360.0).to_radians().sin_cos();
-    let rx = cx * cos.abs() + cy * sin.abs();
-    let ry = cx * sin.abs() + cy * cos.abs();
-    let out_width = ((cx + rx).ceil() - (cx - rx).floor()) as u32 + 1;
-    let out_height = ((cy + ry).ceil() - (cy - ry).floor()) as u32 + 1;
+    let radians = degrees * std::f64::consts::PI / 180.0;
+    let (sin, cos) = radians.sin_cos();
+    // Match Java's RotatedRect.points()/boundingRect() double-precision
+    // corner calculation, including its floor/ceil and +1 rounding behavior.
+    let half_sin = sin * 0.5;
+    let half_cos = cos * 0.5;
+    let sw = f64::from(width);
+    let sh = f64::from(height);
+    let p0x = cx - half_sin * sh - half_cos * sw;
+    let p0y = cy + half_cos * sh - half_sin * sw;
+    let p1x = cx + half_sin * sh - half_cos * sw;
+    let p1y = cy - half_cos * sh - half_sin * sw;
+    let xs = [p0x, p1x, 2.0 * cx - p0x, 2.0 * cx - p1x];
+    let ys = [p0y, p1y, 2.0 * cy - p0y, 2.0 * cy - p1y];
+    let min_x = xs.iter().copied().fold(f64::INFINITY, f64::min);
+    let max_x = xs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let min_y = ys.iter().copied().fold(f64::INFINITY, f64::min);
+    let max_y = ys.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let out_width = (max_x.ceil() - min_x.floor() + 1.0) as u32;
+    let out_height = (max_y.ceil() - min_y.floor() + 1.0) as u32;
     ensure!(
         out_width <= 8192 && out_height <= 8192,
         "rotated image exceeds 8192 pixels"
@@ -1474,13 +1489,15 @@ fn linear_histogram_limits(histogram: &[f64; 256], peak: usize, amount_to_mask: 
 fn histogram_equalize(stage: &CvStage, state: &mut ExecutionState) -> Result<()> {
     let selection = string_property_any(stage, &["channels-to-equalize", "channelsToEqualize"])?
         .unwrap_or_else(|| "All".to_owned());
+    // Java selects channels of the OpenCV BGR Mat. Rust stores RGB, so First
+    // (blue) maps to channel 2, Second to 1, and Third (red) to channel 0.
     let selected = match selection.as_str() {
-        "First" => [true, false, false],
+        "First" => [false, false, true],
         "Second" => [false, true, false],
-        "Third" => [false, false, true],
-        "FirstAndSecond" => [true, true, false],
+        "Third" => [true, false, false],
+        "FirstAndSecond" => [false, true, true],
         "FirstAndThird" => [true, false, true],
-        "SecondAndThird" => [false, true, true],
+        "SecondAndThird" => [true, true, false],
         "All" => [true, true, true],
         other => bail!(
             "unknown channelsToEqualize {other:?}; expected First, Second, Third, FirstAndSecond, FirstAndThird, SecondAndThird, or All"
@@ -3850,15 +3867,19 @@ fn detect_circles_hough(stage: &CvStage, state: &mut ExecutionState) -> Result<(
         min_diameter >= 1 && max_diameter >= min_diameter,
         "invalid diameter range {min_diameter}..={max_diameter}"
     );
-    let min_radius = (min_diameter / 2).max(0) as i32;
+    ensure!(
+        min_diameter <= i64::from(i32::MAX) && max_diameter <= i64::from(i32::MAX),
+        "circle diameters must fit in a 32-bit integer"
+    );
+    let min_radius = (min_diameter / 2) as i32;
     let mut max_radius = (max_diameter / 2) as i32;
     let dp = number_property_any(stage, &["dp"])?.unwrap_or(1.0);
     ensure!(dp.is_finite() && dp > 0.0, "dp must be finite and positive");
     let param1 = number_property_any(stage, &["param1"])?.unwrap_or(80.0);
     let param2 = number_property_any(stage, &["param2"])?.unwrap_or(10.0);
     ensure!(
-        param1.is_finite() && param1 >= 0.0 && param2.is_finite() && param2 >= 0.0,
-        "param1 and param2 must be finite and not negative"
+        param1.is_finite() && param1 > 0.0 && param2.is_finite() && param2 > 0.0,
+        "param1 and param2 must be finite and positive"
     );
     let (width, height) = state.image.dimensions();
     let (w, h) = (width as usize, height as usize);
@@ -3873,8 +3894,9 @@ fn detect_circles_hough(stage: &CvStage, state: &mut ExecutionState) -> Result<(
     } else if max_radius <= min_radius {
         max_radius = min_radius + 2;
     }
-    // Java converts the working image to 8-bit gray before HoughCircles.
-    // Reflecting OpenCV's Bgr2Gray input here matches luminance() exactly.
+    // Java HoughCircles expects an 8-bit single-channel working image. Rust
+    // stores RGB pixels, so convert with OpenCV's Bgr2Gray luminance first;
+    // gray pixel values are already unchanged by luminance().
     let gray_values: Vec<u8> = state
         .image
         .pixels()
@@ -3912,7 +3934,7 @@ fn detect_circles_hough(stage: &CvStage, state: &mut ExecutionState) -> Result<(
             dy[y * w + x] = gy;
         }
     }
-    let canny_threshold = cv_round(param1).max(1);
+    let canny_threshold = cv_round(param1);
     let low_threshold = f64::from((canny_threshold / 2).max(1));
     let high_threshold = f64::from(canny_threshold);
     let edges = crate::vision::image_filters::canny(&gray_image, low_threshold, high_threshold);
@@ -3924,7 +3946,6 @@ fn detect_circles_hough(stage: &CvStage, state: &mut ExecutionState) -> Result<(
     let matrix_rows = arows + 2;
     let matrix_cols = acols + 2;
     let mut accum = vec![0_i32; matrix_rows * matrix_cols];
-    let mut nz_points: Vec<(i32, i32)> = Vec::new();
     let mut edge_data: Vec<(usize, usize, i32, i32)> = Vec::new();
     for y in 0..h {
         for x in 0..w {
@@ -3942,7 +3963,6 @@ fn detect_circles_hough(stage: &CvStage, state: &mut ExecutionState) -> Result<(
             if mag < 1.0 {
                 continue;
             }
-            nz_points.push((x as i32, y as i32));
             edge_data.push((x, y, vx, vy));
         }
     }
@@ -4017,7 +4037,7 @@ fn detect_circles_hough(stage: &CvStage, state: &mut ExecutionState) -> Result<(
         let mut best_radius = 0.0_f32;
         if n_bins > 0 {
             let mut distances = Vec::new();
-            for &(px, py) in &nz_points {
+            for &(px, py, _, _) in &edge_data {
                 let ddx = center_x - px as f32;
                 let ddy = center_y - py as f32;
                 let r2 = ddx * ddx + ddy * ddy;
@@ -4322,9 +4342,6 @@ fn detect_lines_hough(stage: &CvStage, state: &mut ExecutionState) -> Result<()>
                 x2: f64::from(line_end[1].0),
                 y2: f64::from(line_end[1].1),
             });
-            if lines.len() >= 1024 {
-                break;
-            }
         }
     }
     state
@@ -5257,24 +5274,14 @@ fn filter_rects(stage: &CvStage, state: &mut ExecutionState) -> Result<()> {
             stage_name.trim()
         ),
     };
-    let width_max = number_property_any(stage, &["widthMax", "width-max"])?
-        .unwrap_or(50.0)
-        .abs();
-    let width_min = number_property_any(stage, &["widthMin", "width-min"])?
-        .unwrap_or(25.0)
-        .abs();
-    let length_max = number_property_any(stage, &["lengthMax", "length-max"])?
-        .unwrap_or(50.0)
-        .abs();
-    let length_min = number_property_any(stage, &["lengthMin", "length-min"])?
-        .unwrap_or(25.0)
-        .abs();
-    let aspect_max = number_property_any(stage, &["aspectRatioMax", "aspect-ratio-max"])?
-        .unwrap_or(0.0)
-        .abs();
-    let aspect_min = number_property_any(stage, &["aspectRatioMin", "aspect-ratio-min"])?
-        .unwrap_or(0.0)
-        .abs();
+    let width_max = number_property_any(stage, &["widthMax", "width-max"])?.unwrap_or(50.0);
+    let width_min = number_property_any(stage, &["widthMin", "width-min"])?.unwrap_or(25.0);
+    let length_max = number_property_any(stage, &["lengthMax", "length-max"])?.unwrap_or(50.0);
+    let length_min = number_property_any(stage, &["lengthMin", "length-min"])?.unwrap_or(25.0);
+    let aspect_max =
+        number_property_any(stage, &["aspectRatioMax", "aspect-ratio-max"])?.unwrap_or(0.0);
+    let aspect_min =
+        number_property_any(stage, &["aspectRatioMin", "aspect-ratio-min"])?.unwrap_or(0.0);
     let _ = bool_property_any(stage, &["enableLogging", "enable-logging"])?;
     let mut wmax = width_max.max(width_min);
     let mut wmin = width_max.min(width_min);
