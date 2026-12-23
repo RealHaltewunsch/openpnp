@@ -714,7 +714,7 @@ und dem vorhandenen eframe/egui 0.31.1 abgestimmt werden.
   Lookahead/Interpolation, G-Code-Konsole, Planner-/Treiber-Wizards,
   Scripting-Engine und Hardwareabnahme.
 
-**Stand 23. Dezember 2026 (SimpleOcr portiert, Start Kamera-/Linsenkalibrierungs-Cutover, 4 Java-Dateien entfernt, Arbeitsstand ohne Commit):**
+**Stand 23. Dezember 2026 (SimpleOcr portiert, Start Kamera-/Linsenkalibrierungs-Cutover, 4 Java-Dateien entfernt, Commit `09cffe1a` und Push auf `codex/rust-port`):**
 - `SimpleOcr` von Java nach Rust portiert: neues Modul `src/vision/ocr.rs`
   (Schrifterkennung per Vorlagenabgleich wie Java: Zeichenvorlagen aus
   `ab_glyph`-Schriften, TM_CCOEFF_NORMED, `matMaxima`-Maxima, Bonus/Malus- und
@@ -766,8 +766,8 @@ und dem vorhandenen eframe/egui 0.31.1 abgestimmt werden.
   `cargo fmt --all --check` und `git diff --check` bestanden. Die 504
   Java-Quellen unter `src/main/java` und `src/test/java` übersetzen mit
   `javac` gegen `target/lib/*` ohne Fehler (6 Warnungen). Keine
-  Desktop-Sitzung und keine visuelle Prüfung (keine UI-Änderung); noch kein
-  Commit und kein Push.
+  Desktop-Sitzung und keine visuelle Prüfung (keine UI-Änderung). Commit
+  `09cffe1a` auf `codex/rust-port`, anschließend Push.
 - Java-Entfernung: **4 Dateien gelöscht** (`SimpleOcr.java`, `OcrUtils.java`,
   `MjpgCaptureCamera.java`, `MjpgCaptureCameraWizard.java`); verbleibend
   **511 Java-Dateien im Arbeitsbaum** (504 unter `src/main/java` und
