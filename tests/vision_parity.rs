@@ -98,6 +98,15 @@ struct ImageTolerance {
     reason: Option<String>,
 }
 
+impl ImageTolerance {
+    /// `max_channel_diff` is a standalone tolerance only when no pixels above
+    /// the threshold are allowed. Otherwise it is only the classification
+    /// threshold for the mismatched-pixel budget.
+    fn channel_diff_is_standalone(&self) -> bool {
+        self.max_mismatched_pixels == 0
+    }
+}
+
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct ResultTolerance {
@@ -229,6 +238,64 @@ struct ExpectedLine {
     y2: f64,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+struct DeviationMeasurement {
+    scope: String,
+    field: &'static str,
+    measured: f64,
+    tolerance: f64,
+}
+
+#[derive(Default)]
+struct DeviationGuard {
+    measurements: Vec<DeviationMeasurement>,
+}
+
+impl DeviationGuard {
+    fn record(&mut self, scope: &str, field: &'static str, measured: f64, tolerance: f64) {
+        self.measurements.push(DeviationMeasurement {
+            scope: scope.to_owned(),
+            field,
+            measured,
+            tolerance,
+        });
+    }
+
+    fn record_if_tracked(
+        &mut self,
+        scope: &str,
+        field: &'static str,
+        measured: f64,
+        tolerance: f64,
+    ) {
+        if tolerance != 0.0 || exceeds_tolerance(measured, tolerance) {
+            self.record(scope, field, measured, tolerance);
+        }
+    }
+
+    fn extend_prefixed(&mut self, prefix: &str, other: DeviationGuard) {
+        for mut measurement in other.measurements {
+            measurement.scope = format!("{prefix} {}", measurement.scope);
+            self.measurements.push(measurement);
+        }
+    }
+
+    fn report_lines(&self) -> Vec<String> {
+        self.measurements
+            .iter()
+            .map(|measurement| {
+                format!(
+                    "{}: {} measured={} tolerance={}",
+                    measurement.scope,
+                    measurement.field,
+                    measurement.measured,
+                    measurement.tolerance
+                )
+            })
+            .collect()
+    }
+}
+
 #[test]
 fn rust_stages_match_java_opencv_reference_fixtures() {
     let fixtures = fixtures_dir();
@@ -245,11 +312,21 @@ fn rust_stages_match_java_opencv_reference_fixtures() {
     );
 
     let mut failures = Vec::new();
+    let mut deviations = DeviationGuard::default();
     for case in &manifest.cases {
-        if let Err(errors) = run_case(&fixtures, case) {
+        if let Err(errors) = run_case(&fixtures, case, &mut deviations) {
             for error in errors {
                 failures.push(format!("[{}] {error}", case.name));
             }
+        }
+    }
+    let report = deviations.report_lines();
+    if report.is_empty() {
+        eprintln!("Measured tolerance deviations: none");
+    } else {
+        eprintln!("Measured tolerance deviations:");
+        for line in report {
+            eprintln!("{line}");
         }
     }
     assert!(
@@ -481,6 +558,20 @@ fn validate_result_tolerance(case: &Case, errors: &mut Vec<String>) {
         .results
         .values()
         .any(|result| matches!(result, ExpectedResult::KeyPoints { .. }));
+    let has_non_square_rotated_rect = case.results.values().any(|result| {
+        let items = match result {
+            ExpectedResult::RotatedRect { item } => std::slice::from_ref(item),
+            ExpectedResult::RotatedRects { items } => items.as_slice(),
+            _ => return false,
+        };
+        items.iter().any(|rect| {
+            difference_exceeds(
+                rect.width.max(rect.height),
+                rect.width.min(rect.height),
+                tolerance.size,
+            )
+        })
+    });
     if tolerance.angle.is_finite() && tolerance.angle > 0.0 {
         if has_rotated_rects && tolerance.angle >= 90.0 {
             errors.push(format!(
@@ -491,6 +582,12 @@ fn validate_result_tolerance(case: &Case, errors: &mut Vec<String>) {
         if has_key_points && tolerance.angle >= 180.0 {
             errors.push(format!(
                 "[{}] result_tolerance.angle must be below 180 for key_points results",
+                case.name
+            ));
+        }
+        if has_rotated_rects && !has_key_points && !has_non_square_rotated_rect {
+            errors.push(format!(
+                "[{}] result_tolerance.angle requires a non-square rotated rect when no key_points result is present",
                 case.name
             ));
         }
@@ -678,7 +775,11 @@ fn validate_tolerance(
     }
 }
 
-fn run_case(fixtures: &Path, case: &Case) -> Result<(), Vec<String>> {
+fn run_case(
+    fixtures: &Path,
+    case: &Case,
+    deviations: &mut DeviationGuard,
+) -> Result<(), Vec<String>> {
     let needs_temp = case.pipeline.contains("__TEMP__")
         || !case.seed_files.is_empty()
         || case.context.is_some()
@@ -754,11 +855,17 @@ fn run_case(fixtures: &Path, case: &Case) -> Result<(), Vec<String>> {
         .map_err(|error| vec![format!("pipeline execution: {error:#}")])?;
 
     let mut errors = Vec::new();
+    let mut case_deviations = DeviationGuard::default();
     if let Some(expected_image) = &case.expected_image {
         let expected_path = fixtures.join(expected_image);
         let default_tolerance = ImageTolerance::default();
         let tolerance = case.image_tolerance.as_ref().unwrap_or(&default_tolerance);
-        if let Err(error) = compare_image(&expected_path, &output.image, tolerance) {
+        if let Err(error) = compare_image(
+            &expected_path,
+            &output.image,
+            tolerance,
+            &mut case_deviations,
+        ) {
             errors.push(error);
         }
     }
@@ -769,6 +876,7 @@ fn run_case(fixtures: &Path, case: &Case) -> Result<(), Vec<String>> {
                 expected,
                 actual,
                 &case.result_tolerance,
+                &mut case_deviations,
             )),
             None => errors.push(format!(
                 "stage {stage:?}: missing Rust result (completed stages: {:?})",
@@ -790,7 +898,9 @@ fn run_case(fixtures: &Path, case: &Case) -> Result<(), Vec<String>> {
                     let actual = actual_image.to_rgb8();
                     let expected_path = fixtures.join(&expected_output.expected_image);
                     let tolerance = ImageTolerance::default();
-                    if let Err(error) = compare_image(&expected_path, &actual, &tolerance) {
+                    if let Err(error) =
+                        compare_image(&expected_path, &actual, &tolerance, &mut case_deviations)
+                    {
                         errors.push(format!("output file {:?}: {error}", expected_output.path));
                     }
                 }
@@ -802,11 +912,64 @@ fn run_case(fixtures: &Path, case: &Case) -> Result<(), Vec<String>> {
             Err(error) => errors.push(format!("output file {:?}: {error}", expected_output.path)),
         }
     }
+    errors.extend(missing_measurement_errors(case, &case_deviations));
+    deviations.extend_prefixed(&case.name, case_deviations);
     if errors.is_empty() {
         Ok(())
     } else {
         Err(errors)
     }
+}
+
+fn missing_measurement_errors(case: &Case, deviations: &DeviationGuard) -> Vec<String> {
+    let mut errors = Vec::new();
+    let has_measurement = |field: &str| {
+        deviations
+            .measurements
+            .iter()
+            .any(|measurement| measurement.field == field)
+    };
+    for (field, tolerance) in [
+        ("coordinate", case.result_tolerance.coordinate),
+        ("diameter", case.result_tolerance.diameter),
+        ("center", case.result_tolerance.center),
+        ("size", case.result_tolerance.size),
+        ("angle", case.result_tolerance.angle),
+        ("template_score", case.result_tolerance.template_score),
+        ("ocr_score", case.result_tolerance.ocr_score),
+        ("number", case.result_tolerance.number),
+    ] {
+        if tolerance > 0.0 && !has_measurement(field) {
+            errors.push(format!(
+                "result_tolerance.{field} produced no measured comparison"
+            ));
+        }
+    }
+    if let Some(tolerance) = &case.image_tolerance {
+        if tolerance.max_channel_diff > 0
+            && tolerance.channel_diff_is_standalone()
+            && !has_measurement("largest_channel_diff")
+        {
+            errors.push(
+                "image_tolerance budget largest_channel_diff produced no measured comparison"
+                    .to_owned(),
+            );
+        }
+        for (field, tolerance) in [
+            ("mismatched_pixels", tolerance.max_mismatched_pixels as f64),
+            (
+                "total_channel_diff",
+                tolerance.max_total_channel_diff as f64,
+            ),
+        ] {
+            if tolerance > 0.0 && !has_measurement(field) {
+                errors.push(format!(
+                    "image_tolerance budget {field} produced no measured comparison"
+                ));
+            }
+        }
+    }
+    errors
 }
 
 fn resolve_output_file(temp_root: &Path, pattern: &str) -> Result<PathBuf, String> {
@@ -877,10 +1040,20 @@ fn resolve_output_file(temp_root: &Path, pattern: &str) -> Result<PathBuf, Strin
     }
 }
 
+fn extend_bbox(bbox: Option<(u32, u32, u32, u32)>, x: u32, y: u32) -> Option<(u32, u32, u32, u32)> {
+    Some(match bbox {
+        Some((min_x, min_y, max_x, max_y)) => {
+            (min_x.min(x), min_y.min(y), max_x.max(x), max_y.max(y))
+        }
+        None => (x, y, x, y),
+    })
+}
+
 fn compare_image(
     expected_path: &Path,
     actual: &RgbImage,
     tolerance: &ImageTolerance,
+    deviations: &mut DeviationGuard,
 ) -> Result<(), String> {
     let expected = image::open(expected_path)
         .map_err(|error| format!("cannot read expected image: {error}"))?
@@ -897,7 +1070,9 @@ fn compare_image(
     let mut largest_diff = 0u8;
     let mut checked_pixels = 0usize;
     let mut mismatch_bbox: Option<(u32, u32, u32, u32)> = None;
-    let mut examples = Vec::new();
+    let mut mismatch_examples = Vec::new();
+    let mut diff_bbox: Option<(u32, u32, u32, u32)> = None;
+    let mut diff_examples = Vec::new();
     for (x, y, expected_pixel) in expected.enumerate_pixels() {
         if tolerance
             .ignore_rects
@@ -914,45 +1089,80 @@ fn compare_image(
             .unwrap_or(0);
         total_diff += u64::from(pixel_diff);
         largest_diff = largest_diff.max(pixel_diff);
-        if pixel_diff > tolerance.max_channel_diff {
-            mismatched += 1;
-            mismatch_bbox = Some(match mismatch_bbox {
-                Some((min_x, min_y, max_x, max_y)) => {
-                    (min_x.min(x), min_y.min(y), max_x.max(x), max_y.max(y))
-                }
-                None => (x, y, x, y),
-            });
-            if examples.len() < 5 {
-                examples.push(format!(
+        if pixel_diff > 0 {
+            diff_bbox = extend_bbox(diff_bbox, x, y);
+            let exceeds_channel = pixel_diff > tolerance.max_channel_diff;
+            if exceeds_channel {
+                mismatched += 1;
+                mismatch_bbox = extend_bbox(mismatch_bbox, x, y);
+            }
+            if diff_examples.len() < 5 || (exceeds_channel && mismatch_examples.len() < 5) {
+                let example = format!(
                     "({x},{y}) java={:?} rust={:?} diff={pixel_diff}",
                     expected_pixel.0, actual_pixel.0
-                ));
+                );
+                if diff_examples.len() < 5 {
+                    diff_examples.push(example.clone());
+                }
+                if exceeds_channel && mismatch_examples.len() < 5 {
+                    mismatch_examples.push(example);
+                }
             }
         }
     }
+    // `max_channel_diff` is a standalone tolerance only when no mismatched
+    // pixels are allowed. With a mismatch budget it is just the per-pixel
+    // classification threshold, and a passing case can exceed it.
+    if tolerance.channel_diff_is_standalone() {
+        deviations.record_if_tracked(
+            "image",
+            "largest_channel_diff",
+            f64::from(largest_diff),
+            f64::from(tolerance.max_channel_diff),
+        );
+    }
+    deviations.record_if_tracked(
+        "image",
+        "mismatched_pixels",
+        mismatched as f64,
+        tolerance.max_mismatched_pixels as f64,
+    );
+    deviations.record_if_tracked(
+        "image",
+        "total_channel_diff",
+        total_diff as f64,
+        tolerance.max_total_channel_diff as f64,
+    );
+    let mismatch_exceeded =
+        exceeds_tolerance(mismatched as f64, tolerance.max_mismatched_pixels as f64);
     let mut problems = Vec::new();
-    if mismatched > tolerance.max_mismatched_pixels {
+    if mismatch_exceeded {
         problems.push(format!(
-            "{mismatched} pixel(s) exceed channel tolerance {} (allowed {})",
+            "{mismatched} pixel(s) above channel threshold {} exceed mismatch budget {} (measured mismatched pixels {mismatched}, largest channel diff {largest_diff})",
             tolerance.max_channel_diff, tolerance.max_mismatched_pixels
         ));
     }
-    if total_diff > tolerance.max_total_channel_diff {
+    if exceeds_tolerance(total_diff as f64, tolerance.max_total_channel_diff as f64) {
         problems.push(format!(
-            "total channel difference {total_diff} exceeds budget {}",
-            tolerance.max_total_channel_diff
+            "total channel difference {total_diff} exceeds budget {} (measured {total_diff}, tolerance {})",
+            tolerance.max_total_channel_diff, tolerance.max_total_channel_diff
         ));
     }
     if problems.is_empty() {
         Ok(())
     } else {
-        let bbox = mismatch_bbox.map_or_else(
+        let (bbox_label, bbox, examples) = if mismatch_exceeded {
+            ("mismatch bbox", mismatch_bbox, mismatch_examples)
+        } else {
+            ("nonzero diff bbox", diff_bbox, diff_examples)
+        };
+        let bbox = bbox.map_or_else(
             || "none".to_owned(),
             |(min_x, min_y, max_x, max_y)| format!("({min_x},{min_y})..=({max_x},{max_y})"),
         );
         Err(format!(
             "image differs: {}; checked {checked_pixels} pixel(s), mismatched {mismatched}, \
-             total diff {total_diff}, largest channel diff {largest_diff}, mismatch bbox {bbox}; \
+             total diff {total_diff}, largest channel diff {largest_diff}, {bbox_label} {bbox}; \
              examples: {}",
             problems.join("; "),
             examples.join(", ")
@@ -965,26 +1175,27 @@ fn compare_result(
     expected: &ExpectedResult,
     actual: &PipelineStageResult,
     tolerance: &ResultTolerance,
+    deviations: &mut DeviationGuard,
 ) -> Vec<String> {
     match expected {
         ExpectedResult::Circles { items } => match actual.circles() {
-            Some(actual) => compare_circles(stage, items, actual, tolerance),
+            Some(actual) => compare_circles(stage, items, actual, tolerance, deviations),
             None => vec![format!("stage {stage:?}: expected circles, got {actual:?}")],
         },
         ExpectedResult::RotatedRects { items } => match actual.rotated_rects() {
-            Some(actual) => compare_rotated_rects(stage, items, actual, tolerance),
+            Some(actual) => compare_rotated_rects(stage, items, actual, tolerance, deviations),
             None => vec![format!(
                 "stage {stage:?}: expected rotated rects, got {actual:?}"
             )],
         },
         ExpectedResult::KeyPoints { items } => match actual.key_points() {
-            Some(actual) => compare_key_points(stage, items, actual, tolerance),
+            Some(actual) => compare_key_points(stage, items, actual, tolerance, deviations),
             None => vec![format!(
                 "stage {stage:?}: expected key points, got {actual:?}"
             )],
         },
         ExpectedResult::TemplateMatches { items } => match actual.template_matches() {
-            Some(actual) => compare_template_matches(stage, items, actual, tolerance),
+            Some(actual) => compare_template_matches(stage, items, actual, tolerance, deviations),
             None => vec![format!(
                 "stage {stage:?}: expected template matches, got {actual:?}"
             )],
@@ -994,7 +1205,15 @@ fn compare_result(
             num_chars,
             overall_score,
         } => match actual.ocr() {
-            Some(actual) => compare_ocr(stage, text, *num_chars, *overall_score, actual, tolerance),
+            Some(actual) => compare_ocr(
+                stage,
+                text,
+                *num_chars,
+                *overall_score,
+                actual,
+                tolerance,
+                deviations,
+            ),
             None => vec![format!(
                 "stage {stage:?}: expected OCR model, got {actual:?}"
             )],
@@ -1005,20 +1224,23 @@ fn compare_result(
                 std::slice::from_ref(item),
                 std::slice::from_ref(actual),
                 tolerance,
+                deviations,
             ),
             None => vec![format!(
                 "stage {stage:?}: expected rotated rect, got {actual:?}"
             )],
         },
         ExpectedResult::Points { items } => match actual.points() {
-            Some(actual) => compare_points(stage, items, actual, tolerance),
+            Some(actual) => compare_points(stage, items, actual, tolerance, deviations),
             None => vec![format!("stage {stage:?}: expected points, got {actual:?}")],
         },
         ExpectedResult::Number { value } => match actual.number() {
             Some(actual) => {
                 let mut errors = Vec::new();
                 check_close(
+                    deviations,
                     &mut errors,
+                    "number",
                     format!("stage {stage:?} number"),
                     *value,
                     actual,
@@ -1029,7 +1251,7 @@ fn compare_result(
             None => vec![format!("stage {stage:?}: expected number, got {actual:?}")],
         },
         ExpectedResult::Lines { items } => match actual.lines() {
-            Some(actual) => compare_lines(stage, items, actual, tolerance),
+            Some(actual) => compare_lines(stage, items, actual, tolerance, deviations),
             None => vec![format!("stage {stage:?}: expected lines, got {actual:?}")],
         },
     }
@@ -1044,14 +1266,30 @@ fn difference_exceeds(expected: f64, actual: f64, tolerance: f64) -> bool {
 }
 
 fn check_close(
+    deviations: &mut DeviationGuard,
     errors: &mut Vec<String>,
+    field: &'static str,
     label: String,
     expected: f64,
     actual: f64,
     tolerance: f64,
 ) {
-    if difference_exceeds(expected, actual, tolerance) {
-        errors.push(format!("{label}: Java {expected}, Rust {actual}"));
+    let measured = (expected - actual).abs();
+    deviations.record_if_tracked(&label, field, measured, tolerance);
+    if exceeds_tolerance(measured, tolerance) {
+        errors.push(format!(
+            "{label}: Java {expected}, Rust {actual}, measured deviation {measured}, tolerance {tolerance}"
+        ));
+    }
+}
+
+fn combined_deviation(first: f64, second: f64) -> f64 {
+    if first.is_nan() || second.is_nan() {
+        f64::NAN
+    } else if !first.is_finite() || !second.is_finite() {
+        f64::INFINITY
+    } else {
+        first.max(second)
     }
 }
 
@@ -1103,6 +1341,7 @@ fn compare_circles(
     items: &[ExpectedCircle],
     actual: &[openpnp::vision::pipeline_exec::DetectedCircle],
     tolerance: &ResultTolerance,
+    deviations: &mut DeviationGuard,
 ) -> Vec<String> {
     let mut errors = Vec::new();
     if items.len() != actual.len() {
@@ -1115,21 +1354,27 @@ fn compare_circles(
     }
     for (index, (item, circle)) in items.iter().zip(actual).enumerate() {
         check_close(
+            deviations,
             &mut errors,
+            "coordinate",
             format!("stage {stage:?} circle {index} x"),
             item.x,
             circle.x,
             tolerance.coordinate,
         );
         check_close(
+            deviations,
             &mut errors,
+            "coordinate",
             format!("stage {stage:?} circle {index} y"),
             item.y,
             circle.y,
             tolerance.coordinate,
         );
         check_close(
+            deviations,
             &mut errors,
+            "diameter",
             format!("stage {stage:?} circle {index} diameter"),
             item.diameter,
             circle.diameter,
@@ -1144,6 +1389,7 @@ fn compare_rotated_rects(
     items: &[ExpectedRect],
     actual: &[DetectedRotatedRect],
     tolerance: &ResultTolerance,
+    deviations: &mut DeviationGuard,
 ) -> Vec<String> {
     let mut errors = Vec::new();
     if items.len() != actual.len() {
@@ -1173,12 +1419,16 @@ fn compare_rotated_rects(
         };
         matched[actual_index] = true;
         let rect = &actual[actual_index];
-        if difference_exceeds(expected_rect.x, rect.x, tolerance.center)
-            || difference_exceeds(expected_rect.y, rect.y, tolerance.center)
-        {
+        let scope = format!("stage {stage:?} rect {index}");
+        let center_deviation = combined_deviation(
+            (expected_rect.x - rect.x).abs(),
+            (expected_rect.y - rect.y).abs(),
+        );
+        deviations.record_if_tracked(&scope, "center", center_deviation, tolerance.center);
+        if exceeds_tolerance(center_deviation, tolerance.center) {
             errors.push(format!(
-                "stage {stage:?} rect {index} center differs: Java ({}, {}), Rust ({}, {})",
-                expected_rect.x, expected_rect.y, rect.x, rect.y
+                "{scope} center differs: Java ({}, {}), Rust ({}, {}), measured deviation {center_deviation}, tolerance {}",
+                expected_rect.x, expected_rect.y, rect.x, rect.y, tolerance.center
             ));
         }
         let sizes_finite = expected_rect.width.is_finite()
@@ -1189,12 +1439,18 @@ fn compare_rotated_rects(
         let expected_minor = expected_rect.width.min(expected_rect.height);
         let actual_major = rect.width.max(rect.height);
         let actual_minor = rect.width.min(rect.height);
-        if !sizes_finite
-            || difference_exceeds(expected_major, actual_major, tolerance.size)
-            || difference_exceeds(expected_minor, actual_minor, tolerance.size)
-        {
+        let size_deviation = if sizes_finite {
+            combined_deviation(
+                (expected_major - actual_major).abs(),
+                (expected_minor - actual_minor).abs(),
+            )
+        } else {
+            f64::NAN
+        };
+        deviations.record_if_tracked(&scope, "size", size_deviation, tolerance.size);
+        if exceeds_tolerance(size_deviation, tolerance.size) {
             errors.push(format!(
-                "stage {stage:?} rect {index} size differs: Java {}x{} ({}x{}), Rust {}x{} ({}x{})",
+                "{scope} size differs: Java {}x{} ({}x{}), Rust {}x{} ({}x{}), measured deviation {size_deviation}, tolerance {}",
                 expected_rect.width,
                 expected_rect.height,
                 expected_major,
@@ -1202,7 +1458,8 @@ fn compare_rotated_rects(
                 rect.width,
                 rect.height,
                 actual_major,
-                actual_minor
+                actual_minor,
+                tolerance.size
             ));
         }
         if sizes_finite
@@ -1216,10 +1473,10 @@ fn compare_rotated_rects(
             );
             let actual_direction = major_axis_direction(rect.width, rect.height, rect.angle);
             let angle_diff = angle_difference_180(expected_direction, actual_direction);
+            deviations.record_if_tracked(&scope, "angle", angle_diff, tolerance.angle);
             if exceeds_tolerance(angle_diff, tolerance.angle) {
                 errors.push(format!(
-                    "stage {stage:?} rect {index} major axis angle differs: Java {} \
-                     (w={}, h={}, angle={}), Rust {} (w={}, h={}, angle={}), diff={angle_diff}",
+                    "{scope} major axis angle differs: Java {} (w={}, h={}, angle={}), Rust {} (w={}, h={}, angle={}), measured deviation {angle_diff}, tolerance {}",
                     expected_direction.rem_euclid(180.0),
                     expected_rect.width,
                     expected_rect.height,
@@ -1227,7 +1484,8 @@ fn compare_rotated_rects(
                     actual_direction.rem_euclid(180.0),
                     rect.width,
                     rect.height,
-                    rect.angle
+                    rect.angle,
+                    tolerance.angle
                 ));
             }
         }
@@ -1240,6 +1498,7 @@ fn compare_points(
     items: &[ExpectedPoint],
     actual: &[openpnp::vision::pipeline_exec::ImagePoint],
     tolerance: &ResultTolerance,
+    deviations: &mut DeviationGuard,
 ) -> Vec<String> {
     let mut errors = Vec::new();
     if items.len() != actual.len() {
@@ -1263,14 +1522,18 @@ fn compare_points(
         matched[actual_index] = true;
         let point = &actual[actual_index];
         check_close(
+            deviations,
             &mut errors,
+            "coordinate",
             format!("stage {stage:?} point {index} x"),
             item.x,
             point.x,
             tolerance.coordinate,
         );
         check_close(
+            deviations,
             &mut errors,
+            "coordinate",
             format!("stage {stage:?} point {index} y"),
             item.y,
             point.y,
@@ -1304,6 +1567,7 @@ fn compare_lines(
     items: &[ExpectedLine],
     actual: &[openpnp::vision::pipeline_exec::DetectedLine],
     tolerance: &ResultTolerance,
+    deviations: &mut DeviationGuard,
 ) -> Vec<String> {
     let mut errors = Vec::new();
     if items.len() != actual.len() {
@@ -1350,7 +1614,9 @@ fn compare_lines(
             ("y2", item.y2, actual_y2),
         ] {
             check_close(
+                deviations,
                 &mut errors,
+                "coordinate",
                 format!("stage {stage:?} line {index} {name}"),
                 expected,
                 found,
@@ -1366,6 +1632,7 @@ fn compare_key_points(
     items: &[ExpectedKeyPoint],
     actual: &[DetectedKeyPoint],
     tolerance: &ResultTolerance,
+    deviations: &mut DeviationGuard,
 ) -> Vec<String> {
     let mut errors = Vec::new();
     if items.len() != actual.len() {
@@ -1395,7 +1662,9 @@ fn compare_key_points(
             ("response", item.response, point.response),
         ] {
             check_close(
+                deviations,
                 &mut errors,
+                "coordinate",
                 format!("stage {stage:?} key point {index} {name}"),
                 expected,
                 actual,
@@ -1405,10 +1674,12 @@ fn compare_key_points(
         // Java ConvertModelToKeyPoints copies RotatedRect.angle directly into
         // KeyPoint.angle. Compare the raw angle modulo one full turn only.
         let angle_diff = angle_difference_360(item.angle, point.angle);
+        let scope = format!("stage {stage:?} key point {index} angle");
+        deviations.record_if_tracked(&scope, "angle", angle_diff, tolerance.angle);
         if exceeds_tolerance(angle_diff, tolerance.angle) {
             errors.push(format!(
-                "stage {stage:?} key point {index} angle: Java {}, Rust {}",
-                item.angle, point.angle
+                "{scope}: Java {}, Rust {}, measured deviation {angle_diff}, tolerance {}",
+                item.angle, point.angle, tolerance.angle
             ));
         }
         if i64::from(point.octave) != i64::from(item.octave)
@@ -1428,6 +1699,7 @@ fn compare_template_matches(
     items: &[ExpectedTemplateMatch],
     actual: &[openpnp::vision::template_stages::TemplateMatch],
     tolerance: &ResultTolerance,
+    deviations: &mut DeviationGuard,
 ) -> Vec<String> {
     let mut errors = Vec::new();
     if items.len() != actual.len() {
@@ -1446,13 +1718,15 @@ fn compare_template_matches(
             ("height", item.height, f64::from(found.height)),
             ("score", item.score, found.score),
         ] {
-            let field_tolerance = if name == "score" {
-                tolerance.template_score
+            let (field, field_tolerance) = if name == "score" {
+                ("template_score", tolerance.template_score)
             } else {
-                tolerance.coordinate
+                ("coordinate", tolerance.coordinate)
             };
             check_close(
+                deviations,
                 &mut errors,
+                field,
                 format!("stage {stage:?} template match {index} {name}"),
                 expected,
                 actual,
@@ -1470,6 +1744,7 @@ fn compare_ocr(
     expected_score: f64,
     actual: &openpnp::vision::ocr::OcrModel,
     tolerance: &ResultTolerance,
+    deviations: &mut DeviationGuard,
 ) -> Vec<String> {
     let mut errors = Vec::new();
     if expected_text != actual.text {
@@ -1485,7 +1760,9 @@ fn compare_ocr(
         ));
     }
     check_close(
+        deviations,
         &mut errors,
+        "ocr_score",
         format!("stage {stage:?} OCR overall_score"),
         expected_score,
         actual.overall_score,
@@ -1549,6 +1826,14 @@ fn result_tolerance_validation_rejects_unusable_budgets_and_misapplied_fields() 
         rotated_rect,
     );
     assert!(valid.is_empty(), "{valid:?}");
+    let square_rect = r#"{"stage":{"kind":"rotated_rect","item":{"x":1.0,"y":2.0,"width":3.0,"height":3.0,"angle":5.0}}}"#;
+    let square_angle = errors_for(r#"{"angle":0.000003,"reason":"measured"}"#, square_rect);
+    assert!(
+        square_angle
+            .iter()
+            .any(|error| error.contains("non-square rotated rect")),
+        "{square_angle:?}"
+    );
 
     let mut non_finite =
         case_with_tolerance(r#"{"center":0.00002,"reason":"measured"}"#, rotated_rect);
@@ -1574,4 +1859,446 @@ fn result_comparison_rejects_non_finite_or_negative_tolerance() {
     assert!(difference_exceeds(1.0, 1.0, f64::NAN));
     assert!(!difference_exceeds(1.0, 1.5, 0.5));
     assert!(difference_exceeds(1.0, 1.5, 0.49));
+}
+
+#[test]
+fn deviation_guard_reports_measured_offset_and_tolerance() {
+    let expected = ExpectedResult::Number { value: 1.0 };
+    let tolerance = ResultTolerance {
+        number: 0.5,
+        ..ResultTolerance::default()
+    };
+    let mut guard = DeviationGuard::default();
+    let errors = compare_result(
+        "number",
+        &expected,
+        &PipelineStageResult::Number(1.25),
+        &tolerance,
+        &mut guard,
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+    let report = guard.report_lines().join("\n");
+    assert!(report.contains("measured=0.25"), "{report}");
+    assert!(report.contains("tolerance=0.5"), "{report}");
+
+    let tolerance = ResultTolerance {
+        number: 0.25,
+        ..ResultTolerance::default()
+    };
+    let mut guard = DeviationGuard::default();
+    let errors = compare_result(
+        "number",
+        &expected,
+        &PipelineStageResult::Number(1.5),
+        &tolerance,
+        &mut guard,
+    );
+    let error = errors.join("\n");
+    assert!(error.contains("measured deviation 0.5"), "{error}");
+    assert!(error.contains("tolerance 0.25"), "{error}");
+    assert!(!guard.report_lines().is_empty());
+}
+
+#[test]
+fn deviation_guard_reports_same_field_with_each_tolerance() {
+    let mut guard = DeviationGuard::default();
+    guard.record("image", "total_channel_diff", 1.0, 0.0);
+    guard.record("image", "total_channel_diff", 2.0, 5.0);
+    let report = guard.report_lines();
+    assert_eq!(report.len(), 2, "{report:?}");
+    assert!(
+        report[0].contains("image: total_channel_diff measured=1 tolerance=0"),
+        "{report:?}"
+    );
+    assert!(
+        report[1].contains("image: total_channel_diff measured=2 tolerance=5"),
+        "{report:?}"
+    );
+}
+
+#[test]
+fn image_tolerance_validation_requires_channel_diff_only_when_standalone() {
+    let directory = tempfile::tempdir().expect("create temporary directory");
+    let expected_path = directory.path().join("expected.png");
+    let expected = RgbImage::from_pixel(4, 4, image::Rgb([0, 0, 0]));
+    expected.save(&expected_path).expect("save expected image");
+    let mut actual = RgbImage::from_pixel(4, 4, image::Rgb([0, 0, 0]));
+    actual.put_pixel(1, 1, image::Rgb([50, 0, 0]));
+    let case_with_tolerance = |tolerance: &str| -> Case {
+        serde_json::from_str(&format!(
+            r#"{{"name":"test","description":"test","input":"input.png","pipeline":"<cv-pipeline/>","image_tolerance":{tolerance}}}"#
+        ))
+        .expect("parse synthetic image tolerance case")
+    };
+
+    let allowed_tolerance = ImageTolerance {
+        max_channel_diff: 49,
+        max_mismatched_pixels: 1,
+        max_total_channel_diff: 50,
+        ..ImageTolerance::default()
+    };
+    let mut guard = DeviationGuard::default();
+    compare_image(&expected_path, &actual, &allowed_tolerance, &mut guard)
+        .expect("one pixel within the mismatch and total budgets must be accepted");
+    let allowed_case = case_with_tolerance(
+        r#"{"max_channel_diff":49,"max_mismatched_pixels":1,"max_total_channel_diff":50}"#,
+    );
+    let errors = missing_measurement_errors(&allowed_case, &guard);
+    assert!(errors.is_empty(), "{errors:?}");
+
+    let standalone_tolerance = ImageTolerance {
+        max_channel_diff: 50,
+        max_mismatched_pixels: 0,
+        max_total_channel_diff: 50,
+        ..ImageTolerance::default()
+    };
+    let standalone_case = case_with_tolerance(
+        r#"{"max_channel_diff":50,"max_mismatched_pixels":0,"max_total_channel_diff":50}"#,
+    );
+    let mut guard = DeviationGuard::default();
+    let errors = missing_measurement_errors(&standalone_case, &guard);
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.contains("largest_channel_diff produced no measured comparison")),
+        "{errors:?}"
+    );
+    compare_image(&expected_path, &actual, &standalone_tolerance, &mut guard)
+        .expect("the standalone channel tolerance must be accepted at the boundary");
+    let errors = missing_measurement_errors(&standalone_case, &guard);
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn deviation_guard_omits_channel_threshold_when_mismatches_are_allowed() {
+    let directory = tempfile::tempdir().expect("create temporary directory");
+    let expected_path = directory.path().join("expected.png");
+    let expected = RgbImage::from_pixel(4, 4, image::Rgb([0, 0, 0]));
+    expected.save(&expected_path).expect("save expected image");
+    let mut actual = RgbImage::from_pixel(4, 4, image::Rgb([0, 0, 0]));
+    actual.put_pixel(1, 1, image::Rgb([50, 0, 0]));
+
+    let tolerance = ImageTolerance {
+        max_channel_diff: 49,
+        max_mismatched_pixels: 1,
+        max_total_channel_diff: 50,
+        ..ImageTolerance::default()
+    };
+    let mut guard = DeviationGuard::default();
+    assert!(
+        compare_image(&expected_path, &actual, &tolerance, &mut guard).is_ok(),
+        "one mismatched pixel within the mismatch and total budgets must be accepted"
+    );
+    let report = guard.report_lines().join("\n");
+    assert!(
+        !report.contains("image: largest_channel_diff"),
+        "a per-pixel threshold with an allowed mismatch budget must not be reported as a standalone tolerance: {report}"
+    );
+    assert!(
+        report.contains("image: mismatched_pixels measured=1 tolerance=1"),
+        "{report}"
+    );
+    assert!(
+        report.contains("image: total_channel_diff measured=50 tolerance=50"),
+        "{report}"
+    );
+
+    let standalone = ImageTolerance {
+        max_channel_diff: 50,
+        max_mismatched_pixels: 0,
+        max_total_channel_diff: 50,
+        ..ImageTolerance::default()
+    };
+    let mut guard = DeviationGuard::default();
+    assert!(
+        compare_image(&expected_path, &actual, &standalone, &mut guard).is_ok(),
+        "a difference equal to the standalone channel tolerance must be accepted"
+    );
+    let report = guard.report_lines().join("\n");
+    assert!(
+        report.contains("image: largest_channel_diff measured=50 tolerance=50"),
+        "{report}"
+    );
+}
+
+#[test]
+fn deviation_guard_skips_zero_budget_images_and_records_exact_failures() {
+    let directory = tempfile::tempdir().expect("create temporary directory");
+    let expected_path = directory.path().join("expected.png");
+    let expected = RgbImage::from_pixel(4, 4, image::Rgb([0, 0, 0]));
+    expected.save(&expected_path).expect("save expected image");
+    let mut actual = RgbImage::from_pixel(4, 4, image::Rgb([0, 0, 0]));
+    actual.put_pixel(1, 1, image::Rgb([50, 0, 0]));
+
+    let ignored = ImageTolerance {
+        ignore_rects: vec![IgnoreRect {
+            x: 1,
+            y: 1,
+            width: 1,
+            height: 1,
+        }],
+        ..ImageTolerance::default()
+    };
+    let mut guard = DeviationGuard::default();
+    compare_image(&expected_path, &actual, &ignored, &mut guard)
+        .expect("the only differing pixel is ignored");
+    assert!(
+        guard.report_lines().is_empty(),
+        "zero-budget image comparisons must not emit zero-tolerance report lines: {:?}",
+        guard.report_lines()
+    );
+
+    let mut guard = DeviationGuard::default();
+    let error = compare_image(
+        &expected_path,
+        &actual,
+        &ImageTolerance::default(),
+        &mut guard,
+    )
+    .expect_err("a nonzero difference must fail an exact comparison");
+    assert!(error.contains("image differs"), "{error}");
+    let report = guard.report_lines().join("\n");
+    for field in [
+        "largest_channel_diff",
+        "mismatched_pixels",
+        "total_channel_diff",
+    ] {
+        assert!(
+            report.contains(&format!("image: {field} measured=")),
+            "{report}"
+        );
+    }
+}
+
+#[test]
+fn comparator_rejects_images_over_tolerance() {
+    let directory = tempfile::tempdir().expect("create temporary directory");
+    let expected_path = directory.path().join("expected.png");
+    let expected = RgbImage::from_pixel(4, 4, image::Rgb([0, 0, 0]));
+    expected.save(&expected_path).expect("save expected image");
+    let mut actual = RgbImage::from_pixel(4, 4, image::Rgb([0, 0, 0]));
+    actual.put_pixel(1, 1, image::Rgb([50, 0, 0]));
+
+    let pixel_tolerance = ImageTolerance {
+        max_channel_diff: 49,
+        max_mismatched_pixels: 0,
+        max_total_channel_diff: 1000,
+        ..ImageTolerance::default()
+    };
+    let mut guard = DeviationGuard::default();
+    let error = compare_image(&expected_path, &actual, &pixel_tolerance, &mut guard)
+        .expect_err("a pixel above max_channel_diff must be rejected");
+    assert!(
+        error.contains("1 pixel(s) above channel threshold 49 exceed mismatch budget 0"),
+        "{error}"
+    );
+    assert!(!error.contains("channel tolerance 49"), "{error}");
+
+    let total_tolerance = ImageTolerance {
+        max_channel_diff: 50,
+        max_mismatched_pixels: 4,
+        max_total_channel_diff: 49,
+        ..ImageTolerance::default()
+    };
+    let mut guard = DeviationGuard::default();
+    let error = compare_image(&expected_path, &actual, &total_tolerance, &mut guard)
+        .expect_err("a total channel difference above budget must be rejected");
+    assert!(
+        error.contains("total channel difference 50 exceeds budget 49"),
+        "{error}"
+    );
+
+    let subthreshold_tolerance = ImageTolerance {
+        max_channel_diff: 60,
+        max_mismatched_pixels: 0,
+        max_total_channel_diff: 49,
+        ..ImageTolerance::default()
+    };
+    let mut guard = DeviationGuard::default();
+    let error = compare_image(&expected_path, &actual, &subthreshold_tolerance, &mut guard)
+        .expect_err("a sub-threshold total channel difference above budget must be rejected");
+    assert!(
+        error.contains("total channel difference 50 exceeds budget 49"),
+        "{error}"
+    );
+    assert!(error.contains("nonzero diff bbox (1,1)..=(1,1)"), "{error}");
+    assert!(
+        error.contains("examples: (1,1) java=[0, 0, 0] rust=[50, 0, 0] diff=50"),
+        "{error}"
+    );
+
+    let boundary_tolerance = ImageTolerance {
+        max_channel_diff: 50,
+        max_mismatched_pixels: 0,
+        max_total_channel_diff: 50,
+        ..ImageTolerance::default()
+    };
+    let mut guard = DeviationGuard::default();
+    assert!(
+        compare_image(&expected_path, &actual, &boundary_tolerance, &mut guard).is_ok(),
+        "a difference equal to the tolerance limits must be accepted"
+    );
+    let report = guard.report_lines().join("\n");
+    assert!(
+        report.contains("total_channel_diff measured=50 tolerance=50"),
+        "{report}"
+    );
+}
+
+#[test]
+fn comparator_rejects_shifted_results() {
+    let expected = ExpectedResult::RotatedRect {
+        item: ExpectedRect {
+            x: 10.0,
+            y: 20.0,
+            width: 8.0,
+            height: 4.0,
+            angle: 15.0,
+        },
+    };
+    let tolerance = ResultTolerance {
+        center: 0.1,
+        size: 0.01,
+        angle: 0.01,
+        ..ResultTolerance::default()
+    };
+    let base = DetectedRotatedRect {
+        x: 10.0,
+        y: 20.0,
+        width: 8.0,
+        height: 4.0,
+        angle: 15.0,
+    };
+    let mut guard = DeviationGuard::default();
+    let exact = compare_result(
+        "rect",
+        &expected,
+        &PipelineStageResult::RotatedRect(base),
+        &tolerance,
+        &mut guard,
+    );
+    assert!(exact.is_empty(), "{exact:?}");
+
+    for (name, shifted, expected_error) in [
+        (
+            "center",
+            DetectedRotatedRect { x: 10.25, ..base },
+            "center differs",
+        ),
+        (
+            "size",
+            DetectedRotatedRect {
+                width: 8.05,
+                ..base
+            },
+            "size differs",
+        ),
+        (
+            "angle",
+            DetectedRotatedRect {
+                angle: 15.5,
+                ..base
+            },
+            "major axis angle differs",
+        ),
+    ] {
+        let mut guard = DeviationGuard::default();
+        let errors = compare_result(
+            "rect",
+            &expected,
+            &PipelineStageResult::RotatedRect(shifted),
+            &tolerance,
+            &mut guard,
+        );
+        assert!(
+            errors.iter().any(|error| error.contains(expected_error)),
+            "{name}: {errors:?}"
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.contains("measured deviation") && error.contains("tolerance")),
+            "{name}: {errors:?}"
+        );
+    }
+}
+
+#[test]
+fn comparator_rejects_nan_and_infinite_values() {
+    fn compare_number(expected: f64, actual: f64, tolerance: f64) -> Vec<String> {
+        let expected = ExpectedResult::Number { value: expected };
+        let actual = PipelineStageResult::Number(actual);
+        let tolerance = ResultTolerance {
+            number: tolerance,
+            ..ResultTolerance::default()
+        };
+        let mut guard = DeviationGuard::default();
+        compare_result("number", &expected, &actual, &tolerance, &mut guard)
+    }
+
+    assert!(compare_number(1.0, 1.0, 0.0).is_empty());
+    for (name, expected, actual, tolerance) in [
+        ("actual NaN", 1.0, f64::NAN, 1.0),
+        ("actual infinity", 1.0, f64::INFINITY, 1.0),
+        ("expected NaN", f64::NAN, 1.0, 1.0),
+        ("expected infinity", f64::INFINITY, 1.0, 1.0),
+        ("both infinity", f64::INFINITY, f64::INFINITY, 1.0),
+        ("NaN tolerance", 1.0, 1.0, f64::NAN),
+        ("infinite tolerance", 1.0, 1.0, f64::INFINITY),
+    ] {
+        let errors = compare_number(expected, actual, tolerance);
+        assert!(!errors.is_empty(), "{name} must be rejected");
+    }
+
+    let expected = ExpectedResult::RotatedRect {
+        item: ExpectedRect {
+            x: 10.0,
+            y: 20.0,
+            width: 8.0,
+            height: 4.0,
+            angle: 15.0,
+        },
+    };
+    let actual = PipelineStageResult::RotatedRect(DetectedRotatedRect {
+        x: f64::NAN,
+        y: 20.0,
+        width: 8.0,
+        height: 4.0,
+        angle: 15.0,
+    });
+    let mut guard = DeviationGuard::default();
+    let errors = compare_result(
+        "rect",
+        &expected,
+        &actual,
+        &ResultTolerance::default(),
+        &mut guard,
+    );
+    assert!(
+        !errors.is_empty(),
+        "NaN result coordinates must be rejected"
+    );
+}
+
+#[test]
+fn comparator_rejects_missing_files() {
+    let directory = tempfile::tempdir().expect("create temporary directory");
+    let actual = RgbImage::from_pixel(2, 2, image::Rgb([0, 0, 0]));
+    let missing_expected = directory.path().join("missing-expected.png");
+    let mut guard = DeviationGuard::default();
+    let error = compare_image(
+        &missing_expected,
+        &actual,
+        &ImageTolerance::default(),
+        &mut guard,
+    )
+    .expect_err("a missing expected image must be rejected");
+    assert!(error.contains("cannot read expected image"), "{error}");
+
+    let error = resolve_output_file(directory.path(), "missing-output.png")
+        .expect_err("a missing output file must be rejected");
+    assert!(
+        error.contains("expected output file does not exist"),
+        "{error}"
+    );
 }
